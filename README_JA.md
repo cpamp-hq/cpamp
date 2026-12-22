@@ -7,10 +7,10 @@
 
 <h1>CPAMP — CPA Manager Plus</h1>
 
-<p><strong>CPA / CLIProxyAPI 向けセルフホスト管理・可観測性コントロールプレーン</strong></p>
+<p><strong>セルフホスト AI ゲートウェイ可観測性・コスト分析・運用コントロールプレーン</strong></p>
 
 <p>
-  AI ゲートウェイを通過するすべてのリクエストを可視化 — <strong>Codex・Claude・Gemini・Vertex・xAI・Devin・Muse / Meta・OpenAI 互換</strong>プロバイダーの認証情報とクライアントキーを一元管理し、SQLite リクエスト履歴・マスク済み障害診断・<code>models.dev</code> 優先のトークンコスト分析・クォータおよびアカウント健全性の自動化をローカル完結で提供します。
+  セルフホスト <strong>CPA / CLIProxyAPI v8</strong> ゲートウェイを通過するすべてのリクエストを可視化 — ローカル SQLite リクエスト履歴とマスク済み障害診断、<code>models.dev</code> 優先のトークンコスト分析、クォータ・プロバイダー健全性監視、AES-GCM 暗号化クライアントキー管理をプロンプト非保存で提供します。
 </p>
 
 <p>
@@ -45,7 +45,7 @@
 <a href="https://cpamp-demo.seakee.dev/v2/">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="img/v2/hero-demo-dark.webp">
-    <img src="img/v2/hero-demo-light.webp" alt="CPAMP v2 CLIProxyAPI コントロールプレーンのデモ：ダッシュボード概要、SQLite リクエスト監視、トークンコスト分析、クォータ健全性、統合 OAuth" width="840">
+    <img src="img/v2/hero-demo-light.webp" alt="CPAMP v2 CLIProxyAPI コントロールプレーンのデモ：ダッシュボード概要、SQLite リクエスト監視、トークンコスト分析、クォータ健全性、プラグインエコシステム" width="840">
   </picture>
 </a>
 
@@ -54,7 +54,7 @@
 </div>
 
 > [!IMPORTANT]
-> CPAMP v2 は現在プレリリース段階（`v2.0.0-beta.7` 公開済み、`v2.0.0-rc.1` へ進行中）です。v2 GA までは Docker `:latest` および GitHub `releases/latest` は **1.x 安定版（`maint/1.14`）** を指します。
+> CPAMP v2 は現在プレリリース段階（`v2.0.0-rc.2`）です。v2 GA までは Docker `:latest` および GitHub `releases/latest` は **1.x 安定版（`maint/1.14`）** を指します。
 
 ## CPAMP v2 とは？
 
@@ -65,11 +65,11 @@
 
 ## コア機能
 
-- **マルチプロバイダー制御と暗号化クライアントキー** — Codex・Claude・Gemini・Vertex・xAI・Devin・Muse / Meta・OpenAI 互換認証情報、Sub2API OAuth 複数アカウント取り込み、暗号化 Client API Key を独立プレフィックス下で統合管理。
+- **マルチプロバイダー制御と暗号化クライアントキー** — OpenAI 互換およびマルチプロバイダーのゲートウェイ設定、構造化認証情報インポート、AES-GCM 暗号化 Client API Key を独立プレフィックス下で統合管理。
 - **SQLite 永続リクエスト監視とマスク済み診断** — アカウント・キー・トレース・レイテンシ・キャッシュ単位でリアルタイムおよび履歴リクエストを検索し、マスク済み障害診断と JSONL インポート/エクスポートに対応。
 - **トークン内訳とコスト分析** — 入力・出力・推論・キャッシュ・サービスティア・ロングコンテキスト別にコストを集計し、**`models.dev` 優先**で価格同期（LiteLLM・OpenRouter・ローカル上書きに対応）。
-- **クォータウィンドウ・アカウント健全性・自動化** — クォータウィンドウとリセット予測（Codex・Claude・Antigravity・Kimi・xAI）を追跡し、Codex / xAI の定期点検、制御付きクールダウン、異常対応キューを実行。
-- **サードパーティプラグイン生態系と統合ネイティブ OAuth** — 無改変 CPAMC 互換、任意の `schemaVersion: 1` 拡張マニフェスト、**Plugin Host Bridge v1** と `2 MiB` `/v8/management/plugin-routes/*` プロキシ、統合ネイティブ OAuth グリッドを提供。
+- **クォータ可視化・プロバイダー健全性・障害復旧** — 観測可能なプロバイダーのクォータウィンドウとリセット予測を追跡し、定期健全性チェック、レート制限クールダウン設定、異常対応キューを提供。
+- **サードパーティプラグイン生態系と統合ネイティブ OAuth** — CPAMC プラグインの同一オリジンホストと Full Web での宣言済みルート自動転送、公式インデックス [CPAMP Plugins Store](https://github.com/cpamp-hq/plugins-store)、任意の `schemaVersion: 1` 拡張マニフェスト、**Plugin Host Bridge v1** と `2 MiB` `/v8/management/plugin-routes/*` プロキシ、統合ネイティブ OAuth グリッドを提供。
 - **テレメトリゼロのセルフホスト運用** — 単一 `/data` ボリューム、Ed25519 署名付き Slot 自己更新と 60 秒トライアル自動ロールバック（Docker / Linux ネイティブ）、上流 CPA の `2027-01-01` `/v0/management` 廃止に先駆けた `/v8/management/*` ネイティブ対応。
 
 <table>
@@ -92,9 +92,9 @@
       <picture><source media="(prefers-color-scheme: dark)" srcset="img/v2/credential-quota-dark.webp"><img src="img/v2/credential-quota-light.webp" alt="CPAMP v2 マルチプロバイダーアカウント健全性とクォータ監視" width="420"></picture>
     </td>
     <td align="center" width="50%">
-      <strong><a href="https://cpamp-demo.seakee.dev/v2/plugins">統合 OAuth とプラグインエコシステム</a></strong><br>
-      <sub>ネイティブ OAuth グリッド、Plugin Host Bridge v1、CPAMC 互換</sub><br><br>
-      <picture><source media="(prefers-color-scheme: dark)" srcset="img/v2/oauth-plugins-dark.webp"><img src="img/v2/oauth-plugins-light.webp" alt="CPAMP v2 統合ネイティブ OAuth とサードパーティプラグインエコシステム" width="420"></picture>
+      <strong><a href="https://cpamp-demo.seakee.dev/v2/plugins">プラグインストアと開放エコシステム</a></strong><br>
+      <sub>CPAMP Plugins Store、Plugin Host Bridge v1、CPAMC 互換</sub><br><br>
+      <picture><source media="(prefers-color-scheme: dark)" srcset="img/v2/plugins-dark.webp"><img src="img/v2/plugins-light.webp" alt="CPAMP v2 公式プラグインストアとサードパーティプラグインエコシステム" width="420"></picture>
     </td>
   </tr>
 </table>
@@ -109,7 +109,7 @@
 `CPAMP_PUBLIC_ORIGIN` を外部から到達可能な `http(s)://host[:port]` に置き換えて実行します（`linux/amd64` / `linux/arm64` マルチアーキテクチャイメージを `seakee/cpamp` および `ghcr.io/cpamp-hq/cpamp` にて公開）：
 
 ```bash
-export CPAMP_VERSION=2.0.0-beta.7
+export CPAMP_VERSION=2.0.0-rc.2
 export CPAMP_PUBLIC_ORIGIN=http://127.0.0.1:18317
 
 docker run -d \
@@ -148,7 +148,7 @@ bash install-cpamp.sh
 
 | モード | 適している用途 | エントリとランタイム構成 |
 | --- | --- | --- |
-| **CPAMP フルモード（v2）** *(推奨)* | 永続履歴、コスト分析、自動化点検、プラグインエコシステム | 単一コンテナ（`:18317`）または 6 環境ネイティブ版；独立ランダムプレフィックス |
+| **CPAMP フルモード（v2）** *(推奨)* | 永続履歴、コスト分析、健全性点検、プラグインエコシステム | 単一コンテナ（`:18317`）または 6 環境ネイティブ版；独立ランダムプレフィックス |
 | **CPAMP 軽量パネル** | 追加サービス・DB なしで単一 HTML による UI 置換のみ | CPA `:8317/management.html` から直接配信 |
 | **公式 CPAMC** | 上流 [CLI Proxy API Management Center](https://github.com/router-for-me/Cli-Proxy-API-Management-Center) UI を維持 | CPA `:8317/management.html` から直接配信 |
 | **CPAMP 1.x（`maint/1.14`）** | 既存 1.x 本番環境の継続運用（保守のみ） | 旧 Manager Server `:18317/management.html` |
@@ -166,14 +166,14 @@ flowchart LR
   end
 ```
 
-**`-full`**（固定 CPA 同梱：`dev` は `v8.1.29`、公開済み `v2.0.0-beta.3`–`beta.7` は `v8.1.12`）または **`slim`**（`-full` なし、既存 CPA `>= v8.0.55` へ接続）を選択できます。**External** モードではモデルクライアントは引き続き外部 CPA エンドポイントへ直接接続します。
+**`-full`**（固定 CPA 同梱：`v2.0.0-rc.1+` は `v8.1.29`、`v2.0.0-beta.3`–`beta.7` は `v8.1.12`）または **`slim`**（`-full` なし、既存 CPA `>= v8.0.55` へ接続）を選択できます。**External** モードではモデルクライアントは引き続き外部 CPA エンドポイントへ直接接続します。
 
 <details>
 <summary><strong>1.x → v2 オフライン移行・60 秒トライアルロールバック・2027-01-01 CPA <code>/v0/management</code> 廃止対応</strong></summary>
 
 - **オフライン 1.x → v2 移行**：Docker では最初に `--confirm` なしで `bin/upgrade-cpamp-v2.sh` を実行して読み取り専用の事前計画を確認し、次に `--confirm` 付きで実行します（管理対象 1.x CPA の取り込み時は `--authorize-cpa-stop-import` を併用、`--rollback` 対応・元の 1.x ボリュームは非破壊）。ネイティブ版では `cpampctl migrate-from-v1`（Linux は `--confirm` なし、macOS / Windows は `--dry-run` で事前確認）を使用します。
-- **自己更新と 60 秒トライアルロールバック**：分離された `update-index-v2.json` を参照し、Docker および Linux ネイティブでは Ed25519 署名済み Slot アーカイブを検証後 `unix.Exec` でインプレース切替を行い、60 秒ヘルス監視失敗時は自動ロールバックします。
-- **2027-01-01 00:00 UTC 上流 API 廃止**：上流 CLIProxyAPI は `2027-01-01 00:00 UTC` に `/v0/management/*` を廃止します。CPAMP v2（`dev`）は組み込み管理呼び出しを `/v8/management/*` へ全面移行済みで、プラグインバックエンドも `/v8/management/plugin-routes/*` 経由でプロキシします。`1.x 安定版` は `/v0/management/*` のままのため、期日前に互換 CPA の固定または v2 移行が必要です。
+- **自己更新と 60 秒トライアルロールバック**：分離された `update-index-v2.json` を参照し、Docker および Linux ネイティブでは Ed25519 署名済み Slot アーカイブを検証後、短タイムアウトのリバースプロキシにも対応する非同期アクティベーション（`202 Accepted`）と `unix.Exec` によるインプレース切替を実行し、60 秒ヘルス監視失敗時は自動ロールバックします。
+- **2027-01-01 00:00 UTC 上流 API 廃止**：上流 CLIProxyAPI は `2027-01-01 00:00 UTC` に `/v0/management/*` を廃止します。CPAMP v2 は組み込み管理呼び出しを `/v8/management/*` へ全面移行済みで、プラグインバックエンドも `/v8/management/plugin-routes/*` 経由でプロキシします。`1.x 安定版` は `/v0/management/*` のままのため、期日前に互換 CPA の固定または v2 移行が必要です。
 
 </details>
 
@@ -183,6 +183,7 @@ flowchart LR
 - **整合的な `/data` バックアップ** — 停止中またはチェックポイント後に `usage.sqlite`・`usage.sqlite-wal`・`usage.sqlite-shm`・`data.key`・`usage-archives/` を一式バックアップしてください。
 - **マスク済みエクスポート** — 通常 API と JSONL エクスポートはマスク済み障害サマリーのみを返し、上流の生レスポンス本文や保存済み生 JSON は出力しません。
 - **プラグイン信頼境界** — 有効化したプラグインは CPAMC 互換のため同一オリジンで描画されます（信頼できるプラグインのみ有効化してください）。Manager Server は `Set-Cookie` とオリジン全体ヘッダーを除去し、`SAMEORIGIN` / `no-referrer` / `nosniff` / Fetch Metadata 検査を強制しつつ、`Plugin Host Bridge v1` 経由で宿主クレデンシャルを露出せずに API を仲介します。
+- **正当な利用範囲（Authorized Use Boundary）** — CPAMP は自身が管理・正規認可を受けたゲートウェイインスタンスおよびプロバイダー認証情報を運用するためのセルフホスト可観測性・運用コントロールプレーンであり、第三者向けモデルトラフィックのホスティング・再販・中継は行いません。
 - **脆弱性報告** — セキュリティ上の問題は公開 Issue に記載せず、[SECURITY.md](SECURITY.md) に従い [GitHub プライベートセキュリティアドバイザリ](https://github.com/cpamp-hq/cpamp/security/advisories/new) から報告してください。
 
 ## ドキュメントと FAQ
@@ -200,8 +201,8 @@ flowchart LR
 <summary><strong>よくある質問（FAQ）</strong></summary>
 
 - **CPAMP は LLM プロンプトの内容を閲覧・保存しますか？** いいえ。モデルルーティングと上流認証は常に CPA / CLIProxyAPI 内で実行され、CPAMP は利用メタデータ・トークン/コスト集計・マスク済みエラーサマリーのみを記録し、プロンプト本文は保存しません。
-- **軽量パネルと v2 フルモードの違いは何ですか？** 軽量パネルは CPA の `:8317/management.html` を単一 HTML で置き換えるのみで追加サービスは不要です。v2 フルモードは単一スタックのコントロールプレーン（独立ランダムプレフィックス付き `:18317`）を稼働させ、SQLite リクエスト履歴、コスト分析、定期点検、クォータ自動化、Plugin Host Bridge を提供します。
-- **どの AI プロバイダーに対応していますか？** Codex・Claude・Gemini・Vertex・xAI・Devin・Muse / Meta・OpenAI 互換など CPA が対応するすべてをサポートします。クォータウィンドウ追跡は観測可能なシグナルを持つプロバイダー（Codex・Claude・Antigravity・Kimi・xAI）に対応し、定期健全性点検は現在 Codex と xAI を対象としています。
+- **軽量パネルと v2 フルモードの違いは何ですか？** 軽量パネルは CPA の `:8317/management.html` を単一 HTML で置き換えるのみで追加サービスは不要です。v2 フルモードは単一スタックのコントロールプレーン（独立ランダムプレフィックス付き `:18317`）を稼働させ、SQLite リクエスト履歴、コスト分析、定期健全性チェック、クォータ可視化、Plugin Host Bridge を提供します。
+- **どの AI プロバイダーに対応していますか？** OpenAI 互換エンドポイントをはじめ CPA がサポートする主要プロバイダー全般に対応します。クォータウィンドウ追跡は観測可能なクォータ信号を提供するプロバイダーに対応し、定期健全性チェックの対象は [AI プロバイダーガイド](https://cpamp-docs.seakee.dev/next/en/manual/ai-providers.html) に記載しています。
 - **同梱 CPA を使わず既存の CPA `v8` へ接続できますか？** はい。`slim` イメージ（または `cpamp initialize` で **Adopt** / **External** を選択）を使えば `>= v8.0.55` の既存 CPA へ接続できます。
 
 </details>

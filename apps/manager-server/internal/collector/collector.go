@@ -3150,9 +3150,9 @@ func (m *Manager) consumeHTTPWithPromote(
 	obs *pollRunObservationState,
 	promote *autoPromoteState,
 ) (*resp.Client, error) {
-	ticker := time.NewTicker(m.pollInterval(cfg))
+	pollInterval := m.pollInterval(cfg)
+	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
-
 	batchSize := m.batchSize(cfg)
 	cadenceElapsed := true
 	targetID := valueOr(obs.targetID, ComputeTargetID(cfg))
@@ -3261,6 +3261,16 @@ func (m *Manager) consumeHTTPWithPromote(
 					return nil, promoteErr
 				}
 			}
+			if !cadenceElapsed {
+				// A multi-batch drain burst can outlast pollInterval and leave
+				// a stale tick buffered in ticker.C; reset so idle polling
+				// waits a full pollInterval after the queue drains.
+				ticker.Reset(pollInterval)
+				select {
+				case <-ticker.C:
+				default:
+				}
+			}
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
@@ -3274,9 +3284,9 @@ func (m *Manager) consumeHTTPWithPromote(
 }
 
 func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *resp.Client, queue string, popSide string, sourceID string, runID uint64, obs *pollRunObservationState) error {
-	ticker := time.NewTicker(m.pollInterval(cfg))
+	pollInterval := m.pollInterval(cfg)
+	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
-
 	batchSize := m.batchSize(cfg)
 	cadenceElapsed := true
 	for {
@@ -3373,6 +3383,13 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 		m.markRunningPoll(ctx, runID, cfg, "resp", cadenceElapsed)
 		endPoll()
 		if len(items) < batchSize {
+			if !cadenceElapsed {
+				ticker.Reset(pollInterval)
+				select {
+				case <-ticker.C:
+				default:
+				}
+			}
 			select {
 			case <-ctx.Done():
 				return ctx.Err()

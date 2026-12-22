@@ -28,18 +28,39 @@ const roundForecastCost = (value: number): number => {
   return Number.isFinite(scaled) ? Math.round(scaled) / 100 : value;
 };
 
+// Sub-1% quota progress amplifies rounding and event lag by >100x and never
+// qualifies for a percentage projection.
+export const MIN_QUOTA_PROJECTION_USED_PERCENT = 1;
+
+export const isQuotaProjectionProgressUsable = (usedPercent: number | null): boolean =>
+  usedPercent !== null &&
+  Number.isFinite(usedPercent) &&
+  usedPercent >= MIN_QUOTA_PROJECTION_USED_PERCENT &&
+  usedPercent <= 100;
+
 export const estimateWindowUsage = (input: {
   usedPercent: number | null;
   current: WindowUsageForecastMetrics | null;
   previous?: WindowUsageForecastMetrics | null;
+  forecastEligible?: boolean;
+  forecastInputAligned?: boolean;
+  previousEligible?: boolean;
 }): WindowUsageForecast | null => {
+  const forecastEligible = input.forecastEligible !== false;
+  const forecastInputAligned = input.forecastInputAligned !== false;
+  const previousEligible = input.previousEligible !== false;
+  if (!forecastEligible) {
+    return null;
+  }
   const hasCurrentUsage = isUsableMetrics(input.current) && hasUsage(input.current);
-  const hasQuotaProgress =
-    input.usedPercent !== null &&
-    Number.isFinite(input.usedPercent) &&
-    input.usedPercent > 0 &&
-    input.usedPercent <= 100;
-  if (hasCurrentUsage && hasQuotaProgress && input.current && input.usedPercent !== null) {
+  const hasQuotaProgress = isQuotaProjectionProgressUsable(input.usedPercent);
+  if (
+    forecastInputAligned &&
+    hasCurrentUsage &&
+    hasQuotaProgress &&
+    input.current &&
+    input.usedPercent !== null
+  ) {
     const multiplier = 100 / input.usedPercent;
     const forecast = {
       requests: Math.max(input.current.requests, Math.round(input.current.requests * multiplier)),
@@ -56,7 +77,8 @@ export const estimateWindowUsage = (input: {
       return forecast;
     }
   }
-  if (isUsableMetrics(input.previous)) {
+  // Only a complete scheduled previous window qualifies as a fallback.
+  if (previousEligible && isUsableMetrics(input.previous)) {
     return { ...input.previous, basis: 'previous' };
   }
   return null;

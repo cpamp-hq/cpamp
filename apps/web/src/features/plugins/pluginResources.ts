@@ -80,6 +80,85 @@ export const OFFICIAL_PLUGIN_REPO_PREFIX = 'https://github.com/router-for-me/';
 export const DEFAULT_PLUGIN_STORE_SOURCE_ID = 'official';
 const DEFAULT_PLUGIN_STORE_SOURCE_NAME = 'official';
 
+export const CPAMP_PLUGIN_STORE_OWNER = 'cpamp-hq';
+export const CPAMP_PLUGIN_STORE_SOURCE_NAME = 'CPAMP Plugins Store';
+export const CPAMP_PLUGIN_STORE_SOURCE_URL =
+  'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json';
+export const CPAMP_PLUGIN_STORE_SOURCE_URLS: readonly string[] = [
+  CPAMP_PLUGIN_STORE_SOURCE_URL,
+  'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/official.json',
+  'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/community.json',
+];
+export const CPAMP_PLUGIN_STORE_ADAPTED_INDEX_URL =
+  'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/adapted.json';
+
+export type PluginStoreOriginTrust =
+  | 'cpamp'
+  | 'official'
+  | 'cpamp-community'
+  | 'official-source'
+  | 'third-party';
+
+export const normalizePluginStoreSourceURL = (url: unknown): string => {
+  if (typeof url !== 'string') return '';
+  const trimmed = url.trim();
+  if (!trimmed) return '';
+  // 1:1 client mirror of the backend `sameExactHTTPSURL` parser: an exact
+  // `https://{host}{path}` URL with no port, userinfo, query, fragment,
+  // backslash, percent-encoding, traversal, or trailing slash.
+  if (
+    /\s/.test(trimmed) ||
+    trimmed.includes('\\') ||
+    trimmed.includes('?') ||
+    trimmed.includes('#') ||
+    trimmed.includes('%') ||
+    trimmed.includes('..') ||
+    trimmed.includes('/./') ||
+    trimmed.endsWith('/')
+  ) {
+    return '';
+  }
+  const authorityMatch = /^https:\/\/([^/?#@:\\]+)(\/.*)$/i.exec(trimmed);
+  if (!authorityMatch) return '';
+  const rawPath = authorityMatch[2];
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return '';
+  }
+  if (
+    parsed.protocol !== 'https:' ||
+    parsed.port !== '' ||
+    parsed.username !== '' ||
+    parsed.password !== '' ||
+    parsed.search !== '' ||
+    parsed.hash !== ''
+  ) {
+    return '';
+  }
+  // `new URL()` collapses dot segments; demand the raw path survive verbatim.
+  if (parsed.pathname !== rawPath) return '';
+  return `https://${parsed.hostname.toLowerCase()}${parsed.pathname}`;
+};
+
+export const isCpampPluginStoreSource = (
+  sourceOrEntry: Pick<PluginStoreEntry, 'isCpamp' | 'sourceUrl'> &
+    Partial<Pick<PluginStoreEntry, 'sourceName' | 'sourceId'>>
+): boolean => {
+  // Trust an explicit backend classification first: a backend `false` must
+  // never be overridden by the client URL heuristic.
+  if (typeof sourceOrEntry.isCpamp === 'boolean') return sourceOrEntry.isCpamp;
+  const normalized = normalizePluginStoreSourceURL(sourceOrEntry.sourceUrl);
+  return Boolean(normalized) && CPAMP_PLUGIN_STORE_SOURCE_URLS.includes(normalized);
+};
+
+export const isDefaultPluginStoreSource = (
+  entry: Pick<PluginStoreEntry, 'sourceId' | 'sourceName'>
+): boolean =>
+  (entry.sourceId ?? '').trim().toLowerCase() === DEFAULT_PLUGIN_STORE_SOURCE_ID ||
+  (entry.sourceName ?? '').trim().toLowerCase() === DEFAULT_PLUGIN_STORE_SOURCE_NAME;
+
 export const getPluginRepositorySlug = (repository: string): string => {
   const trimmed = repository.trim();
   if (!trimmed) return '';
@@ -89,86 +168,131 @@ export const getPluginRepositorySlug = (repository: string): string => {
   return repo ? `${owner}/${repo.replace(/\.git$/i, '')}` : owner;
 };
 
-const OFFICIAL_REPO_NAME_PATTERN = /^[A-Za-z0-9._-]+$/;
+const GITHUB_OWNER_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+const GITHUB_REPO_PATTERN = /^[A-Za-z0-9._-]{1,100}$/;
+const STRICT_GITHUB_REPOSITORY_PREFIX = 'https://github.com/';
 
-export const isOfficialRepository = (repository: string): boolean => {
+/**
+ * 1:1 client mirror of the backend `CanonicalGitHubRepository` parser
+ * (`internal/service/pluginstore/classify.go`): an explicit
+ * `https://github.com/{owner}/{repo}` URL, with no port, userinfo, query,
+ * fragment, backslash, traversal, percent-encoding, or trailing slash, and no
+ * `.git` suffix. The owner is matched case-insensitively against `owner`.
+ */
+const isStrictGitHubRepository = (repository: string, owner: string): boolean => {
   if (typeof repository !== 'string') return false;
   const trimmed = repository.trim();
-  if (!trimmed || trimmed.includes('..') || trimmed.includes('\\') || /\s/.test(trimmed)) {
-    return false;
-  }
-  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^https:\/\//i.test(trimmed)) {
-    return false;
-  }
-  const candidate = buildRepositoryURL(trimmed);
-  if (!candidate || candidate.includes('..') || candidate.includes('\\')) {
-    return false;
-  }
-  // Inspect raw path segments before URL normalization collapses `.` or `..`.
-  const rawMatch = /^https:\/\/([^/?#]+)(\/[^?#]*)?([?#].*)?$/i.exec(candidate);
-  if (!rawMatch || rawMatch[3]) {
-    return false;
-  }
-  const rawPath = rawMatch[2] ?? '';
-  if (!rawPath || rawPath.includes('//')) {
-    return false;
-  }
-  const rawSegments = rawPath.split('/').filter((segment) => segment.length > 0);
   if (
-    rawSegments.length !== 2 ||
-    rawSegments.some((segment) => segment === '.' || segment === '..')
+    !trimmed ||
+    trimmed.includes('\\') ||
+    trimmed.includes('..') ||
+    trimmed.includes('?') ||
+    trimmed.includes('#') ||
+    trimmed.includes('%') ||
+    trimmed.toLowerCase().indexOf(STRICT_GITHUB_REPOSITORY_PREFIX) !== 0
   ) {
     return false;
   }
-
-  let parsed: URL;
-  try {
-    parsed = new URL(candidate);
-  } catch {
+  const path = trimmed.slice(STRICT_GITHUB_REPOSITORY_PREFIX.length);
+  if (!path || path.startsWith('/') || path.endsWith('/')) {
+    return false;
+  }
+  const segments = path.split('/');
+  if (segments.length !== 2 || !segments[0] || !segments[1]) {
+    return false;
+  }
+  const [rawOwner, rawRepo] = segments;
+  if (!GITHUB_OWNER_PATTERN.test(rawOwner)) {
+    return false;
+  }
+  if (rawOwner.toLowerCase() !== owner) {
     return false;
   }
   if (
-    parsed.protocol !== 'https:' ||
-    parsed.hostname.toLowerCase() !== 'github.com' ||
-    parsed.port !== '' ||
-    parsed.username !== '' ||
-    parsed.password !== '' ||
-    parsed.search !== '' ||
-    parsed.hash !== ''
-  ) {
-    return false;
-  }
-
-  const parsedSegments = parsed.pathname.split('/').filter((segment) => segment.length > 0);
-  if (parsedSegments.length !== 2) {
-    return false;
-  }
-  const [owner, rawRepo] = parsedSegments;
-  if (owner.toLowerCase() !== 'router-for-me') {
-    return false;
-  }
-  const repoName = rawRepo.replace(/\.git$/i, '');
-  if (
-    !repoName ||
-    repoName === '.' ||
-    repoName === '..' ||
-    repoName.includes('..') ||
-    !OFFICIAL_REPO_NAME_PATTERN.test(repoName)
+    rawRepo.toLowerCase().endsWith('.git') ||
+    !GITHUB_REPO_PATTERN.test(rawRepo) ||
+    rawRepo === '.' ||
+    rawRepo === '..' ||
+    rawRepo.includes('..')
   ) {
     return false;
   }
   return true;
 };
 
+export const isOfficialRepository = (repository: string): boolean => {
+  if (typeof repository !== 'string') return false;
+  const trimmed = repository.trim();
+  if (!trimmed) return false;
+  // Existing official classification accepts bare `router-for-me/<repo>` slugs.
+  if (!/^https?:\/\//i.test(trimmed)) {
+    if (
+      /\s/.test(trimmed) ||
+      trimmed.includes('\\') ||
+      trimmed.includes('?') ||
+      trimmed.includes('#') ||
+      trimmed.includes('%') ||
+      trimmed.includes('..') ||
+      trimmed.startsWith('/') ||
+      trimmed.endsWith('/')
+    ) {
+      return false;
+    }
+    const segments = trimmed.split('/');
+    if (segments.length !== 2) return false;
+    const [rawOwner, rawRepo] = segments;
+    if (!rawOwner || !rawRepo) return false;
+    if (rawOwner.toLowerCase() !== 'router-for-me') return false;
+    if (
+      rawRepo === '.' ||
+      rawRepo === '..' ||
+      rawRepo.toLowerCase().endsWith('.git') ||
+      !GITHUB_REPO_PATTERN.test(rawRepo)
+    ) {
+      return false;
+    }
+    return true;
+  }
+  return isStrictGitHubRepository(trimmed, 'router-for-me');
+};
+
+export const isCpampRepository = (repository: string): boolean => {
+  if (typeof repository !== 'string') return false;
+  const trimmed = repository.trim();
+  // Only an explicit `https://github.com/cpamp-hq/<repo>` URL qualifies.
+  if (!/^https:\/\//i.test(trimmed)) return false;
+  return isStrictGitHubRepository(trimmed, CPAMP_PLUGIN_STORE_OWNER);
+};
+
+export const classifyPluginStoreOrigin = (entry: PluginStoreEntry): PluginStoreOriginTrust => {
+  const cpampSource = isCpampPluginStoreSource(entry);
+  // Trust an explicit backend classification first: a backend `false` must
+  // never be overridden by the looser client-side URL heuristic.
+  const cpampRepo =
+    typeof entry.isCpampRepository === 'boolean'
+      ? entry.isCpampRepository
+      : isCpampRepository(entry.repository);
+  // A recognized CPAMP Plugins Store source always owns the trust decision,
+  // even when the entry also happens to carry the default source id.
+  if (cpampSource) {
+    return cpampRepo ? 'cpamp' : 'cpamp-community';
+  }
+  const officialSource = isDefaultPluginStoreSource(entry);
+  const officialRepo = isOfficialRepository(entry.repository);
+  if (officialSource) {
+    return officialRepo ? 'official' : 'official-source';
+  }
+  return 'third-party';
+};
+
+export const isTrustedOfficialStorePlugin = (entry: PluginStoreEntry): boolean => {
+  const trust = classifyPluginStoreOrigin(entry);
+  return trust === 'cpamp' || trust === 'official';
+};
+
 export const isOfficialPlugin = (entry: PluginStoreEntry): boolean =>
   entry.sourceId.trim().toLowerCase() === DEFAULT_PLUGIN_STORE_SOURCE_ID &&
   isOfficialRepository(entry.repository);
-
-export const isDefaultPluginStoreSource = (
-  entry: Pick<PluginStoreEntry, 'sourceId' | 'sourceName'>
-): boolean =>
-  (entry.sourceId ?? '').trim().toLowerCase() === DEFAULT_PLUGIN_STORE_SOURCE_ID ||
-  (entry.sourceName ?? '').trim().toLowerCase() === DEFAULT_PLUGIN_STORE_SOURCE_NAME;
 
 export const getPluginConfirmToken = (entry: PluginStoreEntry): string =>
   getPluginRepositorySlug(entry.repository) || entry.id;

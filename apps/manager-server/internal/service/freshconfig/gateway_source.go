@@ -362,11 +362,6 @@ func sanitizeSourceSubtree(prefix string, mapping map[string]any) map[string]any
 		if sensitiveSourceKeyNames[lower] {
 			continue
 		}
-		if strings.EqualFold(prefix, "requests") && lower == "proxy-url" {
-			if errors.Is(cpa.ValidateProxyURL(val), cpa.ErrProxyURLCredentials) {
-				continue
-			}
-		}
 		path := prefix + "." + key
 		if cpa.IsConfigKVMapLeaf(path) {
 			out[key] = cloneJSONValue(val)
@@ -563,35 +558,28 @@ func validateSourceSchemaValues(doc map[string]any) error {
 			if rawChild == nil {
 				continue
 			}
-			switch {
-			case strings.EqualFold(childKey, "proxy-url"):
-				if err := cpa.ValidateProxyURL(rawChild); err != nil {
-					if errors.Is(err, cpa.ErrProxyURLCredentials) {
-						return Rejection{Code: CodeProxyURLCredentials, Field: "requests.proxy-url"}
-					}
-					return Rejection{Code: CodeSourceInvalidYAML, Field: "requests.proxy-url", Message: err.Error()}
+			if !strings.EqualFold(childKey, "payload") {
+				continue
+			}
+			payloadMap, ok := rawChild.(map[string]any)
+			if !ok {
+				return Rejection{Code: CodeSourceInvalidYAML, Field: "requests.payload", Message: "requests.payload must be a mapping"}
+			}
+			for _, familyKey := range sortedMapKeys(payloadMap) {
+				rawFamily := payloadMap[familyKey]
+				if rawFamily == nil {
+					continue
 				}
-			case strings.EqualFold(childKey, "payload"):
-				payloadMap, ok := rawChild.(map[string]any)
-				if !ok {
-					return Rejection{Code: CodeSourceInvalidYAML, Field: "requests.payload", Message: "requests.payload must be a mapping"}
+				entry, known := cpa.LookupGatewayPageRuleFamily(strings.ToLower(familyKey))
+				if !known {
+					continue
 				}
-				for _, familyKey := range sortedMapKeys(payloadMap) {
-					rawFamily := payloadMap[familyKey]
-					if rawFamily == nil {
-						continue
-					}
-					entry, known := cpa.LookupGatewayPageRuleFamily(strings.ToLower(familyKey))
-					if !known {
-						continue
-					}
-					encoded, err := json.Marshal(rawFamily)
-					if err != nil {
-						return Rejection{Code: CodeSourceInvalidYAML, Field: entry.Path, Message: "invalid payload rules"}
-					}
-					if _, err := cpa.ParseConfigRules(entry.Family, encoded); err != nil {
-						return Rejection{Code: CodeSourceInvalidYAML, Field: entry.Path, Message: "invalid payload rules"}
-					}
+				encoded, err := json.Marshal(rawFamily)
+				if err != nil {
+					return Rejection{Code: CodeSourceInvalidYAML, Field: entry.Path, Message: "invalid payload rules"}
+				}
+				if _, err := cpa.ParseConfigRules(entry.Family, encoded); err != nil {
+					return Rejection{Code: CodeSourceInvalidYAML, Field: entry.Path, Message: "invalid payload rules"}
 				}
 			}
 		}
@@ -1225,9 +1213,6 @@ func rawNodeHasProtectedOrStripped(prefix string, val any) bool {
 	if cpa.IsConfigKVMapLeaf(prefix) {
 		return false
 	}
-	if strings.EqualFold(prefix, "requests.proxy-url") && errors.Is(cpa.ValidateProxyURL(val), cpa.ErrProxyURLCredentials) {
-		return true
-	}
 	switch typed := val.(type) {
 	case map[string]any:
 		subBlocked := protectedSourceSubtrees[strings.ToLower(prefix)]
@@ -1241,11 +1226,6 @@ func rawNodeHasProtectedOrStripped(prefix string, val any) bool {
 			}
 			if sensitiveSourceKeyNames[lower] {
 				return true
-			}
-			if strings.EqualFold(prefix, "requests") && lower == "proxy-url" {
-				if errors.Is(cpa.ValidateProxyURL(child), cpa.ErrProxyURLCredentials) {
-					return true
-				}
 			}
 			childPath := key
 			if prefix != "" {

@@ -1822,6 +1822,9 @@ export function AccountsPage() {
   const [quotaSnapshotWindowsByRowKey, setQuotaSnapshotWindowsByRowKey] = useState<
     Map<string, AccountQuotaSnapshotWindow[]>
   >(() => new Map());
+  const [quotaSnapshotDegradedRowKeys, setQuotaSnapshotDegradedRowKeys] = useState<
+    ReadonlySet<string>
+  >(() => new Set());
   const [resettingQuotaKeys, setResettingQuotaKeys] = useState<ReadonlySet<string>>(
     () => new Set()
   );
@@ -2002,6 +2005,37 @@ export function AccountsPage() {
   const listWindowUsageReqIdRef = useRef(0);
   const listWindowUsageAbortRef = useRef<AbortController | null>(null);
   const listWindowUsageAutoLoadKeyRef = useRef<string | null>(null);
+  const quotaSnapshotConnectionGenRef = useRef(0);
+  const quotaSnapshotSyncTokenRef = useRef(0);
+  const quotaSnapshotInFlightRef = useRef<
+    Map<
+      string,
+      {
+        connectionGen: number;
+        startToken: number;
+        signature: string;
+        batchAbortController: AbortController;
+        batchEntries: Array<{ waiters: Set<symbol> }>;
+        waiters: Set<symbol>;
+        promise: Promise<{
+          windows?: AccountQuotaSnapshotWindow[];
+          hasItem: boolean;
+          degraded: boolean;
+        } | null>;
+      }
+    >
+  >(new Map());
+  const lastCommittedQuotaSnapshotRef = useRef<
+    Map<
+      string,
+      {
+        token: number;
+        windows?: AccountQuotaSnapshotWindow[];
+        hasWindows: boolean;
+        degraded: boolean;
+      }
+    >
+  >(new Map());
   const quotaRefreshBatchRef = useRef<{
     connectionFingerprint: string;
     generation: number;
@@ -2701,8 +2735,18 @@ export function AccountsPage() {
     accountWindowUsageReqIdRef.current += 1;
     accountWindowUsageAbortRef.current?.abort();
     accountWindowUsageAbortRef.current = null;
+    listWindowUsageReqIdRef.current += 1;
+    listWindowUsageAbortRef.current?.abort();
+    listWindowUsageAbortRef.current = null;
+    quotaSnapshotConnectionGenRef.current += 1;
+    quotaSnapshotInFlightRef.current.forEach((entry) => {
+      entry.batchAbortController.abort();
+    });
+    quotaSnapshotInFlightRef.current.clear();
+    lastCommittedQuotaSnapshotRef.current.clear();
     accountActionCandidatesRef.current = [];
     accountWindowUsageAutoLoadKeyRef.current = null;
+    listWindowUsageAutoLoadKeyRef.current = null;
     usageValuesRequestIdRef.current += 1;
     usageValuesAutoLoadKeyRef.current = null;
     detailEventsRequestIdRef.current += 1;
@@ -2716,9 +2760,11 @@ export function AccountsPage() {
     setAccountHistoryErrorsByRowKey((current) => (current.size === 0 ? current : new Map()));
     setHistoryRefreshing(false);
     setQuotaSnapshotWindowsByRowKey((current) => (current.size === 0 ? current : new Map()));
+    setQuotaSnapshotDegradedRowKeys((current) => (current.size === 0 ? current : new Set()));
     setAccountWindowUsageByKey((current) => (current.size === 0 ? current : new Map()));
     setListWindowUsageByKey((current) => (current.size === 0 ? current : new Map()));
     setAccountWindowUsageQueryContext(null);
+    setListWindowUsageQueryContext(null);
     setAccountWindowUsageError('');
     setUsageRows([]);
     setDetailEventsRowKey(null);
@@ -2747,6 +2793,12 @@ export function AccountsPage() {
       accountHistoryAutoAbortRef.current?.abort();
       accountHistoryTargetAbortRef.current?.abort();
       accountWindowUsageAbortRef.current?.abort();
+      listWindowUsageAbortRef.current?.abort();
+      quotaSnapshotConnectionGenRef.current += 1;
+      quotaSnapshotInFlightRef.current.forEach((entry) => {
+        entry.batchAbortController.abort();
+      });
+      quotaSnapshotInFlightRef.current.clear();
     },
     []
   );
@@ -5487,6 +5539,38 @@ export function AccountsPage() {
     });
     return result;
   }, [quotaDisplayWindowsByRowKey]);
+  const mergeQuotaSnapshotWindowsForRow = useCallback(
+    (
+      provider: string | undefined,
+      definitions: AccountQuotaWindowDefinition[],
+      snapshots: AccountQuotaSnapshotWindow[]
+    ): AccountQuotaWindowDefinition[] =>
+      mergeAccountQuotaSnapshotWindows(definitions, snapshots, {
+        provider,
+        locale: i18n.language,
+        getLabel: (snapshot) => {
+          if (provider === 'claude' && snapshot.provider_window_id === 'extra-usage') {
+            return t('claude_quota.extra_usage_label');
+          }
+          if (
+            snapshot.provider_window_id.startsWith('generic:') ||
+            (Boolean(provider) && !isNativeQuotaProvider(provider))
+          ) {
+            return resolveGenericQuotaSnapshotLabel(snapshot, t('accounts.col_quota'));
+          }
+          const kind = snapshot.window_kind;
+          if (kind === 'rolling_24h') {
+            return t('accounts.detail_snapshot_window_rolling_24h');
+          }
+          if (kind === 'five_hour') return t('accounts.detail_snapshot_window_five_hour');
+          if (kind === 'daily') return t('accounts.detail_snapshot_window_daily');
+          if (kind === 'weekly') return t('accounts.detail_snapshot_window_weekly');
+          if (kind === 'monthly') return t('accounts.detail_snapshot_window_monthly');
+          return snapshot.provider_window_id;
+        },
+      }),
+    [i18n.language, t]
+  );
   const effectiveQuotaWindowDefinitionsByRowKey = useMemo(() => {
     const providerByRowKey = new Map<string, string>();
     pageRows.forEach((row) => {
@@ -5497,47 +5581,26 @@ export function AccountsPage() {
     }
     const result = new Map<string, AccountQuotaWindowDefinition[]>();
     quotaWindowDefinitionsByRowKey.forEach((definitions, rowKey) => {
-      const provider = providerByRowKey.get(rowKey);
+      const merged = mergeQuotaSnapshotWindowsForRow(
+        providerByRowKey.get(rowKey),
+        definitions,
+        quotaSnapshotWindowsByRowKey.get(rowKey) ?? []
+      );
       result.set(
         rowKey,
-        mergeAccountQuotaSnapshotWindows(
-          definitions,
-          quotaSnapshotWindowsByRowKey.get(rowKey) ?? [],
-          {
-            provider,
-            locale: i18n.language,
-            getLabel: (snapshot) => {
-              if (provider === 'claude' && snapshot.provider_window_id === 'extra-usage') {
-                return t('claude_quota.extra_usage_label');
-              }
-              if (
-                snapshot.provider_window_id.startsWith('generic:') ||
-                (Boolean(provider) && !isNativeQuotaProvider(provider))
-              ) {
-                return resolveGenericQuotaSnapshotLabel(snapshot, t('accounts.col_quota'));
-              }
-              const kind = snapshot.window_kind;
-              if (kind === 'rolling_24h') {
-                return t('accounts.detail_snapshot_window_rolling_24h');
-              }
-              if (kind === 'five_hour') return t('accounts.detail_snapshot_window_five_hour');
-              if (kind === 'daily') return t('accounts.detail_snapshot_window_daily');
-              if (kind === 'weekly') return t('accounts.detail_snapshot_window_weekly');
-              if (kind === 'monthly') return t('accounts.detail_snapshot_window_monthly');
-              return snapshot.provider_window_id;
-            },
-          }
-        )
+        quotaSnapshotDegradedRowKeys.has(rowKey)
+          ? merged.map((definition) => ({ ...definition, snapshotUnavailable: true }))
+          : merged
       );
     });
     return result;
   }, [
-    i18n.language,
+    mergeQuotaSnapshotWindowsForRow,
     pageRows,
+    quotaSnapshotDegradedRowKeys,
     quotaSnapshotWindowsByRowKey,
     quotaWindowDefinitionsByRowKey,
     selectedRow,
-    t,
   ]);
   const accountWindowUsageTargets = useMemo(() => {
     if (!selectedRow) return [];
@@ -5603,7 +5666,52 @@ export function AccountsPage() {
       selectedRowKey,
     ]
   );
-  const listQuotaWindowsByRowKey = useMemo(() => {
+  const selectEffectiveListDefinitions = useCallback(
+    (
+      row: AccountRow,
+      localDefinitions: AccountQuotaWindowDefinition[],
+      effectiveDefinitions: AccountQuotaWindowDefinition[] | undefined
+    ): AccountQuotaWindowDefinition[] => {
+      if (!effectiveDefinitions || effectiveDefinitions.length === 0) {
+        return localDefinitions;
+      }
+      const activeEffectiveDefinitions = effectiveDefinitions.filter(
+        (definition) =>
+          definition.availability !== 'pending_absent' && definition.availability !== 'inactive'
+      );
+      const candidateDefinitions =
+        activeEffectiveDefinitions.length > 0 ? activeEffectiveDefinitions : effectiveDefinitions;
+      const selectedKeys = new Set(localDefinitions.map((definition) => definition.key));
+      const selectedProviderWindowIds = new Set(
+        localDefinitions.map((definition) => definition.providerWindowId)
+      );
+      const matched = candidateDefinitions.filter(
+        (definition) =>
+          selectedKeys.has(definition.key) ||
+          selectedKeys.has(definition.display?.key) ||
+          selectedProviderWindowIds.has(definition.providerWindowId)
+      );
+      if (matched.length > 0) return matched;
+      // When live quota windows are absent, mirror resolveAccountRowContext and
+      // select the main-list windows directly from persisted snapshot definitions.
+      const mergedDisplayWindows = candidateDefinitions.map((definition) => ({
+        ...definition.display,
+        resetAtMs: definition.cycleEndMs ?? definition.display.resetAtMs,
+      }));
+      const mainListWindows = selectAccountQuotaMainListWindows(
+        row,
+        mergedDisplayWindows,
+        getMainListQuotaWindowLimit(effectiveLayoutMode, row)
+      );
+      const mainKeys = new Set(mainListWindows.map((window) => window.key));
+      const selectedFromSnapshots = candidateDefinitions.filter(
+        (definition) => mainKeys.has(definition.display.key) || mainKeys.has(definition.key)
+      );
+      return selectedFromSnapshots.length > 0 ? selectedFromSnapshots : localDefinitions;
+    },
+    [effectiveLayoutMode]
+  );
+  const localListQuotaWindowsByRowKey = useMemo(() => {
     const result = new Map<string, AccountQuotaWindowDefinition[]>();
     for (const row of pageRows) {
       const quotaWindows =
@@ -5629,10 +5737,36 @@ export function AccountsPage() {
     return result;
   }, [
     buildQuotaDisplayWindows,
+    effectiveLayoutMode,
     pageRows,
     quotaDisplayWindowsByRowKey,
     quotaWindowDefinitionsByRowKey,
-    effectiveLayoutMode,
+  ]);
+  const listQuotaWindowsByRowKey = useMemo(() => {
+    const result = new Map<string, AccountQuotaWindowDefinition[]>();
+    for (const row of pageRows) {
+      const localDefinitions = localListQuotaWindowsByRowKey.get(row.selectionKey) ?? [];
+      // Claude list rows consume the same merged lifecycle as the detail
+      // quota tab so current-cycle usage and forecast share one generation.
+      if (row.provider === CLAUDE_CONFIG.type) {
+        result.set(
+          row.selectionKey,
+          selectEffectiveListDefinitions(
+            row,
+            localDefinitions,
+            effectiveQuotaWindowDefinitionsByRowKey.get(row.selectionKey)
+          )
+        );
+      } else {
+        result.set(row.selectionKey, localDefinitions);
+      }
+    }
+    return result;
+  }, [
+    effectiveQuotaWindowDefinitionsByRowKey,
+    localListQuotaWindowsByRowKey,
+    pageRows,
+    selectEffectiveListDefinitions,
   ]);
   const isListQueryContextMatching = useMemo(() => {
     if (!listWindowUsageQueryContext) return false;
@@ -5685,7 +5819,8 @@ export function AccountsPage() {
   );
   const listWindowUsageDefinitionsSignature = useMemo(() => {
     const payload = pageRows.map((row) => {
-      const definitions = listQuotaWindowsByRowKey.get(row.selectionKey) ?? [];
+      const definitions = localListQuotaWindowsByRowKey.get(row.selectionKey) ?? [];
+      const isClaude = row.provider === CLAUDE_CONFIG.type;
       return {
         rowKey: row.selectionKey,
         definitions: definitions.map((def) => ({
@@ -5699,35 +5834,15 @@ export function AccountsPage() {
           durationSeconds: def.durationSeconds,
           stale: def.stale,
           availability: def.availability,
-          currentCycle: def.currentCycle
-            ? {
-                id: def.currentCycle.id,
-                activationId: def.currentCycle.activationId,
-                state: def.currentCycle.state,
-                actualStartMs: def.currentCycle.actualStartMs,
-                actualEndMs: def.currentCycle.actualEndMs,
-                scheduledStartMs: def.currentCycle.scheduledStartMs,
-                scheduledEndMs: def.currentCycle.scheduledEndMs,
-                boundaryAccuracy: def.currentCycle.boundaryAccuracy,
-              }
-            : null,
-          previousCycle: def.previousCycle
-            ? {
-                id: def.previousCycle.id,
-                activationId: def.previousCycle.activationId,
-                state: def.previousCycle.state,
-                actualStartMs: def.previousCycle.actualStartMs,
-                actualEndMs: def.previousCycle.actualEndMs,
-                scheduledStartMs: def.previousCycle.scheduledStartMs,
-                scheduledEndMs: def.previousCycle.scheduledEndMs,
-                boundaryAccuracy: def.previousCycle.boundaryAccuracy,
-              }
-            : null,
+          // Claude reset grants can drop usedPercent within the same natural
+          // reset boundary; track usedPercent without observedAtMs so batch
+          // quota refreshes do not trigger redundant N+1 snapshot sync bursts.
+          ...(isClaude ? { usedPercent: def.usedPercent } : {}),
         })),
       };
     });
     return JSON.stringify(payload);
-  }, [listQuotaWindowsByRowKey, pageRows]);
+  }, [localListQuotaWindowsByRowKey, pageRows]);
   const listWindowUsageAutoContextKey = useMemo(
     () =>
       JSON.stringify({
@@ -6713,6 +6828,427 @@ export function AccountsPage() {
     setDetailTab('overview');
   }, [error, loading, selectedRow, selectedRowKey]);
 
+  // Shared bounded quota-snapshot coordinator (write -> query -> state merge)
+  // reused by the detail quota tab and Claude list rows. Respects the Manager
+  // Server batch caps (400 write entries/mutations, 200 queried accounts),
+  // coalesces concurrent same-signature requests per row with ref-counted
+  // cancellation so aborting one caller never cancels another, and commits only
+  // by completion token so a slower request cannot clobber a newer commit.
+  const synchronizeAccountQuotaSnapshots = useCallback(
+    async (
+      rows: AccountRow[],
+      controller: AbortController,
+      isCurrentRequest: () => boolean
+    ): Promise<{
+      windowsByRowKey: Map<string, AccountQuotaSnapshotWindow[]>;
+      degradedRowKeys: Set<string>;
+    } | null> => {
+      const MAX_WRITE_ENTRIES = 400;
+      const MAX_WRITE_MUTATIONS = 400;
+      const MAX_QUERY_ACCOUNTS = 200;
+      if (rows.length === 0) {
+        return { windowsByRowKey: new Map(), degradedRowKeys: new Set() };
+      }
+
+      const connectionGen = quotaSnapshotConnectionGenRef.current;
+      const waiterToken = Symbol('quota-snapshot-waiter');
+      const isBatchConnectionCurrent = () =>
+        quotaSnapshotConnectionGenRef.current === connectionGen;
+      const uniqueRowsByKey = new Map<string, AccountRow>();
+      rows.forEach((row) => {
+        if (!uniqueRowsByKey.has(row.selectionKey)) {
+          uniqueRowsByKey.set(row.selectionKey, row);
+        }
+      });
+      const uniqueRows = Array.from(uniqueRowsByKey.values());
+
+      const rowWriteEntriesByKey = new Map<string, AccountQuotaSnapshotWriteEntry[]>();
+      for (const row of uniqueRows) {
+        const localDefinitions = quotaWindowDefinitionsByRowKey.get(row.selectionKey) ?? [];
+        if (row.provider === CODEX_CONFIG.type) {
+          const entries: AccountQuotaSnapshotWriteEntry[] = [];
+          const activeQuota = getActiveCodexQuota(row.raw);
+          const apiObservation = getQuotaSnapshotObservation(row);
+          if (apiObservation) {
+            const apiDefinitions = buildCodexSnapshotDefinitions(row, activeQuota);
+            entries.push(
+              ...buildAccountQuotaSnapshotWriteEntries(
+                [row],
+                new Map([[row.selectionKey, apiDefinitions]]),
+                {
+                  getCodexQuota: () => activeQuota,
+                  getObservation: () => apiObservation,
+                }
+              )
+            );
+          }
+          const headerObservation = getCodexHeaderQuotaSnapshotObservation(row);
+          if (headerObservation) {
+            const headerQuota = buildObservedCodexQuotaState(
+              row.raw,
+              getEffectiveCodexHeaderSnapshot(row.raw),
+              t,
+              headerSnapshotGeneratedAtMs
+            );
+            const headerDefinitions = buildCodexSnapshotDefinitions(row, headerQuota);
+            entries.push(
+              ...buildAccountQuotaSnapshotWriteEntries(
+                [row],
+                new Map([[row.selectionKey, headerDefinitions]]),
+                {
+                  getCodexQuota: () => headerQuota,
+                  getObservation: () => headerObservation,
+                }
+              )
+            );
+          }
+          rowWriteEntriesByKey.set(row.selectionKey, entries);
+        } else {
+          rowWriteEntriesByKey.set(
+            row.selectionKey,
+            buildAccountQuotaSnapshotWriteEntries(
+              [row],
+              new Map([[row.selectionKey, localDefinitions]]),
+              {
+                getGenericQuota: (targetRow) =>
+                  getCredentialScopedQuotaState(baseQuotaStores.genericQuota ?? {}, targetRow.raw),
+                getObservation: getQuotaSnapshotObservation,
+              }
+            )
+          );
+        }
+      }
+
+      const queryAccounts = buildAccountQuotaSnapshotQueryAccounts(uniqueRows);
+      const queryAccountByRowKey = new Map(
+        queryAccounts.map((account) => [account.row_key, account] as const)
+      );
+      type RowOutcome = {
+        windows?: AccountQuotaSnapshotWindow[];
+        hasItem: boolean;
+        degraded: boolean;
+      } | null;
+      type InFlightEntry = {
+        connectionGen: number;
+        startToken: number;
+        signature: string;
+        batchAbortController: AbortController;
+        batchEntries: Array<{ waiters: Set<symbol> }>;
+        waiters: Set<symbol>;
+        promise: Promise<RowOutcome>;
+      };
+
+      const joinedEntries: Array<{ rowKey: string; entry: InFlightEntry }> = [];
+      const newRows: AccountRow[] = [];
+      const newRowEntries = new Map<
+        string,
+        { entry: InFlightEntry; resolve: (outcome: RowOutcome) => void }
+      >();
+      const batchAbortController = new AbortController();
+      const batchEntries: Array<{ waiters: Set<symbol> }> = [];
+
+      for (const row of uniqueRows) {
+        const rowKey = row.selectionKey;
+        const signature = JSON.stringify({
+          writeEntries: rowWriteEntriesByKey.get(rowKey) ?? [],
+          queryAccount: queryAccountByRowKey.get(rowKey) ?? null,
+        });
+        const existing = quotaSnapshotInFlightRef.current.get(rowKey);
+        if (
+          existing &&
+          existing.connectionGen === connectionGen &&
+          existing.signature === signature &&
+          !existing.batchAbortController.signal.aborted
+        ) {
+          existing.waiters.add(waiterToken);
+          joinedEntries.push({ rowKey, entry: existing });
+          continue;
+        }
+        const startToken = quotaSnapshotSyncTokenRef.current + 1;
+        quotaSnapshotSyncTokenRef.current = startToken;
+        let resolveOutcome!: (outcome: RowOutcome) => void;
+        const promise = new Promise<RowOutcome>((resolve) => {
+          resolveOutcome = resolve;
+        });
+        const entry: InFlightEntry = {
+          connectionGen,
+          startToken,
+          signature,
+          batchAbortController,
+          batchEntries,
+          waiters: new Set([waiterToken]),
+          promise,
+        };
+        batchEntries.push(entry);
+        quotaSnapshotInFlightRef.current.set(rowKey, entry);
+        newRows.push(row);
+        newRowEntries.set(rowKey, { entry, resolve: resolveOutcome });
+        joinedEntries.push({ rowKey, entry });
+      }
+
+      const releaseWaiter = () => {
+        const seenBatches = new Set<AbortController>();
+        joinedEntries.forEach(({ entry }) => {
+          entry.waiters.delete(waiterToken);
+          if (
+            !seenBatches.has(entry.batchAbortController) &&
+            entry.batchEntries.every((candidate) => candidate.waiters.size === 0)
+          ) {
+            seenBatches.add(entry.batchAbortController);
+            entry.batchAbortController.abort();
+          }
+        });
+      };
+      if (controller.signal.aborted) {
+        releaseWaiter();
+        return null;
+      }
+      controller.signal.addEventListener('abort', releaseWaiter, { once: true });
+
+      if (newRows.length > 0) {
+        void (async () => {
+          const batchSignal = batchAbortController.signal;
+          const isBatchActive = () => isBatchConnectionCurrent() && !batchSignal.aborted;
+          const batchWriteEntries = newRows.flatMap(
+            (row) => rowWriteEntriesByKey.get(row.selectionKey) ?? []
+          );
+          const failedWriteRowKeys = new Set<string>();
+          const outcomes = new Map<string, Exclude<RowOutcome, null>>();
+
+          try {
+            if (batchWriteEntries.length > 0) {
+              let batch: AccountQuotaSnapshotWriteEntry[] = [];
+              let batchMutations = 0;
+              const flushWriteBatch = async () => {
+                if (batch.length === 0) return;
+                const currentBatch = batch;
+                batch = [];
+                batchMutations = 0;
+                try {
+                  await accountQuotaSnapshotApi.write(
+                    featureAvailability.managerServiceBase,
+                    managementKey,
+                    currentBatch,
+                    batchSignal
+                  );
+                } catch {
+                  if (!isBatchActive()) return;
+                  currentBatch.forEach((entry) => {
+                    if (entry.row_key) {
+                      failedWriteRowKeys.add(entry.row_key);
+                    }
+                  });
+                  // Snapshot persistence is additive. A write failure must not
+                  // block reading previously persisted lifecycle evidence.
+                }
+              };
+              for (const entry of batchWriteEntries) {
+                const entryMutations = Math.max(
+                  1,
+                  entry.windows.length + (entry.removed_windows?.length ?? 0)
+                );
+                if (
+                  batch.length > 0 &&
+                  (batch.length >= MAX_WRITE_ENTRIES ||
+                    batchMutations + entryMutations > MAX_WRITE_MUTATIONS)
+                ) {
+                  await flushWriteBatch();
+                  if (!isBatchActive()) return;
+                }
+                batch.push(entry);
+                batchMutations += entryMutations;
+              }
+              await flushWriteBatch();
+              if (!isBatchActive()) return;
+            }
+
+            const batchQueryAccounts = newRows
+              .map((row) => queryAccountByRowKey.get(row.selectionKey))
+              .filter(
+                (account): account is NonNullable<typeof account> => account !== undefined
+              );
+            for (let offset = 0; offset < batchQueryAccounts.length; offset += MAX_QUERY_ACCOUNTS) {
+              const batch = batchQueryAccounts.slice(offset, offset + MAX_QUERY_ACCOUNTS);
+              try {
+                const snapshotResponse = await accountQuotaSnapshotApi.query(
+                  featureAvailability.managerServiceBase,
+                  managementKey,
+                  batch,
+                  { includeInactive: true },
+                  batchSignal
+                );
+                if (!isBatchActive()) return;
+                for (const account of batch) {
+                  const item = snapshotResponse.items.find(
+                    (candidate) => candidate.row_key === account.row_key
+                  );
+                  if (item) {
+                    outcomes.set(account.row_key, {
+                      windows: item.windows,
+                      hasItem: true,
+                      degraded: failedWriteRowKeys.has(account.row_key),
+                    });
+                  } else {
+                    // Missing row item preserves any cached evidence while
+                    // preventing unverified extrapolation from reopening.
+                    outcomes.set(account.row_key, {
+                      hasItem: false,
+                      degraded: true,
+                    });
+                  }
+                }
+              } catch {
+                if (!isBatchActive()) return;
+                batch.forEach((account) => {
+                  outcomes.set(account.row_key, {
+                    hasItem: false,
+                    degraded: true,
+                  });
+                });
+                // Older Manager Server versions or transient query failures must
+                // not block the existing usage query path.
+              }
+            }
+
+            if (!isBatchActive()) return;
+
+            // Rows that had no query account still propagate write failures.
+            newRows.forEach((row) => {
+              if (!outcomes.has(row.selectionKey) && failedWriteRowKeys.has(row.selectionKey)) {
+                outcomes.set(row.selectionKey, {
+                  hasItem: false,
+                  degraded: true,
+                });
+              }
+            });
+
+            const windowsToCommit = new Map<string, AccountQuotaSnapshotWindow[]>();
+            const degradedDelta = new Map<string, boolean>();
+            const resolvedOutcomes = new Map<string, RowOutcome>();
+
+            newRowEntries.forEach(({ entry }, rowKey) => {
+              const outcome = outcomes.get(rowKey);
+              if (!outcome) {
+                resolvedOutcomes.set(rowKey, null);
+                return;
+              }
+              const prevCommitted = lastCommittedQuotaSnapshotRef.current.get(rowKey);
+              if (entry.startToken >= (prevCommitted?.token ?? 0)) {
+                const resolvedWindows = outcome.hasItem
+                  ? outcome.windows
+                  : prevCommitted?.windows;
+                const hasWindows = outcome.hasItem || Boolean(prevCommitted?.hasWindows);
+                lastCommittedQuotaSnapshotRef.current.set(rowKey, {
+                  token: entry.startToken,
+                  windows: resolvedWindows,
+                  hasWindows,
+                  degraded: outcome.degraded,
+                });
+                if (outcome.hasItem && outcome.windows) {
+                  windowsToCommit.set(rowKey, outcome.windows);
+                }
+                degradedDelta.set(rowKey, outcome.degraded);
+                resolvedOutcomes.set(rowKey, {
+                  windows: resolvedWindows,
+                  hasItem: hasWindows,
+                  degraded: outcome.degraded,
+                });
+              } else if (prevCommitted) {
+                // A newer sync already committed; return the winning snapshot so
+                // callers do not drop back to stale initial definitions.
+                resolvedOutcomes.set(rowKey, {
+                  windows: prevCommitted.windows,
+                  hasItem: prevCommitted.hasWindows,
+                  degraded: prevCommitted.degraded,
+                });
+              } else {
+                resolvedOutcomes.set(rowKey, outcome);
+              }
+            });
+
+            if (windowsToCommit.size > 0) {
+              setQuotaSnapshotWindowsByRowKey((current) => {
+                const next = new Map(current);
+                windowsToCommit.forEach((windows, rowKey) => {
+                  next.set(rowKey, windows);
+                });
+                return next;
+              });
+            }
+            if (degradedDelta.size > 0) {
+              setQuotaSnapshotDegradedRowKeys((current) => {
+                let changed = false;
+                const next = new Set(current);
+                degradedDelta.forEach((shouldDegrade, rowKey) => {
+                  if (shouldDegrade !== current.has(rowKey)) {
+                    changed = true;
+                  }
+                  if (shouldDegrade) next.add(rowKey);
+                  else next.delete(rowKey);
+                });
+                return changed ? next : current;
+              });
+            }
+
+            newRowEntries.forEach(({ entry, resolve }, rowKey) => {
+              if (quotaSnapshotInFlightRef.current.get(rowKey) === entry) {
+                quotaSnapshotInFlightRef.current.delete(rowKey);
+              }
+              resolve(resolvedOutcomes.get(rowKey) ?? null);
+            });
+          } finally {
+            newRowEntries.forEach(({ entry, resolve }, rowKey) => {
+              if (quotaSnapshotInFlightRef.current.get(rowKey) === entry) {
+                quotaSnapshotInFlightRef.current.delete(rowKey);
+              }
+              resolve(null);
+            });
+          }
+        })();
+      }
+
+      try {
+        const settled = await Promise.all(
+          joinedEntries.map(async ({ rowKey, entry }) => ({
+            rowKey,
+            outcome: await entry.promise,
+          }))
+        );
+        if (!isCurrentRequest() || !isBatchConnectionCurrent()) {
+          return null;
+        }
+        const windowsByRowKey = new Map<string, AccountQuotaSnapshotWindow[]>();
+        const degradedRowKeys = new Set<string>();
+        settled.forEach(({ rowKey, outcome }) => {
+          if (!outcome) return;
+          if (outcome.hasItem && outcome.windows) {
+            windowsByRowKey.set(rowKey, outcome.windows);
+          }
+          if (outcome.degraded) {
+            degradedRowKeys.add(rowKey);
+          }
+        });
+        return { windowsByRowKey, degradedRowKeys };
+      } finally {
+        controller.signal.removeEventListener('abort', releaseWaiter);
+        releaseWaiter();
+      }
+    },
+    [
+      baseQuotaStores.genericQuota,
+      buildCodexSnapshotDefinitions,
+      featureAvailability.managerServiceBase,
+      getActiveCodexQuota,
+      getCodexHeaderQuotaSnapshotObservation,
+      getEffectiveCodexHeaderSnapshot,
+      getQuotaSnapshotObservation,
+      headerSnapshotGeneratedAtMs,
+      managementKey,
+      quotaWindowDefinitionsByRowKey,
+      t,
+    ]
+  );
+
   const loadAccountWindowUsage = useCallback(async () => {
     const requestId = accountWindowUsageReqIdRef.current + 1;
     accountWindowUsageReqIdRef.current = requestId;
@@ -6745,105 +7281,24 @@ export function AccountsPage() {
     setAccountWindowUsageError('');
     try {
       const localDefinitions = quotaWindowDefinitionsByRowKey.get(selectedRow.selectionKey) ?? [];
-      let writeEntries: AccountQuotaSnapshotWriteEntry[] = [];
-      if (selectedRow.provider === CODEX_CONFIG.type) {
-        const activeQuota = getActiveCodexQuota(selectedRow.raw);
-        const apiObservation = getQuotaSnapshotObservation(selectedRow);
-        if (apiObservation) {
-          const apiDefinitions = buildCodexSnapshotDefinitions(selectedRow, activeQuota);
-          writeEntries.push(
-            ...buildAccountQuotaSnapshotWriteEntries(
-              [selectedRow],
-              new Map([[selectedRow.selectionKey, apiDefinitions]]),
-              {
-                getCodexQuota: () => activeQuota,
-                getObservation: () => apiObservation,
-              }
-            )
-          );
-        }
-
-        const headerObservation = getCodexHeaderQuotaSnapshotObservation(selectedRow);
-        if (headerObservation) {
-          const headerQuota = buildObservedCodexQuotaState(
-            selectedRow.raw,
-            getEffectiveCodexHeaderSnapshot(selectedRow.raw),
-            t,
-            headerSnapshotGeneratedAtMs
-          );
-          const headerDefinitions = buildCodexSnapshotDefinitions(selectedRow, headerQuota);
-          writeEntries.push(
-            ...buildAccountQuotaSnapshotWriteEntries(
-              [selectedRow],
-              new Map([[selectedRow.selectionKey, headerDefinitions]]),
-              {
-                getCodexQuota: () => headerQuota,
-                getObservation: () => headerObservation,
-              }
-            )
-          );
-        }
-      } else {
-        writeEntries = buildAccountQuotaSnapshotWriteEntries(
-          [selectedRow],
-          new Map([[selectedRow.selectionKey, localDefinitions]]),
-          {
-            getGenericQuota: (targetRow) =>
-              getCredentialScopedQuotaState(baseQuotaStores.genericQuota ?? {}, targetRow.raw),
-            getObservation: getQuotaSnapshotObservation,
-          }
+      const snapshotSync = await synchronizeAccountQuotaSnapshots(
+        [selectedRow],
+        controller,
+        isCurrentRequest
+      );
+      if (!isCurrentRequest()) return;
+      const snapshotWindows = snapshotSync?.windowsByRowKey.get(selectedRow.selectionKey);
+      if (snapshotWindows) {
+        const mergedDefinitions = mergeQuotaSnapshotWindowsForRow(
+          selectedRow.provider,
+          localDefinitions,
+          snapshotWindows
         );
-      }
-      if (writeEntries.length > 0) {
-        try {
-          await accountQuotaSnapshotApi.write(
-            featureAvailability.managerServiceBase,
-            managementKey,
-            writeEntries,
-            controller.signal
-          );
-        } catch {
-          if (controller.signal.aborted) return;
-          // Snapshot persistence is additive. A write failure must not block
-          // reading previously persisted lifecycle evidence.
-        }
-      }
-      const queryAccounts = buildAccountQuotaSnapshotQueryAccounts([selectedRow]);
-      if (queryAccounts.length > 0) {
-        try {
-          const snapshotResponse = await accountQuotaSnapshotApi.query(
-            featureAvailability.managerServiceBase,
-            managementKey,
-            queryAccounts,
-            { includeInactive: true },
-            controller.signal
-          );
-          if (!isCurrentRequest()) return;
-          const snapshotWindows = snapshotResponse.items.find(
-            (item) => item.row_key === selectedRow.selectionKey
-          )?.windows;
-          if (snapshotWindows) {
-            setQuotaSnapshotWindowsByRowKey((current) => {
-              const next = new Map(current);
-              next.set(selectedRow.selectionKey, snapshotWindows);
-              return next;
-            });
-            const mergedDefinitions = mergeAccountQuotaSnapshotWindows(
-              localDefinitions,
-              snapshotWindows,
-              { provider: selectedRow.provider, locale: i18n.language }
-            );
-            entries = buildAccountWindowUsageTargetEntries(
-              [selectedRow],
-              new Map([[selectedRow.selectionKey, mergedDefinitions]]),
-              queryAsOfMs
-            );
-          }
-        } catch {
-          if (controller.signal.aborted) return;
-          // Older Manager Server versions or transient query failures must not
-          // block the existing usage query path.
-        }
+        entries = buildAccountWindowUsageTargetEntries(
+          [selectedRow],
+          new Map([[selectedRow.selectionKey, mergedDefinitions]]),
+          queryAsOfMs
+        );
       }
       if (!featureAvailability.requestMonitoringAvailable) {
         if (!isCurrentRequest()) return;
@@ -6885,24 +7340,18 @@ export function AccountsPage() {
       }
     }
   }, [
-    baseQuotaStores.genericQuota,
-    buildCodexSnapshotDefinitions,
     buildQuotaDisplayWindows,
     effectiveQuotaWindowDefinitionsByRowKey,
     featureAvailability.checking,
     featureAvailability.managerServiceBase,
     featureAvailability.requestMonitoringAvailable,
-    getActiveCodexQuota,
-    getCodexHeaderQuotaSnapshotObservation,
-    getEffectiveCodexHeaderSnapshot,
-    getQuotaSnapshotObservation,
-    headerSnapshotGeneratedAtMs,
-    i18n.language,
     managementKey,
     managerStorageAvailable,
+    mergeQuotaSnapshotWindowsForRow,
     quotaWindowDefinitionsByRowKey,
     selectedRow,
     selectedRowIdentitySignature,
+    synchronizeAccountQuotaSnapshots,
     t,
   ]);
 
@@ -8893,6 +9342,7 @@ export function AccountsPage() {
     const requestId = listWindowUsageReqIdRef.current + 1;
     listWindowUsageReqIdRef.current = requestId;
     listWindowUsageAbortRef.current?.abort();
+    listWindowUsageAbortRef.current = null;
 
     // Same as the detail loader: checking is a re-check, not a scope change,
     // and `managerStorageAvailable` is false during it.
@@ -8907,30 +9357,67 @@ export function AccountsPage() {
       return;
     }
 
-    const queryAsOfMs = Date.now();
-    const currentPageKeys = pageRows.map((r) => r.selectionKey);
-    const queryTargets = buildAccountWindowUsageTargetEntries(
-      pageRows,
-      listQuotaWindowsByRowKey,
-      queryAsOfMs
-    );
-
-    if (queryTargets.length === 0) {
-      setListWindowUsageByKey((current) => (current.size === 0 ? current : new Map()));
-      setListWindowUsageQueryContext({
-        pageKeys: currentPageKeys,
-        identityByRowKey: new Map(listWindowUsageIdentityByRowKey),
-        asOfMs: queryAsOfMs,
-      });
-      return;
-    }
-
     const controller = new AbortController();
     listWindowUsageAbortRef.current = controller;
     const isCurrentRequest = () =>
       listWindowUsageReqIdRef.current === requestId && !controller.signal.aborted;
+    const currentPageKeys = pageRows.map((r) => r.selectionKey);
 
     try {
+      // Reuse the detail quota-snapshot coordination for Claude list rows only,
+      // keeping request volume bounded to the visible page and existing refresh
+      // triggers without adding independent background polling.
+      const claudeRows = pageRows.filter((row) => row.provider === CLAUDE_CONFIG.type);
+      const effectiveListDefinitionsByRowKey = new Map(listQuotaWindowsByRowKey);
+      if (claudeRows.length > 0) {
+        const snapshotSync = await synchronizeAccountQuotaSnapshots(
+          claudeRows,
+          controller,
+          isCurrentRequest
+        );
+        if (!isCurrentRequest()) return;
+        if (snapshotSync) {
+          for (const row of claudeRows) {
+            const localDefinitions = quotaWindowDefinitionsByRowKey.get(row.selectionKey) ?? [];
+            const localListDefinitions =
+              localListQuotaWindowsByRowKey.get(row.selectionKey) ?? [];
+            const snapshotWindows =
+              snapshotSync.windowsByRowKey.get(row.selectionKey) ??
+              quotaSnapshotWindowsByRowKey.get(row.selectionKey) ??
+              [];
+            const merged = mergeQuotaSnapshotWindowsForRow(
+              row.provider,
+              localDefinitions,
+              snapshotWindows
+            );
+            const effectiveDefinitions = snapshotSync.degradedRowKeys.has(row.selectionKey)
+              ? merged.map((definition) => ({ ...definition, snapshotUnavailable: true }))
+              : merged;
+            effectiveListDefinitionsByRowKey.set(
+              row.selectionKey,
+              selectEffectiveListDefinitions(row, localListDefinitions, effectiveDefinitions)
+            );
+          }
+        }
+      }
+
+      const queryAsOfMs = Date.now();
+      const queryTargets = buildAccountWindowUsageTargetEntries(
+        pageRows,
+        effectiveListDefinitionsByRowKey,
+        queryAsOfMs
+      );
+      if (queryTargets.length === 0) {
+        if (!isCurrentRequest()) return;
+        setListWindowUsageByKey((current) => (current.size === 0 ? current : new Map()));
+        setListWindowUsageQueryContext({
+          pageKeys: currentPageKeys,
+          identityByRowKey: new Map(listWindowUsageIdentityByRowKey),
+          asOfMs: queryAsOfMs,
+        });
+        return;
+      }
+
       const response = await monitoringAnalyticsApi.getAccountWindowUsage(
         featureAvailability.managerServiceBase,
         managementKey,
@@ -8952,7 +9439,6 @@ export function AccountsPage() {
       // Keep the last successful usage while this refresh fails. The existing
       // target-range and identity filters still reject changed credentials or
       // quota cycles, so stale scope data cannot resurface.
-      // 失败静默降级，不阻塞列表显示
     } finally {
       if (listWindowUsageReqIdRef.current === requestId) {
         if (listWindowUsageAbortRef.current === controller) {
@@ -8966,14 +9452,21 @@ export function AccountsPage() {
     featureAvailability.requestMonitoringAvailable,
     listQuotaWindowsByRowKey,
     listWindowUsageIdentityByRowKey,
+    localListQuotaWindowsByRowKey,
     managementKey,
     managerStorageAvailable,
+    mergeQuotaSnapshotWindowsForRow,
     pageRows,
+    quotaSnapshotWindowsByRowKey,
+    quotaWindowDefinitionsByRowKey,
+    selectEffectiveListDefinitions,
+    synchronizeAccountQuotaSnapshots,
   ]);
 
   useEffect(() => {
     if (activeView !== 'accounts') {
       listWindowUsageAutoLoadKeyRef.current = null;
+      listWindowUsageReqIdRef.current += 1;
       listWindowUsageAbortRef.current?.abort();
       listWindowUsageAbortRef.current = null;
       return;
@@ -8982,7 +9475,6 @@ export function AccountsPage() {
     listWindowUsageAutoLoadKeyRef.current = listWindowUsageAutoLoadKey;
     void loadListWindowUsage();
   }, [activeView, listWindowUsageAutoLoadKey, loadListWindowUsage]);
-
   const hasPendingCodexResetIntent = useCallback(
     (row: AccountRow | null): boolean => {
       if (!row || row.provider !== CODEX_CONFIG.type || row.runtimeOnly) return false;
@@ -12858,12 +13350,16 @@ export function AccountsPage() {
             refreshQuotaForRow(row, 'detail'),
             loadFiles({ silent: true, throwOnError: true }),
           ]);
-          if (
-            quota.status !== 'fulfilled' ||
-            quota.value.status !== 'success' ||
-            files.status !== 'fulfilled'
-          )
+          const quotaRefreshed = quota.status === 'fulfilled' && quota.value.status === 'success';
+          if (quotaRefreshed) {
+            setListWindowUsageRefreshRevision((current) => current + 1);
+            if (selectedRowKeyRef.current === row.selectionKey) {
+              setAccountQuotaRefreshRevision((current) => current + 1);
+            }
+          }
+          if (!quotaRefreshed || files.status !== 'fulfilled') {
             throw new Error('refresh_failed');
+          }
         }}
       />
     ) : null;
@@ -13118,7 +13614,8 @@ export function AccountsPage() {
     resetCreditsCount: number | null,
     hasResetCredits: boolean,
     quotaLifecycleBarOverride: AccountQuotaLifecycleBarOverride,
-    extraMeta?: React.ReactNode
+    extraMeta?: React.ReactNode,
+    quotaDefinition?: AccountQuotaWindowDefinition
   ) => {
     const windowRemaining = window.remainingPercent;
     const resetLabel = window.resetLabel && window.resetLabel !== '-' ? window.resetLabel : '';
@@ -13169,7 +13666,26 @@ export function AccountsPage() {
     const barClass = getFallbackWindowBarClass(quotaLifecycleBarOverride, windowRemaining);
     const windowUsageData = resolveAccountQuotaWindowUsageAndForecast(
       row,
-      window,
+      quotaDefinition
+        ? {
+            ...quotaDefinition.display,
+            key: quotaDefinition.key,
+            providerWindowId: quotaDefinition.providerWindowId,
+            windowMode: quotaDefinition.windowMode,
+            modelScope: quotaDefinition.modelScope,
+            observedAtMs: quotaDefinition.observedAtMs,
+            quotaProgressObservedAtMs: quotaDefinition.quotaProgressObservedAtMs,
+            remainingPercent: quotaDefinition.remainingPercent ?? window.remainingPercent,
+            usedPercent: quotaDefinition.usedPercent,
+            cycleStartMs: quotaDefinition.cycleStartMs,
+            cycleEndMs: quotaDefinition.cycleEndMs,
+            availability: quotaDefinition.availability,
+            stale: quotaDefinition.stale,
+            currentCycle: quotaDefinition.currentCycle,
+            previousCycle: quotaDefinition.previousCycle,
+            snapshotUnavailable: quotaDefinition.snapshotUnavailable,
+          }
+        : window,
       matchingListWindowUsageByKey
     );
     const hasActual =
@@ -13179,6 +13695,29 @@ export function AccountsPage() {
     const hasForecast =
       windowUsageData.forecastCost !== null &&
       windowUsageData.forecastTokens !== null;
+    const monitoringForecastActive =
+      managerStorageAvailable && featureAvailability.requestMonitoringAvailable;
+    const effectiveUsedPercent = quotaDefinition?.usedPercent ?? window.usedPercent;
+    const showDegradedForecast =
+      monitoringForecastActive &&
+      !hasForecast &&
+      (windowUsageData.forecastState === 'recalibrating' ||
+        (windowUsageData.forecastState === 'insufficient_evidence' &&
+          (hasActual ||
+            quotaDefinition?.snapshotUnavailable === true ||
+            (row.provider === CLAUDE_CONFIG.type &&
+              typeof effectiveUsedPercent === 'number' &&
+              effectiveUsedPercent > 0))));
+    const degradedForecastLabel = !showDegradedForecast
+      ? null
+      : windowUsageData.forecastState === 'recalibrating'
+        ? t('accounts.quota_forecast_state_recalibrating')
+        : t('accounts.quota_forecast_state_insufficient_evidence');
+    const degradedForecastDetail = !showDegradedForecast
+      ? null
+      : windowUsageData.forecastState === 'recalibrating'
+        ? t('accounts.detail_forecast_state_recalibrating')
+        : t('accounts.detail_forecast_state_insufficient_evidence');
     const percentText = windowRemaining !== null ? formatPercent(windowRemaining) : '-';
     const remainingParts = formatQuotaRemainingPercentParts(percentText, i18n.language);
     const remainingText = formatQuotaRemainingPercentDisplay(percentText, i18n.language);
@@ -13195,6 +13734,9 @@ export function AccountsPage() {
             windowUsageData.forecastCost!
           )} (${formatCompactNumber(windowUsageData.forecastTokens!)} ${t('accounts.history_tokens', { defaultValue: 'tokens' })})`
         : '',
+      !hasForecast && degradedForecastDetail
+        ? `${t('accounts.quota_forecast_short')}: ${degradedForecastDetail}`
+        : '',
       resetDisplayLabel && resetDisplayLabel !== '-'
         ? `${t('accounts.col_reset')}: ${resetDisplayLabel}`
         : '',
@@ -13207,6 +13749,7 @@ export function AccountsPage() {
         key={window.key}
         className={styles.quotaWindowCard}
         data-account-quota-window={window.key}
+        data-quota-forecast-state={windowUsageData.forecastState}
         title={cardTitle}
       >
         <span className={styles.quotaWindowHeader}>
@@ -13310,6 +13853,14 @@ export function AccountsPage() {
                 {formatCompactNumber(windowUsageData.forecastTokens!)}
               </span>
             </span>
+          ) : degradedForecastLabel ? (
+            <span
+              className={styles.quotaWindowDescription}
+              data-quota-forecast-state-label={windowUsageData.forecastState}
+              title={degradedForecastDetail ?? degradedForecastLabel}
+            >
+              {degradedForecastLabel}
+            </span>
           ) : (
             <span className={styles.quotaSlotEmpty} aria-hidden="true" />
           )}
@@ -13380,6 +13931,30 @@ export function AccountsPage() {
       quotaWindows,
       getMainListQuotaWindowLimit(effectiveLayoutMode, row)
     );
+    const cachedListDefinitions = listQuotaWindowsByRowKey.get(row.selectionKey);
+    const listDefinitions =
+      cachedListDefinitions && cachedListDefinitions.length > 0
+        ? cachedListDefinitions
+        : effectiveDefinitions && effectiveDefinitions.length > 0
+          ? effectiveDefinitions
+          : buildAccountQuotaWindowDefinitions(mainListWindows);
+    const findQuotaDefinition = (
+      targetRow: AccountRow,
+      window: AccountQuotaDisplayWindow
+    ): AccountQuotaWindowDefinition | undefined => {
+      const targetListDefinitions = listQuotaWindowsByRowKey.get(targetRow.selectionKey);
+      const definitions =
+        targetRow.selectionKey === row.selectionKey
+          ? listDefinitions
+          : targetListDefinitions && targetListDefinitions.length > 0
+            ? targetListDefinitions
+            : effectiveQuotaWindowDefinitionsByRowKey.get(targetRow.selectionKey);
+      return (
+        definitions?.find(
+          (definition) => definition.key === window.key || definition.display?.key === window.key
+        ) ?? definitions?.find((definition) => definition.providerWindowId === window.key)
+      );
+    };
     const quotaCooldown = quotaCooldownsByRowKey.get(row.selectionKey)?.[0] ?? null;
     const codexStatus = codexStatusBySelectionKey.get(row.selectionKey) ?? null;
     const item = buildAccountListItem(row, {
@@ -13481,6 +14056,7 @@ export function AccountsPage() {
       quotaWindows,
       quotaLifecycleBarOverride,
       mainListWindows,
+      findQuotaDefinition,
       quotaCooldown,
       codexStatus,
       item,
@@ -14173,7 +14749,9 @@ export function AccountsPage() {
                                     idx,
                                     null,
                                     false,
-                                    ctx.quotaLifecycleBarOverride
+                                    ctx.quotaLifecycleBarOverride,
+                                    undefined,
+                                    ctx.findQuotaDefinition(row, window)
                                   )
                                 )}
                               </div>
@@ -14185,7 +14763,9 @@ export function AccountsPage() {
                                 idx,
                                 null,
                                 false,
-                                ctx.quotaLifecycleBarOverride
+                                ctx.quotaLifecycleBarOverride,
+                                undefined,
+                                ctx.findQuotaDefinition(row, window)
                               )
                             )}
                       </div>
@@ -14437,7 +15017,9 @@ export function AccountsPage() {
                               windowIndex,
                               ctx.resetCreditsCount,
                               ctx.hasResetCredits,
-                              ctx.quotaLifecycleBarOverride
+                              ctx.quotaLifecycleBarOverride,
+                              undefined,
+                              ctx.findQuotaDefinition(row, window)
                             )
                           )
                         ) : (
@@ -14518,6 +15100,7 @@ export function AccountsPage() {
       deactivatedAtMs: definition.deactivatedAtMs,
       currentCycle: definition.currentCycle,
       previousCycle: definition.previousCycle,
+      snapshotUnavailable: definition.snapshotUnavailable,
     }));
     const selectedQuotaCooldown = quotaCooldownsByRowKey.get(selectedRow.selectionKey)?.[0] ?? null;
     const selectedCodexQuota =

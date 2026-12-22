@@ -1837,8 +1837,9 @@ func eventFromExportedRecord(record map[string]any) (Event, bool, error) {
 			model = "-"
 		}
 	}
-	provider := readString(record, "provider")
+	provider := readString(record, "provider", "type", "auth_type", "authType")
 	executorType := readString(record, "executor_type", "executorType")
+	authType := readString(record, "auth_type", "authType")
 	providerSnapshot := readString(record, "auth_provider_snapshot", "authProviderSnapshot")
 	rawJSON := importCacheAccountingRawJSON(record)
 	if archiveRecord {
@@ -1852,15 +1853,20 @@ func eventFromExportedRecord(record map[string]any) (Event, bool, error) {
 	if explicitMode == "" {
 		explicitMode = rawHints.ExplicitMode
 	}
-	accounting := NormalizeCacheAccountingWithRawJSON(CacheInputContext{
+	if !archiveRecord && totalTokens <= 0 && rawHints.HasExplicitTotal {
+		totalTokens = rawHints.ExplicitTotal
+	}
+	accountingContext := CacheInputContext{
 		ExplicitMode:     explicitMode,
 		ExecutorType:     executorType,
 		Provider:         provider,
 		ProviderSnapshot: providerSnapshot,
+		AuthType:         authType,
 		ResolvedModel:    resolvedModel,
 		RequestedModel:   requestedModel,
 		DisplayModel:     model,
-	}, rawJSON, inputTokens, outputTokens, reasoningTokens, totalTokens, cachedTokens, cacheTokens, cacheReadTokens, cacheCreationTokens)
+	}
+	accounting := NormalizeCacheAccountingWithRawJSON(accountingContext, rawJSON, inputTokens, outputTokens, reasoningTokens, totalTokens, cachedTokens, cacheTokens, cacheReadTokens, cacheCreationTokens)
 	headerQuotaRecoverAtMS := readInt(record, "header_quota_recover_at_ms", "headerQuotaRecoverAtMs")
 	headerQuotaUsedPercent := readOptionalFloat(record, "header_quota_used_percent", "headerQuotaUsedPercent")
 	headerQuotaPlanType := readString(record, "header_quota_plan_type", "headerQuotaPlanType")
@@ -1880,12 +1886,10 @@ func eventFromExportedRecord(record map[string]any) (Event, bool, error) {
 			return Event{}, true, archiveErr
 		}
 	}
-	if !archiveRecord {
-		if totalTokens <= 0 && rawHints.HasExplicitTotal {
-			totalTokens = rawHints.ExplicitTotal
-		}
-		if totalTokens <= 0 {
-			totalTokens = accounting.TotalInputTokens + maxInt64(outputTokens, 0) + maxInt64(reasoningTokens, 0)
+	if !archiveRecord && totalTokens <= 0 {
+		totalTokens = accounting.TotalInputTokens + maxInt64(outputTokens, 0)
+		if ReasoningTokensSeparateFromOutput(accountingContext) {
+			totalTokens += maxInt64(reasoningTokens, 0)
 		}
 	}
 
@@ -1912,7 +1916,7 @@ func eventFromExportedRecord(record map[string]any) (Event, bool, error) {
 		ClientIP:                      readString(record, "client_ip", "clientIp"),
 		XForwardedFor:                 readString(record, "x_forwarded_for", "xForwardedFor"),
 		UserAgent:                     readString(record, "user_agent", "userAgent"),
-		AuthType:                      readString(record, "auth_type", "authType"),
+		AuthType:                      authType,
 		AuthIndex:                     readString(record, "auth_index", "authIndex", "AuthIndex"),
 		Source:                        readString(record, "source"),
 		SourceHash:                    readString(record, "source_hash", "sourceHash"),
@@ -2299,6 +2303,7 @@ func eventFromLegacyDetail(
 	rawJSON := legacyRawJSON(endpoint, model, detail)
 	provider := readString(detail, "provider", "type", "auth_type", "authType")
 	executorType := readString(detail, "executor_type", "executorType")
+	authType := readString(detail, "auth_type", "authType")
 	providerSnapshot := readString(detail, "auth_provider_snapshot", "authProviderSnapshot")
 	requestedModel := readString(detail, "requested_model", "requestedModel", "alias")
 	resolvedModel := readString(detail, "resolved_model", "resolvedModel")
@@ -2306,17 +2311,37 @@ func eventFromLegacyDetail(
 	if requestedModel != "" {
 		displayModel = requestedModel
 	}
-	accounting := NormalizeCacheAccounting(CacheInputContext{
-		ExplicitMode:     cacheInputModeFromRecord(detail),
+	explicitMode := cacheInputModeFromRecord(detail)
+	if explicitMode == "" {
+		explicitMode = RawCacheAccountingHintsFromJSON(rawJSON).ExplicitMode
+	}
+	accountingContext := CacheInputContext{
+		ExplicitMode:     explicitMode,
 		ExecutorType:     executorType,
 		Provider:         provider,
 		ProviderSnapshot: providerSnapshot,
+		AuthType:         authType,
 		ResolvedModel:    resolvedModel,
 		RequestedModel:   requestedModel,
 		DisplayModel:     displayModel,
-	}, inputTokens, cachedTokens, cacheTokens, cacheReadTokens, cacheCreationTokens)
+	}
+	accounting := NormalizeCacheAccountingWithRawJSON(
+		accountingContext,
+		rawJSON,
+		inputTokens,
+		outputTokens,
+		reasoningTokens,
+		totalTokens,
+		cachedTokens,
+		cacheTokens,
+		cacheReadTokens,
+		cacheCreationTokens,
+	)
 	if totalTokens <= 0 {
-		totalTokens = accounting.TotalInputTokens + maxInt64(outputTokens, 0) + maxInt64(reasoningTokens, 0)
+		totalTokens = accounting.TotalInputTokens + maxInt64(outputTokens, 0)
+		if ReasoningTokensSeparateFromOutput(accountingContext) {
+			totalTokens += maxInt64(reasoningTokens, 0)
+		}
 	}
 	requestID := readString(detail, "request_id", "requestId", "id")
 	if requestID == "" {
@@ -2342,7 +2367,7 @@ func eventFromLegacyDetail(
 		Endpoint:                      endpoint,
 		Method:                        method,
 		Path:                          path,
-		AuthType:                      readString(detail, "auth_type", "authType"),
+		AuthType:                      authType,
 		AuthIndex:                     authIndex,
 		Source:                        maskSource(sourceRaw),
 		SourceHash:                    hashString(sourceRaw),

@@ -43,7 +43,10 @@ type Options struct {
 	SourceStopped bool
 	Initialize    bool
 	// FreshAdmission enables Phase4-03 durable real-store admission receipts.
-	FreshAdmission   bool
+	FreshAdmission bool
+	// DataKey supplies an optional inline/env-resolved Manager data key for
+	// Fresh startup verification when the key is not stored in paths.DataKey.
+	DataKey          string
 	ValidatedHop     *legacyartifact.ValidatedHopEvidence
 	readOnlySnapshot bool
 	// ObserveOnly replaces the ownership fence with a shared, non-blocking probe
@@ -212,7 +215,20 @@ func inspect(ctx context.Context, paths sqlite.InspectionPaths, options Options,
 	return inspectWithInPlaceWAL(ctx, paths, options, lock, createdLock, false)
 }
 
+// Unexported test seams for verifying startup admission path selection and
+// single-pass behavior. Production leaves them nil.
+var (
+	beforeFullSourceInspection         func()
+	beforeInitializedV2Admission       func()
+	afterInitializedV2FastAdmission    func(kind string)
+	beforeUnlockedSourceVerify         func()
+	afterUnlockedInventoryVerification func()
+)
+
 func inspectWithInPlaceWAL(ctx context.Context, paths sqlite.InspectionPaths, options Options, lock *processlock.Lock, createdLock bool, allowInPlaceWALRead bool) (report Report, err error) {
+	if beforeFullSourceInspection != nil {
+		beforeFullSourceInspection()
+	}
 	inspectionOptions := sqlite.InspectionOptions{
 		SourceStopped:       options.SourceStopped,
 		ManagerLock:         lock,
@@ -295,25 +311,7 @@ func inspectWithInPlaceWAL(ctx context.Context, paths sqlite.InspectionPaths, op
 // Recognize the carried-forward Phase1–3 structure, never an exact release or
 // legacy support profile. One Gateway table is insufficient for admission.
 func nativeV2Schema(source sqlite.LegacyInspection) bool {
-	required := map[string][]string{
-		"settings":                                {"key:text:1", "value:text"},
-		"usage_events":                            {"id:integer:1", "event_hash:text", "timestamp_ms:integer"},
-		"gateway_api_key_identities":              {"id:text:1", "revision:integer", "lifecycle:text", "created_at_ms:integer", "updated_at_ms:integer"},
-		"gateway_credential_identities":           {"id:text:1", "revision:integer", "lifecycle:text", "created_at_ms:integer", "updated_at_ms:integer"},
-		"gateway_api_key_mutation_intents":        strings.Fields("id:text:1 kind:text runtime_identity:text observed_runtime_generation:text api_key_id:text expected_revision:integer old_api_key_hash:text new_api_key_hash:text created_at_ms:integer owner_instance:text forward_completed_at_ms:integer"),
-		"gateway_api_key_source_bindings":         strings.Fields("binding_id:integer:1 api_key_id:text runtime_identity:text api_key_hash:text observed_runtime_generation:text first_seen_at_ms:integer last_seen_at_ms:integer retired_at_ms:integer"),
-		"gateway_credential_source_bindings":      strings.Fields("binding_id:integer:1 credential_id:text runtime_identity:text source_auth_id:text auth_index:text provider:text physical_name:text account_snapshot:text account_id_snapshot:text observed_runtime_generation:text first_seen_at_ms:integer last_seen_at_ms:integer retired_at_ms:integer"),
-		"gateway_credential_delete_intents":       strings.Fields("id:text:1 runtime_identity:text observed_runtime_generation:text physical_name:text owner_instance:text created_at_ms:integer forward_completed_at_ms:integer revoked_ownership_json:text"),
-		"gateway_credential_delete_intent_items":  {"intent_id:text:1", "credential_id:text", "source_auth_id:text:2", "expected_revision:integer"},
-		"gateway_usage_identity_projection_v1":    strings.Fields("usage_event_id:integer:1 event_hash:text request_id:text evidence_timestamp_ms:integer api_key_state:text api_key_id:text api_key_source_hash:text credential_state:text credential_id:text credential_source_auth_id:text schema_version:integer projected_at_ms:integer"),
-		"gateway_usage_identity_projection_state": strings.Fields("state_name:text:1 schema_version:integer status:text last_processed_event_id:integer target_event_id:integer processed_events:integer binding_revision:integer last_run_started_at_ms:integer updated_at_ms:integer finished_at_ms:integer last_error:text"),
-		"gateway_quota_policies":                  strings.Fields("id:text:1 revision:integer state:text enforcement:text action:text created_at_ms:integer updated_at_ms:integer"),
-		"gateway_quota_policy_rules":              strings.Fields("policy_id:text:1 metric:text:2 limit_value:integer window_kind:text duration_ms:integer calendar_months:integer anchor_at_ms:integer timezone:text"),
-		"gateway_api_key_policy_bindings":         strings.Fields("api_key_id:text:1 policy_id:text revision:integer enabled:integer created_at_ms:integer updated_at_ms:integer"),
-		"gateway_quota_decision_events_v1":        strings.Fields("decision_id:text:1 schema_version:integer dedupe_key:text api_key_id:text policy_id:text policy_revision:integer binding_revision:integer metric:text enforcement:text action:text outcome:text reason_code:text limit_value:integer observed_value:integer window_start_ms:integer window_end_ms:integer source_usage_event_id:integer source_event_fingerprint:text evidence_timestamp_ms:integer evaluated_at_ms:integer"),
-		"gateway_source_binding_revision":         {"id:integer:1", "revision:integer"},
-	}
-	for table, columns := range required {
+	for table, columns := range nativeV2RequiredColumns {
 		if !hasColumns(source, table, columns...) {
 			return false
 		}
@@ -379,7 +377,7 @@ func AdmitStartup(ctx context.Context, paths sqlite.InspectionPaths, options Opt
 	if bindErr != nil {
 		return nil, bindErr
 	}
-	upgradeStage, upgradeReason, upgradeWALInPlaceOwned, upgradeErr := upgradeAdmissionStageAndReasonWithLock(ctx, upgradeReader, lock)
+	upgradeStage, upgradeReason, upgradeEvidence, upgradeErr := upgradeAdmissionStageAndReasonWithLock(ctx, upgradeReader, lock)
 	if upgradeErr != nil {
 		return nil, upgradeErr
 	}
@@ -401,10 +399,41 @@ func AdmitStartup(ctx context.Context, paths sqlite.InspectionPaths, options Opt
 	}
 	allowInPlaceWALRead := lock != nil &&
 		lockMatchesDatabasePath(lock, paths.Database) &&
-		(upgradeWALInPlaceOwned || hasValidFreshReceipt(lock))
+		(upgradeEvidence.inPlaceOwned || hasValidFreshReceipt(lock))
+	if beforeInitializedV2Admission != nil {
+		beforeInitializedV2Admission()
+	}
+	if fastReport, fastAdmitted, fastErr := admitInitializedV2(ctx, paths, options, lock, upgradeStage, allowInPlaceWALRead, upgradeEvidence); fastErr != nil {
+		return nil, fastErr
+	} else if fastAdmitted {
+		if err := lock.Validate(); err != nil {
+			return nil, err
+		}
+		if err := lock.Tighten(); err != nil {
+			return nil, err
+		}
+		owned = true
+		return &Admission{
+			Lock:              lock,
+			ConnectionStorage: fastReport.Observed.ConnectionStorage,
+			UpgradeStage:      upgradeStage,
+			UpgradeReason:     upgradeReason,
+			Report:            fastReport,
+		}, nil
+	}
 	before, err := inspectWithInPlaceWAL(ctx, paths, options, lock, false, allowInPlaceWALRead)
 	if err != nil {
 		return nil, err
+	}
+	if _, isDBUpgrade, _ := unwrapDatabaseUpgradeAdmission(upgradeReader); isDBUpgrade && upgradeStage == UpgradeStageComplete {
+		if upgradeEvidence.sourceVersion == nil {
+			return nil, errors.New("Manager source version witness unavailable after Upgrade operation verification")
+		}
+		if !upgradeEvidence.sourceVersion.MatchesInspection(paths.Database, paths.DataKey, before.Observed) {
+			return nil, errors.New("Manager source changed after Upgrade operation verification")
+		}
+	} else if upgradeEvidence.sourceVersion != nil && !upgradeEvidence.sourceVersion.MatchesInspection(paths.Database, paths.DataKey, before.Observed) {
+		return nil, errors.New("Manager source changed after Upgrade operation verification")
 	}
 	if !options.FreshAdmission && before.Observed.FreshOwnershipCheckpointPresent {
 		return nil, errors.New("Fresh store requires its product-owned admission path")
@@ -430,14 +459,25 @@ func AdmitStartup(ctx context.Context, paths sqlite.InspectionPaths, options Opt
 				freshAdmission.RetainMarker()
 			}
 		}
-		after, err := inspect(ctx, paths, options, lock, fresh)
-		if err != nil {
-			return nil, err
+		if beforeUnlockedSourceVerify != nil {
+			beforeUnlockedSourceVerify()
 		}
-		if !startupAllowed(after, upgradeStage) || !sqlite.SameInspectionSource(before.Observed, after.Observed) {
+		afterFiles, unchanged, verifyErr := sqlite.VerifyInspectionSourceUnchanged(ctx, paths, before.Observed, lock)
+		if verifyErr != nil {
+			return nil, verifyErr
+		}
+		if !unchanged {
 			return nil, errors.New("Manager source changed before startup admission")
 		}
-		before = after
+		before.Observed.Files = afterFiles
+		if !fresh {
+			if err := verifyUnlockedDatabaseContent(ctx, paths, options, lock, &before, upgradeStage, upgradeReason, upgradeReader); err != nil {
+				return nil, err
+			}
+		}
+		if afterUnlockedInventoryVerification != nil {
+			afterUnlockedInventoryVerification()
+		}
 	}
 	if err := lock.Validate(); err != nil {
 		return nil, err

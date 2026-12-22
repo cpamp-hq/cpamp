@@ -326,6 +326,34 @@ $plugin-table-columns: minmax(220px, 1.2fr) minmax(136px, 0.68fr) minmax(180px, 
   color: var(--primary-text);
 }
 
+.cpampNativeBadge {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--app-radius-pill);
+  border: 1px solid color-mix(in srgb, var(--primary-color) 52%, var(--border-color));
+  background: color-mix(in srgb, var(--primary-color) 12%, var(--bg-primary));
+  color: var(--primary-text);
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.cpampCapabilityPill {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--app-radius-xs);
+  border: 1px solid color-mix(in srgb, var(--primary-color) 26%, var(--border-color));
+  background: var(--primary-subtle);
+  color: var(--primary-text);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
 .oauthEntryList {
   display: flex;
   flex-wrap: wrap;

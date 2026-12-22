@@ -947,6 +947,7 @@ type EventRow struct {
 	ClientIP               string                        `json:"client_ip,omitempty"`
 	XForwardedFor          string                        `json:"x_forwarded_for,omitempty"`
 	UserAgent              string                        `json:"user_agent,omitempty"`
+	AuthType               string                        `json:"auth_type,omitempty"`
 	AuthIndex              string                        `json:"auth_index"`
 	Source                 string                        `json:"source"`
 	SourceHash             string                        `json:"source_hash"`
@@ -2716,6 +2717,7 @@ func channelModelStatsFromAccountStats(stats []store.AccountModelStat) []store.C
 		entry.row.FailureCalls += stat.FailureCalls
 		entry.row.InputTokens += stat.InputTokens
 		entry.row.OutputTokens += stat.OutputTokens
+		entry.row.ReasoningTokens += stat.ReasoningTokens
 		entry.row.CachedTokens += stat.CachedTokens
 		entry.row.CacheReadTokens += stat.CacheReadTokens
 		entry.row.CacheCreationTokens += stat.CacheCreationTokens
@@ -2812,6 +2814,7 @@ func channelProviderModelStatsFromAccountStats(stats []store.AccountModelStat) [
 		entry.FailureCalls += stat.FailureCalls
 		entry.InputTokens += stat.InputTokens
 		entry.OutputTokens += stat.OutputTokens
+		entry.ReasoningTokens += stat.ReasoningTokens
 		entry.CachedTokens += stat.CachedTokens
 		entry.CacheReadTokens += stat.CacheReadTokens
 		entry.CacheCreationTokens += stat.CacheCreationTokens
@@ -2914,6 +2917,7 @@ func channelModelStatsFromChannelProviderStats(stats []store.ChannelProviderMode
 		entry.row.FailureCalls += stat.FailureCalls
 		entry.row.InputTokens += stat.InputTokens
 		entry.row.OutputTokens += stat.OutputTokens
+		entry.row.ReasoningTokens += stat.ReasoningTokens
 		entry.row.CachedTokens += stat.CachedTokens
 		entry.row.CacheReadTokens += stat.CacheReadTokens
 		entry.row.CacheCreationTokens += stat.CacheCreationTokens
@@ -4667,6 +4671,7 @@ func buildEvents(page store.EventsPage, totalCount int64) *EventsResponse {
 			ClientIP:               item.ClientIP,
 			XForwardedFor:          item.XForwardedFor,
 			UserAgent:              item.UserAgent,
+			AuthType:               item.AuthType,
 			AuthIndex:              item.AuthIndex,
 			Source:                 item.Source,
 			SourceHash:             item.SourceHash,
@@ -4947,6 +4952,7 @@ func buildPricingAccountHistoryTotals(rows []store.UsagePricingAccountRow, price
 				ContextThresholdTokens:  row.ContextThresholdTokens,
 				InputTokens:             row.InputTokens,
 				OutputTokens:            row.OutputTokens,
+				ReasoningTokens:         row.ReasoningTokens,
 				CachedTokens:            row.CachedTokens,
 				CacheReadTokens:         row.CacheReadTokens,
 				CacheCreationTokens:     row.CacheCreationTokens,
@@ -5255,6 +5261,7 @@ func buildAccountWindowUsageTotals(rows []store.AccountWindowModelStat, prices m
 				ContextThresholdTokens:  row.ContextThresholdTokens,
 				InputTokens:             row.InputTokens,
 				OutputTokens:            row.OutputTokens,
+				ReasoningTokens:         row.ReasoningTokens,
 				CachedTokens:            row.CachedTokens,
 				CacheReadTokens:         row.CacheReadTokens,
 				CacheCreationTokens:     row.CacheCreationTokens,
@@ -5347,6 +5354,7 @@ func costForHeatmapPoint(point store.HeatmapPoint, prices map[string]store.Model
 		ContextThresholdTokens:  point.ContextThresholdTokens,
 		InputTokens:             point.InputTokens,
 		OutputTokens:            point.OutputTokens,
+		ReasoningTokens:         point.ReasoningTokens,
 		CachedTokens:            point.CachedTokens,
 		CacheReadTokens:         point.CacheReadTokens,
 		CacheCreationTokens:     point.CacheCreationTokens,
@@ -5364,6 +5372,7 @@ func costForChannelStat(stat store.ChannelModelStat, prices map[string]store.Mod
 		ContextThresholdTokens:  stat.ContextThresholdTokens,
 		InputTokens:             stat.InputTokens,
 		OutputTokens:            stat.OutputTokens,
+		ReasoningTokens:         stat.ReasoningTokens,
 		CachedTokens:            stat.CachedTokens,
 		CacheReadTokens:         stat.CacheReadTokens,
 		CacheCreationTokens:     stat.CacheCreationTokens,
@@ -5381,6 +5390,7 @@ func costForChannelProviderStat(stat store.ChannelProviderModelStat, prices map[
 		ContextThresholdTokens:  stat.ContextThresholdTokens,
 		InputTokens:             stat.InputTokens,
 		OutputTokens:            stat.OutputTokens,
+		ReasoningTokens:         stat.ReasoningTokens,
 		CachedTokens:            stat.CachedTokens,
 		CacheReadTokens:         stat.CacheReadTokens,
 		CacheCreationTokens:     stat.CacheCreationTokens,
@@ -5398,6 +5408,7 @@ func costForAccountModelStat(stat store.AccountModelStat, prices map[string]stor
 		ContextThresholdTokens:  stat.ContextThresholdTokens,
 		InputTokens:             stat.InputTokens,
 		OutputTokens:            stat.OutputTokens,
+		ReasoningTokens:         stat.ReasoningTokens,
 		CachedTokens:            stat.CachedTokens,
 		CacheReadTokens:         stat.CacheReadTokens,
 		CacheCreationTokens:     stat.CacheCreationTokens,
@@ -5415,6 +5426,7 @@ func costForAPIKeyModelStat(stat store.APIKeyModelStat, prices map[string]store.
 		ContextThresholdTokens:  stat.ContextThresholdTokens,
 		InputTokens:             stat.InputTokens,
 		OutputTokens:            stat.OutputTokens,
+		ReasoningTokens:         stat.ReasoningTokens,
 		CachedTokens:            stat.CachedTokens,
 		CacheReadTokens:         stat.CacheReadTokens,
 		CacheCreationTokens:     stat.CacheCreationTokens,
@@ -5432,6 +5444,7 @@ func costForCredentialModelStat(stat store.CredentialModelStat, prices map[strin
 		ContextThresholdTokens:  stat.ContextThresholdTokens,
 		InputTokens:             stat.InputTokens,
 		OutputTokens:            stat.OutputTokens,
+		ReasoningTokens:         stat.ReasoningTokens,
 		CachedTokens:            stat.CachedTokens,
 		CacheReadTokens:         stat.CacheReadTokens,
 		CacheCreationTokens:     stat.CacheCreationTokens,

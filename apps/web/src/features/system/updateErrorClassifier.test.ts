@@ -65,6 +65,59 @@ describe('resolveSelfUpdateErrorGuidance', () => {
     expect('detail' in blankDetail).toBe(false);
   });
 
+  it('maps async activation error codes to dedicated guidance and manual-upgrade hints', () => {
+    expect(resolveSelfUpdateErrorGuidance('gateway_timeout', '', mockT)).toEqual({
+      text: 'manager_updates.slot_error_gateway_timeout[code=gateway_timeout,message=gateway_timeout]',
+      suggestManualUpgrade: false,
+    });
+    expect(resolveSelfUpdateErrorGuidance('snapshot_failed', 'snapshot failed', mockT)).toEqual({
+      text: 'manager_updates.slot_error_snapshot_failed[code=snapshot_failed,message=snapshot failed]',
+      detail: 'snapshot failed',
+      suggestManualUpgrade: false,
+    });
+    expect(
+      resolveSelfUpdateErrorGuidance(
+        'manager_restarted_before_handoff',
+        'manager restarted before handoff',
+        mockT
+      )
+    ).toEqual({
+      text: 'manager_updates.slot_error_manager_restarted_before_handoff[code=manager_restarted_before_handoff,message=manager restarted before handoff]',
+      detail: 'manager restarted before handoff',
+      suggestManualUpgrade: false,
+    });
+    expect(resolveSelfUpdateErrorGuidance('activation_budget_exceeded', '', mockT)).toEqual({
+      text: 'manager_updates.slot_error_activation_budget_exceeded[code=activation_budget_exceeded,message=activation_budget_exceeded]',
+      suggestManualUpgrade: true,
+    });
+    expect(resolveSelfUpdateErrorGuidance('activation_state_corrupt', '', mockT)).toEqual({
+      text: 'manager_updates.slot_error_activation_state_corrupt[code=activation_state_corrupt,message=activation_state_corrupt]',
+      suggestManualUpgrade: true,
+    });
+    expect(
+      resolveSelfUpdateErrorGuidance(
+        'activation_state_persist_failed',
+        'failed to persist activation handoff intent',
+        mockT
+      )
+    ).toEqual({
+      text: 'manager_updates.slot_error_activation_state_persist_failed[code=activation_state_persist_failed,message=failed to persist activation handoff intent]',
+      detail: 'failed to persist activation handoff intent',
+      suggestManualUpgrade: false,
+    });
+    expect(
+      resolveSelfUpdateErrorGuidance(
+        'service_shutting_down',
+        'manager is shutting down and cannot accept new slot activations',
+        mockT
+      )
+    ).toEqual({
+      text: 'manager_updates.slot_error_service_shutting_down[code=service_shutting_down,message=manager is shutting down and cannot accept new slot activations]',
+      detail: 'manager is shutting down and cannot accept new slot activations',
+      suggestManualUpgrade: false,
+    });
+  });
+
   it('uses code-only fallback when an unmapped error has no distinct message', () => {
     expect(resolveSelfUpdateErrorGuidance('unexpected_failure', '', mockT)).toEqual({
       text: 'manager_updates.slot_error_failed_code_only[code=unexpected_failure]',
@@ -121,6 +174,21 @@ describe('resolveSelfUpdateErrorGuidance', () => {
       'slot_error_sha256_mismatch',
       'slot_error_archive_too_large',
       'slot_error_slot_busy',
+      'slot_error_gateway_timeout',
+      'slot_error_snapshot_failed',
+      'slot_error_manager_restarted_before_handoff',
+      'slot_error_activation_budget_exceeded',
+      'slot_error_activation_state_corrupt',
+      'slot_error_activation_state_persist_failed',
+      'slot_error_service_shutting_down',
+      'slot_activation_phase_accepted',
+      'slot_activation_phase_quiescing',
+      'slot_activation_phase_snapshotting',
+      'slot_activation_phase_verifying_snapshot',
+      'slot_activation_phase_activating',
+      'slot_activation_elapsed',
+      'slot_activation_observation_degraded',
+      'slot_activation_collector_risk',
     ] as const;
 
     const locales = [

@@ -2016,8 +2016,31 @@ func TestUpgradeCompletedGatewayConfigH3M4M5Low3Invariants(t *testing.T) {
 		t.Fatalf("GET /plugins/runtime = %d %s, want 200 with non-nil families:[]", code, raw)
 	}
 
-	// ReadSource must redact slice client-secret and credentialed requests.proxy-url.
-	code, raw = callExt(http.MethodGet, "/ext-console/api/v2/gateway/config/source", nil)
+	// GET /gateway/config and /gateway/config/source must carry Cache-Control: no-store
+	// alongside redacted slice client-secret and projected requests.proxy-url.
+	checkNoStore := func(method, path string) (int, []byte) {
+		t.Helper()
+		req, err := http.NewRequest(method, ts.URL+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+adminKey)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = res.Body.Close() }()
+		if got := res.Header.Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("%s %s Cache-Control = %q, want %q", method, path, got, "no-store")
+		}
+		body, _ := io.ReadAll(res.Body)
+		return res.StatusCode, body
+	}
+	code, raw = checkNoStore(http.MethodGet, "/ext-console/api/v2/gateway/config")
+	if code != http.StatusOK {
+		t.Fatalf("GET /gateway/config = %d %s", code, raw)
+	}
+	code, raw = checkNoStore(http.MethodGet, "/ext-console/api/v2/gateway/config/source")
 	if code != http.StatusOK {
 		t.Fatalf("GET /gateway/config/source = %d %s", code, raw)
 	}
@@ -2025,10 +2048,13 @@ func TestUpgradeCompletedGatewayConfigH3M4M5Low3Invariants(t *testing.T) {
 	if err := json.Unmarshal(raw, &srcView); err != nil {
 		t.Fatal(err)
 	}
-	for _, secret := range []string{"upgrade-secret", "list-secret", "legacy", "pw"} {
+	for _, secret := range []string{"upgrade-secret", "list-secret"} {
 		if strings.Contains(srcView.YAML, secret) {
 			t.Fatalf("ReadSource leaked %q:\n%s", secret, srcView.YAML)
 		}
+	}
+	if !strings.Contains(srcView.YAML, "http://legacy:pw@proxy.internal:8080") {
+		t.Fatalf("ReadSource did not project requests.proxy-url:\n%s", srcView.YAML)
 	}
 
 	// M5: POST /gateway/config/source with null yaml is rejected 400.
@@ -2075,7 +2101,7 @@ func TestUpgradeCompletedGatewayConfigH3M4M5Low3Invariants(t *testing.T) {
 		}
 	}
 
-	// M4 + Low-3: scalar->empty map persists and preserves legacy credentialed proxy-url, server.port, and client-secret.
+	// M4 + Low-3: scalar->empty map persists and preserves projected proxy-url, server.port, and client-secret.
 	editedYAML := strings.Replace(srcView.YAML, "extra: scalar-value", "extra: {}", 1)
 	editBody, _ := json.Marshal(map[string]any{
 		"requestId": strings.Repeat("4", 32),
@@ -2092,7 +2118,7 @@ func TestUpgradeCompletedGatewayConfigH3M4M5Low3Invariants(t *testing.T) {
 		t.Fatalf("expected routing.extra replaced with {}, got %#v", currentDoc["routing"])
 	}
 	if currentDoc["requests"].(map[string]any)["proxy-url"] != "http://legacy:pw@proxy.internal:8080" {
-		t.Fatalf("legacy requests.proxy-url overwritten: %v", currentDoc["requests"])
+		t.Fatalf("requests.proxy-url overwritten: %v", currentDoc["requests"])
 	}
 	if currentDoc["server"].(map[string]any)["port"] != 8317 {
 		t.Fatalf("server.port wiped: %v", currentDoc["server"])
@@ -3182,13 +3208,7 @@ func TestUpgradeCompletedSourceModeValidationFloatBoundsAndMixedCaseDeletion(t *
 		t.Fatalf("server.port source save = %d %s, want 422 %s", code, raw, freshconfig.CodeSourceProtectedPath)
 	}
 
-	// 2. Inline credentials in requests.proxy-url -> 422 proxy_url_credentials, zero CPA writes.
-	code, raw = postSource(strings.Repeat("2", 32), "requests:\n  proxy-url: http://user:pass@proxy.internal:8080\nRouting:\n  Strategy: round-robin\n  Extra: legacy-value\n")
-	if code != http.StatusUnprocessableEntity || !strings.Contains(string(raw), freshconfig.CodeProxyURLCredentials) {
-		t.Fatalf("inline-cred proxy-url source save = %d %s, want 422 %s", code, raw, freshconfig.CodeProxyURLCredentials)
-	}
-
-	// 3. .nan, .inf, -.inf, and uint64 > math.MaxInt64 -> 422 invalid_source_yaml, zero CPA writes.
+	// 2. .nan, .inf, -.inf, and uint64 > math.MaxInt64 -> 422 invalid_source_yaml, zero CPA writes.
 	for i, badScalarYAML := range []string{
 		"Routing:\n  Strategy: round-robin\n  Extra: .nan\n",
 		"Routing:\n  Strategy: round-robin\n  Extra: .inf\n",
@@ -3201,7 +3221,7 @@ func TestUpgradeCompletedSourceModeValidationFloatBoundsAndMixedCaseDeletion(t *
 		}
 	}
 
-	// 4. Case-colliding structural keys (both null and non-null) -> 422 invalid_source_yaml, zero CPA writes.
+	// 3. Case-colliding structural keys (both null and non-null) -> 422 invalid_source_yaml, zero CPA writes.
 	code, raw = postSource(strings.Repeat("4", 32), "Routing:\n  Strategy: round-robin\n  Extra: legacy-value\n  extra: null\n")
 	if code != http.StatusUnprocessableEntity || !strings.Contains(string(raw), freshconfig.CodeSourceInvalidYAML) {
 		t.Fatalf("mismatched-case null key = %d %s, want 422 %s", code, raw, freshconfig.CodeSourceInvalidYAML)
@@ -3214,7 +3234,7 @@ func TestUpgradeCompletedSourceModeValidationFloatBoundsAndMixedCaseDeletion(t *
 		t.Fatalf("validation failures triggered %d CPA writes, want 0", writeCalls.Load())
 	}
 
-	// 5. Exact mixed-case key deletion via explicit null succeeds and deletes Routing/Extra on CPA.
+	// 4. Exact mixed-case key deletion via explicit null succeeds and deletes Routing/Extra on CPA.
 	code, raw = postSource(strings.Repeat("5", 32), "Routing:\n  Strategy: round-robin\n  Extra: null\n")
 	if code != http.StatusOK {
 		t.Fatalf("exact mixed-case key deletion = %d %s, want 200", code, raw)
@@ -3225,6 +3245,32 @@ func TestUpgradeCompletedSourceModeValidationFloatBoundsAndMixedCaseDeletion(t *
 	docMu.Unlock()
 	if extraStillPresent || len(gotDeleted) != 1 || gotDeleted[0] != "Routing/Extra" {
 		t.Fatalf("expected Routing/Extra deleted cleanly, extraStillPresent=%t deletedPaths=%v", extraStillPresent, gotDeleted)
+	}
+
+	// 5. requests.proxy-url with inline userinfo is accepted and persisted.
+	code, raw = callExt(http.MethodGet, "/ext-console/api/v2/gateway/config/source", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET /gateway/config/source after mixed-case deletion = %d %s", code, raw)
+	}
+	var proxyView freshconfig.SourceView
+	if err := json.Unmarshal(raw, &proxyView); err != nil {
+		t.Fatal(err)
+	}
+	proxyBody, _ := json.Marshal(map[string]any{
+		"requestId": strings.Repeat("6", 32),
+		"expected":  map[string]any{"generation": proxyView.Generation, "baseline": proxyView.Baseline},
+		"yaml":      strings.TrimRight(proxyView.YAML, "\n") + "\nrequests:\n  proxy-url: socks5h://user:pass@proxy.internal:1080\n",
+	})
+	code, raw = callExt(http.MethodPost, "/ext-console/api/v2/gateway/config/source", proxyBody)
+	if code != http.StatusOK {
+		t.Fatalf("proxy-url source save = %d %s, want 200", code, raw)
+	}
+	docMu.Lock()
+	requestsMap, _ := currentDoc["requests"].(map[string]any)
+	gotProxyURL := requestsMap["proxy-url"]
+	docMu.Unlock()
+	if gotProxyURL != "socks5h://user:pass@proxy.internal:1080" {
+		t.Fatalf("requests.proxy-url = %v, want persisted socks5h URL", gotProxyURL)
 	}
 }
 
@@ -3315,12 +3361,12 @@ func TestUpgradeSourceRejectsCrossDocumentCaseConflictsBeforeJournalOrWrite(t *t
 		return status, body.Code
 	}
 
-	// 1. Hidden credentialed requests.proxy-url collided via Requests or Proxy-URL -> 422 protected_source_path.
-	if status, errCode := postSource(strings.Repeat("a", 32), "Requests:\n  retry: 3\nRouting:\n  Strategy: round-robin\n"); status != http.StatusUnprocessableEntity || errCode != freshconfig.CodeSourceProtectedPath {
-		t.Fatalf("Requests case collision against hidden credentialed proxy-url = (%d, %q), want (422, %q)", status, errCode, freshconfig.CodeSourceProtectedPath)
+	// 1. requests and requests.proxy-url are ordinary visible keys: case collisions -> 422 invalid_source_yaml.
+	if status, errCode := postSource(strings.Repeat("a", 32), "Requests:\n  retry: 3\nRouting:\n  Strategy: round-robin\n"); status != http.StatusUnprocessableEntity || errCode != freshconfig.CodeSourceInvalidYAML {
+		t.Fatalf("Requests case collision against raw requests = (%d, %q), want (422, %q)", status, errCode, freshconfig.CodeSourceInvalidYAML)
 	}
-	if status, errCode := postSource(strings.Repeat("b", 32), "requests:\n  retry: 3\n  Proxy-URL: http://clean.proxy:8080\nRouting:\n  Strategy: round-robin\n"); status != http.StatusUnprocessableEntity || errCode != freshconfig.CodeSourceProtectedPath {
-		t.Fatalf("requests.Proxy-URL case collision against hidden credentialed proxy-url = (%d, %q), want (422, %q)", status, errCode, freshconfig.CodeSourceProtectedPath)
+	if status, errCode := postSource(strings.Repeat("b", 32), "requests:\n  retry: 3\n  Proxy-URL: http://clean.proxy:8080\nRouting:\n  Strategy: round-robin\n"); status != http.StatusUnprocessableEntity || errCode != freshconfig.CodeSourceInvalidYAML {
+		t.Fatalf("requests.Proxy-URL case collision against raw requests.proxy-url = (%d, %q), want (422, %q)", status, errCode, freshconfig.CodeSourceInvalidYAML)
 	}
 
 	// 2. Hidden server.port collided via Server -> 422 protected_source_path.

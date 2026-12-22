@@ -379,6 +379,78 @@
   font-variant-numeric: tabular-nums;
   opacity: 0.78;
 }
+
+.filterSelectGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.filterSelect {
+  min-width: 150px;
+}
+
+.sourceSwitch {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.sourceSwitchHint {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.sourceSwitchHintText {
+  color: var(--text-tertiary);
+  font-size: 12px;
+  line-height: 1.3;
+  white-space: normal;
+}
+
+.shelf {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.shelf + .shelf {
+  margin-top: 18px;
+}
+
+.shelfHeader {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+
+  h3 {
+    margin: 0;
+    color: var(--text-secondary);
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+  }
+}
+
+.shelfCount {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--app-radius-pill);
+  border: 1px solid var(--border-color);
+  background: var(--surface-subtle);
+  color: var(--text-tertiary);
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
 .loadingPanel {
   display: flex;
   align-items: center;
@@ -510,7 +582,10 @@
 .badgeOn,
 .badgeWarn,
 .badgeMuted,
-.badgeThirdParty {
+.badgeThirdParty,
+.badgeTrust,
+.adaptationBadgeNative,
+.adaptationBadgeCompatible {
   display: inline-flex;
   align-items: center;
   height: 22px;
@@ -521,6 +596,46 @@
   color: var(--text-secondary);
   font-size: 12px;
   font-weight: 700;
+  white-space: nowrap;
+}
+
+.badgeTrust {
+  color: var(--primary-text);
+  border-color: color-mix(in srgb, var(--primary-color) 34%, var(--border-color));
+  background: var(--primary-subtle);
+}
+
+.adaptationBadgeNative {
+  color: var(--primary-text);
+  border-color: color-mix(in srgb, var(--primary-color) 52%, var(--border-color));
+  background: color-mix(in srgb, var(--primary-color) 12%, var(--bg-primary));
+}
+
+.adaptationBadgeCompatible {
+  color: var(--data-badge-success-text);
+  border-color: var(--data-badge-success-border);
+  background: var(--data-badge-success-bg);
+}
+
+.adaptationCapabilities {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: -2px;
+}
+
+.adaptationChip {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--app-radius-xs);
+  border: 1px solid color-mix(in srgb, var(--primary-color) 26%, var(--border-color));
+  background: var(--primary-subtle);
+  color: var(--primary-text);
+  font-size: 11px;
+  font-weight: 600;
   white-space: nowrap;
 }
 

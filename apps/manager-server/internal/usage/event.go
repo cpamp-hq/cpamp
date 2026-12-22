@@ -356,7 +356,11 @@ func NormalizeCacheAccountingWithRawJSON(
 }
 
 func canonicalTokenBreakdownFromJSON(raw string) (canonicalTokenBreakdown, bool) {
-	if strings.TrimSpace(raw) == "" || !json.Valid([]byte(raw)) {
+	return canonicalTokenBreakdownFromJSONDepth(raw, 0)
+}
+
+func canonicalTokenBreakdownFromJSONDepth(raw string, depth int) (canonicalTokenBreakdown, bool) {
+	if depth > 1 || strings.TrimSpace(raw) == "" || !json.Valid([]byte(raw)) {
 		return canonicalTokenBreakdown{}, false
 	}
 	decoder := json.NewDecoder(strings.NewReader(raw))
@@ -369,6 +373,26 @@ func canonicalTokenBreakdownFromJSON(raw string) (canonicalTokenBreakdown, bool)
 	if !ok {
 		return canonicalTokenBreakdown{}, false
 	}
+	if breakdown, ok := parseCanonicalTokenBreakdownRecord(record); ok {
+		return breakdown, true
+	}
+	if detail, ok := record["detail"].(map[string]any); ok {
+		if breakdown, ok := parseCanonicalTokenBreakdownRecord(detail); ok {
+			return breakdown, true
+		}
+		if nestedRaw := readString(detail, "raw_json", "rawJson"); nestedRaw != "" {
+			if breakdown, ok := canonicalTokenBreakdownFromJSONDepth(nestedRaw, depth+1); ok {
+				return breakdown, true
+			}
+		}
+	}
+	if nestedRaw := readString(record, "raw_json", "rawJson"); nestedRaw != "" {
+		return canonicalTokenBreakdownFromJSONDepth(nestedRaw, depth+1)
+	}
+	return canonicalTokenBreakdown{}, false
+}
+
+func parseCanonicalTokenBreakdownRecord(record map[string]any) (canonicalTokenBreakdown, bool) {
 	accountingVersion, ok := canonicalJSONInt(record, "accounting_version")
 	if !ok || accountingVersion != canonicalTokenAccountingSchemaVersion {
 		return canonicalTokenBreakdown{}, false
@@ -558,7 +582,7 @@ func classifyCacheInputMode(context CacheInputContext) (string, bool) {
 	if classified, ok := classifyStrongCacheInputMode(context); ok {
 		return classified, true
 	}
-	for _, provider := range []string{context.Provider, context.ProviderSnapshot} {
+	for _, provider := range []string{context.Provider, context.ProviderSnapshot, context.AuthType} {
 		if classified, ok := classifyProviderCacheInputMode(provider); ok {
 			return classified, true
 		}
@@ -642,7 +666,7 @@ func classifyModelCacheInputMode(model string) (string, bool) {
 	return "", false
 }
 
-func reasoningTokensSeparateFromOutput(context CacheInputContext) bool {
+func ReasoningTokensSeparateFromOutput(context CacheInputContext) bool {
 	for _, model := range []string{context.ResolvedModel, context.RequestedModel, context.DisplayModel} {
 		m := strings.ToLower(strings.TrimSpace(model))
 		if m == "" {
@@ -688,9 +712,20 @@ func rawCacheAccountingHintsFromJSON(raw string, depth int) RawCacheAccountingHi
 	if !ok {
 		return RawCacheAccountingHints{}
 	}
+	hints := extractDirectRawCacheAccountingHints(record)
 	if detail, ok := record["detail"].(map[string]any); ok {
-		record = detail
+		mergeRawCacheAccountingHints(&hints, extractDirectRawCacheAccountingHints(detail))
+		if nestedRaw := readString(detail, "raw_json", "rawJson"); nestedRaw != "" {
+			mergeRawCacheAccountingHints(&hints, rawCacheAccountingHintsFromJSON(nestedRaw, depth+1))
+		}
 	}
+	if nestedRaw := readString(record, "raw_json", "rawJson"); nestedRaw != "" {
+		mergeRawCacheAccountingHints(&hints, rawCacheAccountingHintsFromJSON(nestedRaw, depth+1))
+	}
+	return hints
+}
+
+func extractDirectRawCacheAccountingHints(record map[string]any) RawCacheAccountingHints {
 	hints := RawCacheAccountingHints{ExplicitMode: cacheInputModeFromRecord(record), ValidPayload: true}
 	if readString(record, "format") == importedCacheAccountingFormat {
 		hints.ImportedDerivedMode = derivedCacheInputModeFromRecord(record)
@@ -699,20 +734,20 @@ func rawCacheAccountingHintsFromJSON(raw string, depth int) RawCacheAccountingHi
 		hints.ExplicitTotal = total
 		hints.HasExplicitTotal = true
 	}
-	if nestedRaw := readString(record, "raw_json", "rawJson"); nestedRaw != "" {
-		nested := rawCacheAccountingHintsFromJSON(nestedRaw, depth+1)
-		if hints.ExplicitMode == "" {
-			hints.ExplicitMode = nested.ExplicitMode
-		}
-		if hints.ImportedDerivedMode == "" {
-			hints.ImportedDerivedMode = nested.ImportedDerivedMode
-		}
-		if !hints.HasExplicitTotal && nested.HasExplicitTotal {
-			hints.ExplicitTotal = nested.ExplicitTotal
-			hints.HasExplicitTotal = true
-		}
-	}
 	return hints
+}
+
+func mergeRawCacheAccountingHints(target *RawCacheAccountingHints, fallback RawCacheAccountingHints) {
+	if target.ExplicitMode == "" {
+		target.ExplicitMode = fallback.ExplicitMode
+	}
+	if target.ImportedDerivedMode == "" {
+		target.ImportedDerivedMode = fallback.ImportedDerivedMode
+	}
+	if !target.HasExplicitTotal && fallback.HasExplicitTotal {
+		target.ExplicitTotal = fallback.ExplicitTotal
+		target.HasExplicitTotal = true
+	}
 }
 
 func derivedCacheInputModeFromRecord(record map[string]any) string {
@@ -909,8 +944,12 @@ func NormalizeRaw(raw []byte) (Event, error) {
 	}
 	responseServiceTier := firstTrimmedString(record, "response_service_tier", "responseServiceTier")
 	authProviderSnapshot := readString(record, "auth_provider_snapshot", "authProviderSnapshot")
+	explicitMode := cacheInputModeFromRecord(record)
+	if explicitMode == "" {
+		explicitMode = RawCacheAccountingHintsFromJSON(string(raw)).ExplicitMode
+	}
 	usageContext := CacheInputContext{
-		ExplicitMode:     cacheInputModeFromRecord(record),
+		ExplicitMode:     explicitMode,
 		ExecutorType:     executorType,
 		Provider:         provider,
 		ProviderSnapshot: authProviderSnapshot,
@@ -934,7 +973,7 @@ func NormalizeRaw(raw []byte) (Event, error) {
 	)
 	if totalTokens <= 0 {
 		totalTokens = cacheAccounting.TotalInputTokens + maxInt64(outputTokens, 0)
-		if reasoningTokensSeparateFromOutput(usageContext) {
+		if ReasoningTokensSeparateFromOutput(usageContext) {
 			totalTokens += maxInt64(reasoningTokens, 0)
 		}
 	}

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
@@ -60,6 +61,20 @@ func Run(ctx context.Context, cfg config.Config, st *store.Store, dataKeyCreated
 	}
 	if !historical && !managerFound && !setupFound && !stateFound {
 		return Result{}, errors.New("Fresh initialization requires the host-controlled initialize command")
+	}
+	if middleware.IsProcessStartupWriteFreezeActive() {
+		if stateFound {
+			result.MigratedLegacy = previousState.MigratedLegacy
+			result.State = previousState
+		} else {
+			result.State = store.BootstrapState{
+				Version:           1,
+				Status:            bootstrapStatus(historical || managerFound || setupFound, historical),
+				AdminReady:        true,
+				HasHistoricalData: historical,
+			}
+		}
+		return result, nil
 	}
 	connectionStorageMigrationVersion := 0
 	if stateFound {

@@ -40,6 +40,328 @@ function stubBrowser(origin: string, metaContent: string | null) {
   });
 }
 
+const axiosStatusError = (status: number, data: unknown = {}) =>
+  Object.assign(new Error(`Request failed with status ${status}`), {
+    isAxiosError: true,
+    response: { status, data },
+  });
+
+describe('managerUpdateApi async activation contract', () => {
+  const requestSpy = vi.spyOn(axios, 'request');
+
+  beforeEach(() => {
+    requestSpy.mockReset();
+    stubBrowser('https://manager.test', null);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('maps status-only failures: 504 to gateway_timeout, 502/503 to launcher_unavailable, 413 to archive_too_large', async () => {
+    requestSpy.mockRejectedValueOnce(axiosStatusError(504));
+    await expect(
+      deleteManagerStagedSlot('https://manager.test', 'admin-secret', 'v2.0.0-beta.2')
+    ).rejects.toMatchObject({ code: 'gateway_timeout', httpStatus: 504 });
+
+    requestSpy.mockRejectedValueOnce(axiosStatusError(502));
+    await expect(
+      deleteManagerStagedSlot('https://manager.test', 'admin-secret', 'v2.0.0-beta.2')
+    ).rejects.toMatchObject({ code: 'launcher_unavailable', httpStatus: 502 });
+
+    requestSpy.mockRejectedValueOnce(axiosStatusError(503));
+    await expect(
+      deleteManagerStagedSlot('https://manager.test', 'admin-secret', 'v2.0.0-beta.2')
+    ).rejects.toMatchObject({ code: 'launcher_unavailable', httpStatus: 503 });
+
+    requestSpy.mockRejectedValueOnce(axiosStatusError(413));
+    await expect(
+      prepareManagerSlot('https://manager.test', 'admin-secret', {
+        version: 'v2.0.0-beta.2',
+        source: 'github',
+      })
+    ).rejects.toMatchObject({ code: 'archive_too_large', httpStatus: 413 });
+
+    requestSpy.mockRejectedValueOnce(axiosStatusError(504, { code: 'slot_busy', message: 'busy' }));
+    await expect(
+      prepareManagerSlot('https://manager.test', 'admin-secret', {
+        version: 'v2.0.0-beta.2',
+        source: 'github',
+      })
+    ).rejects.toMatchObject({ code: 'slot_busy', httpStatus: 504 });
+  });
+
+  it('appends encoded attempt_id when fetching status with an attempt filter', async () => {
+    requestSpy.mockResolvedValueOnce(response(statusDoc));
+    await fetchManagerUpdateStatus(
+      'https://manager.test',
+      'admin-secret',
+      undefined,
+      'attempt-0123456789abcdef'
+    );
+    expect(requestSpy.mock.calls[0]?.[0]).toMatchObject({
+      url: 'https://manager.test/usage-service/updates?attempt_id=attempt-0123456789abcdef',
+      method: 'GET',
+    });
+
+    requestSpy.mockResolvedValueOnce(response(statusDoc));
+    await fetchManagerUpdateStatus('https://manager.test', 'admin-secret', undefined, '  ');
+    expect(requestSpy.mock.calls[1]?.[0]).toMatchObject({
+      url: 'https://manager.test/usage-service/updates',
+    });
+  });
+
+  it('sends async_v1 activate payload with 60s timeout and validates the 202 response', async () => {
+    const operation = {
+      attempt_id: 'attempt-0123456789abcdef',
+      target_version: 'v2.0.0-beta.2',
+      phase: 'accepted',
+      revision: 1,
+      started_at: '2026-12-20T10:00:00Z',
+      phase_started_at: '2026-12-20T10:00:00Z',
+      updated_at: '2026-12-20T10:00:00Z',
+    };
+    requestSpy.mockResolvedValueOnce(
+      response(
+        {
+          accepted: true,
+          target_version: 'v2.0.0-beta.2',
+          attempt_id: 'attempt-0123456789abcdef',
+          activation_mode: 'async_v1',
+          phase: 'accepted',
+          operation,
+        },
+        202
+      )
+    );
+    const accepted = await activateManagerSlot(
+      'https://manager.test',
+      'admin-secret',
+      'v2.0.0-beta.2',
+      'attempt-0123456789abcdef',
+      undefined,
+      { asyncMode: true }
+    );
+    expect(requestSpy.mock.calls[0]?.[0]).toMatchObject({
+      url: 'https://manager.test/usage-service/updates/slot/activate',
+      method: 'POST',
+      timeout: 60_000,
+      data: {
+        version: 'v2.0.0-beta.2',
+        attempt_id: 'attempt-0123456789abcdef',
+        activation_mode: 'async_v1',
+      },
+    });
+    expect(accepted).toMatchObject({
+      accepted: true,
+      target_version: 'v2.0.0-beta.2',
+      attempt_id: 'attempt-0123456789abcdef',
+      activation_mode: 'async_v1',
+      phase: 'accepted',
+      operation,
+    });
+
+    requestSpy.mockResolvedValueOnce(
+      response(
+        {
+          accepted: true,
+          target_version: 'v2.0.0-beta.2',
+          attempt_id: 'attempt-0123456789abcdef',
+          activation_mode: 'sync',
+        },
+        202
+      )
+    );
+    await expect(
+      activateManagerSlot(
+        'https://manager.test',
+        'admin-secret',
+        'v2.0.0-beta.2',
+        'attempt-0123456789abcdef',
+        undefined,
+        { asyncMode: true }
+      )
+    ).rejects.toMatchObject({ code: 'invalid_response', httpStatus: 202 });
+
+    requestSpy.mockResolvedValueOnce(
+      response(
+        {
+          accepted: true,
+          target_version: 'v2.0.0-beta.2',
+          attempt_id: 'attempt-ffffffffffffffff',
+          activation_mode: 'async_v1',
+        },
+        202
+      )
+    );
+    await expect(
+      activateManagerSlot(
+        'https://manager.test',
+        'admin-secret',
+        'v2.0.0-beta.2',
+        'attempt-0123456789abcdef',
+        undefined,
+        { asyncMode: true }
+      )
+    ).rejects.toMatchObject({ code: 'invalid_response', httpStatus: 202 });
+
+    requestSpy.mockResolvedValueOnce(
+      response(
+        {
+          accepted: true,
+          target_version: 'v2.0.0-beta.2',
+          attempt_id: 'attempt-0123456789abcdef',
+          activation_mode: 'async_v1',
+        },
+        201
+      )
+    );
+    await expect(
+      activateManagerSlot(
+        'https://manager.test',
+        'admin-secret',
+        'v2.0.0-beta.2',
+        'attempt-0123456789abcdef',
+        undefined,
+        { asyncMode: true }
+      )
+    ).rejects.toMatchObject({ code: 'invalid_response', httpStatus: 201 });
+  });
+
+  it('rejects mismatched async_v1 target_version and operation fields as invalid_response without retrying', async () => {
+    const validOperation = {
+      attempt_id: 'attempt-0123456789abcdef',
+      target_version: 'v2.0.0-beta.2',
+      phase: 'accepted',
+      revision: 1,
+      started_at: '2026-12-20T10:00:00Z',
+      phase_started_at: '2026-12-20T10:00:00Z',
+      updated_at: '2026-12-20T10:00:00Z',
+    };
+
+    requestSpy.mockClear();
+    requestSpy.mockResolvedValueOnce(
+      response(
+        {
+          accepted: true,
+          target_version: 'v2.0.0-beta.3',
+          attempt_id: 'attempt-0123456789abcdef',
+          activation_mode: 'async_v1',
+          operation: validOperation,
+        },
+        202
+      )
+    );
+    await expect(
+      activateManagerSlot(
+        'https://manager.test',
+        'admin-secret',
+        'v2.0.0-beta.2',
+        'attempt-0123456789abcdef',
+        undefined,
+        { asyncMode: true }
+      )
+    ).rejects.toMatchObject({ code: 'invalid_response', httpStatus: 202 });
+    expect(requestSpy).toHaveBeenCalledTimes(1);
+
+    requestSpy.mockClear();
+    requestSpy.mockResolvedValueOnce(
+      response(
+        {
+          accepted: true,
+          target_version: 'v2.0.0-beta.2',
+          attempt_id: 'attempt-0123456789abcdef',
+          activation_mode: 'async_v1',
+          operation: { ...validOperation, attempt_id: 'attempt-ffffffffffffffff' },
+        },
+        202
+      )
+    );
+    await expect(
+      activateManagerSlot(
+        'https://manager.test',
+        'admin-secret',
+        'v2.0.0-beta.2',
+        'attempt-0123456789abcdef',
+        undefined,
+        { asyncMode: true }
+      )
+    ).rejects.toMatchObject({ code: 'invalid_response', httpStatus: 202 });
+    expect(requestSpy).toHaveBeenCalledTimes(1);
+
+    requestSpy.mockClear();
+    requestSpy.mockResolvedValueOnce(
+      response(
+        {
+          accepted: true,
+          target_version: 'v2.0.0-beta.2',
+          attempt_id: 'attempt-0123456789abcdef',
+          activation_mode: 'async_v1',
+          operation: { ...validOperation, target_version: 'v2.0.0-beta.3' },
+        },
+        202
+      )
+    );
+    await expect(
+      activateManagerSlot(
+        'https://manager.test',
+        'admin-secret',
+        'v2.0.0-beta.2',
+        'attempt-0123456789abcdef',
+        undefined,
+        { asyncMode: true }
+      )
+    ).rejects.toMatchObject({ code: 'invalid_response', httpStatus: 202 });
+    expect(requestSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('never retries async_v1 activation through the legacy unknown-field fallback', async () => {
+    requestSpy.mockRejectedValueOnce(
+      axiosStatusError(400, {
+        code: 'invalid_request',
+        message: 'invalid json request body: unknown field "activation_mode"',
+      })
+    );
+    await expect(
+      activateManagerSlot(
+        'https://manager.test',
+        'admin-secret',
+        'v2.0.0-beta.2',
+        'attempt-0123456789abcdef',
+        undefined,
+        { asyncMode: true }
+      )
+    ).rejects.toMatchObject({ code: 'invalid_request', httpStatus: 400 });
+    expect(requestSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the legacy sync activate path unchanged when asyncMode is not enabled', async () => {
+    requestSpy.mockResolvedValueOnce(
+      response(
+        {
+          accepted: true,
+          target_version: 'v2.0.0-beta.2',
+          attempt_id: 'attempt-0123456789abcdef',
+        },
+        202
+      )
+    );
+    await activateManagerSlot(
+      'https://manager.test',
+      'admin-secret',
+      'v2.0.0-beta.2',
+      'attempt-0123456789abcdef'
+    );
+    expect(requestSpy.mock.calls[0]?.[0]).toMatchObject({
+      timeout: 180_000,
+      data: { version: 'v2.0.0-beta.2', attempt_id: 'attempt-0123456789abcdef' },
+    });
+    expect(requestSpy.mock.calls[0]?.[0]).not.toMatchObject({
+      data: expect.objectContaining({ activation_mode: expect.anything() }),
+    });
+  });
+});
+
 describe('managerUpdateApi edge-auth cookie opt-in', () => {
   const requestSpy = vi.spyOn(axios, 'request');
 

@@ -237,7 +237,8 @@ function Set-PrivateAcl {
 function Ensure-PrivateDirectory {
   param(
     [string]$Path,
-    [switch]$ManageExisting
+    [switch]$ManageExisting,
+    [switch]$DeferExistingAcl
   )
 
   if (-not $Path) {
@@ -246,7 +247,7 @@ function Ensure-PrivateDirectory {
 
   if (Test-Path -LiteralPath $Path) {
     Assert-SafeRuntimeDirectory -Path $Path -ManageExisting:$ManageExisting
-    if ($ManageExisting) {
+    if ($ManageExisting -and -not $DeferExistingAcl) {
       Set-PrivateAcl -Path $Path -Directory
     }
     return
@@ -278,21 +279,30 @@ function Should-ManageExistingDirectory {
 }
 
 function Prepare-PrivateFile {
-  param([string]$Path)
+  param(
+    [string]$Path,
+    [switch]$DeferExistingDirAcl,
+    [switch]$DeferExistingAcl
+  )
 
   Assert-SafeRuntimeFileTarget -Path $Path
   $parent = Split-Path -Parent $Path
   if ($parent) {
     $manageParent = Should-ManageExistingDirectory -Path $parent
-    Ensure-PrivateDirectory -Path $parent -ManageExisting:$manageParent
+    Ensure-PrivateDirectory -Path $parent -ManageExisting:$manageParent -DeferExistingAcl:$DeferExistingDirAcl
   }
   Assert-SafeRuntimeFileTarget -Path $Path
 
-  if (-not (Test-Path -LiteralPath $Path)) {
+  $existed = Test-Path -LiteralPath $Path
+  if (-not $existed) {
     New-Item -ItemType File -Force -Path $Path | Out-Null
+    Set-PrivateAcl -Path $Path
+    return
   }
 
-  Set-PrivateAcl -Path $Path
+  if (-not $DeferExistingAcl) {
+    Set-PrivateAcl -Path $Path
+  }
 }
 
 function Get-ProcessSnapshot {
@@ -467,7 +477,8 @@ function Start-DetachedProcess {
   param(
     [string[]]$AppArgs,
     [string]$ExecutablePath = $Binary,
-    [string]$WorkingDir = $ScriptDir
+    [string]$WorkingDir = $ScriptDir,
+    [switch]$DeferExistingDirAcl
   )
   $launchBase = "${PidFile}.launch.$PID"
   $configFile = "${launchBase}.json"
@@ -522,8 +533,8 @@ try {
     resultFile       = $resultFile
   }
 
-  Prepare-PrivateFile -Path $configFile
-  Prepare-PrivateFile -Path $launcherScript
+  Prepare-PrivateFile -Path $configFile -DeferExistingDirAcl:$DeferExistingDirAcl
+  Prepare-PrivateFile -Path $launcherScript -DeferExistingDirAcl:$DeferExistingDirAcl
   $config | ConvertTo-Json -Compress | Set-Content -LiteralPath $configFile
   Set-PrivateAcl -Path $configFile
   Set-Content -LiteralPath $launcherScript -Value $launcher
@@ -567,11 +578,378 @@ try {
 }
 
 function Prepare-RuntimePaths {
-  Ensure-PrivateDirectory -Path $RunDir -ManageExisting:(Should-ManageExistingDirectory -Path $RunDir)
-  Ensure-PrivateDirectory -Path $LogDir -ManageExisting:(Should-ManageExistingDirectory -Path $LogDir)
-  Ensure-PrivateDirectory -Path $DataDir -ManageExisting:(Should-ManageExistingDirectory -Path $DataDir)
-  Prepare-PrivateFile -Path $LogFile
-  Prepare-PrivateFile -Path $ErrLogFile
+  param([switch]$DeferExistingAcl)
+
+  Ensure-PrivateDirectory -Path $RunDir -ManageExisting:(Should-ManageExistingDirectory -Path $RunDir) -DeferExistingAcl:$DeferExistingAcl
+  Ensure-PrivateDirectory -Path $LogDir -ManageExisting:(Should-ManageExistingDirectory -Path $LogDir) -DeferExistingAcl:$DeferExistingAcl
+  Ensure-PrivateDirectory -Path $DataDir -ManageExisting:(Should-ManageExistingDirectory -Path $DataDir) -DeferExistingAcl:$DeferExistingAcl
+  Prepare-PrivateFile -Path $LogFile -DeferExistingDirAcl:$DeferExistingAcl -DeferExistingAcl:$DeferExistingAcl
+  Prepare-PrivateFile -Path $ErrLogFile -DeferExistingDirAcl:$DeferExistingAcl -DeferExistingAcl:$DeferExistingAcl
+}
+
+function Normalize-V2DirectoryPath {
+  param([string]$Path)
+
+  if (-not $Path -or -not $Path.Trim()) {
+    return $null
+  }
+  $norm = Resolve-NormalizedPath $Path.Trim()
+  while ($norm.Length -gt 1 -and ($norm.EndsWith('\') -or $norm.EndsWith('/'))) {
+    if ($norm.Length -eq 3 -and $norm[1] -eq ':') {
+      break
+    }
+    $norm = $norm.Substring(0, $norm.Length - 1)
+  }
+  return $norm
+}
+
+function Resolve-V2RuntimePath {
+  param([string]$Path)
+
+  if (-not $Path -or -not $Path.Trim()) {
+    return $null
+  }
+  $trimmed = $Path.Trim()
+  if (-not [System.IO.Path]::IsPathRooted($trimmed) -and $HomeDir) {
+    return Resolve-NormalizedPath (Join-Path $HomeDir $trimmed)
+  }
+  return Resolve-NormalizedPath $trimmed
+}
+
+function Get-LexicalWindowsCleanPath {
+  param([string]$Path)
+
+  if (-not $Path -or -not $Path.Trim()) {
+    return '.'
+  }
+  $norm = $Path.Trim().Replace('/', '\')
+  if ([System.IO.Path]::IsPathRooted($norm)) {
+    return Normalize-V2DirectoryPath -Path $norm
+  }
+  $parts = New-Object System.Collections.Generic.List[string]
+  foreach ($seg in ($norm -split '\\+')) {
+    if (-not $seg -or $seg -eq '.') {
+      continue
+    }
+    if ($seg -eq '..') {
+      if ($parts.Count -gt 0 -and $parts[$parts.Count - 1] -ne '..') {
+        $parts.RemoveAt($parts.Count - 1)
+      } else {
+        $parts.Add('..')
+      }
+      continue
+    }
+    $parts.Add($seg)
+  }
+  if ($parts.Count -eq 0) {
+    return '.'
+  }
+  return ($parts.ToArray() -join '\')
+}
+
+function Get-LexicalWindowsParentPath {
+  param([string]$Path)
+
+  $clean = Get-LexicalWindowsCleanPath -Path $Path
+  if ([System.IO.Path]::IsPathRooted($clean)) {
+    $parent = Split-Path -Parent $clean
+    if (-not $parent) {
+      return $clean
+    }
+    return Normalize-V2DirectoryPath -Path $parent
+  }
+  if ($clean -eq '.') {
+    return '.'
+  }
+  $idx = $clean.LastIndexOf('\')
+  if ($idx -lt 0) {
+    return '.'
+  }
+  return $clean.Substring(0, $idx)
+}
+
+function Test-PathSameOrDescendant {
+  param(
+    [string]$Candidate,
+    [string]$Ancestor
+  )
+
+  $normCand = Normalize-V2DirectoryPath -Path $Candidate
+  $normAnc = Normalize-V2DirectoryPath -Path $Ancestor
+  if (-not $normCand -or -not $normAnc) {
+    return $false
+  }
+  if ($normCand -ieq $normAnc) {
+    return $true
+  }
+  $prefix = if ($normAnc.EndsWith('\')) { $normAnc } else { "$normAnc\" }
+  return $normCand.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Assert-NoReparsePointAncestors {
+  param([string]$Path)
+
+  $cur = Normalize-V2DirectoryPath -Path $Path
+  while ($cur) {
+    if (Test-Path -LiteralPath $cur) {
+      if (Test-ReparsePoint -Path $cur) {
+        throw "Refusing to use reparse-point runtime path: $cur"
+      }
+      $item = Get-Item -LiteralPath $cur -Force
+      if (-not $item.PSIsContainer) {
+        throw "Refusing to use non-directory runtime path: $cur"
+      }
+    }
+    $parent = Split-Path -Parent $cur
+    if (-not $parent -or $parent -ieq $cur) {
+      break
+    }
+    $cur = Normalize-V2DirectoryPath -Path $parent
+  }
+}
+
+function Get-V2SharedAssetDirectories {
+  $dirs = New-Object System.Collections.Generic.List[string]
+  $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+  $addDir = {
+    param([string]$Candidate)
+    $norm = Normalize-V2DirectoryPath -Path $Candidate
+    if ($norm -and $seen.Add($norm)) {
+      $dirs.Add($norm)
+    }
+  }
+
+  & $addDir $RunDir
+  & $addDir $DataDir
+  & $addDir $LogDir
+  if ($PidFile) {
+    & $addDir (Split-Path -Parent (Resolve-NormalizedPath $PidFile))
+  }
+  if ($LogFile) {
+    & $addDir (Split-Path -Parent (Resolve-NormalizedPath $LogFile))
+  }
+  if ($ErrLogFile) {
+    & $addDir (Split-Path -Parent (Resolve-NormalizedPath $ErrLogFile))
+  }
+  if ($env:CPAMP_RUNTIME_TOKEN_FILE -and $env:CPAMP_RUNTIME_TOKEN_FILE.Trim()) {
+    $tokPath = Resolve-V2RuntimePath -Path $env:CPAMP_RUNTIME_TOKEN_FILE
+    if ($tokPath) {
+      & $addDir (Split-Path -Parent $tokPath)
+    }
+  }
+
+  $runtimeRoot = $null
+  $supervisorDir = $null
+  if ($env:CPAMP_RUNTIME_JOURNAL_PATH -and $env:CPAMP_RUNTIME_JOURNAL_PATH.Trim()) {
+    $journalClean = Get-LexicalWindowsCleanPath -Path $env:CPAMP_RUNTIME_JOURNAL_PATH
+    $supLexical = Get-LexicalWindowsParentPath -Path $journalClean
+    $rtLexical = Get-LexicalWindowsParentPath -Path $supLexical
+    $supervisorDir = Resolve-V2RuntimePath -Path $supLexical
+    $runtimeRoot = Resolve-V2RuntimePath -Path $rtLexical
+  } else {
+    if ($env:CPAMP_RUNTIME_DATA_DIR -and $env:CPAMP_RUNTIME_DATA_DIR.Trim()) {
+      $runtimeRoot = Resolve-V2RuntimePath -Path $env:CPAMP_RUNTIME_DATA_DIR
+    } elseif ($DataDir) {
+      $runtimeRoot = Join-Path $DataDir 'runtime'
+    }
+    if ($runtimeRoot) {
+      $supervisorDir = Join-Path $runtimeRoot 'supervisor'
+    }
+  }
+
+  if ($runtimeRoot) {
+    & $addDir $runtimeRoot
+    & $addDir (Join-Path $runtimeRoot 'gateway')
+  }
+  if ($supervisorDir) {
+    & $addDir $supervisorDir
+  }
+
+  $dirs.Sort([System.StringComparer]::OrdinalIgnoreCase)
+  return $dirs.ToArray()
+}
+
+function Get-V2InstanceLockPaths {
+  $lockPaths = New-Object System.Collections.Generic.List[string]
+  $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+  $addLockPath = {
+    param([string]$LockFilePath)
+    if (-not $LockFilePath) {
+      return
+    }
+    $norm = Resolve-NormalizedPath $LockFilePath
+    if ($seen.Add($norm)) {
+      $lockPaths.Add($norm)
+    }
+  }
+
+  if ($RunDir) {
+    & $addLockPath (Join-Path $RunDir 'launcher.lock')
+  }
+  if ($DataDir) {
+    & $addLockPath (Join-Path $DataDir '.cpamp-data.lock')
+  }
+  foreach ($dir in @(Get-V2SharedAssetDirectories)) {
+    if ($dir) {
+      & $addLockPath (Join-Path $dir '.cpamp-dir.lock')
+    }
+  }
+
+  $lockPaths.Sort([System.StringComparer]::OrdinalIgnoreCase)
+  return $lockPaths.ToArray()
+}
+
+function Assert-NoActiveV2InstanceLocks {
+  foreach ($lockPath in @(Get-V2InstanceLockPaths)) {
+    if (-not $lockPath -or -not (Test-Path -LiteralPath $lockPath)) {
+      continue
+    }
+    Assert-SafeRuntimeFileTarget -Path $lockPath
+    $stream = $null
+    try {
+      $stream = [System.IO.File]::Open(
+        $lockPath,
+        [System.IO.FileMode]::Open,
+        [System.IO.FileAccess]::ReadWrite,
+        [System.IO.FileShare]::None
+      )
+    } catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] {
+      continue
+    } catch [System.IO.IOException] {
+      throw "Refusing to start: another CPAMP instance currently holds $lockPath"
+    } catch [System.UnauthorizedAccessException] {
+      throw "Refusing to start: cannot verify or another principal holds $lockPath"
+    } finally {
+      if ($null -ne $stream) {
+        $stream.Dispose()
+      }
+    }
+  }
+}
+
+function Test-AnyV2InstanceLockHeld {
+  foreach ($lockPath in @(Get-V2InstanceLockPaths)) {
+    if (-not $lockPath -or -not (Test-Path -LiteralPath $lockPath)) {
+      continue
+    }
+    if (Test-ReparsePoint -Path $lockPath) {
+      return $true
+    }
+    $stream = $null
+    try {
+      $stream = [System.IO.File]::Open(
+        $lockPath,
+        [System.IO.FileMode]::Open,
+        [System.IO.FileAccess]::ReadWrite,
+        [System.IO.FileShare]::None
+      )
+    } catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] {
+      continue
+    } catch [System.IO.IOException] {
+      return $true
+    } catch [System.UnauthorizedAccessException] {
+      return $true
+    } finally {
+      if ($null -ne $stream) {
+        $stream.Dispose()
+      }
+    }
+  }
+  return $false
+}
+
+function Release-V2Locks {
+  param([object[]]$Locks)
+
+  if (-not $Locks) {
+    return
+  }
+  for ($i = $Locks.Count - 1; $i -ge 0; $i--) {
+    $stream = $Locks[$i]
+    if ($null -ne $stream) {
+      try {
+        $stream.Dispose()
+      } catch {
+      }
+    }
+  }
+}
+
+function Acquire-V2CtlStartLocks {
+  # Non-destructive check first so contending against an active Go launcher
+  # performs zero directory or file creations.
+  Assert-NoActiveV2InstanceLocks
+
+  $sortedLockPaths = New-Object System.Collections.Generic.List[string]
+  $lockToDir = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([System.StringComparer]::OrdinalIgnoreCase)
+  $preExistingDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+  foreach ($dir in @(Get-V2SharedAssetDirectories)) {
+    if (-not $dir) {
+      continue
+    }
+    if (Test-Path -LiteralPath $dir) {
+      [void]$preExistingDirs.Add($dir)
+    }
+    $ctlLockPath = Resolve-NormalizedPath (Join-Path $dir '.cpamp-ctl-start.lock')
+    if (-not $lockToDir.ContainsKey($ctlLockPath)) {
+      $lockToDir[$ctlLockPath] = $dir
+      $sortedLockPaths.Add($ctlLockPath)
+    }
+  }
+  $sortedLockPaths.Sort([System.StringComparer]::OrdinalIgnoreCase)
+
+  $newlyCreatedDirs = New-Object System.Collections.Generic.List[string]
+  $acquiredLocks = New-Object System.Collections.Generic.List[System.IO.FileStream]
+  try {
+    foreach ($ctlLockPath in $sortedLockPaths) {
+      $dir = $lockToDir[$ctlLockPath]
+      Assert-NoReparsePointAncestors -Path $dir
+      if ($preExistingDirs.Contains($dir)) {
+        $isManaged = (Should-ManageExistingDirectory -Path $dir) -or (
+          $DataDirIsDefault -and (Test-PathSameOrDescendant -Candidate $dir -Ancestor $DataDir)
+        )
+        Assert-SafeRuntimeDirectory -Path $dir -ManageExisting:$isManaged
+      } else {
+        if (-not (Test-Path -LiteralPath $dir)) {
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        }
+        Assert-NoReparsePointAncestors -Path $dir
+        $newlyCreatedDirs.Add($dir)
+      }
+      Assert-SafeRuntimeFileTarget -Path $ctlLockPath
+      try {
+        $stream = [System.IO.File]::Open(
+          $ctlLockPath,
+          [System.IO.FileMode]::OpenOrCreate,
+          [System.IO.FileAccess]::ReadWrite,
+          [System.IO.FileShare]::None
+        )
+      } catch [System.IO.IOException] {
+        throw "Refusing to start: another cpampctl start currently holds $ctlLockPath"
+      } catch [System.UnauthorizedAccessException] {
+        throw "Refusing to start: cannot verify or another principal holds $ctlLockPath"
+      }
+      $acquiredLocks.Add($stream)
+    }
+
+    # Re-verify Go instance locks while holding every .cpamp-ctl-start.lock to
+    # close the probe-to-lock window against direct cpamp-launcher.exe startups.
+    Assert-NoActiveV2InstanceLocks
+
+    # Apply private ACLs only to directories newly created during this startup
+    # after lock ownership is established, leaving pre-existing directories
+    # untouched on contention while preventing inherited-ACE self-rejection.
+    foreach ($newDir in $newlyCreatedDirs) {
+      Assert-NoReparsePointAncestors -Path $newDir
+      Set-PrivateAcl -Path $newDir -Directory
+    }
+    return $acquiredLocks.ToArray()
+  } catch {
+    Release-V2Locks -Locks $acquiredLocks.ToArray()
+    throw
+  }
 }
 
 function Test-V2Mode {
@@ -649,69 +1027,80 @@ function Start-V2App {
       Stop-V2App | Out-Null
     }
     'stale' {
-      Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
+      Assert-NoActiveV2InstanceLocks
     }
     'invalid' {
-      Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
+      Assert-NoActiveV2InstanceLocks
     }
     'conflict' {
       throw "Refusing to start: $PidFile points to a running process that could not be strongly verified."
     }
   }
 
-  Prepare-RuntimePaths
-  Prepare-PrivateFile -Path $PidFile
-  Clear-Content -LiteralPath $PidFile -ErrorAction SilentlyContinue
-  Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
-  Remove-Item -LiteralPath $stopFile, $readyFile -Force -ErrorAction SilentlyContinue
-
-  $env:CPAMP_NATIVE_DATA_DIR = $DataDir
-  $env:CPAMP_NATIVE_RUN_DIR = $RunDir
-  $env:CPAMP_NATIVE_LOG_DIR = $LogDir
-  $env:CPAMP_NATIVE_PID_FILE = $PidFile
-  $env:CPAMP_NATIVE_LOG_FILE = $LogFile
-
-  $launcherArgs = @('--mode=native', "--home=$HomeDir")
-  if ($AppArgs -and $AppArgs.Count -gt 0) {
-    $launcherArgs += $AppArgs
-  }
-
-  $processId = Start-DetachedProcess -AppArgs $launcherArgs -ExecutablePath $V2LauncherBin -WorkingDir $HomeDir
-  $timeoutSec = 30
-  if ($env:CPAMP_STARTUP_TIMEOUT_SEC) {
-    $parsedTimeout = 0
-    if ([int]::TryParse($env:CPAMP_STARTUP_TIMEOUT_SEC, [ref]$parsedTimeout) -and $parsedTimeout -gt 0) {
-      $timeoutSec = $parsedTimeout
+  $ctlLocks = @(Acquire-V2CtlStartLocks)
+  try {
+    Prepare-RuntimePaths -DeferExistingAcl
+    if (Test-Path -LiteralPath $PidFile) {
+      Assert-SafeRuntimeFileTarget -Path $PidFile
+      Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
     }
-  }
-
-  $deadline = (Get-Date).AddSeconds($timeoutSec)
-  $initialSnapshot = Get-ProcessSnapshot -ProcessId $processId
-  $ready = $false
-  while ((Get-Date) -lt $deadline) {
-    if (-not (Test-ProcessAlive -ProcessId $processId)) {
-      break
+    Remove-Item -LiteralPath $stopFile, $readyFile -Force -ErrorAction SilentlyContinue
+    $env:CPAMP_NATIVE_DATA_DIR = Normalize-V2DirectoryPath -Path $DataDir
+    $env:CPAMP_NATIVE_RUN_DIR = Normalize-V2DirectoryPath -Path $RunDir
+    $env:CPAMP_NATIVE_LOG_DIR = Normalize-V2DirectoryPath -Path $LogDir
+    $env:CPAMP_NATIVE_PID_FILE = Resolve-NormalizedPath $PidFile
+    $env:CPAMP_NATIVE_LOG_FILE = Resolve-NormalizedPath $LogFile
+    $env:CPAMP_ERR_LOG_FILE = Resolve-NormalizedPath $ErrLogFile
+    $launcherArgs = @('--mode=native', "--home=$HomeDir")
+    if ($AppArgs -and $AppArgs.Count -gt 0) {
+      $launcherArgs += $AppArgs
     }
-    if (Test-Path -LiteralPath $readyFile) {
-      $ready = $true
-      break
+
+    $processId = Start-DetachedProcess -AppArgs $launcherArgs -ExecutablePath $V2LauncherBin -WorkingDir $HomeDir -DeferExistingDirAcl
+    $timeoutSec = 30
+    if ($env:CPAMP_STARTUP_TIMEOUT_SEC) {
+      $parsedTimeout = 0
+      if ([int]::TryParse($env:CPAMP_STARTUP_TIMEOUT_SEC, [ref]$parsedTimeout) -and $parsedTimeout -gt 0) {
+        $timeoutSec = $parsedTimeout
+      }
     }
-    Start-Sleep -Milliseconds 200
-  }
 
-  if ($ready -and (Write-PidRecord -ProcessId $processId) -and (Get-PidRecordState).State -eq 'active') {
-    Write-Host "$AppName (v2) started with PID $processId"
-    Write-Host "Home: $HomeDir"
-    Write-Host "Log: $LogFile"
-    Write-Host "Error log: $ErrLogFile"
-    return
-  }
+    $deadline = (Get-Date).AddSeconds($timeoutSec)
+    $initialSnapshot = Get-ProcessSnapshot -ProcessId $processId
+    $ready = $false
+    while ((Get-Date) -lt $deadline) {
+      if (-not (Test-ProcessAlive -ProcessId $processId)) {
+        break
+      }
+      if (Test-Path -LiteralPath $readyFile) {
+        $ready = $true
+        break
+      }
+      Start-Sleep -Milliseconds 200
+    }
 
-  if ($initialSnapshot -and (Test-ProcessSnapshotMatches -Expected $initialSnapshot)) {
-    Stop-Process -Id $processId -Force -ErrorAction SilentlyContinue
+    if ($ready -and (Write-PidRecord -ProcessId $processId) -and (Get-PidRecordState).State -eq 'active') {
+      Write-Host "$AppName (v2) started with PID $processId"
+      Write-Host "Home: $HomeDir"
+      Write-Host "Log: $LogFile"
+      Write-Host "Error log: $ErrLogFile"
+      return
+    }
+
+    if ($initialSnapshot -and (Test-ProcessSnapshotMatches -Expected $initialSnapshot)) {
+      Stop-Process -Id $processId -Force -ErrorAction SilentlyContinue
+      try {
+        $initialSnapshot.Process.WaitForExit(3000) | Out-Null
+      } catch {
+      }
+    }
+    if (-not (Test-AnyV2InstanceLockHeld)) {
+      Remove-Item -LiteralPath $PidFile, $readyFile, $stopFile -Force -ErrorAction SilentlyContinue
+    }
+    Write-Error "$AppName (v2) failed to become ready within ${timeoutSec}s. Check logs: $LogFile and $ErrLogFile"
+  } finally {
+    Release-V2Locks -Locks $ctlLocks
   }
-  Remove-Item -LiteralPath $PidFile, $readyFile, $stopFile -Force -ErrorAction SilentlyContinue
-  Write-Error "$AppName (v2) failed to become ready within ${timeoutSec}s. Check logs: $LogFile and $ErrLogFile"
 }
 
 function Stop-V2App {

@@ -398,6 +398,7 @@ describe('AccountQuotaTab initial state', () => {
       previousUsage: null,
       previousPeriod: null,
       forecast: null,
+      forecastState: 'unavailable',
       modelScope: { kind: 'all', key: 'all', complete: true },
       ...overrides,
     });

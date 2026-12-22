@@ -1527,4 +1527,214 @@ exit 0
     assert.match(dryRes.stdout, new RegExp(`upgrade reconcile .*--scratch-dir ${scratchDir}`));
     rmSync(work, { recursive: true, force: true });
   });
+
+  it('fails closed before stopping 1.x service when destination v2 unit is 0-byte masked or static (H13)', () => {
+    const work = makeTempDir('cpamp-migrate-h13-');
+    const fromHome = path.join(work, 'legacy');
+    const fromDataDir = path.join(fromHome, 'data');
+    const v2Home = path.join(work, 'v2');
+    const stateDir = path.join(work, 'state');
+    const systemdDir = path.join(work, 'systemd');
+    mkdirSync(fromDataDir, { recursive: true });
+    mkdirSync(path.join(v2Home, 'bin'), { recursive: true });
+    mkdirSync(systemdDir, { recursive: true });
+    writeFileSync(path.join(fromDataDir, 'usage.sqlite'), 'sqlite-source', { mode: 0o600 });
+    writeFileSync(path.join(fromDataDir, 'data.key'), '0123456789abcdef0123456789abcdef', { mode: 0o600 });
+    writeFileSync(path.join(fromHome, '.env'), `CPAMP_DATA_DIR=${fromDataDir}\n`);
+    writeFileSync(path.join(v2Home, 'cpampctl'), readFileSync(ctlScript, 'utf8'), { mode: 0o755 });
+    writeFileSync(path.join(v2Home, 'bin', 'cpamp'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+    const v2UnitPath = path.join(systemdDir, 'cpamp.service');
+    const systemctlLog = path.join(work, 'systemctl.log');
+    const mockSystemctl = path.join(work, 'mock-systemctl');
+    writeFileSync(
+      mockSystemctl,
+      [
+        '#!/usr/bin/env bash',
+        `printf '%s\\n' "$*" >> "${systemctlLog}"`,
+        `unit_file="${v2UnitPath}"`,
+        'case "${1:-}" in',
+        '  show)',
+        '    if [ "${2:-}" = "-p" ] && [ "${3:-}" = "FragmentPath" ]; then',
+        '      printf "\\n"; exit 0',
+        '    fi',
+        '    if [ "${*: -1}" = "cpamp-v1.service" ]; then',
+        '      printf "loaded\\nactive\\nrunning\\n"; exit 0',
+        '    fi',
+        '    printf "loaded\\ninactive\\ndead\\n"; exit 0',
+        '    ;;',
+        '  is-active)',
+        '    if [ "${*: -1}" = "cpamp-v1.service" ]; then exit 0; fi',
+        '    exit 3',
+        '    ;;',
+        '  is-enabled)',
+        '    if [ "${*: -1}" = "cpamp.service" ]; then',
+        '      if [ -f "${unit_file}" ] && [ ! -s "${unit_file}" ]; then',
+        '        printf "masked\\n"; exit 1',
+        '      fi',
+        '      if [ -f "${unit_file}" ] && ! grep -q "^\\[Install\\]" "${unit_file}" 2>/dev/null; then',
+        '        printf "static\\n"; exit 0',
+        '      fi',
+        '      printf "disabled\\n"; exit 1',
+        '    fi',
+        '    printf "enabled\\n"; exit 0',
+        '    ;;',
+        '  *) exit 0 ;;',
+        'esac',
+        '',
+      ].join('\n'),
+      { mode: 0o755 }
+    );
+    chmodSync(mockSystemctl, 0o755);
+
+    const baseArgs = [
+      path.join(v2Home, 'cpampctl'),
+      'migrate-from-v1',
+      '--from-home',
+      fromHome,
+      '--from-service',
+      'cpamp-v1.service',
+      '--home',
+      v2Home,
+      '--state-dir',
+      stateDir,
+      '--unit-dir',
+      systemdDir,
+      '--confirm',
+    ];
+    const env = {
+      ...process.env,
+      CPAMP_TEST_ALLOW_NON_ROOT_UPGRADE: '1',
+      CPAMP_SYSTEMCTL_BIN: mockSystemctl,
+    };
+
+    // Case 1: 0-byte masked v2 destination unit fails closed BEFORE stopping 1.x service
+    writeFileSync(v2UnitPath, '');
+    writeFileSync(systemctlLog, '');
+    const maskedRes = spawnSync('bash', baseArgs, { env, encoding: 'utf8' });
+    assert.notEqual(maskedRes.status, 0);
+    assert.match(maskedRes.stderr, /Refusing migrate-from-v1: target v2 unit cpamp\.service is masked/);
+    assert.doesNotMatch(readFileSync(systemctlLog, 'utf8'), /^stop /m);
+
+    // Case 2: static v2 destination unit (no [Install]) fails closed BEFORE stopping 1.x service
+    writeFileSync(v2UnitPath, '[Unit]\nDescription=Static v2\n\n[Service]\nExecStart=/bin/true\n');
+    writeFileSync(systemctlLog, '');
+    const staticRes = spawnSync('bash', baseArgs, { env, encoding: 'utf8' });
+    assert.notEqual(staticRes.status, 0);
+    assert.match(staticRes.stderr, /Refusing migrate-from-v1: target v2 unit cpamp\.service has protected enablement state \(static\)/);
+    assert.doesNotMatch(readFileSync(systemctlLog, 'utf8'), /^stop /m);
+
+    rmSync(work, { recursive: true, force: true });
+  });
+
+  it('normalizes trailing-slash --unit-dir and refuses absent-on-disk LoadState=loaded masked destination or symlinked unit-dir before stopping 1.x service', () => {
+    const work = makeTempDir('cpamp-migrate-h3-');
+    const fromHome = path.join(work, 'legacy');
+    const fromDataDir = path.join(fromHome, 'data');
+    const v2Home = path.join(work, 'v2');
+    const stateDir = path.join(work, 'state');
+    const systemdDir = path.join(work, 'systemd');
+    const symlinkSystemdDir = path.join(work, 'systemd-link');
+    mkdirSync(fromDataDir, { recursive: true });
+    mkdirSync(path.join(v2Home, 'bin'), { recursive: true });
+    mkdirSync(systemdDir, { recursive: true });
+    symlinkSync(systemdDir, symlinkSystemdDir);
+    writeFileSync(path.join(fromDataDir, 'usage.sqlite'), 'sqlite-source', { mode: 0o600 });
+    writeFileSync(path.join(fromDataDir, 'data.key'), '0123456789abcdef0123456789abcdef', { mode: 0o600 });
+    writeFileSync(path.join(fromHome, '.env'), `CPAMP_DATA_DIR=${fromDataDir}\n`);
+    writeFileSync(path.join(v2Home, 'cpampctl'), readFileSync(ctlScript, 'utf8'), { mode: 0o755 });
+    writeFileSync(path.join(v2Home, 'bin', 'cpamp'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+    const systemctlLog = path.join(work, 'systemctl.log');
+    const mockSystemctl = path.join(work, 'mock-systemctl');
+    writeFileSync(
+      mockSystemctl,
+      [
+        '#!/usr/bin/env bash',
+        `printf '%s\\n' "$*" >> "${systemctlLog}"`,
+        'case "${1:-}" in',
+        '  show)',
+        '    if [ "${2:-}" = "-p" ] && [ "${3:-}" = "FragmentPath" ]; then',
+        '      printf "\\n"; exit 0',
+        '    fi',
+        '    if [ "${*: -1}" = "cpamp-v1.service" ]; then',
+        '      printf "loaded\\nactive\\nrunning\\n"; exit 0',
+        '    fi',
+        '    printf "loaded\\ninactive\\ndead\\n"; exit 0',
+        '    ;;',
+        '  is-active)',
+        '    if [ "${*: -1}" = "cpamp-v1.service" ]; then exit 0; fi',
+        '    exit 3',
+        '    ;;',
+        '  is-enabled)',
+        '    if [ "${*: -1}" = "cpamp.service" ]; then',
+        '      printf "masked\\n"; exit 1',
+        '    fi',
+        '    printf "enabled\\n"; exit 0',
+        '    ;;',
+        '  *) exit 0 ;;',
+        'esac',
+        '',
+      ].join('\n'),
+      { mode: 0o755 }
+    );
+    chmodSync(mockSystemctl, 0o755);
+
+    const env = {
+      ...process.env,
+      CPAMP_TEST_ALLOW_NON_ROOT_UPGRADE: '1',
+      CPAMP_SYSTEMCTL_BIN: mockSystemctl,
+    };
+
+    // Case 1: trailing-slash --unit-dir with destination unit absent on disk but LoadState=loaded + is-enabled=masked
+    assert.equal(existsSync(path.join(systemdDir, 'cpamp.service')), false);
+    writeFileSync(systemctlLog, '');
+    const maskedRes = spawnSync(
+      'bash',
+      [
+        path.join(v2Home, 'cpampctl'),
+        'migrate-from-v1',
+        '--from-home',
+        fromHome,
+        '--from-service',
+        'cpamp-v1.service',
+        '--home',
+        v2Home,
+        '--state-dir',
+        stateDir,
+        '--unit-dir',
+        `${systemdDir}/`,
+        '--confirm',
+      ],
+      { env, encoding: 'utf8' }
+    );
+    assert.notEqual(maskedRes.status, 0);
+    assert.match(maskedRes.stderr, /Refusing migrate-from-v1: target v2 unit cpamp\.service has protected enablement state \(masked\)/);
+    assert.doesNotMatch(readFileSync(systemctlLog, 'utf8'), /^stop /m);
+
+    // Case 2: trailing-slash symlinked --unit-dir refused before stopping 1.x service
+    writeFileSync(systemctlLog, '');
+    const symlinkRes = spawnSync(
+      'bash',
+      [
+        path.join(v2Home, 'cpampctl'),
+        'migrate-from-v1',
+        '--from-home',
+        fromHome,
+        '--from-service',
+        'cpamp-v1.service',
+        '--home',
+        v2Home,
+        '--state-dir',
+        stateDir,
+        '--unit-dir',
+        `${symlinkSystemdDir}/`,
+        '--confirm',
+      ],
+      { env, encoding: 'utf8' }
+    );
+    assert.notEqual(symlinkRes.status, 0);
+    assert.match(symlinkRes.stderr, /Refusing symlinked unit directory/);
+    assert.doesNotMatch(readFileSync(systemctlLog, 'utf8'), /^stop /m);
+
+    rmSync(work, { recursive: true, force: true });
+  });
 });

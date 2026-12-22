@@ -55,9 +55,9 @@ func sha256Hex(data []byte) string {
 }
 
 // validateEdits accepts only a well-shaped request for this group: a known leaf,
-// a shape the leaf can carry, no duplicate path and the two product rules CPAMP
-// owns. Value bounds stay CPA's. parseValue is the group's own scope, so a leaf
-// of another scope is never a known leaf here.
+// a shape the leaf can carry and no duplicate path. Value bounds stay CPA's.
+// parseValue is the group's own scope, so a leaf of another scope is never a
+// known leaf here.
 func validateEdits(group cpa.ConfigGroup, edits []Edit, parseValue func(string, json.RawMessage) (any, error)) ([]freshstore.ConfigGroupEdit, error) {
 	if len(edits) == 0 || len(edits) > len(group.Leaves) {
 		return nil, ErrInvalid
@@ -86,17 +86,6 @@ func validateEdits(group cpa.ConfigGroup, edits []Edit, parseValue func(string, 
 			value, err := parseValue(edit.Path, edit.Value)
 			if err != nil {
 				return nil, ErrInvalid
-			}
-			if edit.Path == "requests.proxy-url" {
-				if err = cpa.ValidateProxyURL(value); err != nil {
-					// A credential in a proxy URL is the one rule here the user can
-					// fix from the field, so it names that field instead of the
-					// whole group. Every other refusal stays a shape error.
-					if errors.Is(err, cpa.ErrProxyURLCredentials) {
-						return nil, Rejection{Code: CodeProxyURLCredentials, Field: edit.Path}
-					}
-					return nil, ErrInvalid
-				}
 			}
 			out = append(out, freshstore.ConfigGroupEdit{Path: edit.Path, Action: "set", Value: value})
 		default:

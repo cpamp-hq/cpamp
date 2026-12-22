@@ -1865,6 +1865,7 @@ export interface MonitoringAnalyticsEventRow {
   reasoning_effort?: string;
   service_tier?: string;
   executor_type?: string;
+  auth_type?: string;
   input_tokens: number;
   output_tokens: number;
   cached_tokens: number;

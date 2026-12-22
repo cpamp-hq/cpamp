@@ -609,12 +609,6 @@ const messages = {
     '該設定每次只能儲存一個欄位，請先復原多餘修改再儲存。',
     'Этот профиль записывает одно поле за сохранение. Отмените лишние правки перед сохранением.',
   ],
-  fieldProxyCredentials: [
-    'A proxy URL cannot contain a user name or password. Remove them or use a credential reference.',
-    '代理地址不能包含用户名或密码，请移除，或改用凭据引用。',
-    '代理位址不能包含使用者名稱或密碼，請移除，或改用憑證參照。',
-    'URL прокси не может содержать имя пользователя или пароль. Удалите их или используйте ссылку на учётные данные.',
-  ],
   groupSaveGenerationMismatch: [
     'CPA reported a different configuration generation. Your draft is kept; review the current values and save again.',
     'CPA 报告的配置代际已变化。草稿已保留，请核对当前值后重新保存。',
@@ -682,12 +676,6 @@ const messages = {
     'Manager 拒绝了该分组：',
     'Manager 拒絕了該分組：',
     'Manager отклонил эту группу:',
-  ],
-  groupSaveProxyCredentials: [
-    'The Manager rejected this group: a proxy URL cannot carry a user name or password.',
-    'Manager 拒绝了该分组：代理地址不能包含用户名或密码。',
-    'Manager 拒絕了該分組：代理位址不能包含使用者名稱或密碼。',
-    'Manager отклонил эту группу: URL прокси не может содержать имя пользователя или пароль.',
   ],
   ownerDetailKeys: ['Credential inventory and lifecycle live in the API key and provider workspaces.', '凭据清单与生命周期位于 API 密钥与提供商工作区。', '憑證清單與生命週期位於 API 金鑰與供應商工作區。', 'Инвентаризация и жизненный цикл учётных данных — в разделах ключей и провайдеров.'],
   ownerDetailProviders: ['Provider endpoints, keys and model lists are owned by the provider workspace.', '提供商端点、密钥与模型清单由提供商工作区负责。', '供應商端點、金鑰與模型清單由供應商工作區負責。', 'Адреса, ключи и списки моделей провайдеров — в разделе провайдеров.'],

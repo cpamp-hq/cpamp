@@ -25,6 +25,7 @@ const (
 type repository struct {
 	db          *sql.DB
 	catchUpGate chan struct{}
+	recovery    *recoveryProgress // guarded by catchUpGate; never authoritative across restarts
 }
 
 // New creates a new SQLite-backed repository for canonical identity shadow projections.
@@ -200,13 +201,38 @@ func (r *repository) CatchUp(ctx context.Context, limit int, nowMS int64) (ports
 	}
 	rebuilding := checkpointBindingRevision != currentBindingRevision && state.LastProcessedEventID > 0
 	if checkpointBindingRevision != currentBindingRevision {
-		if err := requireCompleteRawSource(tx); err != nil {
-			return ports.CatchUpResult{}, err
+		if currentBindingRevision < checkpointBindingRevision {
+			r.recovery = nil
+			return ports.CatchUpResult{}, errors.New("source binding revision regressed")
+		}
+		if r.recovery != nil && r.recovery.matches(state, checkpointBindingRevision, currentBindingRevision) {
+			return r.recoverBatch(ctx, tx, *r.recovery, state, limit, nowMS)
+		}
+		deleted, err := sqliterepo.HistoricalRawDeletionExists(tx)
+		if err != nil {
+			return ports.CatchUpResult{}, fmt.Errorf("inspect canonical identity replay source: %w", err)
+		}
+		if deleted {
+			progress := recoveryProgress{revision: currentBindingRevision, previous: checkpointBindingRevision, checkpoint: state.LastProcessedEventID}
+			return r.recoverBatch(ctx, tx, progress, state, limit, nowMS)
+		}
+		if state.LastProcessedEventID > 0 {
+			// Keep the previous binding_revision in SQLite across multi-batch
+			// non-archive rebuilds so readers never publish mixed-revision rows.
+			progress := recoveryProgress{
+				revision:    currentBindingRevision,
+				previous:    checkpointBindingRevision,
+				checkpoint:  state.LastProcessedEventID,
+				phase:       replayRetained,
+				fullRebuild: true,
+			}
+			return r.recoverBatch(ctx, tx, progress, state, limit, nowMS)
 		}
 		state.LastProcessedEventID = 0
 		state.TargetEventID = 0
 		state.ProcessedEvents = 0
 	}
+	r.recovery = nil
 
 	var latestID int64
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM usage_events`).Scan(&latestID); err != nil {
@@ -221,6 +247,22 @@ func (r *repository) CatchUp(ctx context.Context, limit int, nowMS int64) (ports
 		targetEventID = state.LastProcessedEventID
 	}
 
+	state.TargetEventID = targetEventID
+	batch, err := readEvents(ctx, tx, state.LastProcessedEventID, targetEventID, limit)
+	if err != nil {
+		return ports.CatchUpResult{}, err
+	}
+	if len(batch) > 0 {
+		if err := projectBatch(ctx, tx, batch, nowMS); err != nil {
+			return ports.CatchUpResult{}, err
+		}
+		state.LastProcessedEventID = batch[len(batch)-1].UsageEventID
+		state.ProcessedEvents += int64(len(batch))
+	}
+	return finishBatch(ctx, tx, state, currentBindingRevision, latestID, nowMS, ports.CatchUpResult{Processed: len(batch), Rebuilt: rebuilding})
+}
+
+func readEvents(ctx context.Context, tx *sql.Tx, after, targetEventID int64, limit int) ([]appidentity.EventInput, error) {
 	// Read next bounded batch of usage_events strictly by id order
 	eventRows, err := tx.QueryContext(ctx, `SELECT
 		id, event_hash, COALESCE(request_id, ''), timestamp_ms,
@@ -228,9 +270,9 @@ func (r *repository) CatchUp(ctx context.Context, limit int, nowMS int64) (ports
 	FROM usage_events
 	WHERE id > ? AND id <= ?
 	ORDER BY id ASC
-	LIMIT ?`, state.LastProcessedEventID, targetEventID, limit)
+	LIMIT ?`, after, targetEventID, limit)
 	if err != nil {
-		return ports.CatchUpResult{}, fmt.Errorf("query usage events batch: %w", err)
+		return nil, fmt.Errorf("query usage events batch: %w", err)
 	}
 	defer eventRows.Close()
 
@@ -245,69 +287,17 @@ func (r *repository) CatchUp(ctx context.Context, limit int, nowMS int64) (ports
 			&ev.APIKeyHash,
 			&ev.RawJSON,
 		); err != nil {
-			return ports.CatchUpResult{}, fmt.Errorf("scan usage event: %w", err)
+			return nil, fmt.Errorf("scan usage event: %w", err)
 		}
 		batch = append(batch, ev)
 	}
 	if err := eventRows.Err(); err != nil {
-		return ports.CatchUpResult{}, fmt.Errorf("iterate usage events: %w", err)
+		return nil, fmt.Errorf("iterate usage events: %w", err)
 	}
-	eventRows.Close()
+	return batch, nil
+}
 
-	// If no new events in batch, evaluate if caught up
-	if len(batch) == 0 {
-		pending := latestID > state.LastProcessedEventID
-		status := "ready"
-		var finishedAtVal any = nowMS
-		if pending {
-			status = "backfilling"
-			finishedAtVal = nil
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE gateway_usage_identity_projection_state SET
-			status = ?,
-			last_processed_event_id = ?,
-			target_event_id = ?,
-			processed_events = ?,
-			binding_revision = ?,
-			updated_at_ms = ?,
-			finished_at_ms = ?,
-			last_error = NULL
-		WHERE state_name = ? AND schema_version = ?`,
-			status, state.LastProcessedEventID, targetEventID, state.ProcessedEvents,
-			currentBindingRevision, nowMS, finishedAtVal, StateName, CurrentSchemaVersion); err != nil {
-			return ports.CatchUpResult{}, fmt.Errorf("update finished state: %w", err)
-		}
-		if err := tx.Commit(); err != nil {
-			return ports.CatchUpResult{}, fmt.Errorf("commit catch-up tx: %w", err)
-		}
-		return ports.CatchUpResult{
-			Processed:            0,
-			LastProcessedEventID: state.LastProcessedEventID,
-			TargetEventID:        targetEventID,
-			Pending:              pending,
-			Rebuilt:              rebuilding,
-		}, nil
-	}
-
-	// Prepare queries for bindings and projection insert
-	apiKeyStmt, err := tx.PrepareContext(ctx, `SELECT
-		api_key_id, runtime_identity, first_seen_at_ms, COALESCE(retired_at_ms, 0)
-	FROM gateway_api_key_source_bindings
-	WHERE api_key_hash = ?`)
-	if err != nil {
-		return ports.CatchUpResult{}, fmt.Errorf("prepare api key bindings query: %w", err)
-	}
-	defer apiKeyStmt.Close()
-
-	credStmt, err := tx.PrepareContext(ctx, `SELECT
-		credential_id, runtime_identity, first_seen_at_ms, COALESCE(retired_at_ms, 0)
-	FROM gateway_credential_source_bindings
-	WHERE source_auth_id = ?`)
-	if err != nil {
-		return ports.CatchUpResult{}, fmt.Errorf("prepare credential bindings query: %w", err)
-	}
-	defer credStmt.Close()
-
+func projectBatch(ctx context.Context, tx *sql.Tx, batch []appidentity.EventInput, nowMS int64) error {
 	insertProjStmt, err := tx.PrepareContext(ctx, `INSERT INTO gateway_usage_identity_projection_v1 (
 		usage_event_id, event_hash, request_id, evidence_timestamp_ms,
 		api_key_state, api_key_id, api_key_source_hash,
@@ -325,59 +315,26 @@ func (r *repository) CatchUp(ctx context.Context, limit int, nowMS int64) (ports
 		credential_id = excluded.credential_id,
 		credential_source_auth_id = excluded.credential_source_auth_id,
 		schema_version = excluded.schema_version,
-		projected_at_ms = excluded.projected_at_ms`)
+		projected_at_ms = excluded.projected_at_ms
+	WHERE (event_hash, request_id, evidence_timestamp_ms, api_key_state, api_key_id, api_key_source_hash,
+		credential_state, credential_id, credential_source_auth_id, schema_version)
+	IS NOT (excluded.event_hash, excluded.request_id, excluded.evidence_timestamp_ms, excluded.api_key_state,
+		excluded.api_key_id, excluded.api_key_source_hash, excluded.credential_state, excluded.credential_id,
+		excluded.credential_source_auth_id, excluded.schema_version)`)
 	if err != nil {
-		return ports.CatchUpResult{}, fmt.Errorf("prepare projection insert: %w", err)
+		return fmt.Errorf("prepare projection insert: %w", err)
 	}
 	defer insertProjStmt.Close()
-
+	bindings := newBatchBindings(tx)
 	for _, ev := range batch {
-		var apiKeyBindings []appidentity.SourceBindingRecord
-		if strings.TrimSpace(ev.APIKeyHash) != "" {
-			rows, qErr := apiKeyStmt.QueryContext(ctx, strings.TrimSpace(ev.APIKeyHash))
-			if qErr != nil {
-				return ports.CatchUpResult{}, fmt.Errorf("query api key bindings for event %d: %w", ev.UsageEventID, qErr)
-			}
-			for rows.Next() {
-				var b appidentity.SourceBindingRecord
-				if err := rows.Scan(&b.CanonicalID, &b.RuntimeIdentity, &b.FirstSeenAtMS, &b.RetiredAtMS); err != nil {
-					rows.Close()
-					return ports.CatchUpResult{}, fmt.Errorf("scan api key binding: %w", err)
-				}
-				apiKeyBindings = append(apiKeyBindings, b)
-			}
-			if err := rows.Err(); err != nil {
-				rows.Close()
-				return ports.CatchUpResult{}, fmt.Errorf("iterate api key bindings for event %d: %w", ev.UsageEventID, err)
-			}
-			rows.Close()
+		authID, _ := appidentity.ExtractCredentialSourceAuthID(ev.RawJSON)
+		apiKeyBindings, credBindings, err := bindings.lookup(ctx, strings.TrimSpace(ev.APIKeyHash), authID)
+		if err != nil {
+			return err
 		}
-
-		var credBindings []appidentity.SourceBindingRecord
-		sourceAuthID, credState := appidentity.ExtractCredentialSourceAuthID(ev.RawJSON)
-		if credState != ports.StateAmbiguous && credState != ports.StateUnknown && sourceAuthID != "" {
-			rows, qErr := credStmt.QueryContext(ctx, sourceAuthID)
-			if qErr != nil {
-				return ports.CatchUpResult{}, fmt.Errorf("query cred bindings for event %d: %w", ev.UsageEventID, qErr)
-			}
-			for rows.Next() {
-				var b appidentity.SourceBindingRecord
-				if err := rows.Scan(&b.CanonicalID, &b.RuntimeIdentity, &b.FirstSeenAtMS, &b.RetiredAtMS); err != nil {
-					rows.Close()
-					return ports.CatchUpResult{}, fmt.Errorf("scan cred binding: %w", err)
-				}
-				credBindings = append(credBindings, b)
-			}
-			if err := rows.Err(); err != nil {
-				rows.Close()
-				return ports.CatchUpResult{}, fmt.Errorf("iterate credential bindings for event %d: %w", ev.UsageEventID, err)
-			}
-			rows.Close()
-		}
-
 		proj, mapErr := appidentity.MapEvent(ev, apiKeyBindings, credBindings, nowMS)
 		if mapErr != nil {
-			return ports.CatchUpResult{}, fmt.Errorf("map event %d: %w", ev.UsageEventID, mapErr)
+			return fmt.Errorf("map event %d: %w", ev.UsageEventID, mapErr)
 		}
 
 		var apiKeyIDVal, credIDVal any
@@ -403,13 +360,14 @@ func (r *repository) CatchUp(ctx context.Context, limit int, nowMS int64) (ports
 			proj.SchemaVersion,
 			proj.ProjectedAtMS,
 		); err != nil {
-			return ports.CatchUpResult{}, fmt.Errorf("insert projection for event %d: %w", proj.UsageEventID, err)
+			return fmt.Errorf("insert projection for event %d: %w", proj.UsageEventID, err)
 		}
 	}
+	return nil
+}
 
-	newLastID := batch[len(batch)-1].UsageEventID
-	newProcessed := state.ProcessedEvents + int64(len(batch))
-	pending := newLastID < latestID
+func finishBatch(ctx context.Context, tx *sql.Tx, state ports.State, revision, latestID, nowMS int64, result ports.CatchUpResult) (ports.CatchUpResult, error) {
+	pending := state.LastProcessedEventID < latestID
 	status := "ready"
 	var finishedAtVal any = nowMS
 	if pending {
@@ -427,7 +385,7 @@ func (r *repository) CatchUp(ctx context.Context, limit int, nowMS int64) (ports
 		finished_at_ms = ?,
 		last_error = NULL
 	WHERE state_name = ? AND schema_version = ?`,
-		status, newLastID, targetEventID, newProcessed, currentBindingRevision,
+		status, state.LastProcessedEventID, state.TargetEventID, state.ProcessedEvents, revision,
 		nowMS, finishedAtVal, StateName, CurrentSchemaVersion); err != nil {
 		return ports.CatchUpResult{}, fmt.Errorf("update checkpoint state: %w", err)
 	}
@@ -436,13 +394,10 @@ func (r *repository) CatchUp(ctx context.Context, limit int, nowMS int64) (ports
 		return ports.CatchUpResult{}, fmt.Errorf("commit batch catch-up tx: %w", err)
 	}
 
-	return ports.CatchUpResult{
-		Processed:            len(batch),
-		LastProcessedEventID: newLastID,
-		TargetEventID:        targetEventID,
-		Pending:              pending,
-		Rebuilt:              rebuilding,
-	}, nil
+	result.LastProcessedEventID = state.LastProcessedEventID
+	result.TargetEventID = state.TargetEventID
+	result.Pending = pending
+	return result, nil
 }
 
 func (r *repository) RecordFailure(ctx context.Context, catchUpErr error, nowMS int64) error {
@@ -503,12 +458,12 @@ func (r *repository) Reset(ctx context.Context) error {
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit reset tx: %w", err)
 	}
+	r.recovery = nil
 	return nil
 }
 
 // The retained monitoring projection and public archive format omit raw Auth.ID
-// evidence. Preserve canonical rows and fail closed until a complete source can
-// be proven for a reset or source-binding replay.
+// A destructive reset cannot reuse the retained canonical rows.
 func requireCompleteRawSource(tx *sql.Tx) error {
 	deleted, err := sqliterepo.HistoricalRawDeletionExists(tx)
 	if err != nil {

@@ -9,10 +9,11 @@ import {
   type PluginHostShell,
   type PluginHostStyleBridge,
   type PluginHostStyleOptions,
+  type PluginRefreshBridgeCallbackResult,
 } from '@/features/plugins/pluginHostStyle';
 import {
   executePluginHostBridgeRequest,
-  getLivePluginHostBridgeContextForWindow,
+  executePluginHostBridgeRefresh,
   isPluginHostBridgeRegistered,
   registerPluginHostBridge,
   resolvePluginHostBridgeSnapshot,
@@ -155,7 +156,6 @@ export function AccountPluginTab({
   const liveCatalogPlugin = usePluginCatalogStore((state) =>
     Array.isArray(state.plugins) ? state.plugins.find((entry) => entry.id === tab.pluginId) : undefined
   );
-  const refreshCatalogCoalesced = usePluginCatalogStore((state) => state.refreshCatalogCoalesced);
 
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const bridgeRef = useRef<PluginHostStyleBridge | null>(null);
@@ -367,23 +367,24 @@ export function AccountPluginTab({
   }, [bridgeEligible, ensureIframeRegistered, instanceKey]);
 
   const handleRefreshBridge = useCallback(
-    async (_detail: { observedGeneration?: number }, targetWin: Window) => {
-      if (typeof refreshCatalogCoalesced !== 'function') {
-        return { outcome: 'unavailable' as const, bridge: null };
+    async (
+      detail: { observedGeneration?: number },
+      targetWin: Window
+    ): Promise<PluginRefreshBridgeCallbackResult> => {
+      const res = await executePluginHostBridgeRefresh(targetWin, detail);
+      if (res.status === 'updated' || res.status === 'unchanged') {
+        return { outcome: 'ok', bridge: res.bridge };
       }
-      const outcome = await refreshCatalogCoalesced();
-      if (outcome !== 'ok') {
+      if (res.status === 'throttled') {
         return {
-          outcome,
-          ...(outcome === 'revoked' || outcome === 'unavailable' ? { bridge: null } : {}),
+          outcome: 'throttled',
+          retryAfterMs: res.retryAfterMs,
+          bridge: res.bridge,
         };
       }
-      return {
-        outcome,
-        bridge: getLivePluginHostBridgeContextForWindow(targetWin),
-      };
+      return { outcome: res.status, bridge: res.bridge };
     },
-    [refreshCatalogCoalesced]
+    []
   );
 
   const handlePluginRequest = useCallback(

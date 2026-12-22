@@ -3889,9 +3889,21 @@ func TestRetainedPollRecoveryClearsHadPollErrorResumesHeartbeatCadenceFullBatche
 	case <-time.After(10 * time.Second):
 		t.Fatalf("timed out waiting for poll steps to complete (reached %d/%d)", stepIdx.Load(), len(steps))
 	}
-	// Wait briefly for step 9's recordRetainedPollSuccess to finish and enter the 250ms idle ticker wait.
-	time.Sleep(50 * time.Millisecond)
-
+	// Wait deterministically for step 9's recordRetainedPollSuccess + endPoll
+	// to complete before stopping so the test never races with slow CI runners.
+	waitDeadline := time.Now().Add(5 * time.Second)
+	for {
+		manager.activePollMu.Lock()
+		active := manager.activePolls
+		manager.activePollMu.Unlock()
+		if active == 0 {
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			t.Fatalf("timed out waiting for step 9 poll to finish (activePolls=%d)", active)
+		}
+		time.Sleep(time.Millisecond)
+	}
 	stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer stopCancel()
 	if err := manager.StopAndWait(stopCtx); err != nil {
@@ -3922,6 +3934,77 @@ func TestRetainedPollRecoveryClearsHadPollErrorResumesHeartbeatCadenceFullBatche
 		if got[i].HadPollError != wantHadErr {
 			t.Fatalf("observed[%d].HadPollError = %v, want %v", i, got[i].HadPollError, wantHadErr)
 		}
+	}
+}
+
+func TestConsumeHTTPResetsTickerAfterSlowBurstDrain(t *testing.T) {
+	var pollCount atomic.Int32
+	var step2DoneAt atomic.Int64
+	step3Gap := make(chan time.Duration, 1)
+	eventJSON := `[{"timestamp":"2026-05-06T00:00:01Z","model":"m-1","endpoint":"POST /v1/chat/completions","input_tokens":1,"output_tokens":1}]`
+	httpClient := &http.Client{
+		Transport: collectorTestRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch pollCount.Add(1) {
+			case 1:
+				// Sleep longer than PollInterval (150ms) during a full-batch burst so the
+				// initial ticker has already buffered a stale tick before the queue drains.
+				time.Sleep(180 * time.Millisecond)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Status:     "200 OK",
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(eventJSON)),
+					Request:    r,
+				}, nil
+			case 2:
+				step2DoneAt.Store(time.Now().UnixNano())
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Status:     "200 OK",
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`[]`)),
+					Request:    r,
+				}, nil
+			case 3:
+				gap := time.Since(time.Unix(0, step2DoneAt.Load()))
+				select {
+				case step3Gap <- gap:
+				default:
+				}
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			default:
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+		}),
+	}
+
+	cfg := testConfig(t, "http")
+	cfg.PollInterval = 150 * time.Millisecond
+	cfg.BatchSize = 1
+	db := newTestStore(t)
+	manager := NewManager(cfg, db)
+	manager.SetHTTPClient(httpClient)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	manager.Start(ctx, RuntimeConfig{
+		CPAUpstreamURL: "http://cpa.local",
+		ManagementKey:  "secret",
+		CollectorMode:  "http",
+		BatchSize:      1,
+		PollInterval:   150 * time.Millisecond,
+	})
+	defer func() { _ = manager.StopAndWait(context.Background()) }()
+
+	select {
+	case gap := <-step3Gap:
+		if gap < 100*time.Millisecond {
+			t.Fatalf("post-burst idle poll fired after %v, want >= 100ms (stale ticker tick not reset)", gap)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for post-burst idle poll")
 	}
 }
 

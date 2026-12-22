@@ -119,6 +119,42 @@ const SELF_UPDATE_ERROR_KEYS: Record<
     key: 'manager_updates.slot_error_slot_busy',
     suggestManualUpgrade: false,
   },
+  gateway_timeout: {
+    key: 'manager_updates.slot_error_gateway_timeout',
+    suggestManualUpgrade: false,
+  },
+  snapshot_failed: {
+    key: 'manager_updates.slot_error_snapshot_failed',
+    suggestManualUpgrade: false,
+  },
+  manager_restarted_before_handoff: {
+    key: 'manager_updates.slot_error_manager_restarted_before_handoff',
+    suggestManualUpgrade: false,
+  },
+  activation_budget_exceeded: {
+    key: 'manager_updates.slot_error_activation_budget_exceeded',
+    suggestManualUpgrade: true,
+  },
+  activation_state_corrupt: {
+    key: 'manager_updates.slot_error_activation_state_corrupt',
+    suggestManualUpgrade: true,
+  },
+  activation_state_persist_failed: {
+    key: 'manager_updates.slot_error_activation_state_persist_failed',
+    suggestManualUpgrade: false,
+  },
+  service_shutting_down: {
+    key: 'manager_updates.slot_error_service_shutting_down',
+    suggestManualUpgrade: false,
+  },
+  handoff_outcome_unverified: {
+    key: 'manager_updates.slot_error_handoff_outcome_unverified',
+    suggestManualUpgrade: true,
+  },
+  slot_not_staged: {
+    key: 'manager_updates.slot_error_slot_not_staged',
+    suggestManualUpgrade: false,
+  },
 };
 
 export function resolveSelfUpdateErrorGuidance(

@@ -690,6 +690,7 @@ type pricingCell struct {
 	tokens            int64
 	input             int64
 	output            int64
+	reasoning         int64
 	cached            int64
 	cacheRead         int64
 	cacheCreation     int64
@@ -805,7 +806,7 @@ func readPricingCells(ctx context.Context, tx *sql.Tx, prices map[string]model.M
 		bucket_ms,
 		model, billing_model, pricing_model, service_tier, context_threshold_tokens, failed,
 		sum(calls), sum(total_tokens),
-		sum(input_tokens), sum(output_tokens), sum(cached_tokens),
+		sum(input_tokens), sum(output_tokens), sum(reasoning_tokens), sum(cached_tokens),
 		sum(cache_read_tokens), sum(cache_creation_tokens),
 		sum(long_input_tokens), sum(long_output_tokens), sum(long_cached_tokens),
 		sum(long_cache_read_tokens), sum(long_cache_creation_tokens)
@@ -822,7 +823,7 @@ func readPricingCells(ctx context.Context, tx *sql.Tx, prices map[string]model.M
 		var cell pricingCell
 		if err := rows.Scan(&key.hourMS, &key.model, &key.billing, &key.pricing, &key.tier, &key.threshold, &key.failed,
 			&cell.calls, &cell.tokens,
-			&cell.input, &cell.output, &cell.cached,
+			&cell.input, &cell.output, &cell.reasoning, &cell.cached,
 			&cell.cacheRead, &cell.cacheCreation,
 			&cell.longInput, &cell.longOutput, &cell.longCached,
 			&cell.longCacheRead, &cell.longCacheCreation); err != nil {
@@ -833,6 +834,7 @@ func readPricingCells(ctx context.Context, tx *sql.Tx, prices map[string]model.M
 			ContextThresholdTokens:  key.threshold,
 			InputTokens:             cell.input,
 			OutputTokens:            cell.output,
+			ReasoningTokens:         cell.reasoning,
 			CachedTokens:            cell.cached,
 			CacheReadTokens:         cell.cacheRead,
 			CacheCreationTokens:     cell.cacheCreation,
@@ -1095,7 +1097,7 @@ var pricingSpec = keyedSpec[pricingCellKey, pricingCell]{
 	},
 	fields: []string{
 		mismatchFieldCalls, mismatchFieldTokens,
-		mismatchFieldInputTokens, mismatchFieldOutputTokens, mismatchFieldCachedTokens,
+		mismatchFieldInputTokens, mismatchFieldOutputTokens, mismatchFieldReasoningTokens, mismatchFieldCachedTokens,
 		mismatchFieldCacheReadTokens, mismatchFieldCacheCreationTokens,
 		mismatchFieldLongInputTokens, mismatchFieldLongOutputTokens, mismatchFieldLongCachedTokens,
 		mismatchFieldLongCacheReadTokens, mismatchFieldLongCacheCreationTokens,
@@ -1104,7 +1106,7 @@ var pricingSpec = keyedSpec[pricingCellKey, pricingCell]{
 	values: func(cell pricingCell) []int64 {
 		return []int64{
 			cell.calls, cell.tokens,
-			cell.input, cell.output, cell.cached,
+			cell.input, cell.output, cell.reasoning, cell.cached,
 			cell.cacheRead, cell.cacheCreation,
 			cell.longInput, cell.longOutput, cell.longCached,
 			cell.longCacheRead, cell.longCacheCreation,

@@ -39,8 +39,6 @@ const (
 	// CodeCPARejected reports a write CPA parsed, validated and refused. The
 	// page shows CPA's redacted diagnostic instead of guessing from a status.
 	CodeCPARejected = "cpa_rejected_config"
-	// CodeProxyURLCredentials names a proxy URL carrying inline credentials.
-	CodeProxyURLCredentials = "proxy_url_credentials"
 	// CodeInvalidConfig names a value outside the private profile's range.
 	CodeInvalidConfig = "invalid_config"
 	// CodeSourceInvalidYAML reports malformed, ambiguous or non-mapping YAML.
@@ -55,7 +53,7 @@ const (
 // unknown code is never passed through: the reply falls back to a bounded one.
 func ManagerCode(code string) bool {
 	switch code {
-	case CodeProxyURLCredentials, CodeInvalidConfig,
+	case CodeInvalidConfig,
 		CodeSourceInvalidYAML, CodeSourceProtectedPath, CodeSourceNoChanges:
 		return true
 	}
@@ -63,8 +61,8 @@ func ManagerCode(code string) bool {
 }
 
 // Rejection is a refusal this Manager decided before CPA was asked: the request
-// shape, a proxy URL with credentials, a private value outside its range. Its
-// Code is one of the Manager's own bounded page codes.
+// shape, a source-mode validation failure or a private value outside its range.
+// Its Code is one of the Manager's own bounded page codes.
 type Rejection struct {
 	Code    string
 	Field   string

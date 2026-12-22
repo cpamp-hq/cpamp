@@ -399,7 +399,7 @@ func TestGroupSaveRejectsAStaleBaselineAndWritesNothing(t *testing.T) {
 	}
 }
 
-func TestGroupRequestValidationOwnsOnlyShapesAndProductRules(t *testing.T) {
+func TestGroupRequestValidationOwnsOnlyShapes(t *testing.T) {
 	valid := GroupRequest{
 		RequestID: strings.Repeat("ef", 16),
 		Expected:  Expected{Generation: "7", Baseline: strings.Repeat("a", 64)},
@@ -423,19 +423,24 @@ func TestGroupRequestValidationOwnsOnlyShapesAndProductRules(t *testing.T) {
 		"missing generation": func(q *GroupRequest) { q.Expected.Generation = "" },
 		"bad request id":     func(q *GroupRequest) { q.RequestID = "short" },
 		"empty edits":        func(q *GroupRequest) { q.Edits = nil },
-		"proxy with password": func(q *GroupRequest) {
-			q.Edits = []Edit{{Path: "requests.proxy-url", Action: "set", Value: json.RawMessage(`"http://user:pass@proxy.test:8080"`)}}
-		},
 	} {
 		candidate := valid
 		candidate.Edits = append([]Edit(nil), valid.Edits...)
 		mutate(&candidate)
-		group := "retry"
-		if len(candidate.Edits) == 1 && candidate.Edits[0].Path == "requests.proxy-url" {
-			group = "request"
-		}
-		if err := ValidateGroupRequest(group, candidate); err == nil {
+		if err := ValidateGroupRequest("retry", candidate); err == nil {
 			t.Fatalf("%s accepted", name)
+		}
+	}
+	for _, value := range []string{
+		`"socks5h://user:pass@proxy.test:1080"`,
+		`"http://user:pass@proxy.test:8080"`,
+	} {
+		if err := ValidateGroupRequest("request", GroupRequest{
+			RequestID: valid.RequestID,
+			Expected:  valid.Expected,
+			Edits:     []Edit{{Path: "requests.proxy-url", Action: "set", Value: json.RawMessage(value)}},
+		}); err != nil {
+			t.Fatalf("proxy URL %s refused: %v", value, err)
 		}
 	}
 	if err := ValidateGroupRequest("nope", valid); !errors.Is(err, ErrInvalid) {

@@ -218,6 +218,10 @@ export interface UsageDetail {
   responseServiceTier?: string;
   cache_input_mode?: CacheInputMode | string;
   cacheInputMode?: CacheInputMode | string;
+  accounting_version?: number;
+  token_breakdown?: Record<string, unknown>;
+  raw_json?: string;
+  rawJson?: string;
   executor_type?: string;
   executorType?: string;
   provider?: string;
@@ -369,6 +373,11 @@ const isModelFamily = (modelName: string, family: string): boolean => {
 
 const isGpt56Model = (modelName: string): boolean => isModelFamily(modelName, 'gpt-5.6');
 
+const isGeminiModelSlug = (modelName: string): boolean => {
+  const slug = normalizedModelSlug(modelName);
+  return slug.startsWith('gemini') || slug.includes('gemini-');
+};
+
 const supportsLongContextPremium = (modelName: string): boolean => {
   const slug = normalizedModelSlug(modelName);
   if (isGpt56Model(slug)) return true;
@@ -471,6 +480,7 @@ export interface CacheInputContext {
   executorType?: unknown;
   provider?: unknown;
   providerSnapshot?: unknown;
+  authType?: unknown;
   resolvedModel?: unknown;
   requestedModel?: unknown;
   displayModel?: unknown;
@@ -571,13 +581,9 @@ export const inferCacheInputMode = (
   cacheReadTokens: number,
   cacheCreationTokens: number
 ): CacheInputMode => {
-  const normalizedMode = normalizeCacheIdentity(context.explicitMode);
-  if (normalizedMode === 'separate_from_input') return 'separate_from_input';
-  if (normalizedMode === 'included_in_input') return 'included_in_input';
-  if (normalizedMode === 'read_included_creation_separate') return 'read_included_creation_separate';
-  const executorMode = classifyExecutorCacheInputMode(context.executorType);
-  if (executorMode) return executorMode;
-  for (const provider of [context.provider, context.providerSnapshot]) {
+  const strongMode = classifyStrongCacheInputMode(context);
+  if (strongMode) return strongMode;
+  for (const provider of [context.provider, context.providerSnapshot, context.authType]) {
     const providerMode = classifyProviderCacheInputMode(provider);
     if (providerMode) return providerMode;
   }
@@ -590,6 +596,385 @@ export const inferCacheInputMode = (
     : 'included_in_input';
 };
 
+const normalizeCacheInputMode = (value: unknown): CacheInputMode | undefined => {
+  const mode = normalizeCacheIdentity(value);
+  if (
+    mode === 'included_in_input' ||
+    mode === 'separate_from_input' ||
+    mode === 'read_included_creation_separate'
+  ) {
+    return mode;
+  }
+  return undefined;
+};
+
+/** Mirrors Go `classifyStrongCacheInputMode`: explicit mode or executor classification only. */
+const classifyStrongCacheInputMode = (context: CacheInputContext): CacheInputMode | undefined => {
+  const explicitMode = normalizeCacheInputMode(context.explicitMode);
+  if (explicitMode) return explicitMode;
+  return classifyExecutorCacheInputMode(context.executorType);
+};
+
+const classifyCacheInputMode = (context: CacheInputContext): CacheInputMode | undefined => {
+  const strongMode = classifyStrongCacheInputMode(context);
+  if (strongMode) return strongMode;
+  for (const provider of [context.provider, context.providerSnapshot, context.authType]) {
+    const providerMode = classifyProviderCacheInputMode(provider);
+    if (providerMode) return providerMode;
+  }
+  for (const model of [context.resolvedModel, context.requestedModel, context.displayModel]) {
+    const modelMode = classifyModelCacheInputMode(model);
+    if (modelMode) return modelMode;
+  }
+  return undefined;
+};
+
+const CANONICAL_TOKEN_ACCOUNTING_SCHEMA_VERSION = 2;
+const MAX_CANONICAL_JSON_INTEGER = Number.MAX_SAFE_INTEGER;
+const CANONICAL_TOKEN_ACCOUNTING_QUALITY_COMPLETE = 'complete';
+const IMPORTED_CACHE_ACCOUNTING_FORMAT = 'cpamp_usage_export';
+
+interface CanonicalTokenInputBreakdown {
+  totalTokens: number;
+  uncachedTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+}
+
+interface CanonicalTokenOutputBreakdown {
+  totalTokens: number;
+  nonReasoningTokens: number;
+  reasoningTokens: number;
+}
+
+interface CanonicalTokenBreakdown {
+  totalTokens: number;
+  input: CanonicalTokenInputBreakdown;
+  output: CanonicalTokenOutputBreakdown;
+}
+
+/** Mirrors Go `canonicalJSONInt`: a JSON integer only, safe non-negative and within 2^53-1. */
+const canonicalJSONInt = (record: Record<string, unknown>, key: string): number | undefined => {
+  const value = record[key];
+  if (typeof value !== 'number' || !Number.isSafeInteger(value)) return undefined;
+  if (value < 0 || value > MAX_CANONICAL_JSON_INTEGER) return undefined;
+  return Object.is(value, -0) ? 0 : value;
+};
+
+const parseCanonicalBreakdownRecord = (
+  record: Record<string, unknown>
+): CanonicalTokenBreakdown | undefined => {
+  if (canonicalJSONInt(record, 'accounting_version') !== CANONICAL_TOKEN_ACCOUNTING_SCHEMA_VERSION) {
+    return undefined;
+  }
+  const breakdownRecord = isRecord(record.token_breakdown) ? record.token_breakdown : null;
+  if (!breakdownRecord) return undefined;
+  if (
+    canonicalJSONInt(breakdownRecord, 'schema_version') !==
+    CANONICAL_TOKEN_ACCOUNTING_SCHEMA_VERSION
+  ) {
+    return undefined;
+  }
+  const quality = breakdownRecord.quality;
+  if (typeof quality !== 'string' || quality.trim() !== CANONICAL_TOKEN_ACCOUNTING_QUALITY_COMPLETE) {
+    return undefined;
+  }
+  const unclassified = canonicalJSONInt(breakdownRecord, 'unclassified_tokens');
+  if (unclassified !== 0) return undefined;
+  const total = canonicalJSONInt(breakdownRecord, 'total_tokens');
+  if (total === undefined) return undefined;
+  const inputRecord = isRecord(breakdownRecord.input) ? breakdownRecord.input : null;
+  const outputRecord = isRecord(breakdownRecord.output) ? breakdownRecord.output : null;
+  if (!inputRecord || !outputRecord) return undefined;
+
+  const inputTotal = canonicalJSONInt(inputRecord, 'total_tokens');
+  const uncached = canonicalJSONInt(inputRecord, 'uncached_tokens');
+  const cacheRead = canonicalJSONInt(inputRecord, 'cache_read_tokens');
+  const cacheWrite = canonicalJSONInt(inputRecord, 'cache_write_tokens');
+  const outputTotal = canonicalJSONInt(outputRecord, 'total_tokens');
+  const nonReasoning = canonicalJSONInt(outputRecord, 'non_reasoning_tokens');
+  const reasoning = canonicalJSONInt(outputRecord, 'reasoning_tokens');
+  if (
+    inputTotal === undefined ||
+    uncached === undefined ||
+    cacheRead === undefined ||
+    cacheWrite === undefined ||
+    outputTotal === undefined ||
+    nonReasoning === undefined ||
+    reasoning === undefined
+  ) {
+    return undefined;
+  }
+  if (
+    inputTotal !== uncached + cacheRead + cacheWrite ||
+    outputTotal !== nonReasoning + reasoning ||
+    total !== inputTotal + outputTotal
+  ) {
+    return undefined;
+  }
+  return {
+    totalTokens: total,
+    input: {
+      totalTokens: inputTotal,
+      uncachedTokens: uncached,
+      cacheReadTokens: cacheRead,
+      cacheWriteTokens: cacheWrite,
+    },
+    output: {
+      totalTokens: outputTotal,
+      nonReasoningTokens: nonReasoning,
+      reasoningTokens: reasoning,
+    },
+  };
+};
+
+const canonicalTokenBreakdownFromRaw = (
+  raw: unknown,
+  depth = 0
+): CanonicalTokenBreakdown | undefined => {
+  if (depth > 1) return undefined;
+  let record: Record<string, unknown> | null = null;
+  if (isRecord(raw)) {
+    record = raw;
+  } else if (typeof raw === 'string' && raw.trim() !== '') {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (isRecord(parsed)) record = parsed;
+    } catch {
+      return undefined;
+    }
+  }
+  if (!record) return undefined;
+  const direct = parseCanonicalBreakdownRecord(record);
+  if (direct) return direct;
+  if (isRecord(record.detail)) {
+    const detailBreakdown = parseCanonicalBreakdownRecord(record.detail);
+    if (detailBreakdown) return detailBreakdown;
+    const detailNestedRaw = record.detail.raw_json ?? record.detail.rawJson;
+    if (typeof detailNestedRaw === 'string' && detailNestedRaw.trim() !== '') {
+      const fromDetailNested = canonicalTokenBreakdownFromRaw(detailNestedRaw, depth + 1);
+      if (fromDetailNested) return fromDetailNested;
+    }
+  }
+  const nestedRaw = record.raw_json ?? record.rawJson;
+  if (typeof nestedRaw === 'string' && nestedRaw.trim() !== '') {
+    return canonicalTokenBreakdownFromRaw(nestedRaw, depth + 1);
+  }
+  return undefined;
+};
+
+interface CacheAccountingResult {
+  mode: CacheInputMode;
+  legacyRead: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  totalInputTokens: number;
+  uncachedInputTokens: number;
+}
+
+const normalizeCacheAccountingForMode = (
+  mode: CacheInputMode,
+  inputTokens: number,
+  cachedTokens: unknown,
+  cacheTokens: unknown,
+  cacheReadTokens: number,
+  cacheCreationTokens: number
+): CacheAccountingResult => {
+  const legacyRead = compatibleCachedTokens(
+    cachedTokens,
+    cacheTokens,
+    cacheReadTokens,
+    cacheCreationTokens
+  );
+  const read = legacyRead + cacheReadTokens;
+  let totalInputTokens = inputTokens;
+  let uncachedInputTokens = Math.max(inputTokens - read - cacheCreationTokens, 0);
+  if (mode === 'separate_from_input') {
+    totalInputTokens = inputTokens + read + cacheCreationTokens;
+    uncachedInputTokens = inputTokens;
+  } else if (mode === 'read_included_creation_separate') {
+    totalInputTokens = inputTokens + cacheCreationTokens;
+    uncachedInputTokens = Math.max(inputTokens - read, 0);
+  }
+  return {
+    mode,
+    legacyRead,
+    cacheReadTokens,
+    cacheCreationTokens,
+    totalInputTokens,
+    uncachedInputTokens,
+  };
+};
+
+/** Mirrors Go `canonicalCacheAccounting`: reconcile raw tokens against a canonical v2 breakdown. */
+const canonicalCacheAccounting = (
+  breakdown: CanonicalTokenBreakdown,
+  inputTokens: number,
+  outputTokens: number,
+  reasoningTokens: number,
+  totalTokens: number,
+  cachedTokens: unknown,
+  cacheTokens: unknown,
+  cacheReadTokens: number,
+  cacheCreationTokens: number
+): CacheAccountingResult | undefined => {
+  const rawCached = toFiniteNumber(cachedTokens);
+  const rawCache = toFiniteNumber(cacheTokens);
+  if (
+    inputTokens < 0 ||
+    outputTokens < 0 ||
+    reasoningTokens < 0 ||
+    totalTokens < 0 ||
+    rawCached < 0 ||
+    rawCache < 0 ||
+    cacheReadTokens < 0 ||
+    cacheCreationTokens < 0
+  ) {
+    return undefined;
+  }
+  if (
+    totalTokens !== breakdown.totalTokens ||
+    reasoningTokens !== breakdown.output.reasoningTokens ||
+    (outputTokens !== breakdown.output.totalTokens &&
+      outputTokens !== breakdown.output.nonReasoningTokens)
+  ) {
+    return undefined;
+  }
+  if (
+    cacheReadTokens !== breakdown.input.cacheReadTokens ||
+    cacheCreationTokens !== breakdown.input.cacheWriteTokens
+  ) {
+    return undefined;
+  }
+  if (
+    compatibleCachedTokens(cachedTokens, cacheTokens, cacheReadTokens, cacheCreationTokens) !== 0
+  ) {
+    return undefined;
+  }
+  if (breakdown.input.cacheReadTokens === 0 && breakdown.input.cacheWriteTokens === 0) {
+    return undefined;
+  }
+
+  let mode: CacheInputMode;
+  if (inputTokens === breakdown.input.totalTokens) {
+    mode = 'included_in_input';
+  } else if (
+    breakdown.input.cacheReadTokens > 0 &&
+    breakdown.input.cacheWriteTokens > 0 &&
+    inputTokens === breakdown.input.uncachedTokens + breakdown.input.cacheReadTokens
+  ) {
+    mode = 'read_included_creation_separate';
+  } else if (inputTokens === breakdown.input.uncachedTokens) {
+    mode = 'separate_from_input';
+  } else {
+    return undefined;
+  }
+  const accounting = normalizeCacheAccountingForMode(
+    mode,
+    inputTokens,
+    cachedTokens,
+    cacheTokens,
+    cacheReadTokens,
+    cacheCreationTokens
+  );
+  if (
+    accounting.uncachedInputTokens !== breakdown.input.uncachedTokens ||
+    accounting.totalInputTokens !== breakdown.input.totalTokens ||
+    accounting.cacheReadTokens !== breakdown.input.cacheReadTokens ||
+    accounting.cacheCreationTokens !== breakdown.input.cacheWriteTokens
+  ) {
+    return undefined;
+  }
+  return accounting;
+};
+
+const importedDerivedCacheInputModeFromRaw = (
+  raw: unknown,
+  depth = 0
+): CacheInputMode | undefined => {
+  if (depth > 1) return undefined;
+  let record: Record<string, unknown> | null = null;
+  if (isRecord(raw)) {
+    record = raw;
+  } else if (typeof raw === 'string' && raw.trim() !== '') {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (isRecord(parsed)) record = parsed;
+    } catch {
+      return undefined;
+    }
+  }
+  if (!record) return undefined;
+  const extractDirectImportedDerivedMode = (
+    target: Record<string, unknown>
+  ): CacheInputMode | undefined => {
+    if (target.format !== IMPORTED_CACHE_ACCOUNTING_FORMAT) return undefined;
+    return normalizeCacheInputMode(
+      target.derived_cache_input_mode ?? target.derivedCacheInputMode
+    );
+  };
+  const directMode = extractDirectImportedDerivedMode(record);
+  if (directMode) return directMode;
+  if (isRecord(record.detail)) {
+    const detailMode = extractDirectImportedDerivedMode(record.detail);
+    if (detailMode) return detailMode;
+    const detailNestedRaw = record.detail.raw_json ?? record.detail.rawJson;
+    if (typeof detailNestedRaw === 'string' && detailNestedRaw.trim() !== '') {
+      const fromDetailNested = importedDerivedCacheInputModeFromRaw(detailNestedRaw, depth + 1);
+      if (fromDetailNested) return fromDetailNested;
+    }
+  }
+  const nestedRaw = record.raw_json ?? record.rawJson;
+  if (typeof nestedRaw === 'string' && nestedRaw.trim() !== '') {
+    return importedDerivedCacheInputModeFromRaw(nestedRaw, depth + 1);
+  }
+  return undefined;
+};
+
+const explicitCacheInputModeFromRaw = (raw: unknown, depth = 0): CacheInputMode | undefined => {
+  if (depth > 1) return undefined;
+  let record: Record<string, unknown> | null = null;
+  if (isRecord(raw)) {
+    record = raw;
+  } else if (typeof raw === 'string' && raw.trim() !== '') {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (isRecord(parsed)) record = parsed;
+    } catch {
+      return undefined;
+    }
+  }
+  if (!record) return undefined;
+  const extractDirectMode = (target: Record<string, unknown>): CacheInputMode | undefined => {
+    for (const parentKey of ['tokens', 'usage'] as const) {
+      const nested = target[parentKey];
+      if (isRecord(nested)) {
+        const nestedMode = normalizeCacheInputMode(
+          nested.cache_input_mode ?? nested.cacheInputMode
+        );
+        if (nestedMode) return nestedMode;
+      }
+    }
+    return normalizeCacheInputMode(target.cache_input_mode ?? target.cacheInputMode);
+  };
+  const directMode = extractDirectMode(record);
+  if (directMode) return directMode;
+  if (isRecord(record.detail)) {
+    const detailMode = extractDirectMode(record.detail);
+    if (detailMode) return detailMode;
+    const detailNestedRaw = record.detail.raw_json ?? record.detail.rawJson;
+    if (typeof detailNestedRaw === 'string' && detailNestedRaw.trim() !== '') {
+      const fromDetailNested = explicitCacheInputModeFromRaw(detailNestedRaw, depth + 1);
+      if (fromDetailNested) return fromDetailNested;
+    }
+  }
+  const nestedRaw = record.raw_json ?? record.rawJson;
+  if (typeof nestedRaw === 'string' && nestedRaw.trim() !== '') {
+    return explicitCacheInputModeFromRaw(nestedRaw, depth + 1);
+  }
+  return undefined;
+};
+
 export const normalizeCacheAccounting = (input: {
   context: CacheInputContext;
   inputTokens: unknown;
@@ -597,38 +982,75 @@ export const normalizeCacheAccounting = (input: {
   cacheTokens: unknown;
   cacheReadTokens: unknown;
   cacheCreationTokens: unknown;
-}) => {
+  outputTokens?: unknown;
+  reasoningTokens?: unknown;
+  totalTokens?: unknown;
+  raw?: unknown;
+}): CacheAccountingResult => {
   const rawInput = Math.max(toFiniteNumber(input.inputTokens), 0);
   const rawRead = Math.max(toFiniteNumber(input.cacheReadTokens), 0);
   const creation = Math.max(toFiniteNumber(input.cacheCreationTokens), 0);
-  const legacyRead = compatibleCachedTokens(
+  const effectiveExplicitMode =
+    normalizeCacheInputMode(input.context.explicitMode) ??
+    explicitCacheInputModeFromRaw(input.raw);
+  const effectiveContext: CacheInputContext =
+    effectiveExplicitMode !== undefined && effectiveExplicitMode !== input.context.explicitMode
+      ? { ...input.context, explicitMode: effectiveExplicitMode }
+      : input.context;
+  const mode = inferCacheInputMode(effectiveContext, rawRead, creation);
+  const fallback = normalizeCacheAccountingForMode(
+    mode,
+    rawInput,
     input.cachedTokens,
     input.cacheTokens,
     rawRead,
     creation
   );
-  const read = legacyRead + rawRead;
-  const mode = inferCacheInputMode(input.context, rawRead, creation);
-  let totalInputTokens = rawInput;
-  let uncachedInputTokens = Math.max(rawInput - read - creation, 0);
-  if (mode === 'separate_from_input') {
-    totalInputTokens = rawInput + read + creation;
-    uncachedInputTokens = rawInput;
-  } else if (mode === 'read_included_creation_separate') {
-    totalInputTokens = rawInput + creation;
-    uncachedInputTokens = Math.max(rawInput - read, 0);
+
+  // 1. Strong authority (explicit cache_input_mode or recognized executor type) wins
+  // outright, matching Go `NormalizeCacheAccountingWithRawJSON`.
+  if (classifyStrongCacheInputMode(effectiveContext)) {
+    return fallback;
   }
-  return {
-    mode,
-    legacyRead,
-    cacheReadTokens: rawRead,
-    cacheCreationTokens: creation,
-    totalInputTokens,
-    uncachedInputTokens,
-  };
+
+  // 2. Canonical v2 token_breakdown corroboration overrides weak labels (provider/model).
+  // Without an explicit total there is no raw evidence to correlate, matching Go.
+  const breakdown = canonicalTokenBreakdownFromRaw(input.raw);
+  if (breakdown) {
+    const canonical = canonicalCacheAccounting(
+      breakdown,
+      toFiniteNumber(input.inputTokens),
+      toFiniteNumber(input.outputTokens),
+      toFiniteNumber(input.reasoningTokens),
+      toFiniteNumber(input.totalTokens),
+      input.cachedTokens,
+      input.cacheTokens,
+      toFiniteNumber(input.cacheReadTokens),
+      toFiniteNumber(input.cacheCreationTokens)
+    );
+    if (canonical) return canonical;
+  }
+
+  // 3. A sanitized cpamp_usage_export carries its derived mode explicitly. Only use it
+  // when no known identity classification exists, matching Go.
+  if (!classifyCacheInputMode(effectiveContext)) {
+    const derivedMode = importedDerivedCacheInputModeFromRaw(input.raw);
+    if (derivedMode) {
+      return normalizeCacheAccountingForMode(
+        derivedMode,
+        rawInput,
+        input.cachedTokens,
+        input.cacheTokens,
+        rawRead,
+        creation
+      );
+    }
+  }
+
+  return fallback;
 };
 
-const isReasoningSeparateFromOutput = (context: CacheInputContext): boolean => {
+export const isReasoningSeparateFromOutput = (context: CacheInputContext): boolean => {
   const normalizeText = (value: unknown): string =>
     typeof value === 'string' ? value.trim().toLowerCase() : '';
   for (const modelValue of [context.resolvedModel, context.requestedModel, context.displayModel]) {
@@ -648,7 +1070,12 @@ const isReasoningSeparateFromOutput = (context: CacheInputContext): boolean => {
       return false;
     }
   }
-  for (const fieldValue of [context.executorType, context.provider, context.providerSnapshot]) {
+  for (const fieldValue of [
+    context.executorType,
+    context.provider,
+    context.providerSnapshot,
+    context.authType,
+  ]) {
     const field = normalizeText(fieldValue);
     if (!field) continue;
     if (
@@ -878,15 +1305,14 @@ const readTokens = (detail: Record<string, unknown>, modelName: string): UsageTo
   const tokensRaw = isRecord(detail.tokens) ? detail.tokens : {};
   const cacheReadTokens = readFirstTokenNumber(tokensRaw, CACHE_READ_TOKEN_KEYS);
   const cacheCreationTokens = readFirstTokenNumber(tokensRaw, CACHE_CREATION_TOKEN_KEYS);
+  const reasoningTokens = toFiniteNumber(tokensRaw.reasoning_tokens ?? tokensRaw.reasoningTokens);
+  const explicitTotalTokens = toFiniteNumber(tokensRaw.total_tokens ?? tokensRaw.totalTokens);
   const context: CacheInputContext = {
-    explicitMode:
-      tokensRaw.cache_input_mode ??
-      tokensRaw.cacheInputMode ??
-      detail.cache_input_mode ??
-      detail.cacheInputMode,
+    explicitMode: explicitCacheInputModeFromRaw(detail),
     executorType: detail.executor_type ?? detail.executorType,
-    provider: detail.provider,
+    provider: detail.provider ?? detail.type ?? detail.auth_type ?? detail.authType,
     providerSnapshot: detail.auth_provider_snapshot ?? detail.authProviderSnapshot,
+    authType: detail.auth_type ?? detail.authType,
     resolvedModel: detail.resolved_model ?? detail.resolvedModel,
     requestedModel: detail.requested_model ?? detail.requestedModel ?? detail.alias,
     displayModel: modelName,
@@ -898,11 +1324,13 @@ const readTokens = (detail: Record<string, unknown>, modelName: string): UsageTo
     cacheTokens: tokensRaw.cache_tokens ?? tokensRaw.cacheTokens,
     cacheReadTokens,
     cacheCreationTokens,
+    outputTokens: tokensRaw.output_tokens ?? tokensRaw.outputTokens,
+    reasoningTokens,
+    totalTokens: tokensRaw.total_tokens ?? tokensRaw.totalTokens,
+    raw: detail,
   });
   const inputTokens = accounting.totalInputTokens;
   const outputTokens = toFiniteNumber(tokensRaw.output_tokens ?? tokensRaw.outputTokens);
-  const reasoningTokens = toFiniteNumber(tokensRaw.reasoning_tokens ?? tokensRaw.reasoningTokens);
-  const explicitTotalTokens = toFiniteNumber(tokensRaw.total_tokens ?? tokensRaw.totalTokens);
   const totalTokens =
     explicitTotalTokens > 0
       ? explicitTotalTokens
@@ -1217,15 +1645,17 @@ export function extractTotalTokens(detail: unknown): number {
 
   const cacheReadTokens = Math.max(readFirstTokenNumber(tokens, CACHE_READ_TOKEN_KEYS), 0);
   const cacheCreationTokens = Math.max(readFirstTokenNumber(tokens, CACHE_CREATION_TOKEN_KEYS), 0);
+  const outputTokens = Math.max(toFiniteNumber(tokens.output_tokens ?? tokens.outputTokens), 0);
+  const reasoningTokens = Math.max(
+    toFiniteNumber(tokens.reasoning_tokens ?? tokens.reasoningTokens),
+    0
+  );
   const context: CacheInputContext = {
-    explicitMode:
-      tokens.cache_input_mode ??
-      tokens.cacheInputMode ??
-      record?.cache_input_mode ??
-      record?.cacheInputMode,
+    explicitMode: explicitCacheInputModeFromRaw(record),
     executorType: record?.executor_type ?? record?.executorType,
-    provider: record?.provider,
+    provider: record?.provider ?? record?.type ?? record?.auth_type ?? record?.authType,
     providerSnapshot: record?.auth_provider_snapshot ?? record?.authProviderSnapshot,
+    authType: record?.auth_type ?? record?.authType,
     resolvedModel: record?.resolved_model ?? record?.resolvedModel ?? record?.__resolvedModel,
     requestedModel:
       record?.requested_model ??
@@ -1241,12 +1671,11 @@ export function extractTotalTokens(detail: unknown): number {
     cacheTokens: tokens.cache_tokens ?? tokens.cacheTokens,
     cacheReadTokens,
     cacheCreationTokens,
+    outputTokens,
+    reasoningTokens,
+    totalTokens: tokens.total_tokens ?? tokens.totalTokens,
+    raw: record,
   });
-  const outputTokens = Math.max(toFiniteNumber(tokens.output_tokens ?? tokens.outputTokens), 0);
-  const reasoningTokens = Math.max(
-    toFiniteNumber(tokens.reasoning_tokens ?? tokens.reasoningTokens),
-    0
-  );
 
   return (
     accounting.totalInputTokens +
@@ -1335,6 +1764,12 @@ export function calculateCost(
 
   const inputTokens = Math.max(toFiniteNumber(detail.tokens.input_tokens), 0);
   const completionTokens = Math.max(toFiniteNumber(detail.tokens.output_tokens), 0);
+  const reasoningTokens = Math.max(toFiniteNumber(detail.tokens.reasoning_tokens), 0);
+  // Match Go pricing.CostForModel* (`isGeminiModel(behaviorModel)`): aggregate
+  // rollups key on billing/display model without schema changes for auth_type,
+  // so billing separate reasoning strictly on behaviorModel keeps Web event rows
+  // and Go aggregations/rollups/reconcile identical for custom aliases.
+  const billableReasoningTokens = isGeminiModelSlug(behaviorModel) ? reasoningTokens : 0;
   const cachedTokens = Math.max(
     Math.max(toFiniteNumber(detail.tokens.cached_tokens), 0),
     Math.max(toFiniteNumber(detail.tokens.cache_tokens), 0)
@@ -1384,7 +1819,8 @@ export function calculateCost(
       (cacheReadTokens / TOKENS_PER_PRICE_UNIT) * cacheReadPrice +
       (cacheCreationTokens / TOKENS_PER_PRICE_UNIT) * cacheCreationPrice) *
       inputMultiplier +
-    (completionTokens / TOKENS_PER_PRICE_UNIT) * completionPrice * outputMultiplier;
+    (completionTokens / TOKENS_PER_PRICE_UNIT) * completionPrice * outputMultiplier +
+    (billableReasoningTokens / TOKENS_PER_PRICE_UNIT) * completionPrice * outputMultiplier;
 
   const multiplier =
     longContextOverridesServiceTier || contextTier || serviceTierPrice

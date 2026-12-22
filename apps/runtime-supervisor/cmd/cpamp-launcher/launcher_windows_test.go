@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -79,6 +80,273 @@ func TestWindowsExclusiveLockContention(t *testing.T) {
 		t.Fatalf("re-acquire after release: %v", err)
 	}
 	_ = third.Close()
+}
+
+func TestWindowsContendingInstanceDoesNotModifySharedPrivateDirACL(t *testing.T) {
+	base := t.TempDir()
+	runDir := filepath.Join(base, "run")
+	sharedDataDir := filepath.Join(base, "data")
+	if err := os.MkdirAll(sharedDataDir, 0o700); err != nil {
+		t.Fatalf("mkdir sharedDataDir: %v", err)
+	}
+
+	readDACL := func(p string) (string, windows.SECURITY_DESCRIPTOR_CONTROL) {
+		t.Helper()
+		sd, err := windows.GetNamedSecurityInfo(p, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+		if err != nil {
+			t.Fatalf("GetNamedSecurityInfo(%s): %v", p, err)
+		}
+		ctrl, _, err := sd.Control()
+		if err != nil {
+			t.Fatalf("sd.Control(%s): %v", p, err)
+		}
+		return sd.String(), ctrl
+	}
+
+	sddlBefore, ctrlBefore := readDACL(sharedDataDir)
+
+	if err := bootstrapWindowsLockDir(runDir); err != nil {
+		t.Fatalf("bootstrapWindowsLockDir: %v", err)
+	}
+	firstLock, err := acquireWindowsExclusiveLock(filepath.Join(runDir, "launcher.lock"))
+	if err != nil {
+		t.Fatalf("acquire first launcher.lock: %v", err)
+	}
+	defer func() { _ = firstLock.Close() }()
+
+	ops := windowsStartupLockOps{
+		BootstrapLockDir: bootstrapWindowsLockDir,
+		AcquireLock: func(lockPath string) (io.Closer, error) {
+			return acquireWindowsExclusiveLock(lockPath)
+		},
+		EnsurePrivateDir: ensureWindowsPrivateDir,
+	}
+	privateDirs := []string{sharedDataDir, runDir}
+
+	if contendingLock, err := prepareWindowsPrivateDirsUnderLock(runDir, sharedDataDir, nil, privateDirs, ops); err == nil {
+		_ = contendingLock.Close()
+		t.Fatalf("expected contending prepareWindowsPrivateDirsUnderLock to fail while launcher.lock is held")
+	}
+
+	sddlAfter, ctrlAfter := readDACL(sharedDataDir)
+	if sddlAfter != sddlBefore || ctrlAfter != ctrlBefore {
+		t.Fatalf("contending instance modified shared directory DACL:\nbefore: ctrl=0x%x sddl=%s\nafter:  ctrl=0x%x sddl=%s", ctrlBefore, sddlBefore, ctrlAfter, sddlAfter)
+	}
+
+	if err := firstLock.Close(); err != nil {
+		t.Fatalf("close first lock: %v", err)
+	}
+
+	acquired, err := prepareWindowsPrivateDirsUnderLock(runDir, sharedDataDir, nil, privateDirs, ops)
+	if err != nil {
+		t.Fatalf("prepareWindowsPrivateDirsUnderLock after release: %v", err)
+	}
+	defer func() { _ = acquired.Close() }()
+
+	for _, dir := range privateDirs {
+		_, ctrl := readDACL(dir)
+		if ctrl&windows.SE_DACL_PROTECTED == 0 {
+			t.Fatalf("expected protected DACL on %s after acquiring lock, got control=0x%x", dir, ctrl)
+		}
+	}
+}
+
+func TestWindowsDifferentRunDirSameDataDirDoesNotModifySharedACL(t *testing.T) {
+	base := t.TempDir()
+	runDirA := filepath.Join(base, "run-a")
+	runDirB := filepath.Join(base, "run-b")
+	sharedDataDir := filepath.Join(base, "shared-data")
+	if err := os.MkdirAll(sharedDataDir, 0o700); err != nil {
+		t.Fatalf("mkdir sharedDataDir: %v", err)
+	}
+
+	readDACL := func(p string) (string, windows.SECURITY_DESCRIPTOR_CONTROL) {
+		t.Helper()
+		sd, err := windows.GetNamedSecurityInfo(p, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+		if err != nil {
+			t.Fatalf("GetNamedSecurityInfo(%s): %v", p, err)
+		}
+		ctrl, _, err := sd.Control()
+		if err != nil {
+			t.Fatalf("sd.Control(%s): %v", p, err)
+		}
+		return sd.String(), ctrl
+	}
+
+	ops := windowsStartupLockOps{
+		BootstrapLockDir: bootstrapWindowsLockDir,
+		AcquireLock: func(lockPath string) (io.Closer, error) {
+			return acquireWindowsExclusiveLock(lockPath)
+		},
+		EnsurePrivateDir: ensureWindowsPrivateDir,
+	}
+
+	// Instance A holds both run-a/launcher.lock and shared-data/.cpamp-data.lock
+	// via a raw lock without mutating sharedDataDir's DACL yet, simulating an active
+	// owner whose custom DACL must not be rewritten by a contending launcher.
+	sddlBefore, ctrlBefore := readDACL(sharedDataDir)
+	dataLockA, err := acquireWindowsExclusiveLock(filepath.Join(sharedDataDir, ".cpamp-data.lock"))
+	if err != nil {
+		t.Fatalf("acquire instance A data lock: %v", err)
+	}
+	defer func() { _ = dataLockA.Close() }()
+
+	// Instance B uses a different runDirB but the same sharedDataDir.
+	if lockB, err := prepareWindowsPrivateDirsUnderLock(runDirB, sharedDataDir, nil, []string{sharedDataDir, runDirB}, ops); err == nil {
+		_ = lockB.Close()
+		t.Fatalf("expected instance B with different RunDir and same DataDir to fail on .cpamp-data.lock")
+	}
+
+	sddlAfter, ctrlAfter := readDACL(sharedDataDir)
+	if sddlAfter != sddlBefore || ctrlAfter != ctrlBefore {
+		t.Fatalf("contending instance B modified sharedDataDir DACL:\nbefore: ctrl=0x%x sddl=%s\nafter:  ctrl=0x%x sddl=%s", ctrlBefore, sddlBefore, ctrlAfter, sddlAfter)
+	}
+
+	// Also verify run-b/launcher.lock was cleanly released by instance B on failure.
+	reacquireB, err := acquireWindowsExclusiveLock(filepath.Join(runDirB, "launcher.lock"))
+	if err != nil {
+		t.Fatalf("expected run-b/launcher.lock to be released after data-lock contention: %v", err)
+	}
+	_ = reacquireB.Close()
+
+	// Once instance A releases .cpamp-data.lock, instance A/B can acquire cleanly.
+	_ = dataLockA.Close()
+	lockA, err := prepareWindowsPrivateDirsUnderLock(runDirA, sharedDataDir, nil, []string{sharedDataDir, runDirA}, ops)
+	if err != nil {
+		t.Fatalf("prepareWindowsPrivateDirsUnderLock for runDirA after release: %v", err)
+	}
+	defer func() { _ = lockA.Close() }()
+}
+
+func TestWindowsSameRunAndDataDirHoldsDataLockAndExternalSharedDirLock(t *testing.T) {
+	base := t.TempDir()
+	sharedDir := filepath.Join(base, "shared-run-data")
+	runDirB := filepath.Join(base, "run-b")
+	sharedLogDir := filepath.Join(base, "shared-logs")
+	if err := os.MkdirAll(sharedDir, 0o700); err != nil {
+		t.Fatalf("mkdir sharedDir: %v", err)
+	}
+	if err := os.MkdirAll(sharedLogDir, 0o700); err != nil {
+		t.Fatalf("mkdir sharedLogDir: %v", err)
+	}
+
+	ops := windowsStartupLockOps{
+		BootstrapLockDir: bootstrapWindowsLockDir,
+		AcquireLock: func(lockPath string) (io.Closer, error) {
+			return acquireWindowsExclusiveLock(lockPath)
+		},
+		EnsurePrivateDir: ensureWindowsPrivateDir,
+	}
+
+	// Instance A: RunDir == DataDir == sharedDir, plus external sharedLogDir.
+	lockA, err := prepareWindowsPrivateDirsUnderLock(sharedDir, sharedDir, []string{sharedLogDir}, []string{sharedDir, sharedLogDir}, ops)
+	if err != nil {
+		t.Fatalf("instance A acquire: %v", err)
+	}
+	defer func() { _ = lockA.Close() }()
+
+	// 1. Instance B with RunDir=runDirB and DataDir=sharedDir must contend on sharedDir/.cpamp-data.lock.
+	if lockB, err := prepareWindowsPrivateDirsUnderLock(runDirB, sharedDir, nil, []string{sharedDir, runDirB}, ops); err == nil {
+		_ = lockB.Close()
+		t.Fatalf("expected instance B to fail on sharedDir/.cpamp-data.lock when instance A has RunDir == DataDir")
+	}
+
+	// 2. storage-check lock on sharedDir/.cpamp-data.lock must contend with Instance A.
+	if scLock, err := acquireWindowsExclusiveLock(filepath.Join(sharedDir, ".cpamp-data.lock")); err == nil {
+		_ = scLock.Close()
+		t.Fatalf("expected storage-check to contend on sharedDir/.cpamp-data.lock when instance A has RunDir == DataDir")
+	}
+
+	// 3. Instance C with completely separate RunDir and DataDir sharing sharedLogDir must contend on sharedLogDir/.cpamp-dir.lock.
+	runDirC := filepath.Join(base, "run-c")
+	dataDirC := filepath.Join(base, "data-c")
+	if lockC, err := prepareWindowsPrivateDirsUnderLock(runDirC, dataDirC, []string{sharedLogDir}, []string{dataDirC, runDirC, sharedLogDir}, ops); err == nil {
+		_ = lockC.Close()
+		t.Fatalf("expected instance C to fail on sharedLogDir/.cpamp-dir.lock")
+	}
+}
+
+func TestWindowsAsymmetricRuntimeNestedAndSharedParentLockContention(t *testing.T) {
+	base := t.TempDir()
+	ops := windowsStartupLockOps{
+		BootstrapLockDir: bootstrapWindowsLockDir,
+		AcquireLock: func(lockPath string) (io.Closer, error) {
+			return acquireWindowsExclusiveLock(lockPath)
+		},
+		EnsurePrivateDir: ensureWindowsPrivateDir,
+	}
+
+	// 1. Asymmetric default RuntimeRoot (A\data\runtime) vs external RuntimeRoot on B.
+	runA := filepath.Join(base, "a", "run")
+	dataA := filepath.Join(base, "a", "data")
+	rtA := filepath.Join(dataA, "runtime")
+	runB := filepath.Join(base, "b", "run")
+	dataB := filepath.Join(base, "b", "data")
+	lockA, err := prepareWindowsPrivateDirsUnderLock(runA, dataA, []string{rtA}, []string{dataA, runA, rtA}, ops)
+	if err != nil {
+		t.Fatalf("instance A asymmetric runtime acquire: %v", err)
+	}
+	if lockB, err := prepareWindowsPrivateDirsUnderLock(runB, dataB, []string{rtA}, []string{dataB, runB, rtA}, ops); err == nil {
+		_ = lockB.Close()
+		t.Fatalf("expected instance B to contend with instance A on %s/.cpamp-dir.lock", rtA)
+	}
+	// storage-check on rtA must also contend via dual lock (.cpamp-data.lock + .cpamp-dir.lock).
+	if lockSC, err := prepareWindowsPrivateDirsUnderLock("", rtA, nil, []string{rtA}, ops); err == nil {
+		_ = lockSC.Close()
+		t.Fatalf("expected storage-check on %s to contend with active instance holding .cpamp-dir.lock", rtA)
+	}
+	_ = lockA.Close()
+
+	// 2. Nested external roots (shared vs shared\sub) intersect on shared\sub\.cpamp-dir.lock.
+	sharedExt := filepath.Join(base, "shared-ext")
+	sharedSub := filepath.Join(sharedExt, "sub")
+	lockExtA, err := prepareWindowsPrivateDirsUnderLock(runA, dataA, []string{sharedExt, sharedSub}, []string{dataA, runA, sharedExt, sharedSub}, ops)
+	if err != nil {
+		t.Fatalf("instance A nested external acquire: %v", err)
+	}
+	if lockExtB, err := prepareWindowsPrivateDirsUnderLock(runB, dataB, []string{sharedSub}, []string{dataB, runB, sharedSub}, ops); err == nil {
+		_ = lockExtB.Close()
+		t.Fatalf("expected nested instance B to contend on %s/.cpamp-dir.lock", sharedSub)
+	}
+	_ = lockExtA.Close()
+
+	// 3. Shared custom PID/Log/ErrLog/Token parent directories contend on <parent>\.cpamp-dir.lock.
+	for _, label := range []string{"pid-parent", "log-parent", "errlog-parent", "token-parent"} {
+		sharedParent := filepath.Join(base, label)
+		lock1, err := prepareWindowsPrivateDirsUnderLock(runA, dataA, []string{sharedParent}, []string{dataA, runA}, ops)
+		if err != nil {
+			t.Fatalf("instance 1 acquire (%s): %v", label, err)
+		}
+		if lock2, err := prepareWindowsPrivateDirsUnderLock(runB, dataB, []string{sharedParent}, []string{dataB, runB}, ops); err == nil {
+			_ = lock2.Close()
+			t.Fatalf("expected instance 2 to contend on %s/.cpamp-dir.lock", sharedParent)
+		}
+		_ = lock1.Close()
+	}
+}
+
+func TestWindowsUpgradeSwapLockRejectsDirectoryAndReparsePoint(t *testing.T) {
+	homeDir := t.TempDir()
+	lockPath := filepath.Join(homeDir, ".upgrade.lock")
+	if err := os.MkdirAll(lockPath, 0o700); err != nil {
+		t.Fatalf("mkdir .upgrade.lock: %v", err)
+	}
+	if err := checkNativeUpgradeSwapLockWindows(homeDir); err == nil {
+		t.Fatalf("expected checkNativeUpgradeSwapLockWindows to fail closed when .upgrade.lock is a directory")
+	}
+
+	homeDir2 := t.TempDir()
+	target := filepath.Join(homeDir2, "real-lock-dir")
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatalf("mkdir target: %v", err)
+	}
+	junction := filepath.Join(homeDir2, ".upgrade.lock")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", junction, target).CombinedOutput(); err != nil {
+		t.Skipf("mklink /J unavailable in test environment: %v (%s)", err, string(out))
+	}
+	if err := checkNativeUpgradeSwapLockWindows(homeDir2); err == nil {
+		t.Fatalf("expected checkNativeUpgradeSwapLockWindows to fail closed on reparse point .upgrade.lock")
+	}
 }
 
 func TestWindowsJobObjectSuspendedAssignAndCloseKillsChild(t *testing.T) {

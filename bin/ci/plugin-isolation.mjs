@@ -497,6 +497,42 @@ async function runEngine(engineName, launcher, targetOrigin = origin) {
       hostAttr: domThemeState.hostAttr,
       dataTheme: domThemeState.dataTheme,
     });
+
+    // ---- Positive: the early-boot route shim and host bridge facade exist ----
+    // These assertions hold whether MANAGER_ORIGIN is the Manager directly or
+    // the Ingress in front of it: the Manager injects the shim into the plugin
+    // HTML document and the Console installs the host facade on the parent window.
+    const routeShimState = await frame.evaluate(() => ({
+      markerPresent: Boolean(
+        document.querySelector('script[data-cpamp-plugin-route-shim="1"]')
+      ),
+      refreshBridgeType: typeof window.parent?.__CPAMP_PLUGIN_HOST__?.refreshBridge,
+      requestType: typeof window.parent?.__CPAMP_PLUGIN_HOST__?.request,
+      getBridgeContextType: typeof window.parent?.__CPAMP_PLUGIN_HOST__?.getBridgeContext,
+    }));
+    assert(
+      routeShimState.markerPresent,
+      `plugin document is missing the early-boot route shim script tag: ${JSON.stringify(routeShimState)}`
+    );
+    assert.equal(
+      routeShimState.refreshBridgeType,
+      'function',
+      `plugin parent host facade is missing refreshBridge: ${JSON.stringify(routeShimState)}`
+    );
+    assert.equal(
+      routeShimState.requestType,
+      'function',
+      `plugin parent host facade is missing request: ${JSON.stringify(routeShimState)}`
+    );
+    assert.equal(
+      routeShimState.getBridgeContextType,
+      'function',
+      `plugin parent host facade is missing getBridgeContext: ${JSON.stringify(routeShimState)}`
+    );
+    record(engineName, 'plugin document carries the early-boot route shim and host bridge facade', 'PASS', {
+      markerPresent: routeShimState.markerPresent,
+    });
+
     // ---- Negative: a Control document cannot load plugin code ------------
     await navigateInApp(page, '/dashboard');
     await page.waitForLoadState('networkidle');

@@ -378,3 +378,29 @@ func TestCreateOnlineSnapshotPopulatesManifestTargetPaths(t *testing.T) {
 		t.Fatalf("default manifest targets = (%q, %q), want (%q, %q)", parsedDefault.TargetDBPath, parsedDefault.TargetDataKeyPath, customDB, wantDefaultKey)
 	}
 }
+
+func TestCreateOnlineSnapshotWithProgressEmitsOrderedPhases(t *testing.T) {
+	dataDir := t.TempDir()
+	dbPath := filepath.Join(dataDir, "usage.sqlite")
+	dataKeyPath := filepath.Join(dataDir, "data.key")
+	snapshotDir := filepath.Join(dataDir, "backups", "pre-slot-progress")
+	if err := os.WriteFile(dataKeyPath, []byte("0123456789abcdef0123456789abcdef"), 0o600); err != nil {
+		t.Fatalf("write data.key: %v", err)
+	}
+	db, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer db.Close()
+
+	var phases []string
+	err = sqlite.CreateOnlineSnapshotWithProgress(context.Background(), db, dbPath, dataKeyPath, snapshotDir, func(phase string) {
+		phases = append(phases, phase)
+	})
+	if err != nil {
+		t.Fatalf("CreateOnlineSnapshotWithProgress: %v", err)
+	}
+	if len(phases) != 2 || phases[0] != sqlite.OnlineSnapshotPhaseSnapshotting || phases[1] != sqlite.OnlineSnapshotPhaseVerifyingSnapshot {
+		t.Fatalf("expected ordered phases [snapshotting verifying_snapshot], got %v", phases)
+	}
+}

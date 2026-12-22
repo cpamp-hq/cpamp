@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { mocks } = vi.hoisted(() => ({
   mocks: {
@@ -43,6 +43,7 @@ import {
   normalizePluginList,
   normalizePluginStoreList,
   normalizePluginStoreInstallResult,
+  normalizePluginStoreSourceStatus,
   pluginsApi,
   pluginStoreApi,
 } from './plugins';
@@ -1000,5 +1001,430 @@ describe('Wave 1 plugin normalizers, manifest route detection, and owned provide
       'wb-quota',
       'wb-cred',
     ]);
+  });
+});
+
+describe('CPAMP Plugins Store projections', () => {
+  it('normalizes source, source-error, and entry CPAMP fields in snake and camel case', () => {
+    const snake = normalizePluginStoreList({
+      sources: [
+        {
+          id: 'cpamp',
+          name: 'CPAMP Plugins Store',
+          url: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+          is_cpamp: true,
+        },
+        { id: 'official', name: 'official', url: 'https://example.test/registry.json' },
+      ],
+      source_errors: [
+        {
+          source_id: 'cpamp',
+          source_name: 'CPAMP Plugins Store',
+          source_url: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+          message: 'timeout',
+          is_cpamp: true,
+        },
+      ],
+      plugins: [
+        {
+          store_id: 'cpamp:demo',
+          source_id: 'cpamp',
+          source_name: 'CPAMP Plugins Store',
+          source_url: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+          id: 'demo',
+          name: 'Demo',
+          repository: 'https://github.com/cpamp-hq/demo',
+          is_cpamp: true,
+          is_cpamp_repository: true,
+          cpamp_adaptation: {
+            tier: 'native',
+            capabilities: ['native-kit', 'host-bridge-v1', 'drawer-tabs', 'oauth-grid', ''],
+            verified_version: '1.2.0',
+            min_cpamp_version: '2.0.0-rc.1',
+            min_cpa_version: '8.1.29',
+            verified_at: '2026-12-21',
+            notes: 'Verified by CPAMP',
+          },
+        },
+      ],
+    });
+
+    const camel = normalizePluginStoreList({
+      sources: [
+        {
+          id: 'cpamp',
+          name: 'CPAMP Plugins Store',
+          url: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/official.json',
+          isCpamp: true,
+        },
+      ],
+      sourceErrors: [
+        {
+          sourceId: 'cpamp',
+          sourceName: 'CPAMP Plugins Store',
+          sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/official.json',
+          message: 'timeout',
+          isCpamp: true,
+        },
+      ],
+      plugins: [
+        {
+          storeId: 'cpamp:demo',
+          sourceId: 'cpamp',
+          sourceName: 'CPAMP Plugins Store',
+          sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/official.json',
+          id: 'demo',
+          name: 'Demo',
+          repository: 'https://github.com/cpamp-hq/demo',
+          isCpamp: true,
+          isCpampRepository: true,
+          cpampAdaptation: {
+            tier: 'compatible',
+            capabilities: ['manifest-v1'],
+            verifiedVersion: '1.0.0',
+            minCpampVersion: '2.0.0-rc.1',
+            minCpaVersion: '8.1.29',
+            verifiedAt: '2026-12-21',
+          },
+        },
+      ],
+    });
+
+    expect(snake.sources[0]).toMatchObject({ isCpamp: true });
+    expect(snake.sources[1]?.isCpamp).toBeUndefined();
+    expect(snake.sourceErrors[0]).toMatchObject({ isCpamp: true });
+    expect(snake.plugins[0]).toMatchObject({
+      isCpamp: true,
+      isCpampRepository: true,
+      cpampAdaptation: {
+        tier: 'native',
+        capabilities: ['native-kit', 'host-bridge-v1', 'drawer-tabs', 'oauth-grid'],
+        verifiedVersion: '1.2.0',
+        minCpampVersion: '2.0.0-rc.1',
+        minCpaVersion: '8.1.29',
+        verifiedAt: '2026-12-21',
+        notes: 'Verified by CPAMP',
+      },
+    });
+    expect(camel.sources[0]).toMatchObject({ isCpamp: true });
+    expect(camel.sourceErrors[0]).toMatchObject({ isCpamp: true });
+    expect(camel.plugins[0]).toMatchObject({
+      isCpamp: true,
+      isCpampRepository: true,
+      cpampAdaptation: {
+        tier: 'compatible',
+        capabilities: ['manifest-v1'],
+        verifiedVersion: '1.0.0',
+      },
+    });
+  });
+
+  it('rejects adaptation objects with unknown tiers or malformed shapes', () => {
+    const store = normalizePluginStoreList({
+      plugins: [
+        {
+          id: 'demo',
+          cpamp_adaptation: { tier: 'trusted', capabilities: ['native-kit'] },
+        },
+        {
+          id: 'demo-2',
+          cpamp_adaptation: 'native',
+        },
+      ],
+    });
+    expect(store.plugins[0]?.cpampAdaptation).toBeUndefined();
+    expect(store.plugins[1]?.cpampAdaptation).toBeUndefined();
+  });
+
+  it('normalizes plugin store source status responses', () => {
+    expect(
+      normalizePluginStoreSourceStatus({
+        mode: 'managed',
+        managed: true,
+        editable: true,
+        preference: true,
+        configured: true,
+        source_url: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+        source_name: 'CPAMP Plugins Store',
+        reason: '',
+      })
+    ).toEqual({
+      mode: 'managed',
+      managed: true,
+      editable: true,
+      preference: true,
+      configured: true,
+      sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+      sourceName: 'CPAMP Plugins Store',
+    });
+    expect(normalizePluginStoreSourceStatus({ mode: '' })).toBeNull();
+    expect(normalizePluginStoreSourceStatus(null)).toBeNull();
+  });
+});
+
+describe('pluginStoreApi CPAMP store source control', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('derives the canonical Full Web store-source URL only for a manager_embedded session', () => {
+    expect(
+      pluginStoreApi.resolveCpampSourceStatusUrl(
+        { apiBase: '/console/api/v2/cpamp', managementKey: 'k' },
+        'manager_embedded'
+      )
+    ).toBe('/console/api/v2/plugins/store-source');
+    expect(
+      pluginStoreApi.resolveCpampSourceStatusUrl(
+        {
+          apiBase: 'http://host/api/v2/cpamp',
+          managementKey: 'k',
+        },
+        'manager_embedded'
+      )
+    ).toBe('http://host/api/v2/plugins/store-source');
+    // Empty or non-canonical apiBase yields no URL even in a manager_embedded session.
+    expect(
+      pluginStoreApi.resolveCpampSourceStatusUrl(
+        { apiBase: '', managementKey: 'k' },
+        'manager_embedded'
+      )
+    ).toBe('');
+    expect(
+      pluginStoreApi.resolveCpampSourceStatusUrl(
+        { apiBase: 'https://cpa.test', managementKey: 'k' },
+        'manager_embedded'
+      )
+    ).toBe('');
+    // Any other session mode never derives the Full Web control URL.
+    expect(
+      pluginStoreApi.resolveCpampSourceStatusUrl(
+        { apiBase: '/console/api/v2/cpamp', managementKey: 'k' },
+        'external_panel'
+      )
+    ).toBe('');
+    expect(
+      pluginStoreApi.resolveCpampSourceStatusUrl(
+        { apiBase: '/console/api/v2/cpamp', managementKey: 'k' },
+        ''
+      )
+    ).toBe('');
+    expect(
+      pluginStoreApi.resolveCpampSourceStatusUrl({
+        apiBase: '/console/api/v2/cpamp',
+        managementKey: 'k',
+      })
+    ).toBe('');
+  });
+
+  it('returns null without a network request when the apiBase is not the canonical namespace', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    // Panel Lite's direct CPA scope must never reach the Full Web endpoint.
+    await expect(
+      pluginStoreApi.getCpampSourceStatus(
+        { apiBase: 'https://cpa.test', managementKey: 'key' },
+        { sessionMode: 'manager_embedded' }
+      )
+    ).resolves.toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('makes zero requests for an external_panel or empty sessionMode even with a canonical apiBase', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    const scope = { apiBase: '/console/api/v2/cpamp', managementKey: 'secret' };
+    await expect(
+      pluginStoreApi.getCpampSourceStatus(scope, { sessionMode: 'external_panel' })
+    ).resolves.toBeNull();
+    await expect(pluginStoreApi.getCpampSourceStatus(scope, { sessionMode: '' })).resolves.toBeNull();
+    await expect(pluginStoreApi.getCpampSourceStatus(scope)).resolves.toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    await expect(
+      pluginStoreApi.setCpampSourceEnabled(true, scope, { sessionMode: 'external_panel' })
+    ).rejects.toThrow();
+    await expect(
+      pluginStoreApi.setCpampSourceEnabled(true, scope, { sessionMode: '' })
+    ).rejects.toThrow();
+    await expect(pluginStoreApi.setCpampSourceEnabled(true, scope)).rejects.toThrow();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('fetches the status with bearer auth and no-store cache and treats 404/405 as null', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            mode: 'managed',
+            managed: true,
+            editable: true,
+            preference: true,
+            configured: true,
+            sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+            sourceName: 'CPAMP Plugins Store',
+            reason: '',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+      )
+      .mockResolvedValueOnce(new Response('', { status: 404 }))
+      .mockResolvedValueOnce(new Response('', { status: 405 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const scope = { apiBase: '/console/api/v2/cpamp', managementKey: 'secret' };
+    const status = await pluginStoreApi.getCpampSourceStatus(scope, {
+      sessionMode: 'manager_embedded',
+    });
+    expect(status).toMatchObject({
+      mode: 'managed',
+      managed: true,
+      editable: true,
+      configured: true,
+    });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('/console/api/v2/plugins/store-source');
+    expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({
+      method: 'GET',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: {
+        Accept: 'application/json',
+        Authorization: 'Bearer secret',
+      },
+    });
+    await expect(
+      pluginStoreApi.getCpampSourceStatus(scope, { sessionMode: 'manager_embedded' })
+    ).resolves.toBeNull();
+    await expect(
+      pluginStoreApi.getCpampSourceStatus(scope, { sessionMode: 'manager_embedded' })
+    ).resolves.toBeNull();
+  });
+
+  it('PUTs an exact enabled boolean body and returns the updated status', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          mode: 'external',
+          managed: false,
+          editable: true,
+          preference: false,
+          configured: false,
+          sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+          sourceName: 'CPAMP Plugins Store',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const status = await pluginStoreApi.setCpampSourceEnabled(
+      false,
+      {
+        apiBase: 'http://host/api/v2/cpamp',
+        managementKey: 'secret',
+      },
+      { sessionMode: 'manager_embedded' }
+    );
+    expect(status).toMatchObject({ mode: 'external', configured: false });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('http://host/api/v2/plugins/store-source');
+    expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({
+      method: 'PUT',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      body: JSON.stringify({ enabled: false }),
+    });
+  });
+
+  it('surfaces HTTP failures with the response status attached', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response('', { status: 409 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(
+      pluginStoreApi.setCpampSourceEnabled(
+        true,
+        {
+          apiBase: '/console/api/v2/cpamp',
+          managementKey: 'secret',
+        },
+        { sessionMode: 'manager_embedded' }
+      )
+    ).rejects.toMatchObject({ status: 409 });
+  });
+
+  it('parses a bounded structured 409 error body into the thrown error', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          code: 'external_cpa_version_unsupported',
+          field: 'plugins.store-sources',
+          message: 'External CPA must be upgraded before the store source can change',
+        }),
+        { status: 409, headers: { 'content-type': 'application/json' } }
+      )
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const failure = await pluginStoreApi
+      .setCpampSourceEnabled(
+        true,
+        {
+          apiBase: '/console/api/v2/cpamp',
+          managementKey: 'secret',
+        },
+        { sessionMode: 'manager_embedded' }
+      )
+      .then(
+        () => null,
+        (error: unknown) => error
+      );
+    expect(failure).toBeInstanceOf(Error);
+    expect(failure).toMatchObject({
+      status: 409,
+      code: 'external_cpa_version_unsupported',
+      message: 'External CPA must be upgraded before the store source can change',
+      details: {
+        code: 'external_cpa_version_unsupported',
+        field: 'plugins.store-sources',
+        message: 'External CPA must be upgraded before the store source can change',
+      },
+    });
+  });
+
+  it('fails closed when the PUT returns 2xx with an unparseable status payload', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ unexpected: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(
+      pluginStoreApi.setCpampSourceEnabled(
+        false,
+        {
+          apiBase: '/console/api/v2/cpamp',
+          managementKey: 'secret',
+        },
+        { sessionMode: 'manager_embedded' }
+      )
+    ).rejects.toThrow();
+  });
+
+  it('rejects a PUT when no canonical endpoint can be derived', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response('', { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(
+      pluginStoreApi.setCpampSourceEnabled(
+        true,
+        { apiBase: 'https://cpa.test', managementKey: 'secret' },
+        { sessionMode: 'manager_embedded' }
+      )
+    ).rejects.toThrow();
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

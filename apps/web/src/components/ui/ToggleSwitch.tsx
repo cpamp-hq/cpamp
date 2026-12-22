@@ -6,6 +6,7 @@ interface ToggleSwitchProps {
   onChange: (value: boolean) => void;
   label?: ReactNode;
   ariaLabel?: string;
+  title?: string;
   disabled?: boolean;
   labelPosition?: 'left' | 'right';
   size?: 'sm' | 'md';
@@ -17,6 +18,7 @@ export function ToggleSwitch({
   onChange,
   label,
   ariaLabel,
+  title,
   disabled = false,
   labelPosition = 'right',
   size = 'md',
@@ -40,6 +42,7 @@ export function ToggleSwitch({
       className={className}
       data-checked={checked ? 'true' : undefined}
       data-disabled={disabled ? 'true' : undefined}
+      title={title}
     >
       <input
         type="checkbox"

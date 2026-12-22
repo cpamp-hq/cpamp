@@ -308,6 +308,10 @@ func (s *Service) ProxyV8Management(
 		}
 		return
 	}
+	if isPluginStoreListRequest(r) {
+		s.proxyPluginStoreList(w, r, writeError)
+		return
+	}
 	proxiedReq := r
 	if r.URL.Path == cpaV8ConfigPath ||
 		r.URL.Path == cpaV8ConfigYAMLPath ||

@@ -37,6 +37,11 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import i18n from '@/i18n';
 import type { PluginExtensionManifest, PluginListEntry, VisualEffectsMode } from '@/types';
+import { useAuthStore } from '@/stores/useAuthStore';
+import {
+  buildPluginCatalogScopeKey,
+  usePluginCatalogStore,
+} from '@/stores/usePluginCatalogStore';
 import type * as PluginHostStyleModule from './pluginHostStyle';
 import type { PluginHostStyleOptions } from './pluginHostStyle';
 import {
@@ -635,10 +640,38 @@ describe('PluginResourcePage CPAMC compatibility & native host integration', () 
     ];
     mocks.iframePathname = '/v0/resource/plugins/plugin-a/index.html';
 
+    const origRefreshCatalogCoalesced = usePluginCatalogStore.getState().refreshCatalogCoalesced;
+    useAuthStore.setState({
+      isAuthenticated: true,
+      connectionStatus: 'connected',
+      apiBase: 'http://localhost:5173/panel/api/v2/cpamp',
+      managementKey: 'admin-key',
+      supportsPlugin: true,
+      sessionMode: 'manager_embedded',
+    });
+    usePluginCatalogStore.setState({
+      status: 'loaded',
+      scopeKey: buildPluginCatalogScopeKey(
+        'connected',
+        'http://localhost:5173/panel/api/v2/cpamp',
+        'admin-key',
+        true
+      ),
+      pluginsEnabled: true,
+      plugins: mocks.catalogState.plugins,
+      refreshCatalogCoalesced: mocks.catalogState.refreshCatalogCoalesced,
+    });
+
     const makeMockIframe = () => {
+      const frameDoc = { nodeType: 9 } as unknown as Document;
       const frame = {
         isConnected: true,
+        contentDocument: frameDoc,
         contentWindow: {
+          get parent() {
+            return globalThis.window;
+          },
+          document: frameDoc,
           location: {
             origin: 'http://localhost:5173',
             get pathname() {
@@ -658,6 +691,7 @@ describe('PluginResourcePage CPAMC compatibility & native host integration', () 
       return null;
     }
 
+    try {
     await act(async () => {
       renderer = create(
         <StrictMode>
@@ -699,6 +733,7 @@ describe('PluginResourcePage CPAMC compatibility & native host integration', () 
       }),
       mocks.catalogState.plugins[1],
     ];
+    usePluginCatalogStore.setState({ plugins: mocks.catalogState.plugins });
     await act(async () => {
       renderer!.update(
         <StrictMode>
@@ -745,5 +780,338 @@ describe('PluginResourcePage CPAMC compatibility & native host integration', () 
     renderer = null;
     expect(mocks.bridgeDisconnect).toHaveBeenCalled();
     expect(isPluginHostBridgeRegistered(iframeB)).toBe(false);
+    } finally {
+      usePluginCatalogStore.setState({ refreshCatalogCoalesced: origRefreshCatalogCoalesced });
+      usePluginCatalogStore.getState().reset();
+      useAuthStore.setState({
+        isAuthenticated: false,
+        apiBase: '',
+        managementKey: '',
+        connectionStatus: 'disconnected',
+        supportsPlugin: false,
+        sessionMode: '',
+      });
+    }
+  });
+
+  describe('capability-unavailable route notice banner', () => {
+    const findRouteNotice = (view: ReactTestRenderer) =>
+      view.root.findAll(
+        (node) => node.type === 'div' && node.props['data-testid'] === 'plugin-route-capability-notice'
+      );
+
+    it('shows a dismissible notice in full-web mode when the bridge has no pluginRouteBase capability', async () => {
+      mocks.catalogState.plugins = [createPluginEntry()];
+      const view = await renderPage('/plugin-pages/workbuddy/0');
+
+      const notices = findRouteNotice(view);
+      expect(notices).toHaveLength(1);
+      const notice = notices[0];
+      expect(String(notice.props.className)).toContain('warningBanner');
+      expect(extractText(notice)).toContain('does not advertise scoped plugin management route capability');
+      expect(extractText(notice)).toContain('Upgrade CPA');
+
+      await act(async () => {
+        const closeButton = notice.findByType('button');
+        closeButton.props.onClick();
+        await flushPromises();
+      });
+
+      expect(findRouteNotice(view)).toHaveLength(0);
+      expect(view.root.findAllByType('iframe')).toHaveLength(1);
+    });
+
+    it('hides the notice when the bridge advertises a pluginRouteBase capability', async () => {
+      mocks.catalogState.plugins = [
+        createPluginEntry({ runtimeGeneration: 2, artifactSha256: 'a'.repeat(64) }),
+      ];
+      const view = await renderPage('/plugin-pages/workbuddy/0');
+
+      expect(findRouteNotice(view)).toHaveLength(0);
+    });
+
+    it('does not show the notice in panel-lite mode even without runtimeGeneration', async () => {
+      mocks.authState.sessionMode = 'external_panel';
+      mocks.authState.apiBase = 'http://localhost:5173/v0/management';
+      mocks.catalogState.plugins = [createPluginEntry()];
+      const view = await renderPage('/plugin-pages/workbuddy/0');
+
+      expect(findRouteNotice(view)).toHaveLength(0);
+    });
+
+    it('resets the dismissed notice when the plugin or iframe source changes', async () => {
+      mocks.catalogState.plugins = [
+        createPluginEntry(),
+        createPluginEntry({
+          id: 'other-plugin',
+          menus: [
+            {
+              menu: 'Other UI',
+              path: '/v0/resource/plugins/other-plugin/index.html',
+              description: '',
+            },
+          ],
+        }),
+      ];
+      let driveNavigate: ((to: string) => void) | null = null;
+      function RouteDriver() {
+        driveNavigate = mocks.realUseNavigate ? mocks.realUseNavigate() : null;
+        return null;
+      }
+      await act(async () => {
+        renderer = create(
+          <MemoryRouter initialEntries={['/plugin-pages/workbuddy/0']}>
+            <RouteDriver />
+            <Routes>
+              <Route path="/plugin-pages/:pluginId/:menuIndex" element={<PluginResourcePage />} />
+            </Routes>
+          </MemoryRouter>
+        );
+        await flushPromises();
+      });
+      const view = renderer!;
+      expect(findRouteNotice(view)).toHaveLength(1);
+
+      await act(async () => {
+        findRouteNotice(view)[0].findByType('button').props.onClick();
+        await flushPromises();
+      });
+      expect(findRouteNotice(view)).toHaveLength(0);
+
+      // Switching to another plugin page resets the dismissed state.
+      expect(driveNavigate).not.toBeNull();
+      await act(async () => {
+        driveNavigate!('/plugin-pages/other-plugin/0');
+        await flushPromises();
+      });
+      expect(findRouteNotice(view)).toHaveLength(1);
+
+      // Dismiss again and change the iframe src via a catalog update for the same plugin.
+      await act(async () => {
+        findRouteNotice(view)[0].findByType('button').props.onClick();
+        await flushPromises();
+      });
+      expect(findRouteNotice(view)).toHaveLength(0);
+
+      mocks.catalogState.plugins = [
+        createPluginEntry({
+          id: 'other-plugin',
+          menus: [
+            {
+              menu: 'Other UI',
+              path: '/v0/resource/plugins/other-plugin/other.html',
+              description: '',
+            },
+          ],
+        }),
+      ];
+      await act(async () => {
+        view.update(
+          <MemoryRouter initialEntries={['/plugin-pages/other-plugin/0']}>
+            <RouteDriver />
+            <Routes>
+              <Route path="/plugin-pages/:pluginId/:menuIndex" element={<PluginResourcePage />} />
+            </Routes>
+          </MemoryRouter>
+        );
+        await flushPromises();
+      });
+      expect(view.root.findByType('iframe').props.src).toBe(
+        'http://localhost:5173/v0/resource/plugins/other-plugin/other.html'
+      );
+      expect(findRouteNotice(view)).toHaveLength(1);
+    });
+  });
+
+  describe('on-demand shim notice banner', () => {
+    const findShimNotice = (view: ReactTestRenderer) =>
+      view.root.findAll(
+        (node) => node.type === 'div' && node.props['data-testid'] === 'plugin-shim-notice'
+      );
+
+    it('stays hidden by default on CPA >= v8.1.29, shows on undeclared_management_route and unsupported_response, navigates to /plugins, dismisses, and resets on plugin change', async () => {
+      const sha = 'a'.repeat(64);
+      const apiBase = 'http://localhost:5173/panel/api/v2/cpamp';
+      const mountedIframes: HTMLIFrameElement[] = [];
+      const workbuddy = createPluginEntry({
+        id: 'workbuddy',
+        runtimeGeneration: 2,
+        artifactSha256: sha,
+        menus: [
+          { menu: 'Workbuddy UI', path: '/v0/resource/plugins/workbuddy/index.html', description: '' },
+        ],
+      });
+      const otherPlugin = createPluginEntry({
+        id: 'other-plugin',
+        runtimeGeneration: 4,
+        artifactSha256: 'b'.repeat(64),
+        menus: [
+          { menu: 'Other UI', path: '/v0/resource/plugins/other-plugin/index.html', description: '' },
+        ],
+      });
+
+      mocks.catalogState.plugins = [workbuddy, otherPlugin];
+      mocks.iframePathname = '/v0/resource/plugins/workbuddy/index.html';
+
+      const origRefreshCatalogCoalesced = usePluginCatalogStore.getState().refreshCatalogCoalesced;
+      useAuthStore.setState({
+        isAuthenticated: true,
+        connectionStatus: 'connected',
+        apiBase,
+        managementKey: 'admin-key',
+        supportsPlugin: true,
+        sessionMode: 'manager_embedded',
+      });
+      usePluginCatalogStore.setState({
+        status: 'loaded',
+        scopeKey: buildPluginCatalogScopeKey('connected', apiBase, 'admin-key', true),
+        pluginsEnabled: true,
+        plugins: mocks.catalogState.plugins,
+        refreshCatalogCoalesced: mocks.catalogState.refreshCatalogCoalesced,
+      });
+
+      const makeMockIframe = () => {
+        const frameDoc = { nodeType: 9 } as unknown as Document;
+        const frame = {
+          isConnected: true,
+          contentDocument: frameDoc,
+          contentWindow: {
+            get parent() {
+              return globalThis.window;
+            },
+            document: frameDoc,
+            location: {
+              origin: 'http://localhost:5173',
+              get pathname() {
+                if (mocks.iframePathname instanceof Error) throw mocks.iframePathname;
+                return mocks.iframePathname;
+              },
+            },
+          },
+        } as unknown as HTMLIFrameElement;
+        mountedIframes.push(frame);
+        return frame;
+      };
+
+      let driveNavigate: ((to: string) => void) | null = null;
+      function RouteDriver() {
+        driveNavigate = mocks.realUseNavigate ? mocks.realUseNavigate() : null;
+        return null;
+      }
+
+      try {
+        await act(async () => {
+          renderer = create(
+            <MemoryRouter initialEntries={['/plugin-pages/workbuddy/0']}>
+              <RouteDriver />
+              <Routes>
+                <Route path="/plugin-pages/:pluginId/:menuIndex" element={<PluginResourcePage />} />
+              </Routes>
+            </MemoryRouter>,
+            {
+              createNodeMock: (el) => (el.type === 'iframe' ? makeMockIframe() : null),
+            }
+          );
+          await flushPromises();
+        });
+        const view = renderer!;
+
+        // Hidden by default on CPA >= v8.1.29 (zero clutter for adapted plugins)
+        expect(findShimNotice(view)).toHaveLength(0);
+
+        const iframeWorkbuddy = mountedIframes[mountedIframes.length - 1];
+        expect(isPluginHostBridgeRegistered(iframeWorkbuddy)).toBe(true);
+
+        // Trigger undeclared_management_route via host facade
+        await act(async () => {
+          expect(
+            window.__CPAMP_PLUGIN_HOST__?.reportShimNotice(
+              iframeWorkbuddy.contentWindow,
+              'undeclared_management_route'
+            )
+          ).toBe(true);
+          await flushPromises();
+        });
+
+        const notices = findShimNotice(view);
+        expect(notices).toHaveLength(1);
+        const notice = notices[0];
+        expect(notice.props['data-notice-kind']).toBe('undeclared_management_route');
+        expect(notice.props.role).toBe('status');
+        expect(String(notice.props.className)).toContain('warningBanner');
+        expect(extractText(notice)).toContain('general or undeclared management request');
+
+        // Clicking Manage Plugins navigates to /plugins
+        const buttons = notice.findAllByType('button');
+        expect(buttons).toHaveLength(2);
+        await act(async () => {
+          buttons.find((btn) => extractText(btn).includes('Manage Plugins'))?.props.onClick();
+          await flushPromises();
+        });
+        expect(mocks.navigate).toHaveBeenCalledWith('/plugins');
+
+        // Clicking Close dismisses the notice and keeps it dismissed on subsequent reports for the same page
+        await act(async () => {
+          buttons.find((btn) => extractText(btn).includes('Close'))?.props.onClick();
+          await flushPromises();
+        });
+        expect(findShimNotice(view)).toHaveLength(0);
+
+        await act(async () => {
+          window.__CPAMP_PLUGIN_HOST__?.reportShimNotice(
+            iframeWorkbuddy.contentWindow,
+            'undeclared_management_route'
+          );
+          await flushPromises();
+        });
+        expect(findShimNotice(view)).toHaveLength(0);
+
+        // Navigating to another plugin resets the notice & dismissed state
+        mocks.iframePathname = '/v0/resource/plugins/other-plugin/index.html';
+        expect(driveNavigate).not.toBeNull();
+        await act(async () => {
+          driveNavigate!('/plugin-pages/other-plugin/0');
+          await flushPromises();
+        });
+        expect(findShimNotice(view)).toHaveLength(0);
+
+        const iframeOther = mountedIframes[mountedIframes.length - 1];
+        expect(iframeOther).not.toBe(iframeWorkbuddy);
+        await act(async () => {
+          expect(
+            window.__CPAMP_PLUGIN_HOST__?.reportShimNotice(
+              iframeOther.contentWindow,
+              'unsupported_response'
+            )
+          ).toBe(true);
+          await flushPromises();
+        });
+        const otherNotices = findShimNotice(view);
+        expect(otherNotices).toHaveLength(1);
+        expect(otherNotices[0].props['data-notice-kind']).toBe('unsupported_response');
+        expect(extractText(otherNotices[0])).toContain(
+          'binary, streaming, or non-UTF-8 content'
+        );
+
+        // Navigating back to workbuddy resets cleanly
+        mocks.iframePathname = '/v0/resource/plugins/workbuddy/index.html';
+        await act(async () => {
+          driveNavigate!('/plugin-pages/workbuddy/0');
+          await flushPromises();
+        });
+        expect(findShimNotice(view)).toHaveLength(0);
+      } finally {
+        usePluginCatalogStore.setState({ refreshCatalogCoalesced: origRefreshCatalogCoalesced });
+        usePluginCatalogStore.getState().reset();
+        useAuthStore.setState({
+          isAuthenticated: false,
+          apiBase: '',
+          managementKey: '',
+          connectionStatus: 'disconnected',
+          supportsPlugin: false,
+          sessionMode: '',
+        });
+      }
+    });
   });
 });

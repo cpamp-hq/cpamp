@@ -141,17 +141,48 @@ export function ManagerUpdates({ children }: { children: ReactNode }) {
         const rawNext = await managerUpdateRequest<UpdateStatus>(base, key, suffix, method, body);
         if (current !== generation.current || request !== requestSequence.current) return;
         let next = rawNext;
-        if (
-          rawNext.self_update?.supported === true &&
-          obsSeq > publishedSelfUpdateSequence.current
-        ) {
+        const cachedSelf = latestVerifiedSelfUpdate.current;
+        if (obsSeq <= publishedSelfUpdateSequence.current) {
+          // A newer direct observation already committed; never allow an older
+          // in-flight GET (whether verified or degraded) to overwrite or overlay it.
+          if (cachedSelf !== null) {
+            next = {
+              ...rawNext,
+              self_update: cachedSelf,
+            };
+          }
+        } else if (rawNext.self_update?.supported === true) {
           publishedSelfUpdateSequence.current = obsSeq;
           latestVerifiedSelfUpdate.current = rawNext.self_update;
-        } else if (latestVerifiedSelfUpdate.current !== null) {
-          next = {
-            ...rawNext,
-            self_update: latestVerifiedSelfUpdate.current,
-          };
+        } else if (cachedSelf !== null) {
+          const degraded = rawNext.self_update;
+          if (
+            degraded &&
+            degraded.supported !== true &&
+            (Boolean(degraded.observation_error) || degraded.activation_operation !== undefined)
+          ) {
+            // A newer degraded launcher response (supported: false) must still surface
+            // its observation_error / activation_operation, while keeping the cached
+            // verified slot projection (staged slots, active slot, versions, presets).
+            publishedSelfUpdateSequence.current = obsSeq;
+            next = {
+              ...rawNext,
+              self_update: {
+                ...cachedSelf,
+                supported: false,
+                last_failure_code: degraded.last_failure_code || cachedSelf.last_failure_code,
+                observation_error: degraded.observation_error,
+                activation_operation:
+                  degraded.activation_operation ?? cachedSelf.activation_operation,
+                capabilities: degraded.capabilities ?? cachedSelf.capabilities,
+              },
+            };
+          } else {
+            next = {
+              ...rawNext,
+              self_update: cachedSelf,
+            };
+          }
         }
         latestStatus.current = next;
         setStatus(next);

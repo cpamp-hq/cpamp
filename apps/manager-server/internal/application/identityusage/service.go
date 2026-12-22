@@ -32,10 +32,10 @@ var ErrWindow = errors.New("invalid identity usage window")
 type CollectionPhase string
 
 const (
-	PhaseRunning  CollectionPhase = "running"
-	PhaseStarting CollectionPhase = "starting"
-	PhaseStopped  CollectionPhase = "stopped"
-	PhaseError    CollectionPhase = "error"
+	PhaseRunning         CollectionPhase = "running"
+	PhaseStarting        CollectionPhase = "starting"
+	PhaseStopped         CollectionPhase = "stopped"
+	PhaseError           CollectionPhase = "error"
 	PhaseAwaitingRuntime CollectionPhase = "awaiting_runtime"
 )
 
@@ -89,11 +89,11 @@ type SeriesPoint struct {
 
 // DetailResponse is the usage section of one Canonical Key.
 type DetailResponse struct {
-	KeyID    string        `json:"keyId"`
-	FromMS   int64         `json:"fromMs"`
-	ToMS     int64         `json:"toMs"`
-	BucketMS int64         `json:"bucketMs"`
-	Coverage Coverage      `json:"coverage"`
+	KeyID      string             `json:"keyId"`
+	FromMS     int64              `json:"fromMs"`
+	ToMS       int64              `json:"toMs"`
+	BucketMS   int64              `json:"bucketMs"`
+	Coverage   Coverage           `json:"coverage"`
 	Totals     *Totals            `json:"totals"`
 	TopModels  []ports.ModelCount `json:"topModels,omitempty"`
 	ModelCount int                `json:"modelCount,omitempty"`
@@ -106,21 +106,22 @@ type DetailResponse struct {
 
 // SummaryItem is one row of the Key list usage column.
 type SummaryItem struct {
-	KeyID            string                `json:"keyId"`
-	Calls            int64                 `json:"calls"`
-	Success          int64                 `json:"success"`
-	Failure          int64                 `json:"failure"`
-	InputTokens      int64             `json:"inputTokens"`
-	OutputTokens     int64             `json:"outputTokens"`
-	CachedTokens     int64             `json:"cachedTokens,omitempty"`
-	TotalTokens      int64             `json:"totalTokens"`
-	EstimatedCostUSD *float64          `json:"estimatedCostUsd,omitempty"`
+	KeyID            string             `json:"keyId"`
+	Calls            int64              `json:"calls"`
+	Success          int64              `json:"success"`
+	Failure          int64              `json:"failure"`
+	InputTokens      int64              `json:"inputTokens"`
+	OutputTokens     int64              `json:"outputTokens"`
+	CachedTokens     int64              `json:"cachedTokens,omitempty"`
+	TotalTokens      int64              `json:"totalTokens"`
+	EstimatedCostUSD *float64           `json:"estimatedCostUsd,omitempty"`
 	TopModels        []ports.ModelCount `json:"topModels,omitempty"`
-	ModelCount       int               `json:"modelCount,omitempty"`
+	ModelCount       int                `json:"modelCount,omitempty"`
 	RecentSlots      []ports.StatusSlot `json:"recentSlots,omitempty"`
-	LastUsedAtMS     *int64            `json:"lastUsedAtMs"`
-	Coverage         CoverageState         `json:"coverage"`
+	LastUsedAtMS     *int64             `json:"lastUsedAtMs"`
+	Coverage         CoverageState      `json:"coverage"`
 }
+
 // SummaryResponse is the batched usage column of the Key list.
 type SummaryResponse struct {
 	FromMS   int64         `json:"fromMs"`
@@ -297,12 +298,17 @@ func evaluate(in evidence) (ports.State, string) {
 	case in.phase == PhaseStarting:
 		return ports.StateUnknown, "collection_starting"
 	case in.projection.Status == "error":
-		if in.window.Totals.Calls > 0 {
+		if in.window.Totals.Calls > 0 && !in.projection.StaleBindingRevision() {
 			return ports.StatePartial, "projection_failed"
 		}
 		return ports.StateUnknown, "projection_failed"
 	case !in.projection.CaughtUp():
-		if in.window.Totals.Calls > 0 {
+		// A checkpoint built for an older binding revision is not caught up
+		// (pending or backfilling while the old revision is still recorded):
+		// its rows mix that revision with rows already rebuilt for the new
+		// one, so even calls already read are withheld rather than published
+		// as a partial lower bound.
+		if in.window.Totals.Calls > 0 && !in.projection.StaleBindingRevision() {
 			return ports.StatePartial, "projection_catching_up"
 		}
 		return ports.StateUnknown, "projection_catching_up"
@@ -369,6 +375,12 @@ func (s *Service) Detail(ctx context.Context, id identity.APIKeyID, fromMS, toMS
 	if in.collectingAt, err = s.repo.CollectionStartedAtMS(ctx); err != nil {
 		return DetailResponse{}, err
 	}
+	if in.collectingAt > 0 {
+		// The opening checkpoint read precedes Binding and every window query
+		// below; the closing read decides whether the binding revision changed
+		// while the read was in flight.
+		in.projection, in.projectionOK = s.projection(ctx)
+	}
 	in.binding, in.bindingErr = s.repo.Binding(ctx, id)
 	if in.bindingErr != nil && !errors.Is(in.bindingErr, ports.ErrBindingNotFound) && !errors.Is(in.bindingErr, ports.ErrBindingConflict) {
 		return DetailResponse{}, in.bindingErr
@@ -389,16 +401,27 @@ func (s *Service) Detail(ctx context.Context, id identity.APIKeyID, fromMS, toMS
 	response := DetailResponse{KeyID: string(id), FromMS: responseFromMS, ToMS: toMS, BucketMS: bucketMS, Series: []SeriesPoint{}}
 	// The projection checkpoint and archive coverage are global facts; they are
 	// only meaningful once the key itself is attributable.
+	var (
+		detailBuckets       []ports.Bucket
+		detailBucketsLoaded bool
+	)
 	if in.collectingAt > 0 && in.bindingErr == nil {
-		in.projection, in.projectionOK = s.projection(ctx)
 		if in.dataFromMS < toMS {
-			windows, err := s.repo.Windows(ctx, []ports.KeyRange{{APIKeyID: id, FromMS: in.dataFromMS}}, toMS)
-			if err != nil {
-				return DetailResponse{}, err
-			}
-			in.window = windows[id]
-			if in.rawDeleted, err = s.repo.RawDeletedIn(ctx, in.dataFromMS, toMS); err != nil {
-				return DetailResponse{}, err
+			if snap, ok := s.repo.(detailSnapshotReader); ok {
+				in.window, detailBuckets, in.rawDeleted, err = snap.ReadDetailSnapshot(ctx, id, in.dataFromMS, toMS, bucketMS)
+				if err != nil {
+					return DetailResponse{}, err
+				}
+				detailBucketsLoaded = true
+			} else {
+				windows, err := s.repo.Windows(ctx, []ports.KeyRange{{APIKeyID: id, FromMS: in.dataFromMS}}, toMS)
+				if err != nil {
+					return DetailResponse{}, err
+				}
+				in.window = windows[id]
+				if in.rawDeleted, err = s.repo.RawDeletedIn(ctx, in.dataFromMS, toMS); err != nil {
+					return DetailResponse{}, err
+				}
 			}
 			incompleteDays, err := s.repo.IncompleteDaysIn(ctx, in.dataFromMS, toMS)
 			if err != nil {
@@ -452,9 +475,12 @@ func (s *Service) Detail(ctx context.Context, id identity.APIKeyID, fromMS, toMS
 		response.TopModels = in.window.TopModels
 		response.ModelCount = in.window.ModelCount
 		if in.dataFromMS < toMS {
-			buckets, err := s.repo.Series(ctx, id, in.dataFromMS, toMS, bucketMS)
-			if err != nil {
-				return DetailResponse{}, err
+			buckets := detailBuckets
+			if !detailBucketsLoaded {
+				buckets, err = s.repo.Series(ctx, id, in.dataFromMS, toMS, bucketMS)
+				if err != nil {
+					return DetailResponse{}, err
+				}
 			}
 			for _, bucket := range buckets {
 				response.Series = append(response.Series, SeriesPoint{
@@ -462,6 +488,22 @@ func (s *Service) Detail(ctx context.Context, id identity.APIKeyID, fromMS, toMS
 					Failure: bucket.Failure, TotalTokens: bucket.TotalTokens,
 				})
 			}
+		}
+	}
+	// Re-check the checkpoint only when numeric data would be published so we
+	// never clobber terminal non-numeric states (collection_stopped, etc.) and
+	// never publish counts mixed across a binding-revision boundary.
+	if response.Totals != nil && in.projectionOK && !bracketUnchanged(ctx, s, in.projection) {
+		response = DetailResponse{
+			KeyID: response.KeyID, FromMS: response.FromMS, ToMS: response.ToMS, BucketMS: response.BucketMS,
+			Coverage: Coverage{
+				State:                string(ports.StateUnknown),
+				Reason:               "projection_catching_up",
+				CollectingSinceMS:    response.Coverage.CollectingSinceMS,
+				LastProcessedEventID: response.Coverage.LastProcessedEventID,
+				TargetEventID:        response.Coverage.TargetEventID,
+			},
+			Series: []SeriesPoint{},
 		}
 	}
 	return response, nil
@@ -605,6 +647,7 @@ func (s *Service) SummaryWindow(ctx context.Context, ids []identity.APIKeyID, fr
 	items := make([]SummaryItem, 0, len(ids))
 	var publishedFromMS int64
 	hasPublished := false
+	anyPublished := false
 	for _, id := range ids {
 		item := SummaryItem{KeyID: string(id)}
 		dataFromMS, hasDataFrom := dataFromByID[id]
@@ -665,6 +708,7 @@ func (s *Service) SummaryWindow(ctx context.Context, ids []identity.APIKeyID, fr
 			item.ModelCount = window.ModelCount
 			item.RecentSlots = window.RecentSlots
 			item.LastUsedAtMS = lastUsedAtMS
+			anyPublished = true
 			if dataFromMS < toMS && (!hasPublished || dataFromMS < publishedFromMS) {
 				publishedFromMS = dataFromMS
 				hasPublished = true
@@ -679,6 +723,29 @@ func (s *Service) SummaryWindow(ctx context.Context, ids []identity.APIKeyID, fr
 	// The list header sums these items, so its coverage is the weakest per-key
 	// coverage: one incomplete key makes the total a lower bound or unprovable.
 	response.Coverage = aggregateCoverage(response.Coverage, items)
+
+	// Re-check the checkpoint only when numeric data would be published so we
+	// never clobber terminal non-numeric states (collection_stopped, etc.) and
+	// never publish items mixed across a binding-revision boundary.
+	if anyPublished && projectionOK && len(ids) > 0 && !bracketUnchanged(ctx, s, projection) {
+		withheld := make([]SummaryItem, 0, len(response.Items))
+		for _, item := range response.Items {
+			if item.Coverage.State == string(ports.StateComplete) || item.Coverage.State == string(ports.StatePartial) {
+				withheld = append(withheld, SummaryItem{
+					KeyID:    item.KeyID,
+					Coverage: CoverageState{State: string(ports.StateUnknown), Reason: "projection_catching_up"},
+				})
+			} else {
+				withheld = append(withheld, item)
+			}
+		}
+		response = SummaryResponse{
+			FromMS:   response.FromMS,
+			ToMS:     response.ToMS,
+			Coverage: aggregateCoverage(CoverageState{State: string(ports.StateUnknown), Reason: "projection_catching_up"}, withheld),
+			Items:    withheld,
+		}
+	}
 	return response, nil
 }
 
@@ -753,6 +820,24 @@ func (s *Service) projection(ctx context.Context) (ports.ProjectionState, bool) 
 		return ports.ProjectionState{}, false
 	}
 	return state, true
+}
+
+// bracketUnchanged re-reads the projection checkpoint after a read's queries
+// and reports whether it still carries the binding revision pair the caller
+// first read. The checkpoint's own revision stays at the old binding revision
+// until a recovery commits the new one, and the authoritative source revision
+// moves as soon as a binding changes, so a difference between the pair before
+// and after the queries proves a binding change or recovery commit landed in
+// between. Ordinary event writes only move the frontier inside one revision
+// and are not a cross-revision hazard. A failed closing read proves nothing,
+// so it withholds as well.
+type detailSnapshotReader interface {
+	ReadDetailSnapshot(ctx context.Context, id identity.APIKeyID, fromMS, toMS, bucketMS int64) (ports.Window, []ports.Bucket, bool, error)
+}
+
+func bracketUnchanged(ctx context.Context, s *Service, before ports.ProjectionState) bool {
+	after, ok := s.projection(ctx)
+	return ok && before.BindingRevision == after.BindingRevision && before.SourceRevision == after.SourceRevision && !after.UnrebuiltTail
 }
 
 func (s *Service) priorLastUsedBlindSpot(ctx context.Context, priorTS, dataFromMS int64) (bool, error) {

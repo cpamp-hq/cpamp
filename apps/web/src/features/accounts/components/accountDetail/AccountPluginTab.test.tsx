@@ -38,6 +38,10 @@ import {
   usePluginCatalogStore,
   type AccountDetailPluginTab,
 } from '@/stores';
+import {
+  buildPluginCatalogScopeKey,
+  usePluginCatalogStore as useRealPluginCatalogStore,
+} from '@/stores/usePluginCatalogStore';
 import { pluginsApi } from '@/services/api/plugins';
 import type {
   PluginExtensionManifest,
@@ -218,8 +222,13 @@ describe('AccountPluginTab', () => {
   let renderer: ReactTestRenderer | null = null;
   let lastBridgeOptions: PluginHostStyleOptions | null = null;
   let messageListeners: Array<(event: MessageEvent) => void> = [];
-  let iframeWin: { location: { pathname: string } };
+  let iframeWin: {
+    readonly parent: unknown;
+    document: unknown;
+    location: { origin: string; pathname: string };
+  };
   let iframeDoc: {
+    nodeType: number;
     location: { pathname: string };
     documentElement: { scrollHeight: number };
     body: { scrollHeight: number };
@@ -256,13 +265,21 @@ describe('AccountPluginTab', () => {
     mocks.catalogState.refreshCatalogCoalesced.mockResolvedValue('ok');
     __resetPluginHostBridgeRegistryForTests();
 
-    iframeWin = {
-      location: { pathname: '/v0/resource/plugins/wb-plugin/tabs/quota.html' },
-    };
     iframeDoc = {
+      nodeType: 9,
       location: { pathname: '/v0/resource/plugins/wb-plugin/tabs/quota.html' },
       documentElement: { scrollHeight: 480 },
       body: { scrollHeight: 480 },
+    };
+    iframeWin = {
+      get parent() {
+        return globalThis.window;
+      },
+      document: iframeDoc,
+      location: {
+        origin: 'http://localhost:5173',
+        pathname: '/v0/resource/plugins/wb-plugin/tabs/quota.html',
+      },
     };
 
     vi.stubGlobal('window', {
@@ -918,6 +935,43 @@ describe('AccountPluginTab', () => {
       onStartReauth: vi.fn(),
       onNotify: vi.fn(),
     };
+    const storageMap = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storageMap.set(k, String(v));
+      },
+      removeItem: (k: string) => {
+        storageMap.delete(k);
+      },
+      clear: () => {
+        storageMap.clear();
+      },
+    });
+    const origRefreshCatalogCoalesced =
+      useRealPluginCatalogStore.getState().refreshCatalogCoalesced;
+    useAuthStore.setState({
+      isAuthenticated: true,
+      connectionStatus: 'connected',
+      apiBase: 'http://localhost:5173/panel/api/v2/cpamp',
+      managementKey: '',
+      supportsPlugin: true,
+      sessionMode: 'manager_embedded',
+    });
+    useRealPluginCatalogStore.setState({
+      status: 'loaded',
+      scopeKey: buildPluginCatalogScopeKey(
+        'connected',
+        'http://localhost:5173/panel/api/v2/cpamp',
+        '',
+        true
+      ),
+      pluginsEnabled: true,
+      plugins: mocks.catalogState.plugins,
+      refreshCatalogCoalesced: mocks.catalogState.refreshCatalogCoalesced,
+    });
+
+    try {
 
     act(() => {
       renderer = create(
@@ -967,6 +1021,7 @@ describe('AccountPluginTab', () => {
         managementRoutes: [{ method: 'GET', path: '/v0/management/plugins/wb-plugin/quota' }],
       } as PluginListEntry,
     ];
+    useRealPluginCatalogStore.setState({ plugins: mocks.catalogState.plugins });
     act(() => {
       renderer!.update(
         <StrictMode>
@@ -994,6 +1049,18 @@ describe('AccountPluginTab', () => {
     });
     expect(isPluginHostBridgeRegistered(activeIframe)).toBe(false);
     expect(lastBridgeOptions?.bridge).toBeNull();
+    } finally {
+      useRealPluginCatalogStore.setState({ refreshCatalogCoalesced: origRefreshCatalogCoalesced });
+      useRealPluginCatalogStore.getState().reset();
+      useAuthStore.setState({
+        isAuthenticated: false,
+        apiBase: '',
+        managementKey: '',
+        connectionStatus: 'disconnected',
+        supportsPlugin: false,
+        sessionMode: '',
+      });
+    }
   });
 
   it('real parent integration: preserves mount & channelToken during same-artifact generation refresh, and remounts with rotated token & deterministic abort when artifactSha256 changes', async () => {

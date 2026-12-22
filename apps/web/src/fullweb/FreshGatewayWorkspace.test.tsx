@@ -978,32 +978,24 @@ describe('FreshGatewayWorkspace', () => {
     void fake;
   });
 
-  it('shows proxy-url credentials on the proxy field, not only on the group', async () => {
+  it('saves a proxy URL with inline userinfo as an ordinary string leaf', async () => {
     const fake = fakeClient(buildView());
     await mount(fake.client);
-    await openTab('common');
-    const row = testId('gateway-field-requests.proxy-url');
-    const input = row.findByType('input');
-    await act(async () => input.props.onChange({ target: { value: 'http://user:pass@proxy:8080' } }));
-    fake.state.saveError = new PublicApiError(
-      'http',
-      422,
-      undefined,
-      'proxy_url_credentials',
-      'requests.proxy-url',
-      'credentials in proxy URL'
+    await openTab('network');
+    const proxyUrl = 'socks5h://user:pass@proxy.example:1080';
+    await act(async () =>
+      testId('gateway-field-requests.proxy-url')
+        .findByType('input')
+        .props.onChange({ target: { value: proxyUrl } })
     );
-    const save = testId('gateway-group-request').findAll(
-      (node) => node.type === 'button' && node.props.children === c('groupSave')
-    )[0];
-    await act(async () => save.props.onClick());
-    await act(async () => {
-      await Promise.resolve();
+    await save('request');
+    const writes = fake.calls.filter((call) => call.method === 'post');
+    expect(writes).toHaveLength(1);
+    expect(writes[0].resource).toBe('gateway/config/groups/request');
+    expect(writes[0].body).toMatchObject({
+      edits: [{ path: 'requests.proxy-url', action: 'set', value: proxyUrl }],
     });
-    const error = testId('gateway-field-requests.proxy-url-error');
-    expect(error.props.children).toBe(c('fieldProxyCredentials'));
-    // The draft is kept so the user can edit the URL they typed.
-    expect(testId('gateway-field-requests.proxy-url').props['data-dirty']).toBe('true');
+    expect(maybeTestId('gateway-field-requests.proxy-url-error')).toBeUndefined();
   });
 
   it('states the private profile range on its own field and group, never as a CPA refusal', async () => {
@@ -1034,29 +1026,6 @@ describe('FreshGatewayWorkspace', () => {
     expect(refusalText('streaming')).not.toContain('CPA rejected');
     // The draft survives so the user can correct the value they typed.
     expect(testId(`gateway-field-${path}`).props['data-dirty']).toBe('true');
-  });
-
-  it('states proxy-url credentials as a Manager refusal on the group too', async () => {
-    const transport = gatewayTransport(buildView(), {
-      code: 'proxy_url_credentials',
-      field: 'requests.proxy-url',
-    });
-    await mountThroughPublicApi(transport);
-    await openTab('network');
-    await act(async () =>
-      testId('gateway-field-requests.proxy-url')
-        .findByType('input')
-        .props.onChange({ target: { value: 'http://user:pass@proxy:8080' } })
-    );
-    await save('request');
-    expect(testId('gateway-field-requests.proxy-url-error').props.children).toBe(
-      c('fieldProxyCredentials')
-    );
-    const group = String(testId('gateway-group-error-request').props.children);
-    expect(group).toBe(c('groupSaveProxyCredentials'));
-    expect(group).not.toBe(c('groupSaveFailed'));
-    expect(refusalText('request')).not.toContain('CPA rejected');
-    expect(refusalText('request')).not.toContain(c('fieldCpaRejected'));
   });
 
   it('renders a generation mismatch as a typed conflict and keeps the draft', async () => {

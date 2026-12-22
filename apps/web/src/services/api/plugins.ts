@@ -19,6 +19,8 @@ import {
   withV8RequestConfig,
 } from './v8Fallback';
 import type {
+  PluginAdaptationTier,
+  PluginCPAMPAdaptation,
   PluginConfigField,
   PluginConfigObject,
   PluginDeleteResult,
@@ -41,6 +43,7 @@ import type {
   PluginStoreResponse,
   PluginStoreSource,
   PluginStoreSourceError,
+  PluginStoreSourceStatus,
 } from '@/types';
 import { assertPanelManagementTarget } from '@/panel/managementTarget';
 import { computeV8ApiUrl } from '@/utils/connection';
@@ -744,10 +747,71 @@ export const normalizePluginDeleteResult = (value: unknown): PluginDeleteResult 
   };
 };
 
+const CPAMP_ADAPTATION_TIERS: Record<string, PluginAdaptationTier> = {
+  native: 'native',
+  compatible: 'compatible',
+};
+const MAX_CPAMP_ADAPTATION_CAPABILITIES = 32;
+const MAX_CPAMP_ADAPTATION_CAPABILITY_LENGTH = 48;
+
+const normalizeCpampAdaptation = (value: unknown): PluginCPAMPAdaptation | undefined => {
+  if (!isRecord(value)) return undefined;
+  const rawTier = asString(value.tier).trim();
+  const tier = CPAMP_ADAPTATION_TIERS[rawTier];
+  if (!tier) return undefined;
+  const capabilities: string[] = [];
+  const seen = new Set<string>();
+  if (Array.isArray(value.capabilities)) {
+    for (const item of value.capabilities) {
+      if (capabilities.length >= MAX_CPAMP_ADAPTATION_CAPABILITIES) break;
+      if (typeof item !== 'string') continue;
+      const capability = item
+        .trim()
+        .slice(0, MAX_CPAMP_ADAPTATION_CAPABILITY_LENGTH);
+      if (!capability || seen.has(capability)) continue;
+      seen.add(capability);
+      capabilities.push(capability);
+    }
+  }
+  const notes = sanitizePlainPluginText(value.notes, 240);
+  return {
+    tier,
+    capabilities,
+    verifiedVersion: asString(value.verified_version ?? value.verifiedVersion).trim(),
+    minCpampVersion: asString(value.min_cpamp_version ?? value.minCpampVersion).trim(),
+    minCpaVersion: asString(value.min_cpa_version ?? value.minCpaVersion).trim(),
+    verifiedAt: asString(value.verified_at ?? value.verifiedAt).trim(),
+    ...(notes ? { notes } : {}),
+  };
+};
+
+export const normalizePluginStoreSourceStatus = (
+  value: unknown
+): PluginStoreSourceStatus | null => {
+  if (!isRecord(value)) return null;
+  const rawMode = asString(value.mode).trim().toLowerCase();
+  if (!rawMode) return null;
+  const reason = asString(value.reason).trim();
+  return {
+    mode: rawMode,
+    managed: asBoolean(value.managed),
+    editable: asBoolean(value.editable),
+    preference: asBoolean(value.preference),
+    configured: asBoolean(value.configured),
+    sourceUrl: asString(value.source_url ?? value.sourceUrl).trim(),
+    sourceName: asString(value.source_name ?? value.sourceName).trim(),
+    ...(reason ? { reason } : {}),
+  };
+};
+
 const normalizeStoreEntry = (value: unknown): PluginStoreEntry | null => {
   if (!isRecord(value)) return null;
   const id = asString(value.id).trim();
   if (!id) return null;
+
+  const cpampAdaptation = normalizeCpampAdaptation(
+    value.cpamp_adaptation ?? value.cpampAdaptation
+  );
 
   const tags = Array.isArray(value.tags)
     ? value.tags.map((item) => asString(item).trim()).filter(Boolean)
@@ -784,6 +848,13 @@ const normalizeStoreEntry = (value: unknown): PluginStoreEntry | null => {
     license: asString(value.license).trim(),
     tags,
     ...(locales ? { locales } : {}),
+    ...(value.is_cpamp !== undefined || value.isCpamp !== undefined
+      ? { isCpamp: asBoolean(value.is_cpamp ?? value.isCpamp) }
+      : {}),
+    ...(value.is_cpamp_repository !== undefined || value.isCpampRepository !== undefined
+      ? { isCpampRepository: asBoolean(value.is_cpamp_repository ?? value.isCpampRepository) }
+      : {}),
+    ...(cpampAdaptation ? { cpampAdaptation } : {}),
     installed: asBoolean(value.installed),
     installedVersion: asString(value.installed_version ?? value.installedVersion).trim(),
     path: asString(value.path).trim(),
@@ -804,6 +875,9 @@ const normalizeStoreSource = (value: unknown): PluginStoreSource | null => {
     id,
     name: asString(value.name).trim(),
     url,
+    ...(value.is_cpamp !== undefined || value.isCpamp !== undefined
+      ? { isCpamp: asBoolean(value.is_cpamp ?? value.isCpamp) }
+      : {}),
   };
 };
 
@@ -825,6 +899,9 @@ const normalizeStoreSourceError = (value: unknown): PluginStoreSourceError | nul
     sourceName: asString(value.source_name ?? value.sourceName).trim(),
     sourceUrl,
     message,
+    ...(value.is_cpamp !== undefined || value.isCpamp !== undefined
+      ? { isCpamp: asBoolean(value.is_cpamp ?? value.isCpamp) }
+      : {}),
   };
 };
 
@@ -1183,6 +1260,50 @@ export const pluginsApi = {
   },
 };
 
+const MAX_STORE_SOURCE_ERROR_PAYLOAD_BYTES = 16 * 1024;
+
+/**
+ * Parses a bounded structured JSON error body (`{ code, field, message,
+ * error }`) from a non-2xx store source response, mirroring the attachment
+ * shape used by `client.ts` so callers can read `details.message` and the
+ * machine `code` uniformly.
+ */
+const parseBoundedStoreSourceErrorBody = async (
+  response: Response
+): Promise<Record<string, unknown> | null> => {
+  try {
+    const text = await readBoundedManifestText(response, MAX_STORE_SOURCE_ERROR_PAYLOAD_BYTES);
+    if (text === null) return null;
+    const trimmed = text.trim();
+    if (!trimmed.startsWith('{')) return null;
+    const parsed: unknown = JSON.parse(trimmed);
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    void response.body?.cancel?.().catch(() => {});
+    return null;
+  }
+};
+
+async function buildCpampSourceError(response: Response): Promise<Error> {
+  const body = await parseBoundedStoreSourceErrorBody(response);
+  const rawMessage = typeof body?.message === 'string' ? body.message.trim() : '';
+  const rawCode =
+    typeof body?.code === 'string'
+      ? body.code.trim()
+      : typeof body?.error === 'string'
+        ? body.error.trim()
+        : '';
+  const field = typeof body?.field === 'string' ? body.field.trim() : '';
+  const message =
+    rawMessage || rawCode || `Plugin store source update failed with status ${response.status}`;
+  const details = body ? { ...body, ...(field ? { field } : {}) } : undefined;
+  return Object.assign(new Error(message), {
+    status: response.status,
+    ...(rawCode ? { code: rawCode } : {}),
+    ...(details ? { details } : {}),
+  });
+}
+
 export const pluginStoreApi = {
   async list(requestScope?: ApiClientRequestScope): Promise<PluginStoreResponse> {
     const scope = resolveRequestScope(requestScope);
@@ -1192,6 +1313,115 @@ export const pluginStoreApi = {
       scope ? createScopedApiRequestConfig(scope) : undefined
     );
     return normalizePluginStoreList(data);
+  },
+
+  /** Canonical Full Web control URL derived strictly from `apiBase`. Panel Lite's
+   * direct CPA scope (`https://cpa/...`) never ends in `/api/v2/cpamp`, and an
+   * `external_panel` session must never reach the Full Web endpoint, so callers
+   * skip the network request entirely unless both conditions hold. */
+  resolveCpampSourceStatusUrl(
+    requestScope?: ApiClientRequestScope,
+    sessionMode: string = ''
+  ): string {
+    if (sessionMode !== 'manager_embedded') {
+      return '';
+    }
+    const scope = resolveRequestScope(requestScope);
+    const apiBase = String(scope?.apiBase ?? '')
+      .trim()
+      .replace(/\/+$/, '');
+    if (!apiBase || !/\/api\/v2\/cpamp$/i.test(apiBase)) {
+      return '';
+    }
+    return `${apiBase.replace(/\/cpamp$/i, '')}/plugins/store-source`;
+  },
+
+  async getCpampSourceStatus(
+    requestScope?: ApiClientRequestScope,
+    options?: { sessionMode?: string }
+  ): Promise<PluginStoreSourceStatus | null> {
+    const sessionMode = options?.sessionMode ?? '';
+    if (sessionMode !== 'manager_embedded') return null;
+    const endpoint = pluginStoreApi.resolveCpampSourceStatusUrl(requestScope, sessionMode);
+    if (!endpoint) return null;
+    const scope = resolveRequestScope(requestScope);
+    const managementKey = typeof scope?.managementKey === 'string' ? scope.managementKey : '';
+    if (managementKey && !isValidHeaderCredentialValue(managementKey)) {
+      return null;
+    }
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (managementKey) headers.Authorization = `Bearer ${managementKey}`;
+    try {
+      const response = await fetch(endpoint, {
+        method: 'GET',
+        headers,
+        credentials: 'same-origin',
+        cache: 'no-store',
+        redirect: 'error',
+      });
+      if (isRedirectResponse(response)) {
+        void response.body?.cancel?.().catch(() => {});
+        return null;
+      }
+      if (response.status === 404 || response.status === 405) {
+        void response.body?.cancel?.().catch(() => {});
+        return null;
+      }
+      if (!response.ok) {
+        void response.body?.cancel?.().catch(() => {});
+        return null;
+      }
+      const payload = (await response.json()) as unknown;
+      return normalizePluginStoreSourceStatus(payload);
+    } catch {
+      return null;
+    }
+  },
+
+  async setCpampSourceEnabled(
+    enabled: boolean,
+    requestScope?: ApiClientRequestScope,
+    options?: { sessionMode?: string }
+  ): Promise<PluginStoreSourceStatus> {
+    const sessionMode = options?.sessionMode ?? '';
+    if (sessionMode !== 'manager_embedded') {
+      throw new Error('CPAMP store source control is only available in manager_embedded sessions');
+    }
+    const endpoint = pluginStoreApi.resolveCpampSourceStatusUrl(requestScope, sessionMode);
+    if (!endpoint) {
+      throw new Error('CPAMP store source endpoint is unavailable for this request scope');
+    }
+    const scope = resolveRequestScope(requestScope);
+    const managementKey = typeof scope?.managementKey === 'string' ? scope.managementKey : '';
+    if (managementKey && !isValidHeaderCredentialValue(managementKey)) {
+      throw new Error('Invalid management credential');
+    }
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    };
+    if (managementKey) headers.Authorization = `Bearer ${managementKey}`;
+    const response = await fetch(endpoint, {
+      method: 'PUT',
+      headers,
+      credentials: 'same-origin',
+      cache: 'no-store',
+      redirect: 'error',
+      body: JSON.stringify({ enabled: enabled === true }),
+    });
+    if (isRedirectResponse(response)) {
+      void response.body?.cancel?.().catch(() => {});
+      throw new Error('Redirect refused');
+    }
+    if (!response.ok) {
+      throw await buildCpampSourceError(response);
+    }
+    const payload = (await response.json()) as unknown;
+    const status = normalizePluginStoreSourceStatus(payload);
+    if (!status) {
+      throw new Error('Plugin store source update returned an invalid status payload');
+    }
+    return status;
   },
 
   async install(

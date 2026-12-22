@@ -896,6 +896,7 @@ func costForChannelStat(stat store.ChannelModelStat, prices map[string]store.Mod
 		ContextThresholdTokens:  stat.ContextThresholdTokens,
 		InputTokens:             stat.InputTokens,
 		OutputTokens:            stat.OutputTokens,
+		ReasoningTokens:         stat.ReasoningTokens,
 		CachedTokens:            stat.CachedTokens,
 		CacheReadTokens:         stat.CacheReadTokens,
 		CacheCreationTokens:     stat.CacheCreationTokens,

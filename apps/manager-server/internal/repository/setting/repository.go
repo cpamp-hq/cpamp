@@ -22,6 +22,7 @@ const embeddedRuntimeDesiredKey = "runtime_desired_v1"
 const automationSettingsKey = "automation_settings_v1"
 const adminCredentialKey = "admin_credential_v1"
 const bootstrapStateKey = "bootstrap_state_v1"
+const cpampPluginSourceKey = "cpamp_plugin_source_v1"
 
 type Repository interface {
 	SaveManagerConfig(ctx context.Context, cfg model.ManagerConfig) error
@@ -49,6 +50,8 @@ type Repository interface {
 	LoadAdminCredential(ctx context.Context) (model.AdminCredential, bool, error)
 	SaveBootstrapState(ctx context.Context, state model.BootstrapState) error
 	LoadBootstrapState(ctx context.Context) (model.BootstrapState, bool, error)
+	SaveCPAMPPluginSourceEnabled(ctx context.Context, enabled bool) error
+	LoadCPAMPPluginSourceEnabled(ctx context.Context) (bool, bool, error)
 	HasHistoricalData(ctx context.Context) (bool, error)
 }
 
@@ -721,6 +724,41 @@ func (r *repository) LoadBootstrapState(ctx context.Context) (model.BootstrapSta
 		return model.BootstrapState{}, false, err
 	}
 	return state, true, nil
+}
+
+type cpampPluginSourceRecord struct {
+	Enabled     bool  `json:"enabled"`
+	UpdatedAtMS int64 `json:"updatedAtMs"`
+}
+
+func (r *repository) SaveCPAMPPluginSourceEnabled(ctx context.Context, enabled bool) error {
+	now := time.Now().UnixMilli()
+	data, err := json.Marshal(cpampPluginSourceRecord{
+		Enabled:     enabled,
+		UpdatedAtMS: now,
+	})
+	if err != nil {
+		return err
+	}
+	return r.saveWithConnectionRevision(ctx, false, func(tx *sql.Tx) error {
+		return upsertSetting(ctx, tx, cpampPluginSourceKey, data, now)
+	})
+}
+
+func (r *repository) LoadCPAMPPluginSourceEnabled(ctx context.Context) (bool, bool, error) {
+	var raw string
+	err := r.db.QueryRowContext(ctx, `select value from settings where key = ?`, cpampPluginSourceKey).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	var record cpampPluginSourceRecord
+	if err := json.Unmarshal([]byte(raw), &record); err != nil {
+		return false, false, err
+	}
+	return record.Enabled, true, nil
 }
 
 func (r *repository) HasHistoricalData(ctx context.Context) (bool, error) {

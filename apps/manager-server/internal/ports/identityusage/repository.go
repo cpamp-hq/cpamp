@@ -52,14 +52,38 @@ type ProjectionState struct {
 	LastProcessedEventID int64
 	TargetEventID        int64
 	LatestEventID        int64
+	// BindingRevision is the source binding revision the checkpoint was built
+	// for. SourceRevision is the authoritative revision at the same instant.
+	// When they differ the projected rows mix two binding revisions: some still
+	// carry the old attribution, some were rebuilt for the new one, and the
+	// checkpoint cannot prove either window complete. A checkpoint that rolled
+	// back to processed=0 keeps its old BindingRevision until the new revision
+	// is committed.
+	BindingRevision int64
+	SourceRevision  int64
+	// UnrebuiltTail is true when a non-ready checkpoint still has projection
+	// rows beyond LastProcessedEventID (e.g. after upgrading from an older
+	// release that published the new binding revision before finishing a
+	// multi-batch rebuild).
+	UnrebuiltTail bool
+}
+
+// StaleBindingRevision reports whether the projection rows cannot be trusted as
+// one consistent binding revision (either the checkpoint revision lags the
+// authoritative source revision, or an incomplete checkpoint has un-rebuilt
+// tail rows beyond LastProcessedEventID).
+func (s ProjectionState) StaleBindingRevision() bool {
+	return s.BindingRevision != s.SourceRevision || s.UnrebuiltTail
 }
 
 // CaughtUp reports whether the projection finished every event Manager can
 // already see. Only a ready checkpoint proves that: a pending or backfilling
 // projection is not caught up even when its frontier is still empty, because an
 // unprocessed window proves nothing about the events it has not read yet.
+// A checkpoint built for an older binding revision is never caught up, even
+// when every event has been visited: the rows seen so far mix revisions.
 func (s ProjectionState) CaughtUp() bool {
-	if s.Status != "ready" {
+	if s.Status != "ready" || s.StaleBindingRevision() {
 		return false
 	}
 	target := s.TargetEventID
@@ -121,6 +145,7 @@ type Window struct {
 	// positive proof that the window is incomplete.
 	UnmappedEvents int64
 }
+
 // KeyRange bounds one Canonical Key's provable window floor [FromMS, toMS).
 // When SlotsFromMS > 0, RecentSlots are sliced across [SlotsFromMS, toMS)
 // while event attribution still enforces FromMS.

@@ -33,6 +33,7 @@ import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import i18n from '@/i18n';
+import enLocale from '@/i18n/locales/en.json';
 import { DropdownMenu } from '@/components/ui/DropdownMenu';
 import { PluginInstallGateModal } from './components/PluginInstallGateModal';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
@@ -692,6 +693,45 @@ describe('PluginsPage installed view features', () => {
       })
     );
 
+    // A trusted CPAMP official entry (cpamp source + cpamp-hq repository) must
+    // skip the gate and reinstall directly, matching the Plugin Store page.
+    mocks.deletePlugin.mockClear();
+    mocks.storeInstall.mockClear();
+    mocks.showConfirmation.mockClear();
+    mocks.storeList.mockResolvedValue({
+      plugins: [
+        {
+          ...nonOfficialStoreEntries[0],
+          storeId: 'cpamp:oauth-plugin',
+          sourceId: 'cpamp',
+          sourceName: 'CPAMP Plugins Store',
+          sourceUrl: 'https://raw.githubusercontent.com/cpamp-hq/plugins-store/main/registry.json',
+          isCpamp: true,
+          isCpampRepository: true,
+          repository: 'https://github.com/cpamp-hq/oauth-plugin',
+        },
+      ],
+    });
+    const trustedReinstallMenu = renderer!.root
+      .findByType(DropdownMenu)
+      .props.items.find((item: { key: string }) => item.key === 'reinstall');
+    act(() => {
+      trustedReinstallMenu?.onClick?.();
+    });
+    const trustedConfirmCalls = mocks.showConfirmation.mock.calls;
+    const trustedConfirm = trustedConfirmCalls[trustedConfirmCalls.length - 1]?.[0];
+    expect(trustedConfirm).toBeTruthy();
+    await act(async () => {
+      await trustedConfirm?.onConfirm?.();
+      await flushPromises();
+    });
+    expect(mocks.deletePlugin).toHaveBeenCalledWith(
+      'oauth-plugin',
+      expect.objectContaining({ apiBase: 'https://cpa.test', managementKey: 'secret' })
+    );
+    expect(mocks.storeInstall).toHaveBeenCalledTimes(1);
+    expect(renderer!.root.findByType(PluginInstallGateModal).props.open).toBe(false);
+
     // Revocation mid-poll aborts waitForPluginState without throwing or emitting success toast.
     vi.useFakeTimers();
     try {
@@ -726,6 +766,56 @@ describe('PluginsPage installed view features', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('renders the CPAMP Native badge and live capability pills from the loaded extension manifest', async () => {
+    mocks.catalog.manifestsByPluginId = {
+      'oauth-plugin': {
+        schemaVersion: 1,
+        ui: { nativeKit: true, shell: 'contained' },
+        drawerTabs: [
+          {
+            id: 'account-overview',
+            target: 'account-detail',
+            providers: ['workbuddy'],
+            label: 'Overview',
+            entry: 'tabs/overview',
+            order: 1,
+          },
+        ],
+        providers: {
+          workbuddy: { oauth: { flow: 'browser' } },
+        },
+      },
+    };
+
+    await renderInstalled();
+
+    const nativeBadge = renderer!.root.findByProps({
+      'data-testid': 'plugin-cpamp-native-oauth-plugin',
+    });
+    expect(extractText(nativeBadge)).toBe(enLocale.plugin_management.cpamp_native_badge);
+    const tree = JSON.stringify(renderer!.toJSON());
+    expect(tree).toContain(enLocale.plugin_management.cpamp_capability_native_kit);
+    expect(tree).toContain(enLocale.plugin_management.cpamp_capability_drawer_tabs);
+    expect(tree).toContain(enLocale.plugin_management.cpamp_capability_oauth);
+
+    // Without a manifest there is no runtime-observed native badge.
+    mocks.catalog.manifestsByPluginId = {};
+    await act(async () => {
+      renderer!.update(
+        <MemoryRouter initialEntries={['/plugins']}>
+          <PluginsPage />
+          <LocationSearchProbe />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': 'plugin-cpamp-native-oauth-plugin' })
+    ).toHaveLength(0);
+    const plainTree = JSON.stringify(renderer!.toJSON());
+    expect(plainTree).not.toContain(enLocale.plugin_management.cpamp_native_badge);
   });
 });
 

@@ -72,7 +72,16 @@ func NewFreshHandler(fresh *FreshRoutes, managerURL, gatewayURL *url.URL, logger
 		}
 		return legacy.Classify(p) == RouteManager
 	})
-	h := NewHandler(NewClassifier(matcher), managerURL, gatewayURL, logger)
+	// retiredMatcher denies the transitional `/v0/management` namespace and its
+	// boundary subpaths only while a Fresh routing projection is active
+	// (`fresh != nil && fresh.Active()`). It is false while Fresh is inactive so
+	// transitional routing retains the legacy Manager ownership for that
+	// namespace; once Fresh is active, Ingress owns the public origin and the
+	// retired namespace is never sent to the Manager or to the model Gateway.
+	retired := ControlMatcherFunc(func(p string) bool {
+		return fresh != nil && fresh.Active() && hasIngressBoundaryPrefix(p, "/v0/management")
+	})
+	h := NewHandler(NewOwnershipClassifier(matcher, retired), managerURL, gatewayURL, logger)
 	h.fresh = fresh
 	h.legacyGateway = legacyGateway
 	return h

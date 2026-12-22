@@ -4193,3 +4193,115 @@ func TestUsageArchiveServiceResumeRejectsRawLossBeyondNextBatchWindow(t *testing
 		})
 	}
 }
+
+func TestUsageArchiveDeleteGateRejectsMidRecoveryAndResumesAfterRecovery(t *testing.T) {
+	service, st, rawDB, _ := newRawArchiveTestService(t, 2, 1)
+	ctx := context.Background()
+
+	keyHash := canonicalArchiveTestHash("archive-recovery-existing-key")
+	if _, err := rawDB.ExecContext(ctx, `insert into gateway_api_key_identities(id, revision, lifecycle, created_at_ms, updated_at_ms) values('key-a', 1, 'active', 100, 100)`); err != nil {
+		t.Fatalf("insert key identity: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `insert into gateway_api_key_source_bindings(api_key_id, runtime_identity, api_key_hash, observed_runtime_generation, first_seen_at_ms, last_seen_at_ms) values('key-a', 'rt-1', ?, '1', 100, 100)`, keyHash); err != nil {
+		t.Fatalf("insert key binding: %v", err)
+	}
+
+	events := archiveTestServiceEvents(4)
+	for i := range events {
+		events[i].APIKeyHash = keyHash
+	}
+	insertArchiveTestEvents(t, st, events)
+	catchUpUsageAggregate(t, st)
+
+	// First archive + delete removes events 1..2 while preserving their canonical projections.
+	first, err := service.CreateArchive(ctx, 2_500)
+	if err != nil {
+		t.Fatalf("create first archive: %v", err)
+	}
+	if _, err := service.ResumeArchive(ctx, first.Run.ID); err != nil {
+		t.Fatalf("archive first run: %v", err)
+	}
+	if _, err := service.VerifyArchive(ctx, first.Run.ID); err != nil {
+		t.Fatalf("verify first run: %v", err)
+	}
+	if _, err := service.DeleteArchive(ctx, first.Run.ID); err != nil {
+		t.Fatalf("delete first run: %v", err)
+	}
+
+	// Add a new unrelated key binding to bump gateway_source_binding_revision.
+	newHash := canonicalArchiveTestHash("archive-recovery-new-key")
+	if _, err := rawDB.ExecContext(ctx, `insert into gateway_api_key_identities(id, revision, lifecycle, created_at_ms, updated_at_ms) values('key-b', 1, 'active', 5000, 5000)`); err != nil {
+		t.Fatalf("insert new key identity: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `insert into gateway_api_key_source_bindings(api_key_id, runtime_identity, api_key_hash, observed_runtime_generation, first_seen_at_ms, last_seen_at_ms) values('key-b', 'rt-1', ?, '1', 5000, 5000)`, newHash); err != nil {
+		t.Fatalf("insert new key binding: %v", err)
+	}
+
+	// Step bounded pages until archive recovery enters replayRetained (status=backfilling)
+	// while still holding the old binding_revision and old checkpoint covering events 1..4.
+	enteredBackfilling := false
+	for i := range 20 {
+		page, err := st.IdentityProjections.CatchUp(ctx, 1, 6_000+int64(i))
+		if err != nil {
+			t.Fatalf("recovery page %d: %v", i, err)
+		}
+		var status string
+		var projRev, srcRev int64
+		if err := rawDB.QueryRowContext(ctx, `select p.status, p.binding_revision, s.revision
+			from gateway_usage_identity_projection_state p
+			join gateway_source_binding_revision s on s.id = 1
+			where p.state_name = 'canonical_identity_v1'`).Scan(&status, &projRev, &srcRev); err != nil {
+			t.Fatal(err)
+		}
+		if status == "backfilling" && page.Pending && projRev < srcRev {
+			enteredBackfilling = true
+			break
+		}
+	}
+	if !enteredBackfilling {
+		t.Fatal("did not observe status=backfilling with stale binding_revision mid-recovery")
+	}
+
+	// Prepare a second archive for retained events 3..4; even though status is
+	// backfilling and checkpoint covers 1..4, the stale binding_revision must
+	// still reject deletion with ErrArchiveCoverageIncomplete.
+	second, err := service.CreateArchive(ctx, 4_500)
+	if err != nil {
+		t.Fatalf("create second archive: %v", err)
+	}
+	if _, err := service.ResumeArchive(ctx, second.Run.ID); err != nil {
+		t.Fatalf("archive second run: %v", err)
+	}
+	if _, err := service.VerifyArchive(ctx, second.Run.ID); err != nil {
+		t.Fatalf("verify second run: %v", err)
+	}
+	if _, err := service.DeleteArchive(ctx, second.Run.ID); !errors.Is(err, ErrArchiveCoverageIncomplete) {
+		t.Fatalf("DeleteArchive mid-recovery (backfilling + stale revision) error = %v, want ErrArchiveCoverageIncomplete", err)
+	}
+	var remainingRaw int
+	if err := rawDB.QueryRowContext(ctx, `select count(*) from usage_events`).Scan(&remainingRaw); err != nil || remainingRaw != 2 {
+		t.Fatalf("raw events after rejected mid-recovery delete = %d, err = %v; want 2", remainingRaw, err)
+	}
+
+	// Complete ONLY canonical identity projection recovery (no unrelated rollups);
+	// once binding_revision matches, deletion succeeds.
+	for i := range 20 {
+		res, err := st.IdentityProjections.CatchUp(ctx, 1, 7_000+int64(i))
+		if err != nil {
+			t.Fatalf("finish recovery page %d: %v", i, err)
+		}
+		if !res.Pending {
+			break
+		}
+	}
+	if _, err := service.DeleteArchive(ctx, second.Run.ID); err != nil {
+		t.Fatalf("DeleteArchive after completed recovery: %v", err)
+	}
+	if err := rawDB.QueryRowContext(ctx, `select count(*) from usage_events`).Scan(&remainingRaw); err != nil || remainingRaw != 0 {
+		t.Fatalf("raw events after post-recovery delete = %d, err = %v; want 0", remainingRaw, err)
+	}
+	var projCount int
+	if err := rawDB.QueryRowContext(ctx, `select count(*) from gateway_usage_identity_projection_v1 where api_key_state = 'mapped' and api_key_id = 'key-a'`).Scan(&projCount); err != nil || projCount != 4 {
+		t.Fatalf("preserved canonical projections = %d, err = %v; want 4", projCount, err)
+	}
+}

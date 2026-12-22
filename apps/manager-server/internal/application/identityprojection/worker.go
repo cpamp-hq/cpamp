@@ -2,6 +2,7 @@ package identityprojection
 
 import (
 	"context"
+	"errors"
 	"log"
 	"sync"
 	"sync/atomic"
@@ -34,6 +35,7 @@ type Worker struct {
 	mu                sync.Mutex
 	phaseOffset       time.Duration
 	busyStreak        int
+	retryArchiveAt    time.Time
 	wg                sync.WaitGroup
 }
 
@@ -144,12 +146,15 @@ func (w *Worker) loop(ctx context.Context, phaseOffset time.Duration) {
 	}
 	defer stopContinuation()
 
-	run := func() {
+	run := func(honorArchiveBackoff bool) {
 		if ctx.Err() != nil {
 			return
 		}
+		if honorArchiveBackoff && w.inArchiveBackoff(time.Now()) {
+			return
+		}
 		stopContinuation()
-		if !w.catchUp(ctx) || ctx.Err() != nil {
+		if !w.catchUpWithPolicy(ctx, honorArchiveBackoff) || ctx.Err() != nil {
 			return
 		}
 		continuationTimer = time.NewTimer(w.continuationDelay)
@@ -195,25 +200,44 @@ func (w *Worker) loop(ctx context.Context, phaseOffset time.Duration) {
 			}
 			ticker = time.NewTicker(w.checkInterval)
 			tickC = ticker.C
-			run()
+			run(false)
 		case <-w.wake:
-			run()
+			run(true)
 		case <-tickC:
-			run()
+			run(false)
 		case <-continuation:
 			continuationTimer = nil
 			continuation = nil
-			run()
+			run(false)
 		}
 	}
 }
 
 func (w *Worker) catchUp(ctx context.Context) bool {
+	return w.catchUpWithPolicy(ctx, true)
+}
+
+func (w *Worker) inArchiveBackoff(now time.Time) bool {
+	w.mu.Lock()
+	until := w.retryArchiveAt
+	w.mu.Unlock()
+	return now.Before(until)
+}
+
+func (w *Worker) setRetryArchiveAt(until time.Time) {
+	w.mu.Lock()
+	w.retryArchiveAt = until
+	w.mu.Unlock()
+}
+
+func (w *Worker) catchUpWithPolicy(ctx context.Context, honorArchiveBackoff bool) bool {
 	if !atomic.CompareAndSwapInt32(&w.running, 0, 1) {
 		return false
 	}
 	defer atomic.StoreInt32(&w.running, 0)
-
+	if honorArchiveBackoff && w.inArchiveBackoff(time.Now()) {
+		return false
+	}
 	pending := false
 	for range w.maxBatches {
 		if ctx.Err() != nil {
@@ -228,6 +252,12 @@ func (w *Worker) catchUp(ctx context.Context) bool {
 			nowMS := time.Now().UnixMilli()
 			result, err := w.repo.CatchUp(ctx, w.batchLimit, nowMS)
 			if err != nil {
+				if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+					return true, false
+				}
+				if errors.Is(err, ports.ErrArchiveEvidence) && !sqliteutil.IsBusyError(err) {
+					w.setRetryArchiveAt(time.Now().Add(w.checkInterval))
+				}
 				if sqliteutil.IsBusyError(err) {
 					w.busyStreak++
 					if w.busyStreak <= defaultMaxConsecutiveBusyContinues {
@@ -243,8 +273,9 @@ func (w *Worker) catchUp(ctx context.Context) bool {
 				}
 				return true, false
 			}
-			if result.Processed > 0 || !result.Pending {
-				w.busyStreak = 0
+			w.busyStreak = 0 // A verification page can progress without writing events.
+			if !result.Pending || result.Processed > 0 {
+				w.setRetryArchiveAt(time.Time{})
 			}
 			if !result.Pending {
 				return true, false

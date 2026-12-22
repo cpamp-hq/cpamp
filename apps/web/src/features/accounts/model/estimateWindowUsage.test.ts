@@ -67,4 +67,57 @@ describe('estimateWindowUsage', () => {
       })
     ).toBeNull();
   });
+
+  it('rejects sub-1% quota progress for percentage projection while allowing an eligible previous fallback', () => {
+    expect(
+      estimateWindowUsage({
+        usedPercent: 0.5,
+        current: { requests: 1, tokens: 10_000, cost: 0.5 },
+      })
+    ).toBeNull();
+    expect(
+      estimateWindowUsage({
+        usedPercent: 0.5,
+        current: { requests: 1, tokens: 10_000, cost: 0.5 },
+        previous: { requests: 40, tokens: 400_000, cost: 4 },
+        previousEligible: true,
+      })
+    ).toEqual({ requests: 40, tokens: 400_000, cost: 4, basis: 'previous' });
+  });
+
+  it('returns null when forecastEligible is false even with usable current and previous metrics', () => {
+    expect(
+      estimateWindowUsage({
+        usedPercent: 20,
+        current: { requests: 10, tokens: 100_000, cost: 1 },
+        previous: { requests: 50, tokens: 500_000, cost: 5 },
+        forecastEligible: false,
+        forecastInputAligned: true,
+        previousEligible: true,
+      })
+    ).toBeNull();
+  });
+
+  it('separates forecastInputAligned from previousEligible when percentage inputs are misaligned', () => {
+    expect(
+      estimateWindowUsage({
+        usedPercent: 2,
+        current: { requests: 10, tokens: 100_000, cost: 257.66 },
+        previous: { requests: 60, tokens: 600_000, cost: 6 },
+        forecastEligible: true,
+        forecastInputAligned: false,
+        previousEligible: true,
+      })
+    ).toEqual({ requests: 60, tokens: 600_000, cost: 6, basis: 'previous' });
+    expect(
+      estimateWindowUsage({
+        usedPercent: 2,
+        current: { requests: 10, tokens: 100_000, cost: 257.66 },
+        previous: { requests: 60, tokens: 600_000, cost: 6 },
+        forecastEligible: true,
+        forecastInputAligned: false,
+        previousEligible: false,
+      })
+    ).toBeNull();
+  });
 });

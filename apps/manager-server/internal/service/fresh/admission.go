@@ -200,7 +200,7 @@ func checkpoint(opts OpenOptions, name string) error {
 // No DB, data key or checkpoint can be created before the pending receipt sync.
 func Open(ctx context.Context, paths sqlite.InspectionPaths, opts OpenOptions) (opened *Opened, err error) {
 	fileBackedKey := strings.TrimSpace(opts.DataKey) == ""
-	admission, err := legacypreflight.AdmitStartup(ctx, paths, legacypreflight.Options{Initialize: opts.Initialize, FreshAdmission: true})
+	admission, err := legacypreflight.AdmitStartup(ctx, paths, legacypreflight.Options{Initialize: opts.Initialize, FreshAdmission: true, DataKey: opts.DataKey})
 	if err != nil {
 		return nil, err
 	}

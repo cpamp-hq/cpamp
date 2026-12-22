@@ -51,7 +51,14 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 	var err error
 	switch {
 	case suffix == "" && r.Method == http.MethodGet:
-		payload, err = svc.Status(r.Context())
+		attemptID, parseErr := parseOptionalStatusAttemptIDQuery(r.URL.RawQuery)
+		if parseErr != nil {
+			err = parseErr
+		} else if attemptID != "" {
+			payload, err = svc.StatusWithAttempt(r.Context(), attemptID)
+		} else {
+			payload, err = svc.Status(r.Context())
+		}
 	case suffix == "/check" && r.Method == http.MethodPost:
 		payload, err = svc.Check(r.Context())
 	case suffix == "/notification" && r.Method == http.MethodPost:
@@ -85,7 +92,7 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		var suErr *updatechecksvc.SelfUpdateError
-		if errors.As(err, &suErr) && suErr != nil && suErr.Code == middleware.TrialHoldErrorCode {
+		if errors.As(err, &suErr) && suErr != nil && (suErr.Code == middleware.TrialHoldErrorCode || suErr.Code == "invalid_request") {
 			writeSelfUpdateError(w, suErr)
 			return
 		}
@@ -96,6 +103,34 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	response.JSON(w, http.StatusOK, payload)
+}
+
+func parseOptionalStatusAttemptIDQuery(rawQuery string) (string, error) {
+	if strings.TrimSpace(rawQuery) == "" {
+		return "", nil
+	}
+	values, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return "", &updatechecksvc.SelfUpdateError{
+			Code:              "invalid_request",
+			Message:           "invalid query string",
+			HTTPStatus:        http.StatusBadRequest,
+			DefiniteRejection: true,
+		}
+	}
+	vals, present := values["attempt_id"]
+	if !present {
+		return "", nil
+	}
+	if len(vals) != 1 || strings.TrimSpace(vals[0]) == "" {
+		return "", &updatechecksvc.SelfUpdateError{
+			Code:              "invalid_request",
+			Message:           "attempt_id query parameter must appear once and be non-empty",
+			HTTPStatus:        http.StatusBadRequest,
+			DefiniteRejection: true,
+		}
+	}
+	return strings.TrimSpace(vals[0]), nil
 }
 
 const (
@@ -191,14 +226,15 @@ func (h *Handler) handleSlot(w http.ResponseWriter, r *http.Request, svc *update
 		response.JSON(w, http.StatusOK, result)
 	case suffix == "/slot/activate" && r.Method == http.MethodPost:
 		var input struct {
-			Version   string `json:"version"`
-			AttemptID string `json:"attempt_id,omitempty"`
+			Version        string `json:"version"`
+			AttemptID      string `json:"attempt_id,omitempty"`
+			ActivationMode string `json:"activation_mode,omitempty"`
 		}
 		if suErr := decodeStrictSlotJSON(w, r, maxSlotJSONBodyBytes, &input); suErr != nil {
 			writeSelfUpdateError(w, suErr)
 			return
 		}
-		result, err := svc.ActivateSlot(r.Context(), input.Version, input.AttemptID)
+		result, err := svc.ActivateSlotWithOptions(r.Context(), input.Version, input.AttemptID, input.ActivationMode)
 		if err != nil {
 			writeSelfUpdateError(w, err)
 			return

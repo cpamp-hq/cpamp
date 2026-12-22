@@ -77,6 +77,7 @@ type cacheAccountingRow struct {
 	Provider                string
 	ExecutorType            string
 	ProviderSnapshot        string
+	AuthType                string
 	ResolvedModel           string
 	RequestedModel          string
 	DisplayModel            string
@@ -367,7 +368,7 @@ func (r *repository) RecordUsageCacheAccountingFailure(ctx context.Context, migr
 
 func readCacheAccountingBatch(ctx context.Context, tx *sql.Tx, lastEventID, targetEventID int64, batchSize int) ([]cacheAccountingRow, error) {
 	result, err := tx.QueryContext(ctx, `select
-		id, coalesce(provider, ''), coalesce(executor_type, ''), coalesce(auth_provider_snapshot, ''),
+		id, coalesce(provider, ''), coalesce(executor_type, ''), coalesce(auth_provider_snapshot, ''), coalesce(auth_type, ''),
 		coalesce(resolved_model, ''), coalesce(requested_model, ''), model, cache_input_mode,
 		input_tokens, output_tokens, reasoning_tokens, cached_tokens, cache_tokens,
 		cache_read_tokens, cache_creation_tokens,
@@ -392,6 +393,7 @@ func readCacheAccountingBatch(ctx context.Context, tx *sql.Tx, lastEventID, targ
 			&row.Provider,
 			&row.ExecutorType,
 			&row.ProviderSnapshot,
+			&row.AuthType,
 			&row.ResolvedModel,
 			&row.RequestedModel,
 			&row.DisplayModel,
@@ -430,6 +432,7 @@ func stageCacheAccountingRow(ctx context.Context, tx *sql.Tx, row cacheAccountin
 		ExecutorType:     row.ExecutorType,
 		Provider:         row.Provider,
 		ProviderSnapshot: row.ProviderSnapshot,
+		AuthType:         row.AuthType,
 		ResolvedModel:    row.ResolvedModel,
 		RequestedModel:   row.RequestedModel,
 		DisplayModel:     row.DisplayModel,
@@ -446,7 +449,7 @@ func stageCacheAccountingRow(ctx context.Context, tx *sql.Tx, row cacheAccountin
 		row.CacheReadTokens,
 		row.CacheCreationTokens,
 	)
-	correctedTotal := correctedDerivedTotal(row, hints, accounting)
+	correctedTotal := correctedDerivedTotal(row, context, hints, accounting)
 	changed := row.StoredMode.String != accounting.Mode ||
 		!equalNullableInt(row.NormalizedUncachedInput, accounting.UncachedInputTokens) ||
 		!equalNullableInt(row.NormalizedTotalInput, accounting.TotalInputTokens) ||
@@ -481,7 +484,7 @@ func stageCacheAccountingRow(ctx context.Context, tx *sql.Tx, row cacheAccountin
 	return true, nil
 }
 
-func correctedDerivedTotal(row cacheAccountingRow, hints usage.RawCacheAccountingHints, accounting usage.CacheAccounting) int64 {
+func correctedDerivedTotal(row cacheAccountingRow, context usage.CacheInputContext, hints usage.RawCacheAccountingHints, accounting usage.CacheAccounting) int64 {
 	if !hints.ValidPayload || hints.HasExplicitTotal {
 		return row.TotalTokens
 	}
@@ -498,11 +501,17 @@ func correctedDerivedTotal(row cacheAccountingRow, hints usage.RawCacheAccountin
 			row.CacheCreationTokens,
 		).TotalInputTokens
 	}
-	oldDerived := oldTotalInput + max(row.OutputTokens, int64(0)) + max(row.ReasoningTokens, int64(0))
-	if row.TotalTokens != oldDerived {
+	separateReasoning := usage.ReasoningTokensSeparateFromOutput(context)
+	oldDerivedIncluded := oldTotalInput + max(row.OutputTokens, int64(0))
+	oldDerivedSeparate := oldDerivedIncluded + max(row.ReasoningTokens, int64(0))
+	if row.TotalTokens != oldDerivedIncluded && row.TotalTokens != oldDerivedSeparate {
 		return row.TotalTokens
 	}
-	return accounting.TotalInputTokens + max(row.OutputTokens, int64(0)) + max(row.ReasoningTokens, int64(0))
+	newDerived := accounting.TotalInputTokens + max(row.OutputTokens, int64(0))
+	if separateReasoning {
+		newDerived += max(row.ReasoningTokens, int64(0))
+	}
+	return newDerived
 }
 
 func equalNullableInt(value sql.NullInt64, want int64) bool {

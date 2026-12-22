@@ -144,6 +144,18 @@ export interface PluginDeleteResult {
   restartRequired: boolean;
 }
 
+export type PluginAdaptationTier = 'native' | 'compatible';
+
+export interface PluginCPAMPAdaptation {
+  tier: PluginAdaptationTier;
+  capabilities: string[];
+  verifiedVersion: string;
+  minCpampVersion: string;
+  minCpaVersion: string;
+  verifiedAt: string;
+  notes?: string;
+}
+
 export interface PluginStoreEntry {
   storeId: string;
   sourceId: string;
@@ -164,6 +176,9 @@ export interface PluginStoreEntry {
   license: string;
   tags: string[];
   locales?: Record<string, PluginLocaleEntry>;
+  isCpamp?: boolean;
+  isCpampRepository?: boolean;
+  cpampAdaptation?: PluginCPAMPAdaptation;
   installed: boolean;
   installedVersion: string;
   path: string;
@@ -182,6 +197,7 @@ export interface PluginStoreSource {
   id: string;
   name: string;
   url: string;
+  isCpamp?: boolean;
 }
 
 export interface PluginStoreSourceError {
@@ -189,6 +205,18 @@ export interface PluginStoreSourceError {
   sourceName: string;
   sourceUrl: string;
   message: string;
+  isCpamp?: boolean;
+}
+
+export interface PluginStoreSourceStatus {
+  mode: 'managed' | 'external' | 'private' | 'unavailable' | string;
+  managed: boolean;
+  editable: boolean;
+  preference: boolean;
+  configured: boolean;
+  sourceUrl: string;
+  sourceName: string;
+  reason?: string;
 }
 
 export interface PluginStoreResponse {

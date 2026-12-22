@@ -34,6 +34,7 @@ import type {
 } from '@/types';
 import type {
   AccountActionCandidatesResponse,
+  AccountQuotaSnapshotQueryResponse,
   AccountQuotaSnapshotWriteEntry,
   CodexInspectionResult,
   CodexInspectionRun,
@@ -9715,6 +9716,108 @@ describe('AccountsPage replacement flows', () => {
       });
       expect(mocks.loadFiles).toHaveBeenCalledWith({ silent: true, throwOnError: true });
       expect(failure).toEqual(new Error('refresh_failed'));
+    });
+
+    it('advances quota and list window-usage refreshes when quota succeeds even if loadFiles fails', async () => {
+      const nowMs = Date.now();
+      const { file, selectionKey } = arrangeClaudeResetQuota();
+      mocks.quotaState.claudeQuota = buildCredentialScopedQuotaRecord(file, {
+        status: 'success',
+        fetchedAtMs: nowMs,
+        windows: [
+          {
+            id: 'seven-day',
+            label: 'Weekly',
+            usedPercent: 45,
+            resetLabel: 'later',
+            resetAtMs: nowMs + 5 * 24 * 60 * 60 * 1000,
+            resetAccuracy: 'exact',
+            limitWindowSeconds: 7 * 24 * 60 * 60,
+          },
+        ],
+        resetStatus: {
+          eligible: true,
+          atLimit: true,
+          nextGrantId: 'winter',
+          cooldownUntil: null,
+          grants: [
+            {
+              id: 'winter',
+              label: 'Winter',
+              resetsTotal: 3,
+              resetsLeft: 2,
+              startsAt: null,
+              endsAt: '2030-01-01T00:00:00Z',
+              usableNow: true,
+              paused: false,
+              useRequiresLimit: true,
+              givesBackWeekly: false,
+              clears: ['seven_day'],
+              percentUsed: {},
+              resetType: 'weekly',
+            },
+          ],
+        },
+      });
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: 'http://manager.local:18317',
+        requestMonitoringAvailable: true,
+        serverCodexInspectionAvailable: false,
+      };
+      const quotaFetch = vi.spyOn(CLAUDE_CONFIG, 'fetchQuota').mockResolvedValue({
+        windows: [
+          {
+            id: 'seven-day',
+            label: 'Weekly',
+            usedPercent: 10,
+            resetLabel: 'later',
+            resetAtMs: nowMs + 5 * 24 * 60 * 60 * 1000,
+            resetAccuracy: 'exact',
+            limitWindowSeconds: 7 * 24 * 60 * 60,
+          },
+        ],
+        quotaInventoryObserved: true,
+        resetStatus: null,
+      });
+      try {
+        mocks.getAccountWindowUsage.mockResolvedValue({ generated_at_ms: nowMs, items: [] });
+        vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue({
+          generated_at_ms: nowMs,
+          items: [],
+        });
+        const renderer = await openClaudeQuotaDetail(selectionKey);
+        await flushPromises();
+        await flushPromises();
+        const reset = renderer.root.findAll(
+          (node) => typeof node.type !== 'string' && node.props.allowNewReset !== undefined
+        );
+        expect(reset).toHaveLength(1);
+        mocks.loadFiles.mockClear();
+        mocks.loadFiles.mockRejectedValueOnce(new Error('auth files unavailable'));
+        mocks.getAccountWindowUsage.mockClear();
+        vi.mocked(accountQuotaSnapshotApi.query).mockClear();
+
+        let failure: unknown;
+        await act(async () => {
+          try {
+            await reset[0].props.onQuotaChanged();
+          } catch (error) {
+            failure = error;
+          }
+        });
+        await flushPromises();
+        await flushPromises();
+        await flushPromises();
+
+        expect(failure).toEqual(new Error('refresh_failed'));
+        expect(vi.mocked(accountQuotaSnapshotApi.query).mock.calls.length).toBeGreaterThanOrEqual(
+          1
+        );
+        expect(mocks.getAccountWindowUsage.mock.calls.length).toBeGreaterThanOrEqual(1);
+      } finally {
+        quotaFetch.mockRestore();
+      }
     });
 
     it('names the account in the Claude reset dialog with the privacy-masked label', async () => {
@@ -26507,6 +26610,861 @@ describe('AccountsPage replacement flows', () => {
 
       expect(storage.getItem('accounts.oauthReauthSessions.v1')).toBeNull();
       expect(mocks.navigate).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('Claude list quota lifecycle forecast consistency', () => {
+    const makeClaudeAccountFile = (name = 'claude-forecast.json', authIndex = 'claude-fc-1') =>
+      ({
+        name,
+        type: 'claude',
+        provider: 'claude',
+        auth_index: authIndex,
+        disabled: false,
+      }) as AuthFileItem;
+
+    const arrangeClaudeListAccount = (options: {
+      nowMs: number;
+      fiveHourUsedPercent: number;
+      sevenDayUsedPercent: number;
+      sevenDayResetAtMs: number;
+      fiveHourResetAtMs: number;
+    }) => {
+      const file = makeClaudeAccountFile();
+      const selectionKey = getAuthFileSelectionKey(file);
+      mocks.files = [file];
+      mocks.authFilesList.mockResolvedValue({ files: [file] });
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: 'http://manager.local:18317',
+        requestMonitoringAvailable: true,
+        serverCodexInspectionAvailable: false,
+      };
+      mocks.quotaState.claudeQuota = buildCredentialScopedQuotaRecord(file, {
+        status: 'success',
+        fetchedAtMs: options.nowMs,
+        windows: [
+          {
+            id: 'five-hour',
+            label: 'Five hours',
+            usedPercent: options.fiveHourUsedPercent,
+            resetLabel: 'later',
+            resetAtMs: options.fiveHourResetAtMs,
+            limitWindowSeconds: 5 * 3600,
+          },
+          {
+            id: 'seven-day',
+            label: 'Weekly',
+            usedPercent: options.sevenDayUsedPercent,
+            resetLabel: 'later',
+            resetAtMs: options.sevenDayResetAtMs,
+            limitWindowSeconds: 7 * 24 * 3600,
+          },
+        ],
+      });
+      return { file, selectionKey };
+    };
+
+    it('recalibrates a Claude 7d window after a same-natural-cycle early reset while keeping 5h ready without extra polling', async () => {
+      vi.useFakeTimers();
+      try {
+        const nowMs = Date.parse('2026-12-20T12:00:00Z');
+        vi.setSystemTime(nowMs);
+        const naturalSevenDayStartMs = nowMs - 5 * 24 * 3600 * 1000;
+        const sevenDayResetAtMs = nowMs + 2 * 24 * 3600 * 1000;
+        const resetDetectedAtMs = nowMs - 5 * 60 * 1000;
+        const fiveHourStartMs = nowMs - 60 * 60 * 1000;
+        const fiveHourResetAtMs = nowMs + 4 * 3600 * 1000;
+        const { selectionKey } = arrangeClaudeListAccount({
+          nowMs,
+          fiveHourUsedPercent: 25,
+          sevenDayUsedPercent: 2,
+          sevenDayResetAtMs,
+          fiveHourResetAtMs,
+        });
+
+        vi.mocked(accountQuotaSnapshotApi.write).mockResolvedValue({
+          observed_at_ms: nowMs,
+          items: [
+            {
+              row_key: selectionKey,
+              account_key: selectionKey,
+              provider: 'claude',
+              inserted_count: 2,
+            },
+          ],
+        });
+        vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue({
+          generated_at_ms: nowMs,
+          items: [
+            {
+              row_key: selectionKey,
+              account_key: selectionKey,
+              provider: 'claude',
+              windows: [
+                {
+                  provider_window_id: 'five-hour',
+                  window_kind: 'five_hour',
+                  window_mode: 'fixed',
+                  model_scope_kind: 'all',
+                  model_ids: [],
+                  source: 'api_query',
+                  observed_at_ms: nowMs,
+                  boundary_accuracy: 'exact',
+                  duration_seconds: 5 * 3600,
+                  cycle_start_ms: fiveHourStartMs,
+                  cycle_end_ms: fiveHourResetAtMs,
+                  remaining_percent: 75,
+                  used_percent: 25,
+                  stale: false,
+                  availability: 'active',
+                  current_cycle: {
+                    id: 12,
+                    activation_id: 1,
+                    state: 'active',
+                    scheduled_start_ms: fiveHourStartMs,
+                    scheduled_end_ms: fiveHourResetAtMs,
+                    actual_start_ms: fiveHourStartMs,
+                    actual_end_ms: undefined,
+                    duration_seconds: 5 * 3600,
+                    boundary_accuracy: 'exact',
+                    end_reason: '',
+                    parent_cycle_id: 11,
+                    forecast_eligible: true,
+                  },
+                },
+                {
+                  provider_window_id: 'seven-day',
+                  window_kind: 'weekly',
+                  window_mode: 'fixed',
+                  model_scope_kind: 'all',
+                  model_ids: [],
+                  source: 'api_query',
+                  observed_at_ms: nowMs,
+                  boundary_accuracy: 'exact',
+                  duration_seconds: 7 * 24 * 3600,
+                  cycle_start_ms: naturalSevenDayStartMs,
+                  cycle_end_ms: sevenDayResetAtMs,
+                  remaining_percent: 98,
+                  used_percent: 2,
+                  stale: false,
+                  availability: 'active',
+                  current_cycle: {
+                    id: 2,
+                    activation_id: 1,
+                    state: 'active',
+                    scheduled_start_ms: naturalSevenDayStartMs,
+                    scheduled_end_ms: sevenDayResetAtMs,
+                    actual_start_ms: resetDetectedAtMs,
+                    actual_end_ms: undefined,
+                    duration_seconds: 7 * 24 * 3600,
+                    boundary_accuracy: 'exact',
+                    end_reason: '',
+                    parent_cycle_id: 1,
+                    forecast_eligible: true,
+                  },
+                  previous_cycle: {
+                    id: 1,
+                    activation_id: 1,
+                    state: 'closed',
+                    scheduled_start_ms: naturalSevenDayStartMs,
+                    scheduled_end_ms: sevenDayResetAtMs,
+                    actual_start_ms: naturalSevenDayStartMs,
+                    actual_end_ms: resetDetectedAtMs,
+                    duration_seconds: 7 * 24 * 3600,
+                    boundary_accuracy: 'exact',
+                    end_reason: 'early_reset',
+                    parent_cycle_id: undefined,
+                    forecast_eligible: false,
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        mocks.getAccountWindowUsage.mockImplementation(async (_base, _key, request) => ({
+          generated_at_ms: nowMs,
+          items: request.windows.map((w) => ({
+            request_key: w.request_key,
+            row_key: w.row_key,
+            window_key: w.window_key,
+            provider_window_id: w.provider_window_id,
+            period: w.period,
+            from_ms: w.from_ms,
+            to_ms: w.to_ms,
+            matched: true,
+            total_requests: 10,
+            success_calls: 10,
+            failure_calls: 0,
+            total_tokens: 100_000,
+            total_cost: w.provider_window_id === 'seven-day' ? 4.5 : 2,
+            success_rate: 1,
+            last_seen_ms: nowMs - 1_000,
+            scope_match_status: 'complete',
+            unmatched_requests: 0,
+            sync_status: 'ready',
+          })),
+        }));
+
+        const renderer = await renderAccountsPage();
+        await flushPromises();
+        await flushPromises();
+
+        expect(accountQuotaSnapshotApi.write).toHaveBeenCalledTimes(1);
+        expect(accountQuotaSnapshotApi.query).toHaveBeenCalledTimes(1);
+        expect(mocks.getAccountWindowUsage).toHaveBeenCalledTimes(1);
+        const usageRequest = mocks.getAccountWindowUsage.mock.calls[0]?.[2] as {
+          windows: Array<{ provider_window_id: string; period: string; from_ms: number }>;
+        };
+        const sevenDayCurrent = usageRequest.windows.find(
+          (item) => item.provider_window_id === 'seven-day' && item.period === 'current'
+        );
+        expect(sevenDayCurrent?.from_ms).toBe(resetDetectedAtMs);
+
+        const card = findAccountCardByKey(renderer, selectionKey);
+        const sevenDayCard = card.findByProps({ 'data-account-quota-window': 'seven-day' });
+        expect(sevenDayCard.props['data-quota-forecast-state']).toBe('recalibrating');
+        expect(
+          sevenDayCard.findAllByProps({ 'data-quota-forecast-state-label': 'recalibrating' })
+        ).toHaveLength(1);
+        expect(readText(sevenDayCard)).toContain('98%');
+        expect(readText(sevenDayCard)).toContain('$4.50');
+        expect(readText(sevenDayCard)).not.toContain('$225');
+
+        const fiveHourCard = card.findByProps({ 'data-account-quota-window': 'five-hour' });
+        expect(fiveHourCard.props['data-quota-forecast-state']).toBe('ready');
+        expect(readText(fiveHourCard)).toContain('$8.00');
+
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(30_000);
+        });
+        await flushPromises();
+        expect(accountQuotaSnapshotApi.write).toHaveBeenCalledTimes(1);
+        expect(accountQuotaSnapshotApi.query).toHaveBeenCalledTimes(1);
+        expect(mocks.getAccountWindowUsage).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('keeps Claude list forecast degraded when snapshot write or query fails', async () => {
+      vi.useFakeTimers();
+      try {
+        const nowMs = Date.parse('2026-12-20T12:00:00Z');
+        vi.setSystemTime(nowMs);
+        const startMs = nowMs - 2 * 24 * 3600 * 1000;
+        const endMs = nowMs + 5 * 24 * 3600 * 1000;
+        const { selectionKey } = arrangeClaudeListAccount({
+          nowMs,
+          fiveHourUsedPercent: 20,
+          sevenDayUsedPercent: 2,
+          sevenDayResetAtMs: endMs,
+          fiveHourResetAtMs: nowMs + 4 * 3600 * 1000,
+        });
+        const scheduledSnapshotResponse = {
+          generated_at_ms: nowMs,
+          items: [
+            {
+              row_key: selectionKey,
+              account_key: selectionKey,
+              provider: 'claude',
+              windows: [
+                {
+                  provider_window_id: 'seven-day',
+                  window_kind: 'weekly',
+                  window_mode: 'fixed' as const,
+                  model_scope_kind: 'all' as const,
+                  model_ids: [],
+                  source: 'api_query' as const,
+                  observed_at_ms: nowMs,
+                  boundary_accuracy: 'exact' as const,
+                  duration_seconds: 7 * 24 * 3600,
+                  cycle_start_ms: startMs,
+                  cycle_end_ms: endMs,
+                  remaining_percent: 98,
+                  used_percent: 2,
+                  stale: false,
+                  availability: 'active',
+                  current_cycle: {
+                    id: 2,
+                    activation_id: 1,
+                    state: 'active',
+                    scheduled_start_ms: startMs,
+                    scheduled_end_ms: endMs,
+                    actual_start_ms: startMs,
+                    actual_end_ms: undefined,
+                    duration_seconds: 7 * 24 * 3600,
+                    boundary_accuracy: 'exact' as const,
+                    end_reason: '',
+                    parent_cycle_id: undefined,
+                    forecast_eligible: true,
+                  },
+                },
+              ],
+            },
+          ],
+        };
+
+        // Case 1: write fails while query still returns a scheduled cycle
+        vi.mocked(accountQuotaSnapshotApi.write).mockRejectedValueOnce(new Error('write failed'));
+        vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValueOnce(scheduledSnapshotResponse);
+        mocks.getAccountWindowUsage.mockImplementation(async (_base, _key, request) => ({
+          generated_at_ms: Date.now(),
+          items: request.windows.map((w) => ({
+            request_key: w.request_key,
+            row_key: w.row_key,
+            window_key: w.window_key,
+            provider_window_id: w.provider_window_id,
+            period: w.period,
+            from_ms: w.from_ms,
+            to_ms: w.to_ms,
+            matched: true,
+            total_requests: 50,
+            success_calls: 50,
+            failure_calls: 0,
+            total_tokens: 1_000_000,
+            total_cost: 257.66,
+            success_rate: 1,
+            last_seen_ms: Date.now() - 1_000,
+            scope_match_status: 'complete',
+            unmatched_requests: 0,
+            sync_status: 'ready',
+          })),
+        }));
+
+        const renderer = await renderAccountsPage();
+        await flushPromises();
+        await flushPromises();
+
+        const cardAfterWriteFail = findAccountCardByKey(renderer, selectionKey);
+        const sevenDayAfterWriteFail = cardAfterWriteFail.findByProps({
+          'data-account-quota-window': 'seven-day',
+        });
+        expect(sevenDayAfterWriteFail.props['data-quota-forecast-state']).toBe(
+          'insufficient_evidence'
+        );
+        expect(
+          sevenDayAfterWriteFail.findAllByProps({
+            'data-quota-forecast-state-label': 'insufficient_evidence',
+          })
+        ).toHaveLength(1);
+        expect(readText(sevenDayAfterWriteFail)).not.toContain('$12.9K');
+
+        // Case 2: subsequent passive 60s refresh fails query while prior cached snapshot remains
+        vi.mocked(accountQuotaSnapshotApi.write).mockResolvedValueOnce({
+          observed_at_ms: nowMs + 60_000,
+          items: [],
+        });
+        vi.mocked(accountQuotaSnapshotApi.query).mockRejectedValueOnce(new Error('query failed'));
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(60_000);
+        });
+        await flushPromises();
+        await flushPromises();
+
+        const cardAfterQueryFail = findAccountCardByKey(renderer, selectionKey);
+        const sevenDayAfterQueryFail = cardAfterQueryFail.findByProps({
+          'data-account-quota-window': 'seven-day',
+        });
+        expect(sevenDayAfterQueryFail.props['data-quota-forecast-state']).toBe(
+          'insufficient_evidence'
+        );
+        expect(readText(sevenDayAfterQueryFail)).not.toContain('$12.9K');
+
+        await act(async () => {
+          renderer.unmount();
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('keeps snapshot-backed Claude list windows eligible for usage queries when live quota is absent', async () => {
+      vi.useFakeTimers();
+      try {
+        const nowMs = Date.parse('2026-12-20T12:00:00Z');
+        vi.setSystemTime(nowMs);
+        const naturalStartMs = nowMs - 5 * 24 * 3600 * 1000;
+        const naturalEndMs = nowMs + 2 * 24 * 3600 * 1000;
+        const resetDetectedAtMs = nowMs - 5 * 60 * 1000;
+        const file = makeClaudeAccountFile('claude-snap-only.json', 'claude-snap-1');
+        const selectionKey = getAuthFileSelectionKey(file);
+        mocks.files = [file];
+        mocks.authFilesList.mockResolvedValue({ files: [file] });
+        mocks.panelFeatureAvailability = {
+          checking: false,
+          managerServiceBase: 'http://manager.local:18317',
+          requestMonitoringAvailable: true,
+          serverCodexInspectionAvailable: false,
+        };
+        mocks.quotaState.claudeQuota = {};
+
+        vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValueOnce({
+          generated_at_ms: nowMs,
+          items: [
+            {
+              row_key: selectionKey,
+              account_key: selectionKey,
+              provider: 'claude',
+              windows: [
+                {
+                  provider_window_id: 'seven-day',
+                  window_kind: 'weekly',
+                  window_mode: 'fixed',
+                  model_scope_kind: 'all',
+                  model_ids: [],
+                  source: 'api_query',
+                  observed_at_ms: nowMs,
+                  boundary_accuracy: 'exact',
+                  duration_seconds: 7 * 24 * 3600,
+                  cycle_start_ms: naturalStartMs,
+                  cycle_end_ms: naturalEndMs,
+                  remaining_percent: 98,
+                  used_percent: 2,
+                  stale: false,
+                  availability: 'active',
+                  current_cycle: {
+                    id: 2,
+                    activation_id: 1,
+                    state: 'active',
+                    scheduled_start_ms: naturalStartMs,
+                    scheduled_end_ms: naturalEndMs,
+                    actual_start_ms: resetDetectedAtMs,
+                    actual_end_ms: undefined,
+                    duration_seconds: 7 * 24 * 3600,
+                    boundary_accuracy: 'exact',
+                    end_reason: '',
+                    parent_cycle_id: 1,
+                    forecast_eligible: true,
+                  },
+                  previous_cycle: {
+                    id: 1,
+                    activation_id: 1,
+                    state: 'closed',
+                    scheduled_start_ms: naturalStartMs,
+                    scheduled_end_ms: naturalEndMs,
+                    actual_start_ms: naturalStartMs,
+                    actual_end_ms: resetDetectedAtMs,
+                    duration_seconds: 7 * 24 * 3600,
+                    boundary_accuracy: 'exact',
+                    end_reason: 'early_reset',
+                    parent_cycle_id: undefined,
+                    forecast_eligible: false,
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        mocks.getAccountWindowUsage.mockImplementation(async (_base, _key, request) => ({
+          generated_at_ms: nowMs,
+          items: request.windows.map((w) => ({
+            request_key: w.request_key,
+            row_key: w.row_key,
+            window_key: w.window_key,
+            provider_window_id: w.provider_window_id,
+            period: w.period,
+            from_ms: w.from_ms,
+            to_ms: w.to_ms,
+            matched: true,
+            total_requests: 4,
+            success_calls: 4,
+            failure_calls: 0,
+            total_tokens: 40_000,
+            total_cost: 1.5,
+            success_rate: 1,
+            last_seen_ms: nowMs - 1_000,
+            scope_match_status: 'complete',
+            unmatched_requests: 0,
+            sync_status: 'ready',
+          })),
+        }));
+
+        const renderer = await renderAccountsPage();
+        await flushPromises();
+        await flushPromises();
+
+        expect(mocks.getAccountWindowUsage).toHaveBeenCalledTimes(1);
+        const usageRequest = mocks.getAccountWindowUsage.mock.calls[0]?.[2] as {
+          windows: Array<{ provider_window_id: string; period: string; from_ms: number }>;
+        };
+        const sevenDayCurrent = usageRequest.windows.find(
+          (item) => item.provider_window_id === 'seven-day' && item.period === 'current'
+        );
+        expect(sevenDayCurrent?.from_ms).toBe(resetDetectedAtMs);
+
+        const card = findAccountCardByKey(renderer, selectionKey);
+        const sevenDayCard = card.findByProps({ 'data-account-quota-window': 'seven-day' });
+        expect(sevenDayCard.props['data-quota-forecast-state']).toBe('recalibrating');
+        expect(readText(sevenDayCard)).toContain('$1.50');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('does not trigger list quota snapshot sync for non-Claude rows', async () => {
+      const file = makeCodexFile('codex-no-snap.json', 'auth-no-snap', 'nosnap@example.com');
+      mocks.files = [file];
+      mocks.authFilesList.mockResolvedValue({ files: [file] });
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: 'http://manager.local:18317',
+        requestMonitoringAvailable: true,
+        serverCodexInspectionAvailable: false,
+      };
+      mocks.quotaState.codexQuota = {
+        ...buildCredentialScopedQuotaRecord(file, {
+          status: 'success',
+          windows: [
+            {
+              id: 'five-hour',
+              label: '5h',
+              usedPercent: 20,
+              resetLabel: '3h',
+              resetAtMs: Date.now() + 3 * 3600 * 1000,
+              resetAccuracy: 'exact',
+              limitWindowSeconds: 5 * 3600,
+              modelScope: CODEX_MAIN_SCOPE,
+            },
+          ],
+        }),
+      };
+      mocks.getAccountWindowUsage.mockResolvedValue({ generated_at_ms: Date.now(), items: [] });
+      vi.mocked(accountQuotaSnapshotApi.write).mockClear();
+      vi.mocked(accountQuotaSnapshotApi.query).mockClear();
+
+      await renderAccountsPage();
+      await flushPromises();
+
+      expect(mocks.getAccountWindowUsage).toHaveBeenCalledTimes(1);
+      expect(accountQuotaSnapshotApi.write).not.toHaveBeenCalled();
+      expect(accountQuotaSnapshotApi.query).not.toHaveBeenCalled();
+    });
+
+    it('coalesces concurrent Claude list and detail snapshot syncs without dropping detail usage', async () => {
+      vi.useFakeTimers();
+      try {
+        const nowMs = Date.parse('2026-12-20T12:00:00Z');
+        vi.setSystemTime(nowMs);
+        const naturalSevenDayStartMs = nowMs - 5 * 24 * 3600 * 1000;
+        const sevenDayResetAtMs = nowMs + 2 * 24 * 3600 * 1000;
+        const resetDetectedAtMs = nowMs - 5 * 60 * 1000;
+        const fiveHourStartMs = nowMs - 60 * 60 * 1000;
+        const fiveHourResetAtMs = nowMs + 4 * 3600 * 1000;
+        const { selectionKey } = arrangeClaudeListAccount({
+          nowMs,
+          fiveHourUsedPercent: 25,
+          sevenDayUsedPercent: 2,
+          sevenDayResetAtMs,
+          fiveHourResetAtMs,
+        });
+        mocks.location = {
+          pathname: '/accounts',
+          search: `?account=${encodeURIComponent(selectionKey)}&tab=quota`,
+        };
+        vi.mocked(accountQuotaSnapshotApi.write).mockResolvedValue({
+          observed_at_ms: nowMs,
+          items: [
+            {
+              row_key: selectionKey,
+              account_key: selectionKey,
+              provider: 'claude',
+              inserted_count: 2,
+            },
+          ],
+        });
+        vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue({
+          generated_at_ms: nowMs,
+          items: [
+            {
+              row_key: selectionKey,
+              account_key: selectionKey,
+              provider: 'claude',
+              windows: [
+                {
+                  provider_window_id: 'five-hour',
+                  window_kind: 'five_hour',
+                  window_mode: 'fixed',
+                  model_scope_kind: 'all',
+                  model_ids: [],
+                  source: 'api_query',
+                  observed_at_ms: nowMs,
+                  boundary_accuracy: 'exact',
+                  duration_seconds: 5 * 3600,
+                  cycle_start_ms: fiveHourStartMs,
+                  cycle_end_ms: fiveHourResetAtMs,
+                  remaining_percent: 75,
+                  used_percent: 25,
+                  stale: false,
+                  availability: 'active',
+                  current_cycle: {
+                    id: 12,
+                    activation_id: 1,
+                    state: 'active',
+                    scheduled_start_ms: fiveHourStartMs,
+                    scheduled_end_ms: fiveHourResetAtMs,
+                    actual_start_ms: fiveHourStartMs,
+                    actual_end_ms: undefined,
+                    duration_seconds: 5 * 3600,
+                    boundary_accuracy: 'exact',
+                    end_reason: '',
+                    parent_cycle_id: 11,
+                    forecast_eligible: true,
+                  },
+                },
+                {
+                  provider_window_id: 'seven-day',
+                  window_kind: 'weekly',
+                  window_mode: 'fixed',
+                  model_scope_kind: 'all',
+                  model_ids: [],
+                  source: 'api_query',
+                  observed_at_ms: nowMs,
+                  boundary_accuracy: 'exact',
+                  duration_seconds: 7 * 24 * 3600,
+                  cycle_start_ms: naturalSevenDayStartMs,
+                  cycle_end_ms: sevenDayResetAtMs,
+                  remaining_percent: 98,
+                  used_percent: 2,
+                  stale: false,
+                  availability: 'active',
+                  current_cycle: {
+                    id: 2,
+                    activation_id: 1,
+                    state: 'active',
+                    scheduled_start_ms: naturalSevenDayStartMs,
+                    scheduled_end_ms: sevenDayResetAtMs,
+                    actual_start_ms: resetDetectedAtMs,
+                    actual_end_ms: undefined,
+                    duration_seconds: 7 * 24 * 3600,
+                    boundary_accuracy: 'exact',
+                    end_reason: '',
+                    parent_cycle_id: 1,
+                    forecast_eligible: true,
+                  },
+                  previous_cycle: {
+                    id: 1,
+                    activation_id: 1,
+                    state: 'closed',
+                    scheduled_start_ms: naturalSevenDayStartMs,
+                    scheduled_end_ms: sevenDayResetAtMs,
+                    actual_start_ms: naturalSevenDayStartMs,
+                    actual_end_ms: resetDetectedAtMs,
+                    duration_seconds: 7 * 24 * 3600,
+                    boundary_accuracy: 'exact',
+                    end_reason: 'early_reset',
+                    parent_cycle_id: undefined,
+                    forecast_eligible: false,
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        mocks.getAccountWindowUsage.mockImplementation(async (_base, _key, request) => ({
+          generated_at_ms: nowMs,
+          items: request.windows.map((w) => ({
+            request_key: w.request_key,
+            row_key: w.row_key,
+            window_key: w.window_key,
+            provider_window_id: w.provider_window_id,
+            period: w.period,
+            from_ms: w.from_ms,
+            to_ms: w.to_ms,
+            matched: true,
+            total_requests: 10,
+            success_calls: 10,
+            failure_calls: 0,
+            total_tokens: 100_000,
+            total_cost: w.provider_window_id === 'seven-day' ? 4.5 : 2,
+            success_rate: 1,
+            last_seen_ms: nowMs - 1_000,
+            scope_match_status: 'complete',
+            unmatched_requests: 0,
+            sync_status: 'ready',
+          })),
+        }));
+
+        const renderer = await renderAccountsPage();
+        await flushPromises();
+        await flushPromises();
+
+        // Concurrent list + detail deep-link share one write and one query for the row.
+        expect(accountQuotaSnapshotApi.write).toHaveBeenCalledTimes(1);
+        expect(accountQuotaSnapshotApi.query).toHaveBeenCalledTimes(1);
+        expect(mocks.getAccountWindowUsage).toHaveBeenCalledTimes(2);
+        for (const call of mocks.getAccountWindowUsage.mock.calls) {
+          const usageRequest = call[2] as {
+            windows: Array<{ provider_window_id: string; period: string; from_ms: number }>;
+          };
+          const sevenDayCurrent = usageRequest.windows.find(
+            (item) => item.provider_window_id === 'seven-day' && item.period === 'current'
+          );
+          expect(sevenDayCurrent?.from_ms).toBe(resetDetectedAtMs);
+        }
+
+        const listCard = findAccountCardByKey(renderer, selectionKey);
+        const listSevenDay = listCard.findByProps({ 'data-account-quota-window': 'seven-day' });
+        expect(listSevenDay.props['data-quota-forecast-state']).toBe('recalibrating');
+        expect(readText(listSevenDay)).toContain('$4.50');
+
+        const detailRecalibrating = renderer.root.findAllByProps({
+          'data-quota-forecast-state': 'recalibrating',
+        });
+        expect(detailRecalibrating.length).toBeGreaterThanOrEqual(2);
+        expect(readText(renderer.root)).toContain('$4.50');
+        expect(
+          renderer.root.findAllByProps({ 'data-quota-forecast-state': 'insufficient_evidence' })
+        ).toHaveLength(0);
+
+        await act(async () => {
+          renderer.unmount();
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('commits the surviving caller snapshot and degraded state when a concurrent caller aborts', async () => {
+      vi.useFakeTimers();
+      try {
+        const nowMs = Date.parse('2026-12-20T12:00:00Z');
+        vi.setSystemTime(nowMs);
+        const naturalSevenDayStartMs = nowMs - 5 * 24 * 3600 * 1000;
+        const sevenDayResetAtMs = nowMs + 2 * 24 * 3600 * 1000;
+        const resetDetectedAtMs = nowMs - 5 * 60 * 1000;
+        const { selectionKey } = arrangeClaudeListAccount({
+          nowMs,
+          fiveHourUsedPercent: 25,
+          sevenDayUsedPercent: 2,
+          sevenDayResetAtMs,
+          fiveHourResetAtMs: nowMs + 4 * 3600 * 1000,
+        });
+
+        let resolveListQuery!: (value: AccountQuotaSnapshotQueryResponse) => void;
+        const listQueryPromise = new Promise<AccountQuotaSnapshotQueryResponse>((resolve) => {
+          resolveListQuery = resolve;
+        });
+        let capturedListQuerySignal: AbortSignal | undefined;
+        vi.mocked(accountQuotaSnapshotApi.write).mockRejectedValueOnce(new Error('write failed'));
+        vi.mocked(accountQuotaSnapshotApi.query).mockImplementationOnce(
+          (_base, _key, _accounts, _options, signal) => {
+            capturedListQuerySignal = signal;
+            return listQueryPromise;
+          }
+        );
+        mocks.getAccountWindowUsage.mockImplementation(async (_base, _key, request) => ({
+          generated_at_ms: nowMs,
+          items: request.windows.map((w) => ({
+            request_key: w.request_key,
+            row_key: w.row_key,
+            window_key: w.window_key,
+            provider_window_id: w.provider_window_id,
+            period: w.period,
+            from_ms: w.from_ms,
+            to_ms: w.to_ms,
+            matched: true,
+            total_requests: 10,
+            success_calls: 10,
+            failure_calls: 0,
+            total_tokens: 100_000,
+            total_cost: 4.5,
+            success_rate: 1,
+            last_seen_ms: nowMs - 1_000,
+            scope_match_status: 'complete',
+            unmatched_requests: 0,
+            sync_status: 'ready',
+          })),
+        }));
+
+        const renderer = await renderAccountsPage();
+        await flushPromises();
+        expect(accountQuotaSnapshotApi.query).toHaveBeenCalledTimes(1);
+
+        // Open detail quota tab while list sync is in flight (joins the row),
+        // then immediately switch to overview tab to abort the detail caller.
+        await act(async () => {
+          findAccountDetailRegion(renderer, selectionKey, 'quota').props.onClick({
+            stopPropagation: vi.fn(),
+          });
+        });
+        await flushPromises();
+        await act(async () => {
+          findHostButtonByText(renderer, 'accounts.detail_tab_overview').props.onClick();
+        });
+        await flushPromises();
+
+        expect(accountQuotaSnapshotApi.query).toHaveBeenCalledTimes(1);
+        expect(capturedListQuerySignal?.aborted).toBe(false);
+        await act(async () => {
+          resolveListQuery({
+            generated_at_ms: nowMs,
+            items: [
+              {
+                row_key: selectionKey,
+                account_key: selectionKey,
+                provider: 'claude',
+                windows: [
+                  {
+                    provider_window_id: 'seven-day',
+                    window_kind: 'weekly',
+                    window_mode: 'fixed',
+                    model_scope_kind: 'all',
+                    model_ids: [],
+                    source: 'api_query',
+                    observed_at_ms: nowMs,
+                    boundary_accuracy: 'exact',
+                    duration_seconds: 7 * 24 * 3600,
+                    cycle_start_ms: naturalSevenDayStartMs,
+                    cycle_end_ms: sevenDayResetAtMs,
+                    remaining_percent: 98,
+                    used_percent: 2,
+                    stale: false,
+                    availability: 'active',
+                    current_cycle: {
+                      id: 2,
+                      activation_id: 1,
+                      state: 'active',
+                      scheduled_start_ms: naturalSevenDayStartMs,
+                      scheduled_end_ms: sevenDayResetAtMs,
+                      actual_start_ms: resetDetectedAtMs,
+                      actual_end_ms: undefined,
+                      duration_seconds: 7 * 24 * 3600,
+                      boundary_accuracy: 'exact',
+                      end_reason: '',
+                      parent_cycle_id: 1,
+                      forecast_eligible: true,
+                    },
+                  },
+                ],
+              },
+            ],
+          });
+        });
+        await flushPromises();
+        await flushPromises();
+
+        expect(mocks.getAccountWindowUsage).toHaveBeenCalledTimes(1);
+        const usageRequest = mocks.getAccountWindowUsage.mock.calls[0]?.[2] as {
+          windows: Array<{ provider_window_id: string; period: string; from_ms: number }>;
+        };
+        const sevenDayCurrent = usageRequest.windows.find(
+          (item) => item.provider_window_id === 'seven-day' && item.period === 'current'
+        );
+        expect(sevenDayCurrent?.from_ms).toBe(resetDetectedAtMs);
+
+        const listCard = findAccountCardByKey(renderer, selectionKey);
+        const listSevenDay = listCard.findByProps({ 'data-account-quota-window': 'seven-day' });
+        expect(listSevenDay.props['data-quota-forecast-state']).toBe('insufficient_evidence');
+        expect(readText(listSevenDay)).toContain('$4.50');
+        expect(readText(listSevenDay)).not.toContain('$225');
+
+        await act(async () => {
+          renderer.unmount();
+        });
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 });

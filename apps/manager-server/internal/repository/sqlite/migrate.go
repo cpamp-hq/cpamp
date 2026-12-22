@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/buildinfo"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	quotasnapshotrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/quotasnapshot"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageprojection"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/updatecheck"
@@ -436,6 +437,17 @@ func Migrate(db *sql.DB) error {
 	minimum, recordedGeneration, err := checkSchemaCompatibilityOn(ctx, db)
 	if err != nil {
 		return err
+	}
+	if middleware.IsProcessStartupWriteFreezeActive() && recordedGeneration > 0 {
+		for _, pragma := range []string{
+			`pragma busy_timeout = 5000`,
+			`pragma foreign_keys = ON`,
+		} {
+			if _, err := db.Exec(pragma); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	targetGen := effectiveCurrentSchemaGeneration()
 	if recordedGeneration > 0 && recordedGeneration < targetGen {

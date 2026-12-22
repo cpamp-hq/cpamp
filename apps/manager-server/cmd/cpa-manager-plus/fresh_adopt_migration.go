@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/fresh"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshadopt"
@@ -561,6 +562,14 @@ func (a *freshApplication) reconcileCompletedAdoption(ctx context.Context) adopt
 	if a == nil || a.store == nil || a.keyApply == nil {
 		return adoptCompletion{status: http.StatusConflict, code: "adopt_installation_conflict"}
 	}
+	if middleware.IsProcessStartupWriteFreezeActive() {
+		return adoptCompletion{status: http.StatusServiceUnavailable, code: middleware.TrialHoldErrorCode}
+	}
+	doneMutation, blocked := middleware.BeginBackgroundMutation()
+	if blocked {
+		return adoptCompletion{status: http.StatusServiceUnavailable, code: middleware.TrialHoldErrorCode}
+	}
+	defer doneMutation()
 	a.adoptMigrationMu.Lock()
 	var didBackfill bool
 	var completedOp bootstrap.FreshOperation

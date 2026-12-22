@@ -279,7 +279,12 @@ const messages = {
   disableCoolingHelp: ['Turn CPA\'s credential cooling off entirely.', '完全关闭 CPA 的凭据冷却。', '完全關閉 CPA 的憑證冷卻。', 'Полностью отключает охлаждение учётных данных.'],
   persistCoolingHelp: ['Keep cooldown state across restarts.', '重启后保留冷却状态。', '重啟後保留冷卻狀態。', 'Сохраняет состояние охлаждения между перезапусками.'],
   transientHelp: ['How long a transient upstream error keeps a credential out of rotation.', '上游瞬时错误让凭据退出轮换的时长。', '上游瞬時錯誤讓憑證退出輪換的時長。', 'Как долго временная ошибка исключает учётные данные.'],
-  proxyHelp: ['Outbound proxy CPA uses. Credentials in the URL are refused here.', 'CPA 使用的出站代理。此处拒绝带凭据的 URL。', 'CPA 使用的出站代理。此處拒絕帶憑證的 URL。', 'Исходящий прокси CPA. URL с учётными данными здесь отклоняется.'],
+  proxyHelp: [
+    'Outbound proxy URL used by CPA (for example http://, https://, socks5://, socks5h://, or direct).',
+    'CPA 使用的出站代理地址（支持 http://、https://、socks5://、socks5h:// 或 direct）。',
+    'CPA 使用的出站代理位址（支援 http://、https://、socks5://、socks5h:// 或 direct）。',
+    'Исходящий прокси-адрес для CPA (поддерживаются http://, https://, socks5://, socks5h:// или direct).',
+  ],
   headersPassHelp: ['Forward the filtered client headers CPA already accepts.', '透传 CPA 已接受的客户端请求头。', '透傳 CPA 已接受的用戶端標頭。', 'Передавать отфильтрованные заголовки клиента.'],
   keepaliveHelp: ['Interval in seconds between keepalive frames on non-streaming responses.', '非流式响应的保活帧间隔秒数。', '非串流回應的保活幀間隔秒數。', 'Интервал кадров поддержания для непоточных ответов, сек.'],
   sseHelp: ['Interval in seconds between keepalive frames on streamed responses.', '流式响应的保活帧间隔秒数。', '串流回應的保活幀間隔秒數。', 'Интервал кадров поддержания для потоковых ответов, сек.'],

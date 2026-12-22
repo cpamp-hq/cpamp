@@ -105,10 +105,10 @@ func gatewayConfigReply(w http.ResponseWriter, v any, e error) {
 	}
 	switch {
 	case errors.As(e, &rejection):
-		// A refusal this Manager decided before CPA was asked: the proxy-URL
-		// credential rule, or a value outside the private profile's range. Only
-		// a bounded Manager code reaches the wire; anything else would turn a
-		// string the Manager does not own into page behaviour.
+		// A refusal this Manager decided before CPA was asked: the request shape,
+		// a source-mode validation failure, or a value outside the private
+		// profile's range. Only a bounded Manager code reaches the wire; anything
+		// else would turn a string the Manager does not own into page behaviour.
 		pageCode := rejection.Code
 		if !freshconfig.ManagerCode(pageCode) {
 			pageCode = "invalid_config_request"
@@ -311,9 +311,6 @@ func (a *freshApplication) gatewayConfiguration(w http.ResponseWriter, r *http.R
 			return
 		}
 		if err := freshconfig.ValidateGroupRequest(parts[1], q); err != nil {
-			// The one rule this Manager decides while validating the shape is a
-			// proxy URL carrying credentials: it names the field the user must
-			// fix, so it is a refusal, not a malformed request.
 			gatewayConfigReply(w, nil, err)
 			return
 		}

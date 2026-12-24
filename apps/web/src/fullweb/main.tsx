@@ -4,16 +4,18 @@ import { AppBackground } from '../components/common/AppBackground';
 import { SplashScreen } from '../components/common/SplashScreen';
 import { isInitialRoutingContext, readRoutingContext } from './routingContext';
 import { activateFreshLanguage, bootstrapFreshLanguagePack } from './freshLanguage';
+import { resolveInitialLanguageSync } from '../i18n/runtime/bootstrap';
 import { BOOTSTRAP_UI, consumeHandoff, createBootstrapTransport } from './bootstrapTransport';
 import { FreshBootstrapPage } from './FreshBootstrapPage';
 import '../styles/global.scss';
 import './carrier.css';
 
 // Apply the synchronous language before anything renders so built-in/bundled
-// locales never flash the browser default, then hydrate any external language
-// pack from IndexedDB within a bounded timeout (zero Registry network calls).
+// locales never flash the browser default. When the persisted preference is an
+// external locale pack in IndexedDB, gate the first localized render on the
+// bounded fail-soft hydration (zero Registry network calls).
+const initialLanguage = resolveInitialLanguageSync();
 activateFreshLanguage();
-void bootstrapFreshLanguagePack();
 const context = readRoutingContext(document);
 const root = createRoot(document.getElementById('root')!);
 const FreshConsolePage = lazy(() =>
@@ -29,43 +31,51 @@ const render = (page: ReactNode) =>
       <div className="app-content">{page}</div>
     </>
   );
-if (window.location.pathname === BOOTSTRAP_UI) {
-  let transport = createBootstrapTransport();
-  let mount = 0;
-  const openHandoff = () => {
-    const handoff = consumeHandoff(window.location, window.history);
-    transport.clear();
-    transport = createBootstrapTransport();
-    render(<FreshBootstrapPage key={++mount} handoff={handoff} transport={transport} />);
-  };
-  // Pasting a host-issued link into this already-open page may navigate only
-  // the fragment. Retire the previous in-memory authority before remounting.
-  window.addEventListener('hashchange', openHandoff);
-  openHandoff();
-} else if (isInitialRoutingContext(document)) {
-  // An uncommitted initial route is a verification candidate, never a handoff
-  // consumer or an active Console. Strip any fragment and show Bootstrap status.
-  const stripFragment = () => {
-    if (window.location.hash) {
-      window.history.replaceState(null, '', window.location.pathname + window.location.search);
-    }
-  };
-  window.addEventListener('hashchange', stripFragment);
-  stripFragment();
-  render(<FreshBootstrapPage handoff={null} transport={createBootstrapTransport()} />);
-} else if (!context) {
-  render(<p>Routing authority unavailable</p>);
+const mountApp = () => {
+  if (window.location.pathname === BOOTSTRAP_UI) {
+    let transport = createBootstrapTransport();
+    let mount = 0;
+    const openHandoff = () => {
+      const handoff = consumeHandoff(window.location, window.history);
+      transport.clear();
+      transport = createBootstrapTransport();
+      render(<FreshBootstrapPage key={++mount} handoff={handoff} transport={transport} />);
+    };
+    // Pasting a host-issued link into this already-open page may navigate only
+    // the fragment. Retire the previous in-memory authority before remounting.
+    window.addEventListener('hashchange', openHandoff);
+    openHandoff();
+  } else if (isInitialRoutingContext(document)) {
+    // An uncommitted initial route is a verification candidate, never a handoff
+    // consumer or an active Console. Strip any fragment and show Bootstrap status.
+    const stripFragment = () => {
+      if (window.location.hash) {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      }
+    };
+    window.addEventListener('hashchange', stripFragment);
+    stripFragment();
+    render(<FreshBootstrapPage handoff={null} transport={createBootstrapTransport()} />);
+  } else if (!context) {
+    render(<p>Routing authority unavailable</p>);
+  } else {
+    // The Fresh shell owns the host route prefix and the existing CPAMP pages
+    // mount their own BrowserRouter at the authenticated seam. Keeping this
+    // entry point unwrapped avoids a second data-router basename competing with
+    // MainLayout's established `/console/...` navigation while preserving the
+    // technical carrier as a lazy, directly addressable boundary.
+    const basePath = context.basePath.replace(/\/+$/, '');
+    const isTechnicalRoute = window.location.pathname === `${basePath}/technical-route`;
+    render(
+      <Suspense fallback={<SplashScreen />}>
+        {isTechnicalRoute ? <ConsoleCarrier /> : <FreshConsolePage context={context} />}
+      </Suspense>
+    );
+  }
+};
+if (initialLanguage.needsAsyncHydration) {
+  void bootstrapFreshLanguagePack().finally(mountApp);
 } else {
-  // The Fresh shell owns the host route prefix and the existing CPAMP pages
-  // mount their own BrowserRouter at the authenticated seam. Keeping this
-  // entry point unwrapped avoids a second data-router basename competing with
-  // MainLayout's established `/console/...` navigation while preserving the
-  // technical carrier as a lazy, directly addressable boundary.
-  const basePath = context.basePath.replace(/\/+$/, '');
-  const isTechnicalRoute = window.location.pathname === `${basePath}/technical-route`;
-  render(
-    <Suspense fallback={<SplashScreen />}>
-      {isTechnicalRoute ? <ConsoleCarrier /> : <FreshConsolePage context={context} />}
-    </Suspense>
-  );
+  mountApp();
+  void bootstrapFreshLanguagePack();
 }

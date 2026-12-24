@@ -241,5 +241,24 @@ describe('Community Registry Client fetchCatalog & downloadLanguagePack', () => 
     const pending = abortClient.downloadLanguagePack(artifact.entry, { signal: controller.signal });
     controller.abort();
     expect(await pending).toMatchObject({ ok: false, code: 'aborted' });
+
+    // Abort after fetch resolved (while baseline is still loading) must still abort cleanly
+    const lateController = new AbortController();
+    let resolveBaseline!: (value: ReadonlyMap<string, string>) => void;
+    const slowBaseline = new Promise<ReadonlyMap<string, string>>((resolve) => {
+      resolveBaseline = resolve;
+    });
+    const lateAbortClient = createRegistryClient({
+      fetch: (async () => new Response(artifact.body, { status: 200 })) as unknown as typeof fetch,
+      timeoutMs: 5000,
+      loadEnglishBaseline: () => slowBaseline,
+    });
+    const latePending = lateAbortClient.downloadLanguagePack(artifact.entry, {
+      signal: lateController.signal,
+    });
+    await Promise.resolve();
+    lateController.abort();
+    expect(await latePending).toMatchObject({ ok: false, code: 'aborted' });
+    resolveBaseline(ENGLISH_MESSAGES);
   });
 });

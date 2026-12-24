@@ -83,7 +83,10 @@ function createMemoryPackStorage(options?: {
         .sort((a, b) => a.locale.localeCompare(b.locale));
       return { ok: true, value: metas };
     },
-    async putPack(record: InstalledLanguagePackRecord) {
+    async putPack(
+      record: InstalledLanguagePackRecord,
+      writeOptions?: { allowSourceChange?: boolean }
+    ) {
       state.putCalls += 1;
       if (!state.available) {
         return { ok: false, unavailable: true, error: 'IndexedDB unavailable' };
@@ -95,8 +98,20 @@ function createMemoryPackStorage(options?: {
           error: state.failPut.error ?? 'Write failed',
         };
       }
+      const existing = records.get(record.locale);
+      if (
+        existing &&
+        existing.source !== record.source &&
+        !writeOptions?.allowSourceChange
+      ) {
+        return {
+          ok: false,
+          conflict: toInstalledPackMeta(existing),
+          error: `Locale "${record.locale}" conflict`,
+        };
+      }
       records.set(record.locale, structuredClone(record));
-      return { ok: true };
+      return { ok: true, replaced: Boolean(existing) };
     },
     async deletePack(locale: string) {
       state.deleteCalls += 1;
@@ -166,7 +181,7 @@ describe('Shared Browser Language Pack Runtime (I18N-B)', () => {
     for (const runtime of activeRuntimes) {
       runtime.dispose();
     }
-    for (const locale of ['ja-JP', 'ko-KR', 'de-DE', 'fr-FR']) {
+    for (const locale of ['ja-JP', 'ko-KR', 'de-DE', 'fr-FR', 'pt', 'pt-BR', 'zh-TW', 'ru']) {
       unregisterLocaleResources(locale);
     }
     setCoordinatedLanguage('zh-CN');
@@ -567,5 +582,94 @@ describe('Shared Browser Language Pack Runtime (I18N-B)', () => {
     expect(hasRegisteredLocaleResource('ja-JP')).toBe(true);
     expect(consoleI18n.language).toBe('ja-JP');
     expect(consoleI18n.t('common.save')).toBe('保存 rollback');
+  });
+
+  it('restores installed transitional bundled overlays (zh-TW / ru) after reload while failing soft to bundled catalog', async () => {
+    const storage = createMemoryPackStorage();
+    const installer = createTrackedRuntime(storage);
+    const installed = await installer.installPack(
+      makePack('zh-TW', '繁體中文（自訂）', {
+        common: { save: '自訂儲存覆寫' },
+      }),
+      { source: 'custom', activate: true }
+    );
+    expect(installed.ok).toBe(true);
+    expect(consoleI18n.t('common.save')).toBe('自訂儲存覆寫');
+
+    // Simulate fresh page reload: clear in-memory overlay and activate the
+    // synchronous bundled `zh-TW` catalog as `activateFreshLanguage()` does
+    // before running bounded bootstrap.
+    unregisterLocaleResources('zh-TW');
+    setCoordinatedLanguage('zh-TW');
+    expect(consoleI18n.t('common.save')).not.toBe('自訂儲存覆寫');
+
+    const reloaded = createTrackedRuntime(storage);
+    const state = await reloaded.bootstrap();
+    expect(state.selectedLocale).toBe('zh-TW');
+    expect(state.activeLocale).toBe('zh-TW');
+    expect(state.status).toBe('ready');
+    expect(consoleI18n.t('common.save')).toBe('自訂儲存覆寫');
+  });
+
+  it('enforces exact locale -> en lookup without implicit parent-pack fallthrough for regional external packs', async () => {
+    const storage = createMemoryPackStorage();
+    const runtime = createTrackedRuntime(storage);
+
+    await runtime.installPack(
+      makePack('pt', 'Português', {
+        common: { cancel: 'Cancelar (PT)' },
+        fullweb: { consoleTitle: 'CPAMP (PT)' },
+      }),
+      { source: 'community' }
+    );
+    await runtime.installPack(
+      makePack('pt-BR', 'Português (Brasil)', {
+        common: { save: 'Salvar (PT-BR)' },
+      }),
+      { source: 'community', activate: true }
+    );
+
+    expect(consoleI18n.t('common.save')).toBe('Salvar (PT-BR)');
+    // Missing key in pt-BR falls directly back to 'en', NOT to 'pt'.
+    expect(consoleI18n.t('common.cancel')).toBe(en.common.cancel);
+    expect(fullWebText('consoleTitle')).toBe(en.fullweb.consoleTitle);
+  });
+
+  it('aborts installFromRegistry cleanly if cancelled after download resolves before persisting', async () => {
+    const storage = createMemoryPackStorage();
+    const runtime = createTrackedRuntime(storage);
+    const controller = new AbortController();
+
+    const packObj = makePack('de-DE', 'Deutsch', { common: { save: 'Speichern' } });
+    const body = `${JSON.stringify(packObj)}\n`;
+    const bytes = encodeUtf8(body);
+    const sha256 = await sha256Hex(bytes);
+    const entry: CatalogLanguageEntryV1 = {
+      locale: 'de-DE',
+      nativeName: 'Deutsch',
+      direction: 'ltr',
+      coverage: 0.0001,
+      messageContractVersion: 1,
+      sourceRevision: SAMPLE_REVISION,
+      artifact: `packs/de-DE/${sha256}.json`,
+      sha256,
+      size: bytes.byteLength,
+    };
+
+    const client = createRegistryClient({
+      fetch: (async () => new Response(body, { status: 200 })) as unknown as typeof fetch,
+      loadEnglishBaseline: async () => {
+        controller.abort();
+        return ENGLISH_MESSAGES;
+      },
+    });
+
+    const res = await runtime.installFromRegistry(entry, client, {
+      signal: controller.signal,
+      activate: true,
+    });
+    expect(res).toMatchObject({ ok: false, code: 'aborted' });
+    expect(storage.records.has('de-DE')).toBe(false);
+    expect(hasRegisteredLocaleResource('de-DE')).toBe(false);
   });
 });

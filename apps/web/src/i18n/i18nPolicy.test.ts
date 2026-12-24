@@ -1124,7 +1124,8 @@ describe('I18N-A1 dual-entry coordinator and external resource injection', () =>
     expect(consoleI18n.language).toBe('pt-BR');
     expect(fullWebI18n.language).toBe('pt-BR');
     expect(consoleI18n.t('common.save')).toBe('Salvar (PT-BR)');
-    expect(fullWebText('consoleTitle')).toBe('CPAMP (PT)');
+    // Exact locale -> `en` fallback (no implicit `pt-BR -> pt -> en` parent fallthrough).
+    expect(fullWebText('consoleTitle')).toBe(en.fullweb.consoleTitle);
     expect(root.lang).toBe('pt-BR');
 
     // Removing fallback `pt` must NOT invalidate the still-installed `pt-BR` selection.

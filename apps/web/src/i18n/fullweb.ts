@@ -191,6 +191,7 @@ void i18n.init({
     },
   },
   lng: browserLanguage(),
+  load: 'currentOnly',
   fallbackLng: TRANSITIONAL_FALLBACK_LNG,
   initAsync: false,
   interpolation: { escapeValue: false },

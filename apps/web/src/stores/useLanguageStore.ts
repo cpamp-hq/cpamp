@@ -10,7 +10,11 @@ import { create } from 'zustand';
 import type { Language, LocaleId, TransitionalBundledLocale } from '@/types';
 import { LANGUAGE_ORDER } from '@/utils/constants';
 import i18n from '@/i18n';
-import { getCoordinatedLanguage, subscribeCoordinatedLanguage } from '@/i18n/coordinator';
+import {
+  getCoordinatedLanguage,
+  getExplicitCoordinatedLanguage,
+  subscribeCoordinatedLanguage,
+} from '@/i18n/coordinator';
 import { languagePackRuntime } from '@/i18n/runtime/manager';
 import type { LanguageRuntimeStatus } from '@/i18n/runtime/types';
 import { resolveInitialLanguageSync } from '@/i18n/runtime/bootstrap';
@@ -35,17 +39,25 @@ interface LanguageState {
 
 const initialActivation = resolveInitialLanguageSync();
 const initialRuntime = languagePackRuntime.getState();
-const initialActive = initialActivation.activeLocale;
-const initialSelected = initialActivation.selectedLocale;
-const initialStatus: LanguageRuntimeStatus = initialActivation.needsAsyncHydration
-  ? initialRuntime.status === 'ready'
-    ? 'loading'
-    : initialRuntime.status
-  : 'ready';
-const initialError: string | null = initialActivation.needsAsyncHydration
-  ? initialRuntime.error
-  : null;
-
+const initialExplicit = getExplicitCoordinatedLanguage();
+const hasExplicitActive = Boolean(initialExplicit && isSupportedLanguage(initialExplicit));
+const initialActive: Language = hasExplicitActive
+  ? (initialExplicit as Language)
+  : initialActivation.activeLocale;
+const initialSelected: LocaleId = hasExplicitActive
+  ? initialRuntime.status !== 'ready'
+    ? initialRuntime.selectedLocale
+    : (initialExplicit as LocaleId)
+  : initialActivation.selectedLocale;
+const initialStatus: LanguageRuntimeStatus = hasExplicitActive
+  ? initialRuntime.status
+  : initialActivation.needsAsyncHydration
+    ? initialRuntime.status === 'ready'
+      ? 'loading'
+      : initialRuntime.status
+    : 'ready';
+const initialError: string | null =
+  initialStatus !== 'ready' ? initialRuntime.error : null;
 export const useLanguageStore = create<LanguageState>((set, get) => ({
   language: initialActive,
   selectedLocale: initialSelected,

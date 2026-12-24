@@ -31,6 +31,7 @@ void footerI18n.init({
     ru: { translation: { app_footer_license: ruAppFooterLicense } },
   },
   lng: 'en',
+  load: 'currentOnly',
   fallbackLng: TRANSITIONAL_FALLBACK_LNG,
   initAsync: false,
   interpolation: { escapeValue: false },

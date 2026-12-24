@@ -15,6 +15,7 @@ import { browserLanguage } from '../browserLanguage';
 import {
   getCoordinatedLanguage,
   getExplicitCoordinatedLanguage,
+  getRegisteredLocaleResource,
   hasRegisteredLocaleResource,
   registerLocaleResources,
   setCoordinatedLanguage,
@@ -244,6 +245,8 @@ export function createLanguagePackRuntime(
 
         const baseline = await loadBaseline();
         const record = readResult.value;
+        // Omit untrusted stored `record.size` so the validator enforces
+        // `maxPackBytes` against the actual serialized pack size.
         const validation = validateLanguagePackArtifact(
           {
             schemaVersion: record.schemaVersion,
@@ -253,8 +256,7 @@ export function createLanguagePackRuntime(
             direction: record.direction,
             translations: record.translations,
           },
-          baseline,
-          { rawByteLength: record.size }
+          baseline
         );
         if (!validation.ok) {
           return {
@@ -359,6 +361,63 @@ export function createLanguagePackRuntime(
       installedPacks: upsertMeta(state.installedPacks, toInstalledPackMeta(outcome.record)),
     });
     return state;
+  };
+
+  // Bounded fail-soft overlay hydration for transitional bundled locales
+  // (`zh-TW`, `ru`). Keeps the bundled catalog active synchronously and only
+  // upgrades in place if a valid external pack exists in IndexedDB; never
+  // degrades to `'en'` when IndexedDB is empty, unavailable, slow, or invalid.
+  const hydrateOptionalBundledOverlay = async (
+    locale: LocaleId,
+    timeoutMs: number,
+    generation: number
+  ): Promise<void> => {
+    if (!storage.isAvailable() || hasRegisteredLocaleResource(locale)) {
+      return;
+    }
+    const bounded = await runBounded(
+      (async () => {
+        const readResult = await storage.getPack(locale);
+        if (!readResult.ok || !readResult.value) {
+          return null;
+        }
+        const baseline = await loadBaseline();
+        const record = readResult.value;
+        const validation = validateLanguagePackArtifact(
+          {
+            schemaVersion: record.schemaVersion,
+            messageContractVersion: record.messageContractVersion,
+            locale: record.locale,
+            nativeName: record.nativeName,
+            direction: record.direction,
+            translations: record.translations,
+          },
+          baseline
+        );
+        if (!validation.ok) {
+          return null;
+        }
+        return { record, sanitizedTranslations: validation.pack.translations };
+      })(),
+      timeoutMs
+    );
+    if (generation !== selectionGeneration || bounded.timedOut || bounded.error || !bounded.value) {
+      return;
+    }
+    internalCoordinatorUpdate = true;
+    try {
+      registerLocaleResources(locale, bounded.value.sanitizedTranslations);
+      setCoordinatedLanguage(locale);
+    } finally {
+      internalCoordinatorUpdate = false;
+    }
+    setState({
+      installedPacks: upsertMeta(
+        state.installedPacks,
+        toInstalledPackMeta(bounded.value.record)
+      ),
+      storageAvailable: true,
+    });
   };
 
   // Reconcile runtime state if an external pack is unregistered directly via
@@ -489,11 +548,26 @@ export function createLanguagePackRuntime(
       installedAt: now(),
       translations: pack.translations,
     };
-
-    // Persist FIRST. Any storage error (quota, abort, unavailable) aborts cleanly
-    // before mutating runtime i18next bundles or the active language.
-    const writeResult = await storage.putPack(record);
+    // Persist FIRST with atomic single-transaction source-conflict checking so
+    // concurrent same-origin tabs cannot silently overwrite Community <-> Custom
+    // packs. Any conflict or storage failure aborts cleanly before mutating
+    // runtime i18next bundles or the active language.
+    const writeResult = await storage.putPack(record, {
+      allowSourceChange: Boolean(installOptions.replaceExisting),
+    });
     if (!writeResult.ok) {
+      if (writeResult.conflict) {
+        return {
+          ok: false,
+          code: 'conflict',
+          locale: canonical,
+          existing: writeResult.conflict,
+          incomingSource: installOptions.source,
+          message:
+            writeResult.error ??
+            `Locale "${canonical}" is already installed from ${writeResult.conflict.source}; explicit replaceExisting confirmation is required to replace with ${installOptions.source}`,
+        };
+      }
       if (writeResult.unavailable) {
         setState({ storageAvailable: false });
       }
@@ -542,7 +616,7 @@ export function createLanguagePackRuntime(
     return {
       ok: true,
       record: meta,
-      replaced: Boolean(existing),
+      replaced: writeResult.replaced ?? Boolean(existing),
       activated: shouldActivate,
     };
   };
@@ -595,10 +669,10 @@ export function createLanguagePackRuntime(
         const generation = ++selectionGeneration;
 
         // Built-in (`zh-CN`, `en`), transitional bundled (`zh-TW`, `ru`), and
-        // already-registered external locales are immediately ready synchronously
-        // with zero IndexedDB wait. If another coordinated entry already locked
-        // an explicit session language (for example `'en'` after active-pack
-        // removal in Full Web), preserve that session choice unless `force` is set.
+        // already-registered external locales are immediately ready synchronously.
+        // If another coordinated entry already locked an explicit session language
+        // (for example `'en'` after active-pack removal in Full Web), preserve
+        // that session choice unless `force` is set.
         if (
           isBuiltInLocale(selectedLocale) ||
           isTransitionalBundledLocale(selectedLocale) ||
@@ -620,9 +694,18 @@ export function createLanguagePackRuntime(
             bootstrapped: true,
             storageAvailable: storage.isAvailable(),
           });
+          // For transitional bundled locales (`zh-TW`, `ru`), perform a bounded
+          // fail-soft overlay lookup so an installed external pack survives reload
+          // without ever blocking or degrading bundled rendering.
+          if (
+            isTransitionalBundledLocale(effectiveLocale) &&
+            !isBuiltInLocale(effectiveLocale) &&
+            !hasRegisteredLocaleResource(effectiveLocale)
+          ) {
+            await hydrateOptionalBundledOverlay(effectiveLocale, timeoutMs, generation);
+          }
           return state;
         }
-
         // External locale requires bounded IndexedDB load + validation.
         setState({
           selectedLocale,
@@ -689,6 +772,17 @@ export function createLanguagePackRuntime(
           preferenceSource: persist ? 'preference' : state.preferenceSource,
           bootstrapped: true,
         });
+        if (
+          isTransitionalBundledLocale(canonical) &&
+          !isBuiltInLocale(canonical) &&
+          !hasRegisteredLocaleResource(canonical)
+        ) {
+          await hydrateOptionalBundledOverlay(
+            canonical,
+            selectOptions?.timeoutMs ?? defaultTimeoutMs,
+            generation
+          );
+        }
         return state;
       }
 
@@ -739,6 +833,14 @@ export function createLanguagePackRuntime(
       client: RegistryClient,
       installOptions?: InstallFromRegistryOptions
     ): Promise<InstallFromRegistryResult> {
+      if (installOptions?.signal?.aborted) {
+        return {
+          ok: false,
+          code: 'aborted',
+          message: 'Registry install was aborted',
+        };
+      }
+
       // Fast-path conflict check before downloading over the network.
       const canonical = canonicalizeLocale(entry?.locale);
       if (canonical && !installOptions?.replaceExisting && storage.isAvailable()) {
@@ -763,8 +865,23 @@ export function createLanguagePackRuntime(
         return downloaded;
       }
 
-      return enqueueMutation(() =>
-        installValidatedPack(downloaded.pack, {
+      if (installOptions?.signal?.aborted) {
+        return {
+          ok: false,
+          code: 'aborted',
+          message: 'Registry install was aborted',
+        };
+      }
+
+      return enqueueMutation(async () => {
+        if (installOptions?.signal?.aborted) {
+          return {
+            ok: false,
+            code: 'aborted',
+            message: 'Registry install was aborted',
+          };
+        }
+        return installValidatedPack(downloaded.pack, {
           source: 'community',
           replaceExisting: installOptions?.replaceExisting,
           activate: installOptions?.activate,
@@ -772,8 +889,8 @@ export function createLanguagePackRuntime(
           sourceRevision: downloaded.sourceRevision,
           version: downloaded.sourceRevision,
           rawByteLength: downloaded.size,
-        })
-      );
+        });
+      });
     },
 
     uninstallPack(locale: LocaleId): Promise<UninstallPackResult> {
@@ -803,10 +920,22 @@ export function createLanguagePackRuntime(
           };
         }
 
+        const previousLiveBundle = getRegisteredLocaleResource(canonical);
+        const hadInMemory = previousLiveBundle !== null;
         const existingRead = await storage.getPack(canonical);
+        if (!existingRead.ok && !existingRead.corrupted && !hadInMemory) {
+          if (existingRead.unavailable) {
+            setState({ storageAvailable: false });
+          }
+          return {
+            ok: false,
+            code: existingRead.unavailable ? 'storage_unavailable' : 'storage_error',
+            message: existingRead.error ?? 'Failed to inspect language pack before uninstall',
+          };
+        }
         const existingRecord = existingRead.ok ? existingRead.value : null;
-        const hadInMemory = hasRegisteredLocaleResource(canonical);
         const hadRecord = Boolean(existingRecord || existingRead.corrupted);
+        const rollbackBundle = previousLiveBundle ?? existingRecord?.translations ?? null;
 
         const isActiveOrSelected =
           state.activeLocale === canonical ||
@@ -820,12 +949,13 @@ export function createLanguagePackRuntime(
         const prevError = state.error;
 
         let fellBackTo: LocaleId | null = null;
+        let uninstallGeneration: number | null = null;
 
         // 1. If removing the currently active non-bundled external pack, switch
         //    safely back to `'en'` BEFORE removing in-memory resources and storage.
         if (isActiveOrSelected && !isTransitional) {
           fellBackTo = 'en';
-          selectionGeneration += 1;
+          uninstallGeneration = ++selectionGeneration;
           applyCoordinatorLocale('en');
           if (state.selectedLocale === canonical) {
             writeLanguagePreference('en');
@@ -849,22 +979,25 @@ export function createLanguagePackRuntime(
           }
         }
 
-        // 3. Delete record from IndexedDB; if deletion fails, restore previous
-        //    in-memory bundle & state so memory and persistence stay consistent.
+        // 3. Delete record from IndexedDB; if deletion fails, restore the
+        //    captured live bundle and only revert active selection if no newer
+        //    user selection occurred while storage deletion was in flight.
         const deleteResult = await storage.deletePack(canonical);
         if (!deleteResult.ok) {
-          if (existingRecord && hadInMemory) {
+          const selectionUnchanged =
+            uninstallGeneration === null || selectionGeneration === uninstallGeneration;
+          if (hadInMemory && rollbackBundle) {
             internalCoordinatorUpdate = true;
             try {
-              registerLocaleResources(canonical, existingRecord.translations);
-              if (fellBackTo) {
+              registerLocaleResources(canonical, rollbackBundle);
+              if (fellBackTo && selectionUnchanged) {
                 setCoordinatedLanguage(prevActive);
               }
             } finally {
               internalCoordinatorUpdate = false;
             }
           }
-          if (fellBackTo) {
+          if (fellBackTo && selectionUnchanged) {
             if (prevSelected === canonical) {
               writeLanguagePreference(prevSelected);
             }
@@ -884,7 +1017,6 @@ export function createLanguagePackRuntime(
             message: deleteResult.error ?? 'Failed to remove language pack from IndexedDB',
           };
         }
-
         setState({
           installedPacks: state.installedPacks.filter((item) => item.locale !== canonical),
           storageAvailable: true,

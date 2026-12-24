@@ -117,6 +117,37 @@ function Test-ReparsePoint {
   return [bool]($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
 }
 
+function Get-DirectoryAclCompat {
+  param([string]$Path)
+
+  if ([type]::GetType('System.IO.FileSystemAclExtensions, System.IO.FileSystem.AccessControl')) {
+    return [System.IO.FileSystemAclExtensions]::GetAccessControl([System.IO.DirectoryInfo]::new($Path))
+  }
+  return [System.IO.Directory]::GetAccessControl($Path)
+}
+
+function Set-PathAclCompat {
+  param(
+    [string]$Path,
+    [object]$Acl,
+    [switch]$Directory
+  )
+
+  if ([type]::GetType('System.IO.FileSystemAclExtensions, System.IO.FileSystem.AccessControl')) {
+    if ($Directory) {
+      [System.IO.FileSystemAclExtensions]::SetAccessControl([System.IO.DirectoryInfo]::new($Path), $Acl)
+    } else {
+      [System.IO.FileSystemAclExtensions]::SetAccessControl([System.IO.FileInfo]::new($Path), $Acl)
+    }
+    return
+  }
+  if ($Directory) {
+    [System.IO.Directory]::SetAccessControl($Path, $Acl)
+  } else {
+    [System.IO.File]::SetAccessControl($Path, $Acl)
+  }
+}
+
 function Test-UnsafeWritableDirectoryAcl {
   param([string]$Path)
 
@@ -126,7 +157,7 @@ function Test-UnsafeWritableDirectoryAcl {
     Get-WellKnownSidValue -Type ([System.Security.Principal.WellKnownSidType]::BuiltinUsersSid)
   )
   $unsafeRights = [System.Security.AccessControl.FileSystemRights]'Write, WriteData, CreateFiles, AppendData, CreateDirectories, Delete, DeleteSubdirectoriesAndFiles, Modify, FullControl, ChangePermissions, TakeOwnership'
-  $acl = [System.IO.Directory]::GetAccessControl($Path)
+  $acl = Get-DirectoryAclCompat -Path $Path
 
   foreach ($rule in $acl.Access) {
     if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
@@ -227,11 +258,7 @@ function Set-PrivateAcl {
     [System.Security.AccessControl.AccessControlType]::Allow
   )
   [void]$acl.AddAccessRule($rule)
-  if ($Directory) {
-    [System.IO.Directory]::SetAccessControl($Path, $acl)
-  } else {
-    [System.IO.File]::SetAccessControl($Path, $acl)
-  }
+  Set-PathAclCompat -Path $Path -Acl $acl -Directory:$Directory
 }
 
 function Ensure-PrivateDirectory {
@@ -316,7 +343,7 @@ function Get-ProcessSnapshot {
 
   $startTimeUtc = $null
   try {
-    $startTimeUtc = $process.StartTime.ToUniversalTime().ToString('o')
+    $startTimeUtc = $process.StartTime.ToUniversalTime().ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
   } catch {
   }
 
@@ -350,6 +377,43 @@ function Get-ProcessSnapshot {
   }
 }
 
+function Read-Utf8TextNoBom {
+  param([string]$Path)
+
+  if (-not $Path -or -not (Test-Path -LiteralPath $Path)) {
+    return $null
+  }
+  return [System.IO.File]::ReadAllText($Path, [System.Text.UTF8Encoding]::new($false))
+}
+
+function Format-UtcRoundTripTimestamp {
+  param($Value)
+
+  if ($null -eq $Value) {
+    return ''
+  }
+  if ($Value -is [datetime]) {
+    return $Value.ToUniversalTime().ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
+  }
+  if ($Value -is [datetimeoffset]) {
+    return $Value.UtcDateTime.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
+  }
+  $rawText = ([string]$Value).Trim()
+  if (-not $rawText) {
+    return ''
+  }
+  $dto = [datetimeoffset]::MinValue
+  if ([datetimeoffset]::TryParse(
+    $rawText,
+    [System.Globalization.CultureInfo]::InvariantCulture,
+    [System.Globalization.DateTimeStyles]::RoundtripKind,
+    [ref]$dto
+  )) {
+    return $dto.UtcDateTime.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
+  }
+  return $rawText
+}
+
 function Read-PidRecord {
   param([string]$TargetPidFile = $PidFile)
 
@@ -360,7 +424,8 @@ function Read-PidRecord {
   Assert-SafeRuntimeFileTarget -Path $TargetPidFile
   Assert-SafeRuntimeFileParent -Path $TargetPidFile
 
-  $raw = (Get-Content -LiteralPath $TargetPidFile -Raw).Trim()
+  $rawContent = Read-Utf8TextNoBom -Path $TargetPidFile
+  $raw = if ($null -ne $rawContent) { $rawContent.Trim() } else { '' }
   if (-not $raw) {
     return [pscustomobject]@{ Format = 'invalid' }
   }
@@ -383,10 +448,16 @@ function Read-PidRecord {
     return [pscustomobject]@{ Format = 'invalid' }
   }
 
+  $genValue = ''
+  if ($record.PSObject.Properties['generation'] -and $record.generation) {
+    $genValue = [string]$record.generation
+  }
+
   [pscustomobject]@{
     Format       = 'metadata'
     Pid          = $pidValue
-    StartTimeUtc = [string]$record.startTimeUtc
+    Generation   = $genValue
+    StartTimeUtc = Format-UtcRoundTripTimestamp -Value $record.startTimeUtc
     BinaryPath   = [string]$record.binaryPath
     CommandLine  = [string]$record.commandLine
   }
@@ -433,7 +504,10 @@ function Get-PidRecordState {
 }
 
 function Write-PidRecord {
-  param([int]$ProcessId)
+  param(
+    [int]$ProcessId,
+    [string]$Generation = ''
+  )
 
   $snapshot = Get-ProcessSnapshot -ProcessId $ProcessId
   if (-not $snapshot -or -not $snapshot.StartTimeUtc -or (-not $snapshot.BinaryPath -and -not $snapshot.CommandLine)) {
@@ -441,15 +515,19 @@ function Write-PidRecord {
   }
 
   $tmpFile = "${PidFile}.tmp.$PID"
-  $record = [pscustomobject]@{
+  $record = [ordered]@{
     pid          = $snapshot.Pid
     startTimeUtc = $snapshot.StartTimeUtc
     binaryPath   = $snapshot.BinaryPath
     commandLine  = $snapshot.CommandLine
   }
-
+  if ($Generation -and $Generation.Trim()) {
+    $record['generation'] = $Generation.Trim()
+  }
+  $record = [pscustomobject]$record
   Prepare-PrivateFile -Path $tmpFile
-  $record | ConvertTo-Json -Compress | Set-Content -LiteralPath $tmpFile
+  $jsonText = $record | ConvertTo-Json -Compress
+  [System.IO.File]::WriteAllText($tmpFile, $jsonText, [System.Text.UTF8Encoding]::new($false))
   Set-PrivateAcl -Path $tmpFile
   Move-Item -LiteralPath $tmpFile -Destination $PidFile -Force
   Set-PrivateAcl -Path $PidFile
@@ -860,6 +938,160 @@ function Test-AnyV2InstanceLockHeld {
   return $false
 }
 
+function Try-AcquireV2InstanceLocks {
+  param([switch]$IncludeCtlLocks)
+
+  $lockPaths = New-Object System.Collections.Generic.List[string]
+  $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+  if ($IncludeCtlLocks) {
+    foreach ($dir in @(Get-V2SharedAssetDirectories)) {
+      if (-not $dir -or -not (Test-Path -LiteralPath $dir)) {
+        continue
+      }
+      $ctlLockPath = Resolve-NormalizedPath (Join-Path $dir '.cpamp-ctl-start.lock')
+      if ($seen.Add($ctlLockPath)) {
+        $lockPaths.Add($ctlLockPath)
+      }
+    }
+  }
+  foreach ($lockPath in @(Get-V2InstanceLockPaths)) {
+    if (-not $lockPath) {
+      continue
+    }
+    $parentDir = Split-Path -Path $lockPath -Parent
+    if (-not $parentDir -or -not (Test-Path -LiteralPath $parentDir)) {
+      continue
+    }
+    $normalized = Resolve-NormalizedPath $lockPath
+    if ($seen.Add($normalized)) {
+      $lockPaths.Add($normalized)
+    }
+  }
+  $lockPaths.Sort([System.StringComparer]::OrdinalIgnoreCase)
+
+  $acquired = New-Object System.Collections.Generic.List[System.IO.FileStream]
+  try {
+    foreach ($path in $lockPaths) {
+      $parentDir = Split-Path -Path $path -Parent
+      Assert-NoReparsePointAncestors -Path $parentDir
+      if ((Test-Path -LiteralPath $path) -and (Test-ReparsePoint -Path $path)) {
+        Release-V2Locks -Locks $acquired.ToArray()
+        return $null
+      }
+      $stream = [System.IO.File]::Open(
+        $path,
+        [System.IO.FileMode]::OpenOrCreate,
+        [System.IO.FileAccess]::ReadWrite,
+        [System.IO.FileShare]::None
+      )
+      $acquired.Add($stream)
+    }
+    return [pscustomobject]@{
+      Acquired = $true
+      Locks    = $acquired.ToArray()
+    }
+  } catch {
+    Release-V2Locks -Locks $acquired.ToArray()
+    return $null
+  }
+}
+
+function Test-AnyV2CtlStartLockHeld {
+  foreach ($dir in @(Get-V2SharedAssetDirectories)) {
+    if (-not $dir -or -not (Test-Path -LiteralPath $dir)) {
+      continue
+    }
+    $ctlLockPath = Resolve-NormalizedPath (Join-Path $dir '.cpamp-ctl-start.lock')
+    if (-not (Test-Path -LiteralPath $ctlLockPath)) {
+      continue
+    }
+    if (Test-ReparsePoint -Path $ctlLockPath) {
+      return $true
+    }
+    $stream = $null
+    try {
+      $stream = [System.IO.File]::Open(
+        $ctlLockPath,
+        [System.IO.FileMode]::Open,
+        [System.IO.FileAccess]::ReadWrite,
+        [System.IO.FileShare]::None
+      )
+    } catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] {
+      continue
+    } catch [System.IO.IOException] {
+      return $true
+    } catch [System.UnauthorizedAccessException] {
+      return $true
+    } finally {
+      if ($null -ne $stream) {
+        $stream.Dispose()
+      }
+    }
+  }
+  return $false
+}
+
+function Try-AcquireV2CtlStartLocks {
+  $lockPaths = New-Object System.Collections.Generic.List[string]
+  $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+  foreach ($dir in @(Get-V2SharedAssetDirectories)) {
+    if (-not $dir -or -not (Test-Path -LiteralPath $dir)) {
+      continue
+    }
+    $ctlLockPath = Resolve-NormalizedPath (Join-Path $dir '.cpamp-ctl-start.lock')
+    if ($seen.Add($ctlLockPath)) {
+      $lockPaths.Add($ctlLockPath)
+    }
+  }
+  $lockPaths.Sort([System.StringComparer]::OrdinalIgnoreCase)
+
+  $acquired = New-Object System.Collections.Generic.List[System.IO.FileStream]
+  try {
+    foreach ($path in $lockPaths) {
+      $parentDir = Split-Path -Path $path -Parent
+      Assert-NoReparsePointAncestors -Path $parentDir
+      if ((Test-Path -LiteralPath $path) -and (Test-ReparsePoint -Path $path)) {
+        Release-V2Locks -Locks $acquired.ToArray()
+        return $null
+      }
+      $stream = [System.IO.File]::Open(
+        $path,
+        [System.IO.FileMode]::OpenOrCreate,
+        [System.IO.FileAccess]::ReadWrite,
+        [System.IO.FileShare]::None
+      )
+      $acquired.Add($stream)
+    }
+    return [pscustomobject]@{
+      Acquired = $true
+      Locks    = $acquired.ToArray()
+    }
+  } catch {
+    Release-V2Locks -Locks $acquired.ToArray()
+    return $null
+  }
+}
+
+function Wait-AcquireV2InstanceLocks {
+  param(
+    [switch]$IncludeCtlLocks,
+    [int]$TimeoutSec = 10
+  )
+
+  $deadline = (Get-Date).AddSeconds($TimeoutSec)
+  while ($true) {
+    $acquired = Try-AcquireV2InstanceLocks -IncludeCtlLocks:$IncludeCtlLocks
+    if ($null -ne $acquired) {
+      return $acquired
+    }
+    if ((Get-Date) -ge $deadline) {
+      return $null
+    }
+    Start-Sleep -Milliseconds 100
+  }
+}
+
 function Release-V2Locks {
   param([object[]]$Locks)
 
@@ -974,8 +1206,12 @@ function Read-SimplePidFile {
     return $null
   }
 
-  $raw = (Get-Content -LiteralPath $Path -Raw -ErrorAction SilentlyContinue)
-  if (-not $raw) {
+  $raw = $null
+  try {
+    $raw = Read-Utf8TextNoBom -Path $Path
+  } catch {
+  }
+  if ($null -eq $raw -or -not $raw.Trim()) {
     return $null
   }
   $trimmed = $raw.Trim()
@@ -991,6 +1227,490 @@ function Read-SimplePidFile {
   } catch {
   }
   return $null
+}
+
+function Try-CreateV2StopIntent {
+  param(
+    [string]$Path,
+    [string]$StopId
+  )
+
+  Assert-SafeRuntimeFileTarget -Path $Path
+  $parent = Split-Path -Path $Path -Parent
+  if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+    Ensure-PrivateDirectory -Path $parent
+  }
+  $body = if ($StopId) { "stop`nstop_id=$StopId`n" } else { "stop`n" }
+  $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($body)
+  $stream = $null
+  try {
+    $stream = [System.IO.File]::Open(
+      $Path,
+      [System.IO.FileMode]::CreateNew,
+      [System.IO.FileAccess]::Write,
+      [System.IO.FileShare]::None
+    )
+    $stream.Write($bytes, 0, $bytes.Length)
+    $stream.Flush()
+  } catch [System.IO.IOException] {
+    if (Test-Path -LiteralPath $Path) {
+      return $false
+    }
+    throw
+  } finally {
+    if ($null -ne $stream) {
+      $stream.Dispose()
+    }
+  }
+  try {
+    Set-PrivateAcl -Path $Path
+  } catch {
+    try {
+      Remove-V2StopIntentStrict -Path $Path -ExpectedStopId $StopId -MaxAttempts 2
+    } catch {
+    }
+    throw
+  }
+  return $true
+}
+
+function Read-V2StopIntent {
+  param([string]$Path)
+
+  if (-not $Path -or -not (Test-Path -LiteralPath $Path)) {
+    return [pscustomobject]@{ Exists = $false; Readable = $true; StopId = '' }
+  }
+  if (Test-ReparsePoint -Path $Path) {
+    return [pscustomobject]@{ Exists = $true; Readable = $false; StopId = '' }
+  }
+  $raw = $null
+  try {
+    $raw = Read-Utf8TextNoBom -Path $Path
+  } catch {
+    return [pscustomobject]@{ Exists = $true; Readable = $false; StopId = '' }
+  }
+  $stopId = ''
+  if ($raw) {
+    foreach ($line in ($raw -split "`r?`n")) {
+      $trimmed = $line.Trim()
+      if ($trimmed.StartsWith('stop_id=')) {
+        $stopId = $trimmed.Substring(8).Trim()
+        break
+      }
+    }
+  }
+  return [pscustomobject]@{ Exists = $true; Readable = $true; StopId = $stopId }
+}
+
+function Initialize-V2NativeStopIntentHelper {
+  if ('CpampNativeStopIntentHelper' -as [type]) {
+    return
+  }
+  Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+public static class CpampNativeStopIntentHelper {
+    private const uint GENERIC_READ = 0x80000000u;
+    private const uint DELETE = 0x00010000u;
+    private const uint OPEN_EXISTING = 3u;
+    private const uint FILE_ATTRIBUTE_NORMAL = 0x00000080u;
+    private const uint FILE_ATTRIBUTE_DIRECTORY = 0x00000010u;
+    private const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400u;
+    private const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000u;
+    private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000u;
+    private const int FILE_DISPOSITION_INFO_CLASS = 4;
+    private const int ERROR_FILE_NOT_FOUND = 2;
+    private const int ERROR_PATH_NOT_FOUND = 3;
+    private const int MAX_STOP_BYTES = 65536;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BY_HANDLE_FILE_INFORMATION {
+        public uint FileAttributes;
+        public uint CreationTimeLow;
+        public uint CreationTimeHigh;
+        public uint LastAccessTimeLow;
+        public uint LastAccessTimeHigh;
+        public uint LastWriteTimeLow;
+        public uint LastWriteTimeHigh;
+        public uint VolumeSerialNumber;
+        public uint FileSizeHigh;
+        public uint FileSizeLow;
+        public uint NumberOfLinks;
+        public uint FileIndexHigh;
+        public uint FileIndexLow;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FILE_DISPOSITION_INFO {
+        public byte DeleteFile;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        IntPtr lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandle(
+        SafeFileHandle hFile,
+        out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool ReadFile(
+        SafeFileHandle hFile,
+        byte[] lpBuffer,
+        uint nNumberOfBytesToRead,
+        out uint lpNumberOfBytesRead,
+        IntPtr lpOverlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetFileInformationByHandle(
+        SafeFileHandle hFile,
+        int fileInformationClass,
+        ref FILE_DISPOSITION_INFO lpFileInformation,
+        uint dwBufferSize);
+
+    public static string TryDeleteOwnedStopIntent(string path, string expectedStopId) {
+        // Open exclusively (dwShareMode = 0) with GENERIC_READ | DELETE and
+        // FILE_FLAG_OPEN_REPARSE_POINT so no concurrent actor can write, rename,
+        // or replace this file object between ownership verification and
+        // handle-bound deletion via SetFileInformationByHandle(FileDispositionInfo).
+        using (SafeFileHandle handle = CreateFileW(
+            path,
+            GENERIC_READ | DELETE,
+            0u,
+            IntPtr.Zero,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            IntPtr.Zero)) {
+            if (handle == null || handle.IsInvalid) {
+                int err = Marshal.GetLastWin32Error();
+                if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+                    return "absent";
+                }
+                return "error:" + err.ToString();
+            }
+
+            BY_HANDLE_FILE_INFORMATION info;
+            if (!GetFileInformationByHandle(handle, out info)) {
+                return "error:" + Marshal.GetLastWin32Error().ToString();
+            }
+            if ((info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                return "reparse";
+            }
+            if ((info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                return "directory";
+            }
+
+            byte[] chunk = new byte[4096];
+            string content;
+            using (MemoryStream ms = new MemoryStream()) {
+                while (true) {
+                    uint readCount;
+                    if (!ReadFile(handle, chunk, (uint)chunk.Length, out readCount, IntPtr.Zero)) {
+                        return "error:" + Marshal.GetLastWin32Error().ToString();
+                    }
+                    if (readCount == 0) {
+                        break;
+                    }
+                    if (ms.Length + readCount > MAX_STOP_BYTES) {
+                        return "preserved";
+                    }
+                    ms.Write(chunk, 0, (int)readCount);
+                }
+                content = new UTF8Encoding(false).GetString(ms.ToArray());
+            }
+
+            if (content.Length > 0 && content[0] == '\uFEFF') {
+                content = content.Substring(1);
+            }
+            string foundStopId = string.Empty;
+            string[] lines = content.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < lines.Length; i++) {
+                string trimmed = lines[i].Trim();
+                if (trimmed.StartsWith("stop_id=", StringComparison.Ordinal)) {
+                    foundStopId = trimmed.Substring(8).Trim();
+                    break;
+                }
+            }
+            if (!string.Equals(foundStopId, expectedStopId, StringComparison.Ordinal)) {
+                return "preserved";
+            }
+
+            FILE_DISPOSITION_INFO disp = new FILE_DISPOSITION_INFO();
+            disp.DeleteFile = 1;
+            if (!SetFileInformationByHandle(handle, FILE_DISPOSITION_INFO_CLASS, ref disp, (uint)Marshal.SizeOf(typeof(FILE_DISPOSITION_INFO)))) {
+                return "error:" + Marshal.GetLastWin32Error().ToString();
+            }
+            return "deleted";
+        }
+    }
+}
+'@
+}
+
+function Remove-V2StopIntentStrict {
+  param(
+    [string]$Path,
+    [string]$ExpectedStopId,
+    [int]$MaxAttempts = 10
+  )
+
+  Initialize-V2NativeStopIntentHelper
+  $lastStatus = ''
+  for ($attempt = 0; $attempt -lt $MaxAttempts; $attempt++) {
+    $status = [CpampNativeStopIntentHelper]::TryDeleteOwnedStopIntent($Path, $ExpectedStopId)
+    switch ($status) {
+      'deleted'   { return }
+      'absent'    { return }
+      'preserved' { return }
+      'reparse'   { throw "Refusing to remove reparse-point stop intent ($Path)." }
+      'directory' { throw "Refusing to remove directory stop intent ($Path)." }
+      default     { $lastStatus = $status }
+    }
+    Start-Sleep -Milliseconds 100
+  }
+  $finalMeta = Read-V2StopIntent -Path $Path
+  if (-not $finalMeta.Exists) {
+    return
+  }
+  if ($finalMeta.Readable -and $finalMeta.StopId -ne $ExpectedStopId) {
+    return
+  }
+  throw "Failed to remove acknowledged stop intent ($Path) ($lastStatus)."
+}
+
+function Read-V2ReadyMetadata {
+  param([string]$Path)
+
+  if (-not $Path -or -not (Test-Path -LiteralPath $Path)) {
+    return [pscustomobject]@{ Exists = $false; Valid = $false; IsLegacyMarker = $false; Generation = ''; Pid = $null }
+  }
+  if (Test-ReparsePoint -Path $Path) {
+    return [pscustomobject]@{ Exists = $false; Valid = $false; IsLegacyMarker = $false; Generation = ''; Pid = $null }
+  }
+  $raw = $null
+  try {
+    $raw = Read-Utf8TextNoBom -Path $Path
+  } catch {
+  }
+  if ($null -eq $raw) {
+    return [pscustomobject]@{ Exists = $true; Valid = $false; IsLegacyMarker = $false; Generation = ''; Pid = $null }
+  }
+  $trimmedAll = $raw.Trim()
+  if (-not $trimmedAll) {
+    return [pscustomobject]@{ Exists = $true; Valid = $false; IsLegacyMarker = $false; Generation = ''; Pid = $null }
+  }
+  if ($trimmedAll -eq 'ready') {
+    return [pscustomobject]@{ Exists = $true; Valid = $true; IsLegacyMarker = $true; Generation = ''; Pid = $null }
+  }
+  $gen = ''
+  $parsedPid = $null
+  foreach ($line in ($raw -split "`r?`n")) {
+    $trimmed = $line.Trim()
+    if (-not $trimmed) { continue }
+    $idx = $trimmed.IndexOf('=')
+    if ($idx -lt 1) { continue }
+    $k = $trimmed.Substring(0, $idx).Trim()
+    $v = $trimmed.Substring($idx + 1).Trim()
+    if ($k -eq 'generation') {
+      $gen = $v
+    } elseif ($k -eq 'pid') {
+      $n = 0
+      if ([int]::TryParse($v, [ref]$n) -and $n -gt 0) {
+        $parsedPid = $n
+      }
+    }
+  }
+  $valid = ([bool]$gen) -or ($null -ne $parsedPid)
+  return [pscustomobject]@{
+    Exists         = $true
+    Valid          = $valid
+    IsLegacyMarker = $false
+    Generation     = $gen
+    Pid            = $parsedPid
+  }
+}
+
+function Read-V2PidFileMetadata {
+  param([string]$Path)
+
+  if (-not $Path -or -not (Test-Path -LiteralPath $Path) -or (Test-ReparsePoint -Path $Path)) {
+    return [pscustomobject]@{ Exists = $false; Valid = $false; Pid = $null; Generation = '' }
+  }
+  $raw = $null
+  try {
+    $raw = Read-Utf8TextNoBom -Path $Path
+  } catch {
+  }
+  if (-not $raw) {
+    return [pscustomobject]@{ Exists = $true; Valid = $false; Pid = $null; Generation = '' }
+  }
+  $trimmed = $raw.Trim()
+  $parsed = 0
+  if ([int]::TryParse($trimmed, [ref]$parsed) -and $parsed -gt 0) {
+    return [pscustomobject]@{ Exists = $true; Valid = $true; Pid = $parsed; Generation = '' }
+  }
+  try {
+    $obj = $trimmed | ConvertFrom-Json -ErrorAction Stop
+    $gen = ''
+    if ($obj.PSObject.Properties['generation'] -and $obj.generation) {
+      $gen = [string]$obj.generation
+    }
+    if ($obj.pid -and [int]::TryParse([string]$obj.pid, [ref]$parsed) -and $parsed -gt 0) {
+      return [pscustomobject]@{ Exists = $true; Valid = $true; Pid = $parsed; Generation = $gen }
+    }
+  } catch {
+  }
+  return [pscustomobject]@{ Exists = $true; Valid = $false; Pid = $null; Generation = '' }
+}
+
+function Test-V2ReadyMatchesRecord {
+  param(
+    [pscustomobject]$ReadyMeta,
+    [int]$ExpectedPid,
+    [string]$ExpectedGeneration = ''
+  )
+
+  if (-not $ReadyMeta -or -not $ReadyMeta.Exists -or -not $ReadyMeta.Valid) {
+    return $false
+  }
+  if ($ExpectedGeneration) {
+    if (-not $ReadyMeta.Generation -or $ReadyMeta.Generation -ne $ExpectedGeneration) {
+      return $false
+    }
+    if ($ExpectedPid -gt 0 -and ($null -eq $ReadyMeta.Pid -or $ReadyMeta.Pid -ne $ExpectedPid)) {
+      return $false
+    }
+    return $true
+  }
+  if ($ReadyMeta.IsLegacyMarker) {
+    return $true
+  }
+  if ($null -ne $ReadyMeta.Pid) {
+    return ($ExpectedPid -le 0) -or ($ReadyMeta.Pid -eq $ExpectedPid)
+  }
+  return $false
+}
+
+function Remove-V2GenerationFileIfOwned {
+  param(
+    [string]$Path,
+    [string]$Kind,
+    [string]$ExpectedGeneration = '',
+    [int]$ExpectedPid = 0,
+    [switch]$ExclusiveLocksHeld
+  )
+
+  # Must only run under held cross-process exclusive instance locks so no new
+  # generation can replace the file between ownership inspection and deletion.
+  if (-not $ExclusiveLocksHeld) {
+    return
+  }
+  if (-not $Path -or -not (Test-Path -LiteralPath $Path) -or (Test-ReparsePoint -Path $Path)) {
+    return
+  }
+  $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+  if (-not $item -or $item.PSIsContainer) {
+    return
+  }
+  $owned = $false
+  switch ($Kind) {
+    'ready' {
+      $meta = Read-V2ReadyMetadata -Path $Path
+      if ($meta.Generation) {
+        $owned = ($ExpectedGeneration -and $meta.Generation -eq $ExpectedGeneration)
+      } elseif ($null -ne $meta.Pid) {
+        $owned = (-not $ExpectedGeneration) -and ($ExpectedPid -gt 0 -and $meta.Pid -eq $ExpectedPid)
+      } elseif ($meta.IsLegacyMarker -and (-not $ExpectedGeneration)) {
+        $owned = $true
+      }
+    }
+    'drain' {
+      $meta = Read-V2ReadyMetadata -Path $Path
+      if ($meta.Generation) {
+        $owned = ($ExpectedGeneration -and $meta.Generation -eq $ExpectedGeneration)
+      }
+    }
+    'pid' {
+      $meta = Read-V2PidFileMetadata -Path $Path
+      if ($meta.Generation) {
+        $owned = ($ExpectedGeneration -and $meta.Generation -eq $ExpectedGeneration) -and ($null -eq $meta.Pid -or $ExpectedPid -le 0 -or $meta.Pid -eq $ExpectedPid)
+      } elseif ($null -ne $meta.Pid) {
+        $owned = ($ExpectedPid -gt 0 -and $meta.Pid -eq $ExpectedPid)
+      }
+    }
+    'child' {
+      $meta = Read-V2PidFileMetadata -Path $Path
+      if ($meta.Generation) {
+        $owned = ($ExpectedGeneration -and $meta.Generation -eq $ExpectedGeneration)
+      } elseif ($meta.Valid -and (-not $ExpectedGeneration)) {
+        $owned = $true
+      }
+    }
+  }
+  if ($owned) {
+    Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+  }
+}
+
+function Remove-V2OwnedGenerationDirectory {
+  param(
+    [string]$TargetGeneration,
+    [int]$ExpectedPid
+  )
+
+  if (-not $TargetGeneration -or -not ($TargetGeneration -match '^[A-Za-z0-9_-]{1,128}$')) {
+    return
+  }
+  $generationsRoot = Join-Path $RunDir 'generations'
+  if (-not (Test-Path -LiteralPath $generationsRoot) -or (Test-ReparsePoint -Path $generationsRoot)) {
+    return
+  }
+  $genDir = Join-Path $generationsRoot $TargetGeneration
+  if (-not (Test-Path -LiteralPath $genDir) -or (Test-ReparsePoint -Path $genDir)) {
+    return
+  }
+  $metaPath = Join-Path $genDir 'generation.json'
+  if (-not (Test-Path -LiteralPath $metaPath) -or (Test-ReparsePoint -Path $metaPath)) {
+    return
+  }
+  try {
+    $rawMeta = Read-Utf8TextNoBom -Path $metaPath
+    $meta = $rawMeta | ConvertFrom-Json -ErrorAction Stop
+  } catch {
+    return
+  }
+  if ([string]$meta.generation -ne $TargetGeneration) {
+    return
+  }
+  $metaPid = 0
+  if (-not [int]::TryParse([string]$meta.pid, [ref]$metaPid) -or ($ExpectedPid -gt 0 -and $metaPid -ne $ExpectedPid)) {
+    return
+  }
+  foreach ($known in @('generation.json', 'launcher.ready', 'launcher.drain', 'launcher.pid', 'runtime-supervisor.pid', 'manager.pid', 'ingress.pid')) {
+    $knownPath = Join-Path $genDir $known
+    if ((Test-Path -LiteralPath $knownPath) -and -not (Test-ReparsePoint -Path $knownPath)) {
+      $f = Get-Item -LiteralPath $knownPath -Force -ErrorAction SilentlyContinue
+      if ($f -and -not $f.PSIsContainer) {
+        Remove-Item -LiteralPath $knownPath -Force -ErrorAction SilentlyContinue
+      }
+    }
+  }
+  # Remove generation directory non-recursively only if now empty.
+  $remaining = @(Get-ChildItem -LiteralPath $genDir -Force -ErrorAction SilentlyContinue)
+  if ($remaining.Count -eq 0) {
+    Remove-Item -LiteralPath $genDir -Force -ErrorAction SilentlyContinue
+  }
 }
 
 function Test-ProcessAlive {
@@ -1020,11 +1740,36 @@ function Start-V2App {
   $state = Get-PidRecordState
   switch ($state.State) {
     'active' {
-      if (Test-Path -LiteralPath $readyFile) {
+      $activeReady = Read-V2ReadyMetadata -Path $readyFile
+      $activeGen = if ($state.Record.PSObject.Properties['Generation']) { [string]$state.Record.Generation } else { '' }
+      if (Test-V2ReadyMatchesRecord -ReadyMeta $activeReady -ExpectedPid $state.Record.Pid -ExpectedGeneration $activeGen) {
         Write-Host "$AppName (v2) is already running with PID $($state.Record.Pid)"
         return
       }
-      Stop-V2App | Out-Null
+      if (Test-AnyV2CtlStartLockHeld) {
+        throw "Refusing to start: another $AppName (v2) start is already in progress."
+      }
+      # Serialize against any concurrent Start-V2App completing readiness right now,
+      # then re-check PID + readiness before deciding. Never terminate an active
+      # launcher based on a stale not-ready observation.
+      $recheckCtlLock = Try-AcquireV2CtlStartLocks
+      if ($null -eq $recheckCtlLock) {
+        throw "Refusing to start: another $AppName (v2) start is already in progress."
+      }
+      try {
+        $recheckState = Get-PidRecordState
+        if ($recheckState.State -eq 'active') {
+          $recheckReady = Read-V2ReadyMetadata -Path $readyFile
+          $recheckGen = if ($recheckState.Record.PSObject.Properties['Generation']) { [string]$recheckState.Record.Generation } else { '' }
+          if (Test-V2ReadyMatchesRecord -ReadyMeta $recheckReady -ExpectedPid $recheckState.Record.Pid -ExpectedGeneration $recheckGen) {
+            Write-Host "$AppName (v2) is already running with PID $($recheckState.Record.Pid)"
+            return
+          }
+          throw "Refusing to start: $AppName (v2) (PID $($recheckState.Record.Pid)) is already running but not yet ready. Wait for readiness or run 'stop' first."
+        }
+      } finally {
+        Release-V2Locks -Locks $recheckCtlLock.Locks
+      }
     }
     'stale' {
       Assert-NoActiveV2InstanceLocks
@@ -1039,12 +1784,23 @@ function Start-V2App {
 
   $ctlLocks = @(Acquire-V2CtlStartLocks)
   try {
-    Prepare-RuntimePaths -DeferExistingAcl
-    if (Test-Path -LiteralPath $PidFile) {
-      Assert-SafeRuntimeFileTarget -Path $PidFile
-      Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
+    $prepLock = Try-AcquireV2InstanceLocks
+    if ($null -eq $prepLock) {
+      throw "Refusing to start: another $AppName (v2) instance currently holds an active instance lock."
     }
-    Remove-Item -LiteralPath $stopFile, $readyFile -Force -ErrorAction SilentlyContinue
+    try {
+      if (Test-Path -LiteralPath $stopFile) {
+        throw "Refusing to start: instance stop intent ($stopFile) is active."
+      }
+      Prepare-RuntimePaths -DeferExistingAcl
+      if (Test-Path -LiteralPath $PidFile) {
+        Assert-SafeRuntimeFileTarget -Path $PidFile
+        Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
+      }
+      Remove-Item -LiteralPath $readyFile -Force -ErrorAction SilentlyContinue
+    } finally {
+      Release-V2Locks -Locks $prepLock.Locks
+    }
     $env:CPAMP_NATIVE_DATA_DIR = Normalize-V2DirectoryPath -Path $DataDir
     $env:CPAMP_NATIVE_RUN_DIR = Normalize-V2DirectoryPath -Path $RunDir
     $env:CPAMP_NATIVE_LOG_DIR = Normalize-V2DirectoryPath -Path $LogDir
@@ -1068,18 +1824,50 @@ function Start-V2App {
     $deadline = (Get-Date).AddSeconds($timeoutSec)
     $initialSnapshot = Get-ProcessSnapshot -ProcessId $processId
     $ready = $false
+    $readyGeneration = ''
+    $observedPidGen = ''
     while ((Get-Date) -lt $deadline) {
       if (-not (Test-ProcessAlive -ProcessId $processId)) {
         break
       }
-      if (Test-Path -LiteralPath $readyFile) {
+      $livePidMeta = Read-V2PidFileMetadata -Path $PidFile
+      if ($livePidMeta.Valid -and $livePidMeta.Pid -eq $processId -and $livePidMeta.Generation) {
+        $observedPidGen = $livePidMeta.Generation
+      }
+      $readyMeta = Read-V2ReadyMetadata -Path $readyFile
+      if (Test-V2ReadyMatchesRecord -ReadyMeta $readyMeta -ExpectedPid $processId -ExpectedGeneration $observedPidGen) {
         $ready = $true
+        $readyGeneration = if ($readyMeta.Generation) { $readyMeta.Generation } else { $observedPidGen }
         break
       }
       Start-Sleep -Milliseconds 200
     }
 
-    if ($ready -and (Write-PidRecord -ProcessId $processId) -and (Get-PidRecordState).State -eq 'active') {
+    $pidRecordReady = $false
+    if ($ready) {
+      $existingState = Get-PidRecordState
+      if ($readyGeneration) {
+        if ($existingState.State -eq 'active' -and $existingState.Record.Pid -eq $processId -and $existingState.Record.Generation -eq $readyGeneration) {
+          $pidRecordReady = $true
+        } elseif ($existingState.State -eq 'missing') {
+          if ((Write-PidRecord -ProcessId $processId -Generation $readyGeneration) -and (Get-PidRecordState).State -eq 'active') {
+            $pidRecordReady = $true
+          }
+        }
+      } else {
+        # Legacy launcher fallback (no generation metadata): only permitted when no
+        # generation-aware PID record contradicts the legacy handoff.
+        $existingPidMeta = Read-V2PidFileMetadata -Path $PidFile
+        if (-not $existingPidMeta.Generation) {
+          if ($existingState.State -eq 'active' -and $existingState.Record.Pid -eq $processId) {
+            $pidRecordReady = $true
+          } elseif (($existingState.State -eq 'missing' -or $existingState.State -eq 'stale') -and (Write-PidRecord -ProcessId $processId) -and (Get-PidRecordState).State -eq 'active') {
+            $pidRecordReady = $true
+          }
+        }
+      }
+    }
+    if ($ready -and $pidRecordReady) {
       Write-Host "$AppName (v2) started with PID $processId"
       Write-Host "Home: $HomeDir"
       Write-Host "Log: $LogFile"
@@ -1094,8 +1882,27 @@ function Start-V2App {
       } catch {
       }
     }
-    if (-not (Test-AnyV2InstanceLockHeld)) {
-      Remove-Item -LiteralPath $PidFile, $readyFile, $stopFile -Force -ErrorAction SilentlyContinue
+    $failLock = Try-AcquireV2InstanceLocks
+    if ($null -ne $failLock) {
+      try {
+        $failedGen = $readyGeneration
+        if (-not $failedGen) {
+          $failedPidMeta = Read-V2PidFileMetadata -Path $PidFile
+          if ($failedPidMeta.Valid -and $failedPidMeta.Pid -eq $processId -and $failedPidMeta.Generation) {
+            $failedGen = $failedPidMeta.Generation
+          }
+        }
+        $drainFile = Join-Path $RunDir 'launcher.drain'
+        Remove-V2GenerationFileIfOwned -Path $readyFile -Kind 'ready' -ExpectedGeneration $failedGen -ExpectedPid $processId -ExclusiveLocksHeld
+        Remove-V2GenerationFileIfOwned -Path $drainFile -Kind 'drain' -ExpectedGeneration $failedGen -ExpectedPid $processId -ExclusiveLocksHeld
+        Remove-V2GenerationFileIfOwned -Path $PidFile -Kind 'pid' -ExpectedGeneration $failedGen -ExpectedPid $processId -ExclusiveLocksHeld
+        foreach ($cf in @((Join-Path $RunDir 'runtime-supervisor.pid'), (Join-Path $RunDir 'manager.pid'), (Join-Path $RunDir 'ingress.pid'))) {
+          Remove-V2GenerationFileIfOwned -Path $cf -Kind 'child' -ExpectedGeneration $failedGen -ExpectedPid $processId -ExclusiveLocksHeld
+        }
+        Remove-V2OwnedGenerationDirectory -TargetGeneration $failedGen -ExpectedPid $processId
+      } finally {
+        Release-V2Locks -Locks $failLock.Locks
+      }
     }
     Write-Error "$AppName (v2) failed to become ready within ${timeoutSec}s. Check logs: $LogFile and $ErrLogFile"
   } finally {
@@ -1106,6 +1913,7 @@ function Start-V2App {
 function Stop-V2App {
   $readyFile = Join-Path $RunDir 'launcher.ready'
   $stopFile = Join-Path $RunDir 'launcher.stop'
+  $drainFile = Join-Path $RunDir 'launcher.drain'
   $childPidFiles = @(
     (Join-Path $RunDir 'runtime-supervisor.pid')
     (Join-Path $RunDir 'manager.pid')
@@ -1115,19 +1923,51 @@ function Stop-V2App {
   $state = Get-PidRecordState
   switch ($state.State) {
     'missing' {
-      Remove-Item -LiteralPath $stopFile, $readyFile -Force -ErrorAction SilentlyContinue
+      $staleLock = Try-AcquireV2InstanceLocks -IncludeCtlLocks
+      if ($null -ne $staleLock) {
+        try {
+          Remove-V2GenerationFileIfOwned -Path $readyFile -Kind 'ready' -ExclusiveLocksHeld
+        } finally {
+          Release-V2Locks -Locks $staleLock.Locks
+        }
+      }
       Write-Host "$AppName (v2) is not running"
       return
     }
     'stale' {
-      Remove-Item -LiteralPath $PidFile, $stopFile, $readyFile -Force -ErrorAction SilentlyContinue
-      foreach ($cf in $childPidFiles) { Remove-Item -LiteralPath $cf -Force -ErrorAction SilentlyContinue }
+      $staleGen = if ($state.Record -and $state.Record.PSObject.Properties['Generation']) { [string]$state.Record.Generation } else { '' }
+      $stalePid = if ($state.Record -and $state.Record.PSObject.Properties['Pid']) { [int]$state.Record.Pid } else { 0 }
+      $staleLock = Try-AcquireV2InstanceLocks -IncludeCtlLocks
+      if ($null -ne $staleLock) {
+        try {
+          Remove-V2GenerationFileIfOwned -Path $readyFile -Kind 'ready' -ExpectedGeneration $staleGen -ExpectedPid $stalePid -ExclusiveLocksHeld
+          Remove-V2GenerationFileIfOwned -Path $drainFile -Kind 'drain' -ExpectedGeneration $staleGen -ExpectedPid $stalePid -ExclusiveLocksHeld
+          Remove-V2GenerationFileIfOwned -Path $PidFile -Kind 'pid' -ExpectedGeneration $staleGen -ExpectedPid $stalePid -ExclusiveLocksHeld
+          foreach ($cf in $childPidFiles) {
+            Remove-V2GenerationFileIfOwned -Path $cf -Kind 'child' -ExpectedGeneration $staleGen -ExpectedPid $stalePid -ExclusiveLocksHeld
+          }
+          Remove-V2OwnedGenerationDirectory -TargetGeneration $staleGen -ExpectedPid $stalePid
+        } finally {
+          Release-V2Locks -Locks $staleLock.Locks
+        }
+      }
       Write-Host "Removed stale PID file for $AppName"
       return
     }
     'invalid' {
-      Remove-Item -LiteralPath $PidFile, $stopFile, $readyFile -Force -ErrorAction SilentlyContinue
-      foreach ($cf in $childPidFiles) { Remove-Item -LiteralPath $cf -Force -ErrorAction SilentlyContinue }
+      $staleLock = Try-AcquireV2InstanceLocks -IncludeCtlLocks
+      if ($null -ne $staleLock) {
+        try {
+          if ((Get-PidRecordState).State -eq 'invalid') {
+            if ((Test-Path -LiteralPath $PidFile) -and -not (Test-ReparsePoint -Path $PidFile)) {
+              Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
+            }
+            Remove-V2GenerationFileIfOwned -Path $readyFile -Kind 'ready' -ExclusiveLocksHeld
+          }
+        } finally {
+          Release-V2Locks -Locks $staleLock.Locks
+        }
+      }
       Write-Host "Removed stale PID file for $AppName"
       return
     }
@@ -1136,10 +1976,13 @@ function Stop-V2App {
     }
   }
 
+  $targetGeneration = if ($state.Record.PSObject.Properties['Generation']) { [string]$state.Record.Generation } else { '' }
   $launcherPid = $state.Snapshot.Pid
-  Prepare-PrivateFile -Path $stopFile
-  Set-Content -LiteralPath $stopFile -Value "stop"
-
+  $stopId = [guid]::NewGuid().ToString('N')
+  $createdStopIntent = Try-CreateV2StopIntent -Path $stopFile -StopId $stopId
+  if (-not $createdStopIntent) {
+    $stopId = ''
+  }
   $stopped = $false
   $identityUnknown = $false
   $deadline = (Get-Date).AddSeconds(40)
@@ -1183,9 +2026,27 @@ function Stop-V2App {
     }
     throw "Failed to stop $AppName (v2) (PID $launcherPid): process is still running."
   }
-  Remove-Item -LiteralPath $stopFile, $readyFile, $PidFile -Force -ErrorAction SilentlyContinue
-  foreach ($cf in $childPidFiles) {
-    Remove-Item -LiteralPath $cf -Force -ErrorAction SilentlyContinue
+  $cleanupLock = Wait-AcquireV2InstanceLocks -IncludeCtlLocks -TimeoutSec 10
+  if ($null -ne $cleanupLock) {
+    try {
+      Remove-V2GenerationFileIfOwned -Path $readyFile -Kind 'ready' -ExpectedGeneration $targetGeneration -ExpectedPid $launcherPid -ExclusiveLocksHeld
+      Remove-V2GenerationFileIfOwned -Path $drainFile -Kind 'drain' -ExpectedGeneration $targetGeneration -ExpectedPid $launcherPid -ExclusiveLocksHeld
+      Remove-V2GenerationFileIfOwned -Path $PidFile -Kind 'pid' -ExpectedGeneration $targetGeneration -ExpectedPid $launcherPid -ExclusiveLocksHeld
+      foreach ($cf in $childPidFiles) {
+        Remove-V2GenerationFileIfOwned -Path $cf -Kind 'child' -ExpectedGeneration $targetGeneration -ExpectedPid $launcherPid -ExclusiveLocksHeld
+      }
+      Remove-V2OwnedGenerationDirectory -TargetGeneration $targetGeneration -ExpectedPid $launcherPid
+      if ($createdStopIntent -and $stopId) {
+        Remove-V2StopIntentStrict -Path $stopFile -ExpectedStopId $stopId
+      }
+    } finally {
+      Release-V2Locks -Locks $cleanupLock.Locks
+    }
+  } elseif ($createdStopIntent -and $stopId) {
+    $remainingStop = Read-V2StopIntent -Path $stopFile
+    if ($remainingStop.Exists -and ((-not $remainingStop.Readable) -or ($remainingStop.StopId -eq $stopId))) {
+      throw "Stopped $AppName (v2) (PID $launcherPid), but could not acquire exclusive instance locks to complete stop-intent cleanup ($stopFile)."
+    }
   }
   Write-Host "$AppName (v2) stopped"
 }
@@ -1198,16 +2059,19 @@ function Show-V2Status {
     return
   }
 
-  $readyStatus = if (Test-Path -LiteralPath $readyFile) { 'ready' } else { 'starting' }
+  $activeGen = if ($state.Record.PSObject.Properties['Generation']) { [string]$state.Record.Generation } else { '' }
+  $readyMeta = Read-V2ReadyMetadata -Path $readyFile
+  $readyStatus = if (Test-V2ReadyMatchesRecord -ReadyMeta $readyMeta -ExpectedPid $state.Record.Pid -ExpectedGeneration $activeGen) { 'ready' } else { 'starting' }
   Write-Host "$AppName (v2) is running with PID $($state.Record.Pid) ($readyStatus)"
   Write-Host "PID file: $PidFile"
   Write-Host "Log: $LogFile"
 
   foreach ($comp in @('runtime-supervisor', 'manager', 'ingress')) {
     $compPidFile = Join-Path $RunDir "$comp.pid"
-    $compPid = Read-SimplePidFile -Path $compPidFile
-    if ($compPid -and (Test-ProcessAlive -ProcessId $compPid)) {
-      Write-Host "  ${comp}: running (PID $compPid)"
+    $compMeta = Read-V2PidFileMetadata -Path $compPidFile
+    $genMatches = if ($activeGen) { $compMeta.Generation -eq $activeGen } else { $compMeta.Valid }
+    if ($genMatches -and $compMeta.Pid -and (Test-ProcessAlive -ProcessId $compMeta.Pid)) {
+      Write-Host "  ${comp}: running (PID $($compMeta.Pid))"
     } else {
       Write-Host "  ${comp}: stopped"
     }

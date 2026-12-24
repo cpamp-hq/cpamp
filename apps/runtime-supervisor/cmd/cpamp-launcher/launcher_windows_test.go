@@ -565,3 +565,38 @@ func TestBuildWindowsManagerEnvStripsBackfillVars(t *testing.T) {
 		}
 	}
 }
+
+func TestRunWindowsSupervisorHonorsPreExistingStopIntentWithoutDeletingIt(t *testing.T) {
+	runDir := filepath.Join(t.TempDir(), "run")
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		t.Fatalf("mkdir runDir: %v", err)
+	}
+	stopFile := filepath.Join(runDir, "launcher.stop")
+	if err := os.WriteFile(stopFile, []byte("stop\n"), 0o600); err != nil {
+		t.Fatalf("write launcher.stop: %v", err)
+	}
+
+	err := runWindowsSupervisor(context.Background(), windowsSupervisorConfig{
+		Paths: nativePathsAndAddrs{
+			HomeDir:            filepath.Dir(runDir),
+			DataDir:            filepath.Join(filepath.Dir(runDir), "data"),
+			RunDir:             runDir,
+			PIDFile:            filepath.Join(runDir, "cpamp.pid"),
+			RuntimeAddr:        "127.0.0.1:18318",
+			ManagerAddr:        "127.0.0.1:18319",
+			IngressControlAddr: "127.0.0.1:18320",
+			IngressPublicAddr:  "0.0.0.0:18317",
+			RuntimeCPAAddr:     "127.0.0.1:8317",
+		},
+		Timings:      TimingConfig{}.withDefaults(nil),
+		GenerationID: "gen-win-stop-check",
+		Stdout:       io.Discard,
+		Stderr:       io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("runWindowsSupervisor with pre-existing stop intent returned error: %v", err)
+	}
+	if _, err := os.Lstat(stopFile); err != nil {
+		t.Fatalf("runWindowsSupervisor deleted pre-existing launcher.stop: %v", err)
+	}
+}

@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -43,6 +42,8 @@ type windowsSupervisorConfig struct {
 	IngressControlToken string
 	EnvMap              map[string]string
 	Timings             TimingConfig
+	Policy              LauncherRuntimePolicy
+	GenerationID        string
 	Stdout              io.Writer
 	Stderr              io.Writer
 }
@@ -331,23 +332,31 @@ func runWindowsSupervisor(ctx context.Context, cfg windowsSupervisorConfig) erro
 	totalDrainBudget := ingressBudget + managerBudget + supervisorBudget
 
 	runDir := cfg.Paths.RunDir
-	stopFile := filepath.Join(runDir, "launcher.stop")
-	_ = os.Remove(stopFile)
-	removeWindowsRunStateFiles(runDir)
-	_ = writeAtomicPrivateFile(filepath.Join(runDir, "cpa.address"), []byte(cfg.Paths.RuntimeCPAAddr+"\n"), 0o600)
-	_ = writeAtomicPrivateFile(filepath.Join(runDir, "launcher.drain"), []byte(fmt.Sprintf("%d\n", int(totalDrainBudget.Seconds()))), 0o600)
-	_ = writeAtomicPrivateFile(cfg.Paths.PIDFile, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600)
-	defer func() {
-		removeWindowsRunStateFiles(runDir)
-		_ = os.Remove(filepath.Join(runDir, "launcher.drain"))
-		_ = os.Remove(cfg.Paths.PIDFile)
-		_ = os.Remove(stopFile)
-	}()
+	instanceState := newWindowsInstanceState(runDir, cfg.Paths.PIDFile)
+	genID := strings.TrimSpace(cfg.GenerationID)
+	if genID == "" {
+		genID, err = NewWindowsGenerationID(os.Getpid())
+		if err != nil {
+			return err
+		}
+	}
+	genState, err := newWindowsGenerationStateWithIdentity(instanceState, genID, currentWindowsProcessIdentity())
+	if err != nil {
+		return err
+	}
+	stoppedBeforeStart, err := genState.BeginStartup(cfg.Paths.RuntimeCPAAddr, int(totalDrainBudget.Seconds()))
+	if err != nil {
+		return err
+	}
+	if stoppedBeforeStart {
+		return nil
+	}
+	defer genState.CleanupOnExit()
 
 	shutdownCtx, cancelShutdown := context.WithCancel(ctx)
 	defer cancelShutdown()
 
-	// Poll run\launcher.stop every 200ms for graceful stop requests.
+	// Poll instance-level run\launcher.stop every 200ms without removing it.
 	go func() {
 		ticker := time.NewTicker(200 * time.Millisecond)
 		defer ticker.Stop()
@@ -356,7 +365,7 @@ func runWindowsSupervisor(ctx context.Context, cfg windowsSupervisorConfig) erro
 			case <-shutdownCtx.Done():
 				return
 			case <-ticker.C:
-				if _, err := os.Lstat(stopFile); err == nil {
+				if instanceState.HasStopIntent() {
 					cancelShutdown()
 					return
 				}
@@ -417,20 +426,16 @@ func runWindowsSupervisor(ctx context.Context, cfg windowsSupervisorConfig) erro
 		_, _ = fmt.Fprintln(w, prefix+line)
 		logMu.Unlock()
 	}
-	readyFile := filepath.Join(runDir, "launcher.ready")
 	readiness := newWindowsReadinessTracker(func(allReady bool) {
 		if allReady && shutdownCtx.Err() == nil {
-			readyBody := fmt.Sprintf(
-				"pid=%d\nruntime_supervisor_pid=%d\nmanager_pid=%d\ningress_pid=%d\n",
-				os.Getpid(),
+			_ = genState.WriteReady(
 				supSvc.currentPID(),
 				mgrSvc.currentPID(),
 				ingSvc.currentPID(),
 			)
-			_ = writeAtomicPrivateFile(readyFile, []byte(readyBody), 0o600)
 			return
 		}
-		_ = os.Remove(readyFile)
+		genState.ClearReady()
 	})
 
 	supClient := newLoopbackNoProxyHTTPClient(max(cfg.Timings.ReadinessPollInterval*2, 500*time.Millisecond))
@@ -462,7 +467,7 @@ func runWindowsSupervisor(ctx context.Context, cfg windowsSupervisorConfig) erro
 	}
 
 	// 1. Start runtime-supervisor and wait for loopback HTTP readiness.
-	go superviseWindowsService(shutdownCtx, supSvc, job, cfg.Timings, true, supReadyCheck, readiness, cfg.Stdout, cfg.Stderr, writeLog, onFatal)
+	go superviseWindowsService(shutdownCtx, supSvc, job, cfg.Timings, true, supReadyCheck, readiness, genState, cfg.Stdout, cfg.Stderr, writeLog, onFatal)
 	if err := waitInitial(supSvc, "runtime-supervisor", "supervisor", supReadyCheck); err != nil {
 		supSvc.stop(supervisorBudget, nil)
 		select {
@@ -474,7 +479,7 @@ func runWindowsSupervisor(ctx context.Context, cfg windowsSupervisorConfig) erro
 	}
 
 	// 2. Start manager and wait for HTTP health/bootstrap readiness.
-	go superviseWindowsService(shutdownCtx, mgrSvc, job, cfg.Timings, false, mgrReadyCheck, readiness, cfg.Stdout, cfg.Stderr, writeLog, onFatal)
+	go superviseWindowsService(shutdownCtx, mgrSvc, job, cfg.Timings, false, mgrReadyCheck, readiness, genState, cfg.Stdout, cfg.Stderr, writeLog, onFatal)
 	if err := waitInitial(mgrSvc, "manager", "manager", mgrReadyCheck); err != nil {
 		mgrSvc.stop(managerBudget, nil)
 		supSvc.stop(supervisorBudget, nil)
@@ -487,7 +492,7 @@ func runWindowsSupervisor(ctx context.Context, cfg windowsSupervisorConfig) erro
 	}
 
 	// 3. Start ingress and wait for public + admin TCP readiness.
-	go superviseWindowsService(shutdownCtx, ingSvc, job, cfg.Timings, false, ingReadyCheck, readiness, cfg.Stdout, cfg.Stderr, writeLog, onFatal)
+	go superviseWindowsService(shutdownCtx, ingSvc, job, cfg.Timings, false, ingReadyCheck, readiness, genState, cfg.Stdout, cfg.Stderr, writeLog, onFatal)
 	if err := waitInitial(ingSvc, "ingress", "ingress", ingReadyCheck); err != nil {
 		ingSvc.stop(ingressBudget, ingressDrainFn)
 		mgrSvc.stop(managerBudget, nil)
@@ -503,7 +508,7 @@ func runWindowsSupervisor(ctx context.Context, cfg windowsSupervisorConfig) erro
 	readiness.markInitialReady()
 
 	<-shutdownCtx.Done()
-	_ = os.Remove(readyFile)
+	genState.MarkClosing()
 
 	// Graceful ordered drain: ingress (<=8s) -> manager (<=8s) -> runtime-supervisor (<=8s).
 	ingSvc.stop(ingressBudget, ingressDrainFn)
@@ -526,6 +531,7 @@ func superviseWindowsService(
 	isSupervisor bool,
 	readyCheck func(context.Context) bool,
 	readiness *windowsReadinessTracker,
+	genState *windowsGenerationState,
 	stdout, stderr io.Writer,
 	writeLog func(io.Writer, string, string),
 	onFatal func(error),
@@ -600,7 +606,7 @@ func superviseWindowsService(
 		svc.pid = pid
 		svc.generation = gen
 		svc.mu.Unlock()
-		_ = writeAtomicPrivateFile(svc.spec.PIDFile, []byte(strconv.Itoa(pid)+"\n"), 0o600)
+		_ = genState.WriteChildPID(svc.spec.Name, pid)
 
 		procCtx, cancelProc := context.WithCancel(shutdownCtx)
 		if restarting && readyCheck != nil && readiness != nil {
@@ -637,6 +643,7 @@ func superviseWindowsService(
 		stopping := svc.stopping
 		svc.mu.Unlock()
 
+		genState.ClearChildPID(svc.spec.Name, pid)
 		if readiness != nil {
 			readiness.retireGeneration(svc.spec.Name, gen)
 		}
@@ -694,15 +701,51 @@ func waitWindowsReadiness(ctx context.Context, label string, interval time.Durat
 	}
 }
 
-func removeWindowsRunStateFiles(runDir string) {
-	for _, name := range []string{
-		"launcher.ready",
-		"runtime-supervisor.pid",
-		"manager.pid",
-		"ingress.pid",
-	} {
-		_ = os.Remove(filepath.Join(runDir, name))
+func currentWindowsProcessIdentity() windowsProcessIdentity {
+	id := windowsProcessIdentity{
+		PID: os.Getpid(),
 	}
+	var cTime, eTime, kTime, uTime windows.Filetime
+	if err := windows.GetProcessTimes(windows.CurrentProcess(), &cTime, &eTime, &kTime, &uTime); err == nil {
+		// Match .NET Process.StartTime.ToUniversalTime().ToString('o') (7 fractional digits, UTC Z).
+		id.StartTimeUtc = time.Unix(0, cTime.Nanoseconds()).UTC().Format("2006-01-02T15:04:05.0000000Z")
+	}
+	if exe, err := os.Executable(); err == nil && strings.TrimSpace(exe) != "" {
+		id.BinaryPath = filepath.Clean(exe)
+	}
+	if cmdLine := strings.TrimSpace(windows.UTF16PtrToString(windows.GetCommandLine())); cmdLine != "" {
+		id.CommandLine = cmdLine
+	}
+	return id
+}
+
+func deleteWindowsEnvFold(env map[string]string, keys ...string) {
+	for existing := range env {
+		for _, target := range keys {
+			if strings.EqualFold(existing, target) {
+				delete(env, existing)
+				break
+			}
+		}
+	}
+}
+
+func stripLauncherOnlyEnvVarsFold(env map[string]string) {
+	for k := range env {
+		upper := strings.ToUpper(k)
+		if strings.HasPrefix(upper, "CPAMP_LAUNCHER_") || strings.HasPrefix(upper, "CPAMP_BACKFILL_") {
+			delete(env, k)
+		}
+	}
+	deleteWindowsEnvFold(env,
+		"CPAMP_TRIAL_HOLD",
+		"CPAMP_ACTIVE_SLOT",
+		"CPAMP_BASE_INSTALL_ROOT",
+		"CPAMP_BASE_VERSION",
+		"CPAMP_RUNNING_SLOT",
+		"CPAMP_STORAGE_ID",
+		"CPAMP_INGRESS_PUBLIC_URL",
+	)
 }
 
 func buildWindowsSupervisorEnv(cfg windowsSupervisorConfig) []string {
@@ -712,6 +755,18 @@ func buildWindowsSupervisorEnv(cfg windowsSupervisorConfig) []string {
 			env[k] = v
 		}
 	}
+	deleteWindowsEnvFold(env,
+		"CPAMP_RUNTIME_ADDR",
+		"CPAMP_RUNTIME_IDENTITY",
+		"CPAMP_RUNTIME_TOKEN",
+		"CPAMP_RUNTIME_JOURNAL_PATH",
+		"CPAMP_CPA_EXECUTABLE",
+		"CPAMP_CPA_ARTIFACT_MANIFEST",
+		"CPAMP_RUNTIME_CPA_ADDR",
+		"CPAMP_RUNTIME_CPA_LISTEN_LOOPBACK",
+		"CPAMP_RUNTIME_CPA_UID",
+		"CPAMP_RUNTIME_CPA_GID",
+	)
 	env["CPAMP_RUNTIME_ADDR"] = cfg.Paths.RuntimeAddr
 	env["CPAMP_RUNTIME_IDENTITY"] = firstNonEmptyString(strings.TrimSpace(cfg.EnvMap["CPAMP_RUNTIME_IDENTITY"]), DefaultRuntimeIdentity)
 	env["CPAMP_RUNTIME_TOKEN"] = cfg.RuntimeToken
@@ -720,9 +775,7 @@ func buildWindowsSupervisorEnv(cfg windowsSupervisorConfig) []string {
 	env["CPAMP_CPA_ARTIFACT_MANIFEST"] = cfg.Bins.CPAManifest
 	env["CPAMP_RUNTIME_CPA_ADDR"] = cfg.Paths.RuntimeCPAAddr
 	env["CPAMP_RUNTIME_CPA_LISTEN_LOOPBACK"] = "1"
-	delete(env, "CPAMP_RUNTIME_CPA_UID")
-	delete(env, "CPAMP_RUNTIME_CPA_GID")
-	stripLauncherOnlyEnvVars(env)
+	stripLauncherOnlyEnvVarsFold(env)
 	return formatEnvMap(env)
 }
 
@@ -733,6 +786,27 @@ func buildWindowsManagerEnv(cfg windowsSupervisorConfig) []string {
 			env[k] = v
 		}
 	}
+	deleteWindowsEnvFold(env,
+		"CPAMP_DEPLOYMENT_VARIANT",
+		"CPAMP_DATA_DIR",
+		"HTTP_ADDR",
+		"CPAMP_RUNTIME_URL",
+		"CPAMP_RUNTIME_TOKEN_FILE",
+		"CPAMP_GATEWAY_URL",
+		"CPAMP_INGRESS_CONTROL_URL",
+		"CPAMP_INGRESS_PUBLIC_URL",
+		"CPAMP_BASE_VERSION",
+		"CPAMP_BASE_INSTALL_ROOT",
+		"CPAMP_RUNNING_SLOT",
+		"CPAMP_LAUNCHER_CONTROL_URL",
+		"CPAMP_LAUNCHER_TOKEN_FILE",
+		"CPAMP_RUNTIME_TOKEN",
+		"CPAMP_LAUNCHER_TOKEN",
+		"CPAMP_LAUNCHER_CONTROL_ADDR",
+		"CPAMP_TRIAL_HOLD",
+		"CPAMP_STORAGE_ID",
+		"CPAMP_ACTIVE_SLOT",
+	)
 	env["CPAMP_DEPLOYMENT_VARIANT"] = "native"
 	env["CPAMP_DATA_DIR"] = cfg.Paths.DataDir
 	env["HTTP_ADDR"] = cfg.Paths.ManagerAddr
@@ -748,14 +822,6 @@ func buildWindowsManagerEnv(cfg windowsSupervisorConfig) []string {
 	env["CPAMP_BASE_VERSION"] = Version
 	env["CPAMP_BASE_INSTALL_ROOT"] = cfg.Paths.HomeDir
 	env["CPAMP_RUNNING_SLOT"] = ""
-	delete(env, "CPAMP_LAUNCHER_CONTROL_URL")
-	delete(env, "CPAMP_LAUNCHER_TOKEN_FILE")
-	delete(env, "CPAMP_RUNTIME_TOKEN")
-	delete(env, "CPAMP_LAUNCHER_TOKEN")
-	delete(env, "CPAMP_LAUNCHER_CONTROL_ADDR")
-	delete(env, "CPAMP_TRIAL_HOLD")
-	delete(env, "CPAMP_STORAGE_ID")
-	delete(env, "CPAMP_ACTIVE_SLOT")
 	stripBackfillEnvMap(env)
 	return formatEnvMap(env)
 }
@@ -767,6 +833,15 @@ func buildWindowsIngressEnv(cfg windowsSupervisorConfig) []string {
 			env[k] = v
 		}
 	}
+	deleteWindowsEnvFold(env,
+		"CPAMP_INGRESS_ADDR",
+		"CPAMP_INGRESS_CONTROL_ADDR",
+		"CPAMP_MANAGER_URL",
+		"CPAMP_GATEWAY_URL",
+		"CPAMP_INGRESS_SHUTDOWN_TIMEOUT",
+		"CPAMP_INGRESS_CONTROL_TOKEN",
+		"CPAMP_RUNTIME_TOKEN",
+	)
 	env["CPAMP_INGRESS_ADDR"] = cfg.Paths.IngressPublicAddr
 	env["CPAMP_INGRESS_CONTROL_ADDR"] = cfg.Paths.IngressControlAddr
 	env["CPAMP_MANAGER_URL"] = "http://" + cfg.Paths.ManagerAddr
@@ -774,11 +849,8 @@ func buildWindowsIngressEnv(cfg windowsSupervisorConfig) []string {
 	env["CPAMP_INGRESS_SHUTDOWN_TIMEOUT"] = boundedWindowsShutdownBudget(cfg.Timings.DrainTimeout, windowsMaxIngressShutdownBudget).String()
 	if tok := strings.TrimSpace(cfg.IngressControlToken); tok != "" {
 		env["CPAMP_INGRESS_CONTROL_TOKEN"] = tok
-	} else {
-		delete(env, "CPAMP_INGRESS_CONTROL_TOKEN")
 	}
-	delete(env, "CPAMP_RUNTIME_TOKEN")
-	stripLauncherOnlyEnvVars(env)
+	stripLauncherOnlyEnvVarsFold(env)
 	return formatEnvMap(env)
 }
 

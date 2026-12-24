@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 
@@ -185,6 +186,21 @@ func runNativeLauncherWindows(opts LauncherCLIOptions, args []string, environ []
 	envMap := environSliceToMap(environ)
 	getenv := func(k string) string { return envMap[k] }
 
+	policy, err := ResolveLauncherRuntimePolicy(LauncherPolicyInput{
+		GOOS:         runtime.GOOS,
+		Mode:         opts.Mode,
+		EffectiveUID: -1,
+		EnvMap:       envMap,
+	})
+	if err != nil {
+		return err
+	}
+	if err := policy.CheckExecutionPrivilege(runtime.GOOS, -1, false); err != nil {
+		return err
+	}
+	if policy.Slot.AnyEnabled() || policy.PrivilegeSeparation.ResolveDedicatedCPAIdentity || policy.PrivilegeSeparation.ChownCorridorAndGateway {
+		return errors.New("windows native launcher supports only same_account_native policy without slot or POSIX privilege separation")
+	}
 	paths, err := resolveNativePathsAndAddrs(opts.HomeDir, envMap)
 	if err != nil {
 		return err
@@ -255,6 +271,7 @@ func runNativeLauncherWindows(opts LauncherCLIOptions, args []string, environ []
 	// gateway/auth stays empty for Fresh destination staging (gatewayAuthEmpty)
 	// and CPA plugin/artifact directories stay free of lock artifacts.
 	internalSubdirs := []string{
+		filepath.Join(paths.RunDir, windowsGenerationsDirName),
 		filepath.Join(supervisorDir, "artifacts"),
 		filepath.Join(supervisorDir, "artifacts", "cpa"),
 		filepath.Join(supervisorDir, "active"),
@@ -291,6 +308,8 @@ func runNativeLauncherWindows(opts LauncherCLIOptions, args []string, environ []
 		RuntimeToken: runtimeToken,
 		EnvMap:       envMap,
 		Timings:      timings,
+		Policy:       policy,
+		GenerationID: strings.TrimSpace(envMap["CPAMP_LAUNCHER_GENERATION_ID"]),
 		Stdout:       os.Stdout,
 		Stderr:       os.Stderr,
 	})

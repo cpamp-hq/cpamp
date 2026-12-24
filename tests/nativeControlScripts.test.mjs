@@ -762,7 +762,9 @@ describe('native control scripts', () => {
     expect(startV2Fn).toContain('$env:CPAMP_NATIVE_DATA_DIR = Normalize-V2DirectoryPath -Path $DataDir');
     expect(startV2Fn).toContain('$env:CPAMP_ERR_LOG_FILE = Resolve-NormalizedPath $ErrLogFile');
     expect(startV2Fn).toContain('Prepare-RuntimePaths -DeferExistingAcl');
-    expect(startV2Fn).toMatch(/if \(-not \(Test-AnyV2InstanceLockHeld\)\) \{\s*Remove-Item -LiteralPath \$PidFile, \$readyFile, \$stopFile/);
+    expect(startV2Fn).toContain('$failLock = Try-AcquireV2InstanceLocks');
+    expect(startV2Fn).not.toMatch(/Remove-Item[^\n]*\$stopFile/);
+    expect(startV2Fn).toContain('if (Test-Path -LiteralPath $stopFile)');
     expect(startV2Fn.indexOf('Acquire-V2CtlStartLocks')).toBeLessThan(startV2Fn.indexOf('Prepare-RuntimePaths -DeferExistingAcl'));
 
     // 5. Array-returning V2 helpers must not wrap their return with unary comma, which
@@ -770,8 +772,71 @@ describe('native control scripts', () => {
     expect(sharedHelper).not.toMatch(/return\s+,\$dirs\.ToArray\(\)/);
     expect(lockPathsFn).not.toMatch(/return\s+,\$lockPaths\.ToArray\(\)/);
     expect(acquireFn).not.toMatch(/return\s+,\$acquiredLocks\.ToArray\(\)/);
+    // 6. Generation-scoped state ownership (JNL-12 / JE-08): cpampctl.ps1 serializes cleanup
+    //    under Try-AcquireV2InstanceLocks, uses atomic Try-CreateV2StopIntent with stop_id
+    //    verification, uses non-recursive Remove-V2OwnedGenerationDirectory, and fails closed
+    //    on missing/corrupt metadata.
+    const aclCompatMatch = psScript.match(/function Set-PathAclCompat \{[\s\S]*?\n\}/);
+    expect(aclCompatMatch).not.toBeNull();
+    expect(aclCompatMatch[0]).toContain('FileSystemAclExtensions');
+    const readUtf8Match = psScript.match(/function Read-Utf8TextNoBom \{[\s\S]*?\n\}/);
+    expect(readUtf8Match).not.toBeNull();
+    expect(readUtf8Match[0]).toContain('ReadAllText');
+    const formatUtcMatch = psScript.match(/function Format-UtcRoundTripTimestamp \{[\s\S]*?\n\}/);
+    expect(formatUtcMatch).not.toBeNull();
+    expect(formatUtcMatch[0]).toContain("ToString('o'");
+    const readPidRecMatch = psScript.match(/function Read-PidRecord \{[\s\S]*?\n\}/);
+    expect(readPidRecMatch).not.toBeNull();
+    expect(readPidRecMatch[0]).toContain('Read-Utf8TextNoBom');
+    expect(readPidRecMatch[0]).toContain('Format-UtcRoundTripTimestamp');
+    const tryAcquireMatch = psScript.match(/function Try-AcquireV2InstanceLocks \{[\s\S]*?\n\}/);
+    expect(tryAcquireMatch).not.toBeNull();
+    expect(tryAcquireMatch[0]).toContain('[System.IO.FileShare]::None');
+    const waitAcquireMatch = psScript.match(/function Wait-AcquireV2InstanceLocks \{[\s\S]*?\n\}/);
+    expect(waitAcquireMatch).not.toBeNull();
+    expect(waitAcquireMatch[0]).toContain('Try-AcquireV2InstanceLocks');
+    const ctlHeldMatch = psScript.match(/function Test-AnyV2CtlStartLockHeld \{[\s\S]*?\n\}/);
+    expect(ctlHeldMatch).not.toBeNull();
+    const tryCtlLockMatch = psScript.match(/function Try-AcquireV2CtlStartLocks \{[\s\S]*?\n\}/);
+    expect(tryCtlLockMatch).not.toBeNull();
+    const tryCreateStopMatch = psScript.match(/function Try-CreateV2StopIntent \{[\s\S]*?\n\}/);
+    expect(tryCreateStopMatch).not.toBeNull();
+    expect(tryCreateStopMatch[0]).toContain('[System.IO.FileMode]::CreateNew');
+    const nativeStopHelperMatch = psScript.match(/function Initialize-V2NativeStopIntentHelper \{[\s\S]*?\n\}/);
+    expect(nativeStopHelperMatch).not.toBeNull();
+    expect(nativeStopHelperMatch[0]).toContain('SetFileInformationByHandle');
+    expect(nativeStopHelperMatch[0]).toContain('FILE_FLAG_OPEN_REPARSE_POINT');
+    expect(nativeStopHelperMatch[0]).toContain('GENERIC_READ | DELETE');
+    const removeStopStrictMatch = psScript.match(/function Remove-V2StopIntentStrict \{[\s\S]*?\n\}/);
+    expect(removeStopStrictMatch).not.toBeNull();
+    expect(removeStopStrictMatch[0]).toContain('TryDeleteOwnedStopIntent');
+    const readReadyMatch = psScript.match(/function Read-V2ReadyMetadata \{[\s\S]*?\n\}/);
+    expect(readReadyMatch).not.toBeNull();
+    expect(readReadyMatch[0]).toContain('IsLegacyMarker');
+    const removeOwnedMatch = psScript.match(/function Remove-V2GenerationFileIfOwned \{[\s\S]*?\n\}/);
+    expect(removeOwnedMatch).not.toBeNull();
+    expect(removeOwnedMatch[0]).toContain('ExclusiveLocksHeld');
+    expect(removeOwnedMatch[0]).toContain('ExpectedGeneration');
+    const removeGenDirMatch = psScript.match(/function Remove-V2OwnedGenerationDirectory \{[\s\S]*?\n\}/);
+    expect(removeGenDirMatch).not.toBeNull();
+    expect(removeGenDirMatch[0]).toContain('generation.json');
+    expect(removeGenDirMatch[0]).not.toContain('-Recurse');
+    const stopV2Match = psScript.match(/function Stop-V2App \{[\s\S]*?\n\}/);
+    expect(stopV2Match).not.toBeNull();
+    const stopV2Fn = stopV2Match[0];
+    expect(stopV2Fn).toContain('$cleanupLock = Wait-AcquireV2InstanceLocks -IncludeCtlLocks');
+    expect(stopV2Fn).toContain('$createdStopIntent = Try-CreateV2StopIntent -Path $stopFile -StopId $stopId');
+    expect(stopV2Fn).toContain("Remove-V2GenerationFileIfOwned -Path $readyFile -Kind 'ready'");
+    expect(stopV2Fn).toContain("Remove-V2GenerationFileIfOwned -Path $drainFile -Kind 'drain'");
+    expect(stopV2Fn).toContain("Remove-V2GenerationFileIfOwned -Path $PidFile -Kind 'pid'");
+    expect(stopV2Fn).toContain("Remove-V2GenerationFileIfOwned -Path $cf -Kind 'child'");
+    expect(stopV2Fn).toContain('Remove-V2OwnedGenerationDirectory -TargetGeneration $targetGeneration -ExpectedPid $launcherPid');
+    expect(stopV2Fn).toContain('Remove-V2StopIntentStrict -Path $stopFile -ExpectedStopId $stopId');
+    expect(stopV2Fn).toContain('could not acquire exclusive instance locks to complete stop-intent cleanup');
+    expect(startV2Fn).toContain('Try-AcquireV2CtlStartLocks');
+    expect(startV2Fn).not.toContain('Stop-V2App | Out-Null');
+    expect(startV2Fn).toContain('Write-PidRecord -ProcessId $processId -Generation $readyGeneration');
   });
-
   it('runs Windows V2 cpampctl.ps1 start, status, lock contention rejection, and stop without nested-array path errors', () => {
     if (process.platform !== 'win32') {
       return;

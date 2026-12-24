@@ -183,6 +183,7 @@ export interface InstallPackOptions {
   readonly sourceRevision?: string | null;
   readonly version?: string | null;
   readonly rawByteLength?: number;
+  readonly signal?: AbortSignal;
 }
 
 export type InstallPackResult =
@@ -191,6 +192,11 @@ export type InstallPackResult =
       readonly record: InstalledLanguagePackMeta;
       readonly replaced: boolean;
       readonly activated: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly code: 'aborted';
+      readonly message: string;
     }
   | {
       readonly ok: false;

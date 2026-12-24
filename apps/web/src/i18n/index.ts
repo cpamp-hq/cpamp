@@ -23,6 +23,7 @@ i18n.use(initReactI18next).init({
   load: 'currentOnly',
   fallbackLng: TRANSITIONAL_FALLBACK_LNG,
   interpolation: {
+    escapeValue: false
   },
   react: {
     useSuspense: false,

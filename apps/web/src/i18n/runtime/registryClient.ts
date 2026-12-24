@@ -263,6 +263,7 @@ function createAbortError(message = 'Registry request was aborted'): Error {
 
 function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) {
+    void promise.catch(() => {});
     return Promise.reject(createAbortError());
   }
   return new Promise<T>((resolve, reject) => {

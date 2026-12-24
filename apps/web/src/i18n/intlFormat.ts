@@ -1,11 +1,22 @@
 /**
- * Safe `Intl.*` formatting helpers backed by BCP-47 locale validation.
+ * Safe `Intl.*` formatting helpers backed by BCP-47 locale validation and
+ * explicit `'en'` fallback negotiation.
  *
- * Unknown or invalid locale tags never throw `RangeError` and safely fall back
- * to `'en'`. Carries no store, storage, or i18next dependencies.
+ * Unknown, unsupported, or malformed locale tags never throw `RangeError` and
+ * never silently inherit a non-English host default locale. Carries no store,
+ * storage, or i18next dependencies.
  */
 
 import { resolveSafeIntlLocale } from './locale';
+
+const DEFAULT_DATE_TIME_OPTIONS: Intl.DateTimeFormatOptions = {
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+};
 
 const DEFAULT_DATE_OPTIONS: Intl.DateTimeFormatOptions = {
   year: 'numeric',
@@ -24,15 +35,20 @@ function toValidDate(value: Date | number): Date | null {
   return Number.isNaN(date.getTime()) ? null : date;
 }
 
+function buildLocaleCandidates(locale?: string | null): string | string[] {
+  const safeLocale = resolveSafeIntlLocale(locale, 'en');
+  return safeLocale === 'en' ? 'en' : [safeLocale, 'en'];
+}
+
 export function formatLocaleNumber(
   value: number,
   locale?: string | null,
   options?: Intl.NumberFormatOptions
 ): string {
   if (!Number.isFinite(value)) return String(value);
-  const safeLocale = resolveSafeIntlLocale(locale, 'en');
+  const locales = buildLocaleCandidates(locale);
   try {
-    return new Intl.NumberFormat(safeLocale, options).format(value);
+    return new Intl.NumberFormat(locales, options).format(value);
   } catch {
     try {
       return new Intl.NumberFormat('en', options).format(value);
@@ -45,13 +61,13 @@ export function formatLocaleNumber(
 export function formatLocaleDateTime(
   value: Date | number,
   locale?: string | null,
-  options?: Intl.DateTimeFormatOptions
+  options: Intl.DateTimeFormatOptions = DEFAULT_DATE_TIME_OPTIONS
 ): string {
   const date = toValidDate(value);
   if (!date) return '';
-  const safeLocale = resolveSafeIntlLocale(locale, 'en');
+  const locales = buildLocaleCandidates(locale);
   try {
-    return new Intl.DateTimeFormat(safeLocale, options).format(date);
+    return new Intl.DateTimeFormat(locales, options).format(date);
   } catch {
     try {
       return new Intl.DateTimeFormat('en', options).format(date);
@@ -83,9 +99,9 @@ export function formatLocaleRelativeTime(
   locale?: string | null,
   options: Intl.RelativeTimeFormatOptions = { numeric: 'always', style: 'long' }
 ): string {
-  const safeLocale = resolveSafeIntlLocale(locale, 'en');
+  const locales = buildLocaleCandidates(locale);
   try {
-    return new Intl.RelativeTimeFormat(safeLocale, options).format(value, unit);
+    return new Intl.RelativeTimeFormat(locales, options).format(value, unit);
   } catch {
     try {
       return new Intl.RelativeTimeFormat('en', options).format(value, unit);

@@ -95,6 +95,43 @@ export function resolveContentLanguage(locale?: string | null): ContentLanguage 
   return primary === 'zh' ? 'zh' : 'en';
 }
 
+const TRADITIONAL_CHINESE_SUBTAGS: Record<string, true> = {
+  hant: true,
+  tw: true,
+  hk: true,
+  mo: true,
+};
+
+/**
+ * Maps a BCP-47 tag (including tags with `-u-`/`-t-`/`-x-` extensions such as
+ * `zh-HK-u-nu-hanidec`) to a transitional bundled locale alias, or `null` for
+ * languages outside the bundled set.
+ */
+export function classifyBundledLocaleAlias(
+  locale?: string | null
+): TransitionalBundledLocale | null {
+  if (typeof locale !== 'string') return null;
+  const trimmed = locale.trim();
+  if (!trimmed) return null;
+  const normalized = canonicalizeLocale(trimmed) ?? trimmed.replace(/_/g, '-');
+  const subtags = normalized.toLowerCase().split('-').filter(Boolean);
+  const primary = subtags[0];
+  if (!primary) return null;
+  if (primary === 'zh') {
+    for (let i = 1; i < subtags.length; i += 1) {
+      const subtag = subtags[i];
+      // Stop at BCP-47 extension / private-use singletons (`-u-`, `-t-`, `-x-`).
+      if (subtag.length === 1) break;
+      if (Object.prototype.hasOwnProperty.call(TRADITIONAL_CHINESE_SUBTAGS, subtag)) {
+        return 'zh-TW';
+      }
+    }
+    return 'zh-CN';
+  }
+  if (primary === 'ru') return 'ru';
+  if (primary === 'en') return 'en';
+  return null;
+}
 /**
  * Extracts the lowercase primary BCP-47 language subtag (e.g. `'en'` from `'en-US'`).
  */

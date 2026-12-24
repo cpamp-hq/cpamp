@@ -1,5 +1,10 @@
 import type { i18n as I18nInstance } from 'i18next';
-import { isBuiltInLocale, type LocaleId } from './locale';
+import {
+  canonicalizeLocale,
+  classifyBundledLocaleAlias,
+  isBuiltInLocale,
+  type LocaleId,
+} from './locale';
 
 export type LocaleResourceTree = Record<string, unknown>;
 
@@ -12,10 +17,8 @@ export interface RegisteredI18nEntry {
    */
   transformBundle?: (root: LocaleResourceTree) => LocaleResourceTree;
 }
-
 const DEFAULT_NS = 'translation';
-const TRADITIONAL_CHINESE_TAGS = ['zh-tw', 'zh-hk', 'zh-mo'] as const;
-
+const FORBIDDEN_LOCALE_KEYS = ['__proto__', 'prototype', 'constructor'] as const;
 const instances = new Map<string, RegisteredI18nEntry>();
 const cleanupHandlers = new Map<string, () => void>();
 const registeredBundles = new Map<string, LocaleResourceTree>();
@@ -50,8 +53,16 @@ function emitStoreEvent(
   emitter.emit?.(event, ...args);
 }
 
+function hasOwnLocaleSlot(
+  data: Record<string, Record<string, LocaleResourceTree>>,
+  locale: string
+): boolean {
+  return Object.prototype.hasOwnProperty.call(data, locale);
+}
+
 function captureBundledBackupIfNeeded(entry: RegisteredI18nEntry, locale: string): void {
-  const existing = getStoreData(entry.instance)[locale]?.[DEFAULT_NS];
+  const data = getStoreData(entry.instance);
+  const existing = hasOwnLocaleSlot(data, locale) ? data[locale]?.[DEFAULT_NS] : undefined;
   if (!existing) return;
   let perLocale = bundledBackups.get(locale);
   if (!perLocale) {
@@ -70,7 +81,7 @@ function writeBundleSilently(
 ): LocaleResourceTree {
   const projected = entry.transformBundle ? entry.transformBundle(root) : { ...root };
   const data = getStoreData(entry.instance);
-  if (!data[locale]) {
+  if (!hasOwnLocaleSlot(data, locale) || !data[locale]) {
     data[locale] = {};
   }
   data[locale][DEFAULT_NS] = projected;
@@ -79,7 +90,11 @@ function writeBundleSilently(
 
 function removeBundleSilently(entry: RegisteredI18nEntry, locale: string): boolean {
   const data = getStoreData(entry.instance);
-  if (!data[locale] || !(DEFAULT_NS in data[locale])) {
+  if (
+    !hasOwnLocaleSlot(data, locale) ||
+    !data[locale] ||
+    !Object.prototype.hasOwnProperty.call(data[locale], DEFAULT_NS)
+  ) {
     return false;
   }
   delete data[locale][DEFAULT_NS];
@@ -140,23 +155,7 @@ export function normalizeCoordinatedLanguage(
   if (hasExactInstalledBundle(trimmed, instance)) {
     return trimmed;
   }
-  const lower = trimmed.toLowerCase();
-  if (
-    (TRADITIONAL_CHINESE_TAGS as readonly string[]).includes(lower) ||
-    lower.startsWith('zh-hant')
-  ) {
-    return 'zh-TW';
-  }
-  if (lower === 'zh' || lower.startsWith('zh-')) {
-    return 'zh-CN';
-  }
-  if (lower === 'ru' || lower.startsWith('ru-')) {
-    return 'ru';
-  }
-  if (lower === 'en' || lower.startsWith('en-')) {
-    return 'en';
-  }
-  return trimmed;
+  return classifyBundledLocaleAlias(trimmed) ?? trimmed;
 }
 
 function syncInstancesToLanguage(language: string, sourceId?: string): void {
@@ -237,6 +236,13 @@ export function registerLocaleResources(locale: string, translations: LocaleReso
   if (!trimmed) {
     throw new Error('Locale id must be non-empty');
   }
+  if ((FORBIDDEN_LOCALE_KEYS as readonly string[]).includes(trimmed)) {
+    throw new Error(`Forbidden locale id "${trimmed}"`);
+  }
+  const canonical = canonicalizeLocale(trimmed);
+  if (!canonical || canonical !== trimmed) {
+    throw new Error(`Locale id "${trimmed}" must be a canonical BCP-47 tag`);
+  }
   if (isBuiltInLocale(trimmed)) {
     throw new Error(`Built-in locale "${trimmed}" cannot be overwritten by an external pack`);
   }
@@ -305,7 +311,7 @@ export function unregisterLocaleResources(locale: string): void {
     const backup = backups?.get(entry.id);
     if (backup) {
       const data = getStoreData(entry.instance);
-      if (!data[trimmed]) data[trimmed] = {};
+      if (!hasOwnLocaleSlot(data, trimmed) || !data[trimmed]) data[trimmed] = {};
       data[trimmed][DEFAULT_NS] = backup;
       restored.push({ entry, bundle: backup });
     } else if (removeBundleSilently(entry, trimmed)) {

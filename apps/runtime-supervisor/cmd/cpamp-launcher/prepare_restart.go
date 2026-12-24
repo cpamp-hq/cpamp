@@ -32,6 +32,8 @@ func supervisorPreparationWithReaper(prepared *PreparedRuntime, env map[string]s
 		if err != nil {
 			return spec, err
 		}
+		refreshed.Policy = prepared.Policy
+		refreshed.SlotControlDisabled = prepared.SlotControlDisabled
 		refreshed.SupervisorGOMEMLIMIT = prepared.SupervisorGOMEMLIMIT
 		refreshed.CPAGOMEMLIMIT = prepared.CPAGOMEMLIMIT
 		spec.Dir = refreshed.GatewayDir

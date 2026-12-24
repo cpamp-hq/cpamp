@@ -2907,7 +2907,17 @@ func TestNativeFilesystemPermissionsTightening(t *testing.T) {
 		SeedLineagePath:         baseInfo.SeedLineagePath,
 		CPAArtifactManifestPath: baseInfo.CPAArtifactManifestPath,
 	}
-	prepared, err := prepareNativeFilesystem(context.Background(), paths, layout, plan, os.Geteuid(), os.Getegid(), true, map[string]string{})
+	testPolicy, err := ResolveLauncherRuntimePolicy(LauncherPolicyInput{
+		GOOS:          "linux",
+		Mode:          LauncherModeNative,
+		EffectiveUID:  os.Geteuid(),
+		AllowNonLinux: true,
+		AllowNonRoot:  true,
+	})
+	if err != nil {
+		t.Fatalf("ResolveLauncherRuntimePolicy failed: %v", err)
+	}
+	prepared, err := prepareNativeFilesystem(context.Background(), paths, layout, plan, os.Geteuid(), os.Getegid(), testPolicy, map[string]string{})
 	if err != nil {
 		t.Fatalf("prepareNativeFilesystem failed: %v", err)
 	}

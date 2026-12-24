@@ -7,6 +7,14 @@ import (
 	"syscall"
 )
 
+const platformSupportsCredentialSwitching = true
+
+// SupportsCredentialSwitching reports whether the current OS supports
+// dropping CPA child process credentials via ChildIdentity.
+func SupportsCredentialSwitching() bool {
+	return platformSupportsCredentialSwitching
+}
+
 func applyChildIdentity(cmd *exec.Cmd, identity ChildIdentity) error {
 	if err := identity.validate(); err != nil {
 		return err

@@ -253,12 +253,19 @@ func BuildManagerChildEnvWithPublicAddr(
 	env["CPAMP_GATEWAY_URL"] = "http://" + NormalizeTCPProbeAddr(gatewayAddr)
 	env["CPAMP_INGRESS_CONTROL_URL"] = "http://" + ingressControlAddr
 	env["CPAMP_INGRESS_PUBLIC_URL"] = "http://" + ingressPublicLoopbackAddr
-	if prepared.SlotControlDisabled {
+	slotControlDisabled := prepared.SlotControlDisabled || (prepared.Policy.Identity != "" && !prepared.Policy.Slot.ControlIPC)
+	if slotControlDisabled {
 		delete(env, "CPAMP_LAUNCHER_CONTROL_URL")
+	} else {
+		env["CPAMP_LAUNCHER_CONTROL_URL"] = "http://" + launcherControlAddr
+	}
+	// Keep launcher trial authentication token and running-slot identity whenever
+	// slot control IPC is enabled OR an active trial hold requires authenticated
+	// /internal/v1/trial/readiness and /internal/v1/trial/release endpoints.
+	if slotControlDisabled && !prepared.TrialHold {
 		delete(env, "CPAMP_LAUNCHER_TOKEN_FILE")
 		env["CPAMP_RUNNING_SLOT"] = ""
 	} else {
-		env["CPAMP_LAUNCHER_CONTROL_URL"] = "http://" + launcherControlAddr
 		env["CPAMP_LAUNCHER_TOKEN_FILE"] = launcherTokenFile
 		env["CPAMP_RUNNING_SLOT"] = prepared.RunningSlot
 	}

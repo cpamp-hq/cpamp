@@ -13,6 +13,10 @@ export interface RegisteredI18nEntry {
 }
 
 const DEFAULT_NS = 'translation';
+const BUILTIN_MAINTAINED_LOCALES: Record<string, true> = {
+  en: true,
+  'zh-CN': true,
+};
 const TRADITIONAL_CHINESE_TAGS = ['zh-tw', 'zh-hk', 'zh-mo'] as const;
 
 const instances = new Map<string, RegisteredI18nEntry>();
@@ -31,39 +35,132 @@ function notifyListeners(): void {
   }
 }
 
-function applyBundleToEntry(
+function getStoreData(instance: I18nInstance): Record<string, Record<string, LocaleResourceTree>> {
+  return instance.store.data as Record<string, Record<string, LocaleResourceTree>>;
+}
+
+function emitStoreEvent(instance: I18nInstance, event: 'added' | 'removed', ...args: unknown[]): void {
+  const emitter = instance.store as unknown as {
+    emit?: (eventName: string, ...eventArgs: unknown[]) => void;
+  };
+  emitter.emit?.(event, ...args);
+}
+
+function writeBundleSilently(
   entry: RegisteredI18nEntry,
   locale: string,
   root: LocaleResourceTree
-): void {
-  const projected = entry.transformBundle ? entry.transformBundle(root) : root;
-  if (entry.instance.hasResourceBundle(locale, DEFAULT_NS)) {
-    entry.instance.removeResourceBundle(locale, DEFAULT_NS);
+): LocaleResourceTree {
+  const projected = entry.transformBundle ? entry.transformBundle(root) : { ...root };
+  const data = getStoreData(entry.instance);
+  if (!data[locale]) {
+    data[locale] = {};
   }
-  entry.instance.addResourceBundle(locale, DEFAULT_NS, projected, false, true);
+  data[locale][DEFAULT_NS] = projected;
+  return projected;
 }
 
-function syncOtherInstances(sourceId: string, language: string): void {
-  if (syncingLanguage || !language) return;
-  coordinatedLanguage = language;
+function removeBundleSilently(entry: RegisteredI18nEntry, locale: string): boolean {
+  const data = getStoreData(entry.instance);
+  if (!data[locale] || !(DEFAULT_NS in data[locale])) {
+    return false;
+  }
+  delete data[locale][DEFAULT_NS];
+  if (Object.keys(data[locale]).length === 0) {
+    delete data[locale];
+  }
+  return true;
+}
+
+function resolveDocumentLanguage(preferredId?: string): string {
+  if (coordinatedLanguage && registeredBundles.has(coordinatedLanguage)) {
+    return coordinatedLanguage;
+  }
+  if (preferredId) {
+    const preferred = instances.get(preferredId)?.instance;
+    if (preferred?.resolvedLanguage) return preferred.resolvedLanguage;
+  }
+  const consoleInst = instances.get('console')?.instance;
+  if (consoleInst?.resolvedLanguage) return consoleInst.resolvedLanguage;
+  const fullWebInst = instances.get('fullweb')?.instance;
+  if (fullWebInst?.resolvedLanguage) return fullWebInst.resolvedLanguage;
+  return 'zh-CN';
+}
+
+function applyDocumentLanguage(preferredId?: string): void {
+  if (typeof document !== 'undefined' && document.documentElement) {
+    document.documentElement.lang = resolveDocumentLanguage(preferredId);
+  }
+}
+
+function hasExactInstalledBundle(locale: string, instance?: I18nInstance): boolean {
+  if (registeredBundles.has(locale)) return true;
+  if (instance?.hasResourceBundle(locale, DEFAULT_NS)) return true;
+  for (const entry of instances.values()) {
+    if (entry.instance.hasResourceBundle(locale, DEFAULT_NS)) return true;
+  }
+  return false;
+}
+
+/**
+ * Shared language-tag normalization used identically by lookup overrides and
+ * active-language selection:
+ * 1. Honor exact installed packs / exact loaded bundles first (e.g. `ja-JP`, `zh-HK`).
+ * 2. Normalize built-in Chinese / Russian / English region & script aliases.
+ * 3. Leave unknown non-Chinese locales intact so i18next falls back to `en`.
+ */
+export function normalizeCoordinatedLanguage(
+  language: string,
+  instance?: I18nInstance
+): string {
+  const trimmed = language.trim();
+  if (!trimmed) {
+    return instance?.resolvedLanguage || resolveDocumentLanguage();
+  }
+  if (hasExactInstalledBundle(trimmed, instance)) {
+    return trimmed;
+  }
+  const lower = trimmed.toLowerCase();
+  if (
+    (TRADITIONAL_CHINESE_TAGS as readonly string[]).includes(lower) ||
+    lower.startsWith('zh-hant')
+  ) {
+    return 'zh-TW';
+  }
+  if (lower === 'zh' || lower.startsWith('zh-')) {
+    return 'zh-CN';
+  }
+  if (lower === 'ru' || lower.startsWith('ru-')) {
+    return 'ru';
+  }
+  if (lower === 'en' || lower.startsWith('en-')) {
+    return 'en';
+  }
+  return trimmed;
+}
+
+function syncInstancesToLanguage(language: string, sourceId?: string): void {
+  const normalized = normalizeCoordinatedLanguage(language);
+  coordinatedLanguage = normalized;
   syncingLanguage = true;
   try {
-    for (const [id, entry] of instances.entries()) {
-      if (id === sourceId) continue;
-      if (entry.instance.language !== language) {
-        void entry.instance.changeLanguage(language);
+    for (const entry of instances.values()) {
+      if (entry.instance.language !== normalized) {
+        void entry.instance.changeLanguage(normalized);
       }
     }
   } finally {
     syncingLanguage = false;
   }
+  applyDocumentLanguage(sourceId);
   notifyListeners();
 }
 
 /**
  * Registers an i18next instance with the shared coordinator.
- * Replays any external locale bundles already registered and keeps language
- * changes synchronized across entries without importing stores or storage.
+ * Replays any external locale bundles already registered, applies any active
+ * session language choice, and keeps `<html lang>` and registered entries
+ * synchronized without importing stores or storage.
  */
 export function registerI18nInstance(entry: RegisteredI18nEntry): () => void {
   const existingCleanup = cleanupHandlers.get(entry.id);
@@ -74,7 +171,7 @@ export function registerI18nInstance(entry: RegisteredI18nEntry): () => void {
   instances.set(entry.id, entry);
 
   for (const [locale, bundle] of registeredBundles.entries()) {
-    applyBundleToEntry(entry, locale, bundle);
+    writeBundleSilently(entry, locale, bundle);
   }
 
   if (coordinatedLanguage && entry.instance.language !== coordinatedLanguage) {
@@ -86,8 +183,13 @@ export function registerI18nInstance(entry: RegisteredI18nEntry): () => void {
     }
   }
 
+  if (entry.id !== 'footer') {
+    applyDocumentLanguage(entry.id);
+  }
+
   const onLanguageChanged = (lng: string) => {
-    syncOtherInstances(entry.id, lng);
+    if (syncingLanguage || !lng) return;
+    syncInstancesToLanguage(lng, entry.id);
   };
   entry.instance.on('languageChanged', onLanguageChanged);
 
@@ -105,32 +207,90 @@ export function registerI18nInstance(entry: RegisteredI18nEntry): () => void {
 }
 
 /**
- * Atomically registers or replaces a locale's resource tree across all
- * registered i18next instances (replace, not merge) and retains it for any
- * instance that registers lazily later in the session.
+ * Atomically registers or replaces an external locale's resource tree across
+ * all registered i18next instances (replace, not merge) before notifying any
+ * synchronous store or React observers.
  */
 export function registerLocaleResources(locale: string, translations: LocaleResourceTree): void {
-  registeredBundles.set(locale, translations);
-  for (const entry of instances.values()) {
-    applyBundleToEntry(entry, locale, translations);
+  const trimmed = locale.trim();
+  if (!trimmed) {
+    throw new Error('Locale id must be non-empty');
   }
+  if (BUILTIN_MAINTAINED_LOCALES[trimmed]) {
+    throw new Error(`Built-in locale "${trimmed}" cannot be overwritten by an external pack`);
+  }
+
+  registeredBundles.set(trimmed, translations);
+
+  // Phase 1: mutate every registered instance's store before firing any event
+  // so no synchronous observer sees a torn intermediate state across entries.
+  const applied: Array<{ entry: RegisteredI18nEntry; projected: LocaleResourceTree }> = [];
+  for (const entry of instances.values()) {
+    applied.push({ entry, projected: writeBundleSilently(entry, trimmed, translations) });
+  }
+
+  // Phase 2: notify store observers, update document language, and notify hooks.
+  for (const { entry, projected } of applied) {
+    emitStoreEvent(entry.instance, 'added', trimmed, DEFAULT_NS, projected);
+  }
+  applyDocumentLanguage();
   notifyListeners();
 }
 
 /**
  * Removes a previously registered external locale resource bundle from all
- * registered i18next instances.
+ * registered i18next instances. Calling this for a built-in or unregistered
+ * locale is a no-op.
  */
 export function unregisterLocaleResources(locale: string): void {
-  registeredBundles.delete(locale);
-  if (coordinatedLanguage === locale) {
-    coordinatedLanguage = null;
+  const trimmed = locale.trim();
+  if (!registeredBundles.has(trimmed)) {
+    return;
   }
+
+  registeredBundles.delete(trimmed);
+
+  // Phase 1: remove the bundle silently across every registered instance.
+  const removedFrom: RegisteredI18nEntry[] = [];
   for (const entry of instances.values()) {
-    if (entry.instance.hasResourceBundle(locale, DEFAULT_NS)) {
-      entry.instance.removeResourceBundle(locale, DEFAULT_NS);
+    if (removeBundleSilently(entry, trimmed)) {
+      removedFrom.push(entry);
     }
   }
+
+  const wasActive =
+    coordinatedLanguage === trimmed ||
+    [...instances.values()].some(
+      (entry) => entry.instance.language === trimmed || entry.instance.resolvedLanguage === trimmed
+    );
+
+  if (coordinatedLanguage === trimmed) {
+    coordinatedLanguage = null;
+  }
+
+  // Phase 2: if the removed locale was active, transition all instances to the
+  // fallback language (`en`) before notifying observers so `<html lang>` and
+  // mounted surfaces never remain stuck on the removed locale.
+  if (wasActive) {
+    syncingLanguage = true;
+    try {
+      for (const entry of instances.values()) {
+        if (
+          entry.instance.language === trimmed ||
+          entry.instance.resolvedLanguage === trimmed
+        ) {
+          void entry.instance.changeLanguage('en');
+        }
+      }
+    } finally {
+      syncingLanguage = false;
+    }
+  }
+
+  for (const entry of removedFrom) {
+    emitStoreEvent(entry.instance, 'removed', trimmed, DEFAULT_NS);
+  }
+  applyDocumentLanguage();
   notifyListeners();
 }
 
@@ -139,22 +299,22 @@ export function listRegisteredLocaleResources(): string[] {
 }
 
 export function setCoordinatedLanguage(language: string): void {
-  if (!language) return;
-  coordinatedLanguage = language;
-  syncingLanguage = true;
-  try {
-    for (const entry of instances.values()) {
-      if (entry.instance.language !== language) {
-        void entry.instance.changeLanguage(language);
-      }
-    }
-  } finally {
-    syncingLanguage = false;
-  }
-  notifyListeners();
+  if (!language || !language.trim()) return;
+  syncInstancesToLanguage(language);
+}
+
+/**
+ * Returns the explicit session language selected via any coordinated entry,
+ * or `null` when no entry has switched language yet in this runtime session.
+ */
+export function getExplicitCoordinatedLanguage(): string | null {
+  return coordinatedLanguage;
 }
 
 export function getCoordinatedLanguage(fallback = 'zh-CN'): string {
+  if (coordinatedLanguage && registeredBundles.has(coordinatedLanguage)) {
+    return coordinatedLanguage;
+  }
   const consoleInst = instances.get('console')?.instance;
   if (consoleInst?.resolvedLanguage) return consoleInst.resolvedLanguage;
   const fullWebInst = instances.get('fullweb')?.instance;
@@ -174,28 +334,8 @@ export function subscribeCoordinatedLanguage(listener: () => void): () => void {
   };
 }
 
-/**
- * Normalizes a requested lookup language for an i18next instance while
- * honoring exact external bundles first (e.g. an installed `ja-JP` or `zh-HK`
- * pack) before applying built-in Chinese script aliases.
- */
 export function normalizeLookupLanguage(instance: I18nInstance, language: string): string {
-  const trimmed = language.trim();
-  if (!trimmed) return instance.resolvedLanguage || 'en';
-  if (instance.hasResourceBundle(trimmed, DEFAULT_NS)) {
-    return trimmed;
-  }
-  const lower = trimmed.toLowerCase();
-  if (
-    (TRADITIONAL_CHINESE_TAGS as readonly string[]).includes(lower) ||
-    lower.startsWith('zh-hant')
-  ) {
-    return 'zh-TW';
-  }
-  if (lower === 'zh' || lower.startsWith('zh-')) {
-    return 'zh-CN';
-  }
-  return trimmed;
+  return normalizeCoordinatedLanguage(language, instance);
 }
 
 export function translateWithInstance(

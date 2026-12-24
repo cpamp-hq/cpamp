@@ -2,6 +2,7 @@ import { createInstance } from 'i18next';
 import { browserLanguage } from './browserLanguage';
 import { TRANSITIONAL_FALLBACK_LNG } from './fallback';
 import {
+  normalizeCoordinatedLanguage,
   registerI18nInstance,
   subscribeCoordinatedLanguage,
   type LocaleResourceTree,
@@ -212,13 +213,13 @@ registerI18nInstance({
 
 export const fullWebText = (key: keyof typeof enFullweb): string => i18n.t(key);
 export function setFullWebLanguage(language: string) {
-  void i18n.changeLanguage(language);
+  void i18n.changeLanguage(normalizeCoordinatedLanguage(language, i18n));
 }
 export const fullWebLanguage = () => i18n.resolvedLanguage || 'zh-CN';
 // The Full Web text helpers are plain functions that read `fullWebLanguage()` at
-// render, so a language switch only reaches them when the surface that renders
-// them re-renders. A component subscribes here to own that re-render instead of
-// depending on an unrelated state change.
+// render, so a language switch or external pack update only reaches them when
+// the surface that renders them re-renders. A component subscribes here to own
+// that re-render instead of depending on an unrelated state change.
 const languageListeners = new Set<() => void>();
 const notifyLanguageListeners = () => {
   for (const listener of languageListeners) listener();
@@ -233,14 +234,3 @@ export function subscribeFullWebLanguage(listener: () => void): () => void {
 
 /** The Fresh shell's own instance; components subscribe to it for re-renders. */
 export const fullWebI18n = i18n;
-
-// The Fresh entry owns the document until the Console mounts, so it has to keep
-// `<html lang>` on the language it renders in; index.html ships a static value.
-function applyDocumentLanguage() {
-  if (typeof document !== 'undefined' && document.documentElement) {
-    document.documentElement.lang = fullWebLanguage();
-  }
-}
-
-applyDocumentLanguage();
-i18n.on('languageChanged', applyDocumentLanguage);

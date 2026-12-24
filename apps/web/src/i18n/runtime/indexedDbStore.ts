@@ -203,10 +203,12 @@ export function createIndexedDbLanguagePackStorage(
 ): LanguagePackStorage {
   const dbName = options?.dbName ?? LANGUAGE_PACK_DB_NAME;
   let openPromise: Promise<IDBDatabase | null> | null = null;
+  let openEpoch = 0;
   let activeDb: IDBDatabase | null = null;
   let lastOpenError: string | null = null;
 
   const resetConnection = () => {
+    openEpoch += 1;
     openPromise = null;
     if (activeDb) {
       try {
@@ -237,21 +239,20 @@ export function createIndexedDbLanguagePackStorage(
       return Promise.resolve(null);
     }
 
-    let pendingPromise!: Promise<IDBDatabase | null>;
-    pendingPromise = new Promise<IDBDatabase | null>((resolve) => {
+    const currentOpenEpoch = ++openEpoch;
+    const pendingPromise = new Promise<IDBDatabase | null>((resolve) => {
       let settled = false;
       const finish = (db: IDBDatabase | null, err?: string) => {
         if (settled) return;
         settled = true;
         if (!db) {
-          if (openPromise === pendingPromise) {
+          if (openEpoch === currentOpenEpoch) {
             openPromise = null;
           }
           lastOpenError = err ?? 'Failed to open language pack IndexedDB';
         }
         resolve(db);
       };
-
       request.onupgradeneeded = () => {
         try {
           const db = request.result;

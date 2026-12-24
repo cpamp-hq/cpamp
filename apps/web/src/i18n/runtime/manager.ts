@@ -178,9 +178,9 @@ export function createLanguagePackRuntime(
   let mutationChain: Promise<unknown> = Promise.resolve();
   let bootstrapInFlight: Promise<LanguageRuntimeState> | null = null;
   let selectionGeneration = 0;
+  let packMutationEpoch = 0;
   let internalCoordinatorUpdate = false;
   const listeners = new Set<() => void>();
-
   const emit = () => {
     for (const listener of listeners) {
       try {
@@ -219,8 +219,9 @@ export function createLanguagePackRuntime(
     timeoutMs: number,
     generation: number
   ): Promise<LanguageRuntimeState> => {
+    const startPackEpoch = packMutationEpoch;
     if (!storage.isAvailable()) {
-      if (generation !== selectionGeneration) return state;
+      if (generation !== selectionGeneration || startPackEpoch !== packMutationEpoch) return state;
       applyCoordinatorLocale('en');
       setState({
         selectedLocale: locale,
@@ -232,7 +233,6 @@ export function createLanguagePackRuntime(
       });
       return state;
     }
-
     const bounded = await runBounded(
       (async () => {
         const readResult = await storage.getPack(locale);
@@ -273,7 +273,7 @@ export function createLanguagePackRuntime(
       timeoutMs
     );
 
-    if (generation !== selectionGeneration) {
+    if (generation !== selectionGeneration || startPackEpoch !== packMutationEpoch) {
       return state;
     }
 
@@ -375,6 +375,7 @@ export function createLanguagePackRuntime(
     if (!storage.isAvailable() || hasRegisteredLocaleResource(locale)) {
       return;
     }
+    const startPackEpoch = packMutationEpoch;
     const bounded = await runBounded(
       (async () => {
         const readResult = await storage.getPack(locale);
@@ -401,7 +402,13 @@ export function createLanguagePackRuntime(
       })(),
       timeoutMs
     );
-    if (generation !== selectionGeneration || bounded.timedOut || bounded.error || !bounded.value) {
+    if (
+      generation !== selectionGeneration ||
+      startPackEpoch !== packMutationEpoch ||
+      bounded.timedOut ||
+      bounded.error ||
+      !bounded.value
+    ) {
       return;
     }
     internalCoordinatorUpdate = true;
@@ -448,6 +455,10 @@ export function createLanguagePackRuntime(
     input: string | unknown,
     installOptions: InstallPackOptions
   ): Promise<InstallPackResult> => {
+    const signal = installOptions.signal;
+    if (signal?.aborted) {
+      return { ok: false, code: 'aborted', message: 'Language pack install was aborted' };
+    }
     let baseline: ReadonlyMap<string, string>;
     try {
       baseline = await loadBaseline();
@@ -460,7 +471,9 @@ export function createLanguagePackRuntime(
         message: `Failed to load English baseline: ${detail}`,
       };
     }
-
+    if (signal?.aborted) {
+      return { ok: false, code: 'aborted', message: 'Language pack install was aborted' };
+    }
     const validation =
       typeof input === 'string'
         ? parseAndValidateLanguagePackJson(input, baseline)
@@ -500,7 +513,9 @@ export function createLanguagePackRuntime(
         message: existingRead.error ?? 'Failed to inspect existing language pack',
       };
     }
-
+    if (signal?.aborted) {
+      return { ok: false, code: 'aborted', message: 'Language pack install was aborted' };
+    }
     const existing = existingRead.ok ? existingRead.value : null;
     if (
       existing &&
@@ -532,7 +547,9 @@ export function createLanguagePackRuntime(
         };
       }
     }
-
+    if (signal?.aborted) {
+      return { ok: false, code: 'aborted', message: 'Language pack install was aborted' };
+    }
     const record: InstalledLanguagePackRecord = {
       locale: canonical,
       nativeName: pack.nativeName,
@@ -548,6 +565,8 @@ export function createLanguagePackRuntime(
       installedAt: now(),
       translations: pack.translations,
     };
+    // Invalidate any older in-flight hydration before committing to storage.
+    packMutationEpoch += 1;
     // Persist FIRST with atomic single-transaction source-conflict checking so
     // concurrent same-origin tabs cannot silently overwrite Community <-> Custom
     // packs. Any conflict or storage failure aborts cleanly before mutating
@@ -889,6 +908,7 @@ export function createLanguagePackRuntime(
           sourceRevision: downloaded.sourceRevision,
           version: downloaded.sourceRevision,
           rawByteLength: downloaded.size,
+          signal: installOptions?.signal,
         });
       });
     },
@@ -919,10 +939,14 @@ export function createLanguagePackRuntime(
             message: 'IndexedDB is unavailable; language pack cannot be uninstalled',
           };
         }
+        // Invalidate any in-flight external or transitional overlay hydration
+        // before inspecting/removing resources so an older hydration cannot
+        // resurrect a pack after uninstall succeeds.
+        packMutationEpoch += 1;
 
+        const existingRead = await storage.getPack(canonical);
         const previousLiveBundle = getRegisteredLocaleResource(canonical);
         const hadInMemory = previousLiveBundle !== null;
-        const existingRead = await storage.getPack(canonical);
         if (!existingRead.ok && !existingRead.corrupted && !hadInMemory) {
           if (existingRead.unavailable) {
             setState({ storageAvailable: false });
@@ -936,7 +960,6 @@ export function createLanguagePackRuntime(
         const existingRecord = existingRead.ok ? existingRead.value : null;
         const hadRecord = Boolean(existingRecord || existingRead.corrupted);
         const rollbackBundle = previousLiveBundle ?? existingRecord?.translations ?? null;
-
         const isActiveOrSelected =
           state.activeLocale === canonical ||
           state.selectedLocale === canonical ||

@@ -672,4 +672,117 @@ describe('Shared Browser Language Pack Runtime (I18N-B)', () => {
     expect(storage.records.has('de-DE')).toBe(false);
     expect(hasRegisteredLocaleResource('de-DE')).toBe(false);
   });
+
+  it('aborts installFromRegistry if cancelled during the manager storage read before putPack', async () => {
+    const controller = new AbortController();
+    const baseStorage = createMemoryPackStorage();
+    let signalReadReached!: () => void;
+    const readReached = new Promise<void>((resolve) => {
+      signalReadReached = resolve;
+    });
+    let releaseRead!: () => void;
+    const readGate = new Promise<void>((resolve) => {
+      releaseRead = resolve;
+    });
+    const wrappedStorage: LanguagePackStorage = {
+      ...baseStorage,
+      async getPack(locale) {
+        const result = await baseStorage.getPack(locale);
+        // Only pause the second getPack (inside installValidatedPack after download).
+        if (baseStorage.getCalls === 2) {
+          signalReadReached();
+          await readGate;
+        }
+        return result;
+      },
+    };
+    const runtime = createTrackedRuntime(wrappedStorage);
+
+    const packObj = makePack('de-DE', 'Deutsch', { common: { save: 'Speichern' } });
+    const body = `${JSON.stringify(packObj)}\n`;
+    const bytes = encodeUtf8(body);
+    const sha256 = await sha256Hex(bytes);
+    const entry: CatalogLanguageEntryV1 = {
+      locale: 'de-DE',
+      nativeName: 'Deutsch',
+      direction: 'ltr',
+      coverage: 0.0001,
+      messageContractVersion: 1,
+      sourceRevision: SAMPLE_REVISION,
+      artifact: `packs/de-DE/${sha256}.json`,
+      sha256,
+      size: bytes.byteLength,
+    };
+
+    const client = createRegistryClient({
+      fetch: (async () => new Response(body, { status: 200 })) as unknown as typeof fetch,
+      loadEnglishBaseline: async () => ENGLISH_MESSAGES,
+    });
+
+    const pending = runtime.installFromRegistry(entry, client, {
+      signal: controller.signal,
+      activate: true,
+    });
+    await readReached;
+    controller.abort();
+    releaseRead();
+
+    const res = await pending;
+    expect(res).toMatchObject({ ok: false, code: 'aborted' });
+    expect(baseStorage.putCalls).toBe(0);
+    expect(baseStorage.records.has('de-DE')).toBe(false);
+    expect(hasRegisteredLocaleResource('de-DE')).toBe(false);
+  });
+
+  it('prevents an in-flight zh-TW overlay hydration from resurrecting a pack after uninstall succeeds', async () => {
+    const storage = createMemoryPackStorage();
+    const installer = createTrackedRuntime(storage);
+    await installer.installPack(
+      makePack('zh-TW', '繁體中文（自訂）', { common: { save: '自訂覆寫' } }),
+      { source: 'custom', activate: true }
+    );
+    unregisterLocaleResources('zh-TW');
+    setCoordinatedLanguage('zh-TW');
+
+    let signalBaselineReached!: () => void;
+    const baselineReached = new Promise<void>((resolve) => {
+      signalBaselineReached = resolve;
+    });
+    let releaseBaseline!: (messages: ReadonlyMap<string, string>) => void;
+    const baselineGate = new Promise<ReadonlyMap<string, string>>((resolve) => {
+      releaseBaseline = resolve;
+    });
+    const runtime = createLanguagePackRuntime({
+      storage,
+      defaultBootstrapTimeoutMs: 5000,
+      loadEnglishBaseline: () => {
+        signalBaselineReached();
+        return baselineGate;
+      },
+      now: () => '2026-12-24T12:00:00.000Z',
+    });
+    activeRuntimes.push(runtime);
+
+    const pendingBootstrap = runtime.bootstrap();
+    await baselineReached;
+    // Uninstall succeeds while overlay hydration is awaiting English baseline.
+    const uninstalled = await runtime.uninstallPack('zh-TW');
+    expect(uninstalled).toMatchObject({ ok: true, locale: 'zh-TW', removed: true });
+
+    // Now release the held baseline; stale hydration MUST NOT re-register the deleted overlay!
+    releaseBaseline(ENGLISH_MESSAGES);
+    await pendingBootstrap;
+    expect(hasRegisteredLocaleResource('zh-TW')).toBe(false);
+    expect(consoleI18n.t('common.save')).not.toBe('自訂覆寫');
+  });
+
+  it('preserves unescaped React interpolation (escapeValue: false) on Console i18n', () => {
+    setCoordinatedLanguage('en');
+    expect(consoleI18n.t('oauth_model_alias.delete_alias_confirm', { alias: 'A&B' })).toContain(
+      'A&B'
+    );
+    expect(consoleI18n.t('oauth_model_alias.delete_alias_confirm', { alias: 'A&B' })).not.toContain(
+      'A&amp;B'
+    );
+  });
 });

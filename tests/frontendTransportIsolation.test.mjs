@@ -8,10 +8,10 @@ import { createPublicApiClient } from '../apps/web/src/fullweb/publicApi.ts';
 import { resolveRoutingContext } from '../apps/web/src/fullweb/routingContext.ts';
 import {
   FRESH_LANGUAGE_STORAGE_KEY,
+  LEGACY_FRESH_LANGUAGE_STORAGE_KEY,
   activateFreshLanguage,
   persistFreshLanguage,
 } from '../apps/web/src/fullweb/freshLanguage.ts';
-
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const web = path.join(root, 'apps/web');
 const src = path.join(web, 'src');
@@ -180,14 +180,13 @@ describe('Full Web / Panel Lite runtime dependency isolation', () => {
     for (const file of files) {
       const source = readFileSync(path.join(src, file), 'utf8');
       // The interface language is the one non-secret preference the Bootstrap
-      // entry shares with the Console, so this one file legitimately persists
-      // it. Which keys it may touch is enforced by behavior, not by counting
-      // source text: see the storage recorder test below. The Console store,
-      // the legacy endpoint table and every session/auth module stay out of
-      // this graph.
-      if (file === 'fullweb/freshLanguage.ts') continue;
-      // Upgrade reload recovery keeps non-secret committed routing metadata in
-      // tab-scoped sessionStorage; localStorage and legacy management paths stay
+      // entry shares with the Console, so this one runtime module legitimately
+      // persists it (writing only the dedicated v2 preference key and reading
+      // legacy `cli-proxy-language` strictly read-only). Which keys it may touch
+      // is enforced by behavior, not by counting source text: see the storage
+      // recorder test below. The Console store, the legacy endpoint table and
+      // every session/auth module stay out of this graph.
+      if (file === 'i18n/runtime/preferenceStorage.ts') continue;
       // forbidden here and key confinement is enforced behaviorally in upgradeSession.test.ts.
       if (file === 'fullweb/upgradeSession.ts') {
         expect(source, file).not.toMatch(/localStorage|\/v0\/management/);
@@ -231,19 +230,31 @@ describe('Full Web / Panel Lite runtime dependency isolation', () => {
     };
     vi.stubGlobal('navigator', { languages: ['zh-HK'], language: 'zh-HK' });
     vi.stubGlobal('localStorage', instrumented);
+    stored.set(
+      LEGACY_FRESH_LANGUAGE_STORAGE_KEY,
+      JSON.stringify({ state: { language: 'zh-TW' }, version: 0 })
+    );
     try {
       // Activation and the header switch are the entry's whole storage surface.
       expect(activateFreshLanguage()).toBe('zh-TW');
       persistFreshLanguage('ru');
 
       expect(record.length).toBeGreaterThan(0);
-      expect(record.map(([operation]) => operation).filter((op) => op !== 'getItem')).toEqual([
-        'setItem',
-      ]);
-      for (const [, key] of record) {
-        expect(key).toBe(FRESH_LANGUAGE_STORAGE_KEY);
+      const writes = record.filter(([operation]) => operation !== 'getItem');
+      expect(writes.map(([operation]) => operation)).toEqual(['setItem']);
+      for (const [operation, key] of record) {
+        if (operation === 'getItem') {
+          expect([FRESH_LANGUAGE_STORAGE_KEY, LEGACY_FRESH_LANGUAGE_STORAGE_KEY]).toContain(key);
+        } else {
+          expect(key).toBe(FRESH_LANGUAGE_STORAGE_KEY);
+        }
       }
-      expect(JSON.parse(stored.get(FRESH_LANGUAGE_STORAGE_KEY)).state.language).toBe('ru');
+      expect(JSON.parse(stored.get(FRESH_LANGUAGE_STORAGE_KEY))).toEqual({
+        version: 1,
+        selectedLocale: 'ru',
+      });
+      // Legacy `cli-proxy-language` must remain untouched (read-only migration input).
+      expect(JSON.parse(stored.get(LEGACY_FRESH_LANGUAGE_STORAGE_KEY)).state.language).toBe('zh-TW');
     } finally {
       vi.unstubAllGlobals();
     }

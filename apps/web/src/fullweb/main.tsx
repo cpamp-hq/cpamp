@@ -3,15 +3,17 @@ import { lazy, Suspense, type ReactNode } from 'react';
 import { AppBackground } from '../components/common/AppBackground';
 import { SplashScreen } from '../components/common/SplashScreen';
 import { isInitialRoutingContext, readRoutingContext } from './routingContext';
-import { activateFreshLanguage } from './freshLanguage';
+import { activateFreshLanguage, bootstrapFreshLanguagePack } from './freshLanguage';
 import { BOOTSTRAP_UI, consumeHandoff, createBootstrapTransport } from './bootstrapTransport';
 import { FreshBootstrapPage } from './FreshBootstrapPage';
 import '../styles/global.scss';
 import './carrier.css';
 
-// Apply the language the Console already persists before anything renders, so
-// the Bootstrap entry never flashes the browser default first.
+// Apply the synchronous language before anything renders so built-in/bundled
+// locales never flash the browser default, then hydrate any external language
+// pack from IndexedDB within a bounded timeout (zero Registry network calls).
 activateFreshLanguage();
+void bootstrapFreshLanguagePack();
 const context = readRoutingContext(document);
 const root = createRoot(document.getElementById('root')!);
 const FreshConsolePage = lazy(() =>

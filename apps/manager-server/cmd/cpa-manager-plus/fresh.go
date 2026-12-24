@@ -580,7 +580,7 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 	alreadyExternal := isCommittedExternalStrategy(opened.Record.Operation.Strategy)
 	a.runtimeExternal = runtimeservice.NewExternalClientWithConnectionSource(externalConnection)
 	if cfg.EmbeddedRuntimeConfigured() && !alreadyExternal {
-		tokenSource := runtimeservice.NewFileRuntimeTokenSource(cfg.RuntimeTokenFile)
+		tokenSource := runtimeservice.NewBoundedFileRuntimeTokenSource(cfg.RuntimeTokenFile)
 		runtime = runtimeservice.NewEmbeddedClientWithTokenSource(cfg.RuntimeURL, tokenSource)
 		a.artifact = runtimeservice.NewArtifactClientWithTokenSource(cfg.RuntimeURL, tokenSource)
 	}

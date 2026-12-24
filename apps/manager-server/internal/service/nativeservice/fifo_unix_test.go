@@ -47,7 +47,7 @@ func TestFIFOTokenFilesAndFIFOParentsNeverBlockNativeServiceProbe(t *testing.T) 
 		{name: "FIFO parent directories", runtimePath: filepath.Join(parentFIFO, "runtime.token"), launcherPath: filepath.Join(parentFIFO, "launcher.token")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rtClient := runtime.NewEmbeddedClientWithTokenSource(srv.URL, runtime.NewFileRuntimeTokenSource(tc.runtimePath))
+			rtClient := runtime.NewEmbeddedClientWithTokenSource(srv.URL, runtime.NewBoundedFileRuntimeTokenSource(tc.runtimePath))
 			cpaSvc := cpaupdate.New(nil, rtClient, model.RuntimeModeEmbedded)
 
 			launcherClient, err := updatecheck.NewLauncherClient(srv.URL, tc.launcherPath)

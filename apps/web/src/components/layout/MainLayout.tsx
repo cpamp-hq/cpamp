@@ -14,6 +14,7 @@ import { useTranslation } from 'react-i18next';
 import { configurationText } from '@/i18n/configurationWorkspace';
 import { Button } from '@/components/ui/Button';
 import { AppFooter } from '@/components/common/AppFooter';
+import { LanguageSwitcher } from '@/components/common/LanguageSwitcher';
 import { PageTransition } from '@/components/common/PageTransition';
 import { TopProgressBar } from '@/components/common/TopProgressBar';
 import { DatabaseMaintenanceBanner } from '@/components/common/DatabaseMaintenanceBanner';
@@ -47,7 +48,6 @@ import {
 import {
   useAuthStore,
   useConfigStore,
-  useLanguageStore,
   useNotificationStore,
   usePluginCatalogStore,
   useThemeStore,
@@ -69,8 +69,7 @@ import {
 } from '@/router/routePrefetch';
 import { prefixRouteBase, stripRouteBase } from '@/router/routeBase';
 import { isHotKeepAliveRoute } from '@/router/routeActivity';
-import { LANGUAGE_LABEL_KEYS, LANGUAGE_ORDER, STORAGE_KEY_SIDEBAR } from '@/utils/constants';
-import { isSupportedLanguage } from '@/utils/language';
+import { STORAGE_KEY_SIDEBAR } from '@/utils/constants';
 import type { Theme, VisualEffectsMode } from '@/types';
 import {
   getNavSectionsStorageKey,
@@ -201,13 +200,6 @@ const headerIcons = {
       <rect x="3" y="4" width="18" height="16" rx="2" />
       <path d="M9 4v16" />
       <path d="m13 9 3 3-3 3" />
-    </svg>
-  ),
-  language: (
-    <svg {...headerIconProps}>
-      <circle cx="12" cy="12" r="10" />
-      <path d="M2 12h20" />
-      <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
     </svg>
   ),
   sun: (
@@ -366,14 +358,11 @@ function MainLayoutContent({
   const setTheme = useThemeStore((state) => state.setTheme);
   const visualEffectsMode = useVisualEffectsStore((state) => state.mode);
   const setVisualEffectsMode = useVisualEffectsStore((state) => state.setMode);
-  const language = useLanguageStore((state) => state.language);
-  const setLanguage = useLanguageStore((state) => state.setLanguage);
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() =>
     readSidebarCollapsedPreference()
   );
-  const [languageMenuOpen, setLanguageMenuOpen] = useState(false);
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
   const [visualEffectsMenuOpen, setVisualEffectsMenuOpen] = useState(false);
   const preferenceMode: NavPreferenceMode = enablePinnedNav ? 'fullweb' : 'panel';
@@ -413,7 +402,6 @@ function MainLayoutContent({
   const manifestsByPluginId = usePluginCatalogStore((state) => state.manifestsByPluginId);
   const ensurePluginCatalogLoaded = usePluginCatalogStore((state) => state.ensureLoaded);
   const contentRef = useRef<HTMLDivElement | null>(null);
-  const languageMenuRef = useRef<HTMLDivElement | null>(null);
   const themeMenuRef = useRef<HTMLDivElement | null>(null);
   const visualEffectsMenuRef = useRef<HTMLDivElement | null>(null);
   const headerRef = useRef<HTMLElement | null>(null);
@@ -511,32 +499,6 @@ function MainLayoutContent({
   }, []);
 
   useEffect(() => {
-    if (!languageMenuOpen) {
-      return;
-    }
-
-    const handlePointerDown = (event: MouseEvent) => {
-      if (!languageMenuRef.current?.contains(event.target as Node)) {
-        setLanguageMenuOpen(false);
-      }
-    };
-
-    const handleEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setLanguageMenuOpen(false);
-      }
-    };
-
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleEscape);
-
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleEscape);
-    };
-  }, [languageMenuOpen]);
-
-  useEffect(() => {
     if (!themeMenuOpen) {
       return;
     }
@@ -588,21 +550,13 @@ function MainLayoutContent({
     };
   }, [visualEffectsMenuOpen]);
 
-  const toggleLanguageMenu = useCallback(() => {
-    setLanguageMenuOpen((prev) => !prev);
-    setThemeMenuOpen(false);
-    setVisualEffectsMenuOpen(false);
-  }, []);
-
   const toggleThemeMenu = useCallback(() => {
     setThemeMenuOpen((prev) => !prev);
-    setLanguageMenuOpen(false);
     setVisualEffectsMenuOpen(false);
   }, []);
 
   const toggleVisualEffectsMenu = useCallback(() => {
     setVisualEffectsMenuOpen((prev) => !prev);
-    setLanguageMenuOpen(false);
     setThemeMenuOpen(false);
   }, []);
 
@@ -620,17 +574,6 @@ function MainLayoutContent({
       setVisualEffectsMenuOpen(false);
     },
     [setVisualEffectsMode]
-  );
-
-  const handleLanguageSelect = useCallback(
-    (nextLanguage: string) => {
-      if (!isSupportedLanguage(nextLanguage)) {
-        return;
-      }
-      setLanguage(nextLanguage);
-      setLanguageMenuOpen(false);
-    },
-    [setLanguage]
   );
 
   useEffect(() => {
@@ -1381,42 +1324,7 @@ function MainLayoutContent({
               </span>
             </a>
 
-            <div
-              className={`language-menu ${languageMenuOpen ? 'open' : ''}`}
-              ref={languageMenuRef}
-            >
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={toggleLanguageMenu}
-                title={t('language.switch')}
-                aria-label={t('language.switch')}
-                aria-haspopup="menu"
-                aria-expanded={languageMenuOpen}
-              >
-                {headerIcons.language}
-              </Button>
-              {languageMenuOpen && (
-                <div
-                  className="notification entering language-menu-popover"
-                  role="menu"
-                  aria-label={t('language.switch')}
-                >
-                  {LANGUAGE_ORDER.map((lang) => (
-                    <button
-                      key={lang}
-                      type="button"
-                      className={`language-menu-option ${language === lang ? 'active' : ''}`}
-                      onClick={() => handleLanguageSelect(lang)}
-                      role="menuitemradio"
-                      aria-checked={language === lang}
-                    >
-                      <span>{t(LANGUAGE_LABEL_KEYS[lang])}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
+            <LanguageSwitcher variant="navbar" />
 
             <div className={`theme-menu ${themeMenuOpen ? 'open' : ''}`} ref={themeMenuRef}>
               <Button

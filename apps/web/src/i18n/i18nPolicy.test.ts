@@ -1961,12 +1961,16 @@ describe('I18N-A2 open LocaleId, Intl.* helpers, resolveContentLanguage, and key
         );
       });
 
-      const select = renderer!.root.findByType('select');
-      expect(select.props.value).toBe('ja-JP');
-      const optionValues = select.findAllByType('option').map((opt) => opt.props.value);
+      const trigger = renderer!.root.findByProps({ 'data-testid': 'upgrade-language' });
+      expect(trigger.props['data-active-locale']).toBe('ja-JP');
+      await act(async () => {
+        trigger.props.onClick();
+      });
+      const optionValues = renderer!.root
+        .findAll((node) => node.type === 'button' && node.props.role === 'menuitemradio')
+        .map((opt) => opt.props['data-locale']);
       expect(optionValues).toContain('ja-JP');
       expect(optionValues).toContain('en');
-
       await act(async () => {
         renderer?.unmount();
       });

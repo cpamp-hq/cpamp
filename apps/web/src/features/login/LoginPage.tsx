@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { AppFooter } from '@/components/common/AppFooter';
+import { LanguageSwitcher } from '@/components/common/LanguageSwitcher';
 import { SplashScreen } from '@/components/common/SplashScreen';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
@@ -12,7 +13,6 @@ import {
   IconEyeOff,
   IconInfo,
   IconKey,
-  IconLanguages,
   IconMoon,
   IconShield,
   IconSun,
@@ -20,7 +20,6 @@ import {
 } from '@/components/ui/icons';
 import {
   useAuthStore,
-  useLanguageStore,
   useNotificationStore,
   useThemeStore,
   useUsageServiceStore,
@@ -35,8 +34,6 @@ import {
   normalizeApiBase,
   resolveDefaultCPAConnectionBase,
 } from '@/utils/connection';
-import { LANGUAGE_LABEL_KEYS, LANGUAGE_ORDER } from '@/utils/constants';
-import { isSupportedLanguage } from '@/utils/language';
 import {
   CPAMP_HORIZONTAL_LOGO_ON_DARK_PNG_SRC_SET,
   CPAMP_HORIZONTAL_LOGO_ON_DARK_PNG_URL,
@@ -77,8 +74,6 @@ export function LoginPage({ consoleAuth }: { consoleAuth?: ConsoleLoginAdapter }
   const navigate = useNavigate();
   const location = useLocation();
   const { showNotification } = useNotificationStore();
-  const language = useLanguageStore((state) => state.language);
-  const setLanguage = useLanguageStore((state) => state.setLanguage);
   const theme = useThemeStore((state) => state.theme);
   const cycleTheme = useThemeStore((state) => state.cycleTheme);
   const isAuthenticated = useAuthStore((state) => state.isAuthenticated);
@@ -88,7 +83,6 @@ export function LoginPage({ consoleAuth }: { consoleAuth?: ConsoleLoginAdapter }
   const storedKey = useAuthStore((state) => state.managementKey);
   const storedRememberPassword = useAuthStore((state) => state.rememberPassword);
   const setUsageServiceConfig = useUsageServiceStore((state) => state.setUsageServiceConfig);
-  const languageMenuRef = useRef<HTMLDivElement | null>(null);
   const consoleFormRef = useRef<HTMLFormElement | null>(null);
 
   const [apiBase, setApiBase] = useState('');
@@ -106,7 +100,6 @@ export function LoginPage({ consoleAuth }: { consoleAuth?: ConsoleLoginAdapter }
   const [error, setError] = useState<LoginError | null>(null);
   const [hostedByUsageService, setHostedByUsageService] = useState(false);
   const [usageServiceNeedsSetup, setUsageServiceNeedsSetup] = useState(false);
-  const [languageMenuOpen, setLanguageMenuOpen] = useState(false);
   const [hasHistoricalData, setHasHistoricalData] = useState(false);
   const [migrationStatus, setMigrationStatus] = useState('');
   const [usageSetupStep, setUsageSetupStep] = useState<UsageSetupStep>('admin');
@@ -152,47 +145,6 @@ export function LoginPage({ consoleAuth }: { consoleAuth?: ConsoleLoginAdapter }
     }),
     [t]
   );
-  const toggleLanguageMenu = useCallback(() => {
-    setLanguageMenuOpen((prev) => !prev);
-  }, []);
-
-  const handleLanguageSelect = useCallback(
-    (selectedLanguage: string) => {
-      if (!isSupportedLanguage(selectedLanguage)) {
-        return;
-      }
-
-      setLanguage(selectedLanguage);
-      setLanguageMenuOpen(false);
-    },
-    [setLanguage]
-  );
-
-  useEffect(() => {
-    if (!languageMenuOpen) {
-      return;
-    }
-
-    const handlePointerDown = (event: MouseEvent) => {
-      if (!languageMenuRef.current?.contains(event.target as Node)) {
-        setLanguageMenuOpen(false);
-      }
-    };
-
-    const handleEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setLanguageMenuOpen(false);
-      }
-    };
-
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleEscape);
-
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleEscape);
-    };
-  }, [languageMenuOpen]);
 
   useEffect(() => {
     const init = async () => {
@@ -517,41 +469,7 @@ export function LoginPage({ consoleAuth }: { consoleAuth?: ConsoleLoginAdapter }
         >
           {theme === 'dark' ? <IconMoon size={17} /> : <IconSun size={17} />}
         </button>
-        <div className={styles.languageMenu} ref={languageMenuRef}>
-          <button
-            type="button"
-            className={styles.toolButton}
-            onClick={toggleLanguageMenu}
-            aria-label={t('language.switch')}
-            title={t('language.switch')}
-            aria-haspopup="menu"
-            aria-expanded={languageMenuOpen}
-          >
-            <IconLanguages size={17} />
-          </button>
-          {languageMenuOpen && (
-            <div
-              className={styles.languagePopover}
-              role="menu"
-              aria-label={t('language.switch')}
-            >
-              {LANGUAGE_ORDER.map((lang) => (
-                <button
-                  key={lang}
-                  type="button"
-                  className={`${styles.languageOption} ${
-                    language === lang ? styles.languageOptionActive : ''
-                  }`}
-                  onClick={() => handleLanguageSelect(lang)}
-                  role="menuitemradio"
-                  aria-checked={language === lang}
-                >
-                  {t(LANGUAGE_LABEL_KEYS[lang])}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
+        <LanguageSwitcher variant="login" />
       </div>
 
       <div className={styles.formPanel}>

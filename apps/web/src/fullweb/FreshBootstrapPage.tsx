@@ -6,18 +6,12 @@ import {
 import { bootstrapJourneyText as journey } from '../i18n/bootstrapJourney';
 import { shellText } from '../i18n/consoleShell';
 import { bootstrapText, type FreshBootstrapTextKey } from '../i18n/freshBootstrap';
-import { setFullWebLanguage } from '../i18n/fullweb';
 import { useFullWebLanguage } from './useFullWebLanguage';
-import {
-  FRESH_LANGUAGES,
-  isFreshLanguage,
-  persistFreshLanguage,
-} from './freshLanguage';
-import { isTransitionalBundledLocale, type TransitionalBundledLocale } from '../i18n/locale';
 import logo from '../assets/brand/cpamp-logo-horizontal-color.svg?inline';
 import logoOnDark from '../assets/brand/cpamp-logo-horizontal-on-dark.svg?inline';
 import { FullWebIcon } from './FullWebIcon';
 import { AppFooter } from '../components/common/AppFooter';
+import { LanguageSwitcher } from '../components/common/LanguageSwitcher';
 import { SplashScreen } from '../components/common/SplashScreen';
 import {
   BootstrapTransportClient,
@@ -61,13 +55,6 @@ function feedbackText(feedback: ActionFeedback, part: 'title' | 'detail'): strin
   );
 }
 
-// Every language names itself, exactly as the Console header menu does.
-const LANGUAGE_NAME_KEYS: Record<TransitionalBundledLocale, FreshBootstrapTextKey> = {
-  'zh-CN': 'languageZhCN',
-  'zh-TW': 'languageZhTW',
-  en: 'languageEnglish',
-  ru: 'languageRussian',
-};
 
 // Public discovery never confers write authority. Non-Fresh statuses only
 // enter either the existing-Admin gate or host intervention, never Fresh claim.
@@ -327,19 +314,11 @@ export function FreshBootstrapPage({ handoff, transport }: FreshBootstrapPagePro
   const [discoveryProxyRedirect, setDiscoveryProxyRedirect] = useState(false);
   const [discoveryFailure, setDiscoveryFailure] = useState<DiscoveryFailure | null>(null);
   const [discoveryAttempt, setDiscoveryAttempt] = useState(0);
-  // Full Web starts on the Console's saved language (see fullweb/freshLanguage),
-  // so this is the same choice the Console header menu shows. Selecting here
-  // re-renders every Bootstrap and wizard string and writes that same store.
+  // Full Web starts on the saved language (see fullweb/freshLanguage) and
+  // subscribes here so every Bootstrap and wizard string re-renders on switch
+  // or external pack replacement.
   const activeLanguage = useFullWebLanguage();
-  const hasExternalActiveLanguage =
-    Boolean(activeLanguage) && !isTransitionalBundledLocale(activeLanguage);
-  const selectorLanguage = activeLanguage || 'en';
   const startedRef = useRef(false);
-  const changeLanguage = useCallback((next: string) => {
-    if (!isFreshLanguage(next)) return;
-    setFullWebLanguage(next);
-    persistFreshLanguage(next);
-  }, []);
   useEffect(() => {
     document.documentElement.classList.toggle('light', lightTheme);
     document.documentElement.setAttribute('data-theme', lightTheme ? 'white' : 'dark');
@@ -486,28 +465,7 @@ export function FreshBootstrapPage({ handoff, transport }: FreshBootstrapPagePro
           )}
         </div>
         <div className="header-actions">
-          <label className="bootstrap-language">
-            <FullWebIcon name="globe" size={22} />
-            <select
-              className="bootstrap-language-select"
-              data-testid="bootstrap-language"
-              aria-label={bootstrapText('languageSwitch')}
-              title={bootstrapText('languageSwitch')}
-              value={selectorLanguage}
-              onChange={(event) => changeLanguage(event.target.value)}
-            >
-              {hasExternalActiveLanguage && (
-                <option key={activeLanguage} value={activeLanguage}>
-                  {activeLanguage}
-                </option>
-              )}
-              {FRESH_LANGUAGES.map((value) => (
-                <option key={value} value={value}>
-                  {bootstrapText(LANGUAGE_NAME_KEYS[value])}
-                </option>
-              ))}
-            </select>
-          </label>
+          <LanguageSwitcher variant="fullweb" triggerTestId="bootstrap-language" />
           <button
             type="button"
             className="btn btn-ghost btn-icon-only"

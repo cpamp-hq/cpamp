@@ -173,20 +173,25 @@ func TestPackagedFullWebDist(t *testing.T) {
 	if err := json.Unmarshal(rawManifest, &packagedManifest); err != nil {
 		t.Fatalf("packaged Bootstrap manifest: %v", err)
 	}
-	licenseDialog, ok := packagedManifest["../src/components/common/LicenseNoticesDialog.tsx"]
-	if !ok || licenseDialog.File == "" || len(licenseDialog.CSS) == 0 || !strings.HasPrefix(licenseDialog.File, "assets/") {
-		t.Fatalf("packaged Bootstrap manifest missing LicenseNoticesDialog entry: %+v", licenseDialog)
-	}
-	licenseAssets := append([]string{licenseDialog.File}, licenseDialog.CSS...)
-	for _, asset := range licenseAssets {
-		if !strings.HasPrefix(asset, "assets/") {
-			t.Fatalf("packaged LicenseNoticesDialog asset must live under assets/: %s", asset)
+	for _, dialogKey := range []string{
+		"../src/components/common/LicenseNoticesDialog.tsx",
+		"../src/components/common/LanguageManagerDialog.tsx",
+	} {
+		dialog, ok := packagedManifest[dialogKey]
+		if !ok || dialog.File == "" || len(dialog.CSS) == 0 || !strings.HasPrefix(dialog.File, "assets/") {
+			t.Fatalf("packaged Bootstrap manifest missing %s entry: %+v", dialogKey, dialog)
 		}
-		path := bootstrap.FixedBootstrapAssetsPath + strings.TrimPrefix(asset, "assets/")
-		rec := httptest.NewRecorder()
-		bh.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
-		if rec.Code != 200 || rec.Body.Len() == 0 || strings.Contains(rec.Header().Get("Content-Type"), "text/html") || !strings.Contains(rec.Header().Get("Cache-Control"), "no-store") {
-			t.Fatalf("packaged Bootstrap LicenseNoticesDialog asset %s: %d %v", path, rec.Code, rec.Header())
+		dialogAssets := append([]string{dialog.File}, dialog.CSS...)
+		for _, asset := range dialogAssets {
+			if !strings.HasPrefix(asset, "assets/") {
+				t.Fatalf("packaged %s asset must live under assets/: %s", dialogKey, asset)
+			}
+			assetPath := bootstrap.FixedBootstrapAssetsPath + strings.TrimPrefix(asset, "assets/")
+			rec := httptest.NewRecorder()
+			bh.ServeHTTP(rec, httptest.NewRequest("GET", assetPath, nil))
+			if rec.Code != 200 || rec.Body.Len() == 0 || strings.Contains(rec.Header().Get("Content-Type"), "text/html") || !strings.Contains(rec.Header().Get("Cache-Control"), "no-store") {
+				t.Fatalf("packaged Bootstrap %s asset %s: %d %v", dialogKey, assetPath, rec.Code, rec.Header())
+			}
 		}
 	}
 }

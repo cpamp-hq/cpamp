@@ -15,10 +15,10 @@ import (
 //
 // The policy is built from the Console's real transport: Full Web always derives
 // its API base from window.location and never configures a cross-origin Manager,
-// so connect-src stays 'self'. Images, styles and fonts are all bundled into
-// this build; the only external hrefs are user-initiated navigations, which no
-// fetch directive governs.
-//
+// so connect-src stays 'self' plus the single approved Community language-pack
+// Registry origin for on-demand Language Manager catalog/pack fetches. Images,
+// styles and fonts are all bundled into this build; the only external hrefs are
+// user-initiated navigations, which no fetch directive governs.
 // script-src pairs a per-response nonce with 'strict-dynamic': the built entry
 // and everything it imports are trusted, and no host or path allowlist can
 // reintroduce plugin code. worker-src stays 'self'; a same-origin worker or
@@ -26,11 +26,12 @@ import (
 // by the plugin resource Fetch Metadata policy, since CSP alone cannot exclude a
 // path from 'self'.
 const (
-	adminDocumentStyleSources = "'self' 'unsafe-inline'"
-	adminDocumentImageSources = "'self' data:"
-	adminDocumentFontSources  = "'self' data:"
+	adminDocumentStyleSources           = "'self' 'unsafe-inline'"
+	adminDocumentImageSources           = "'self' data:"
+	adminDocumentFontSources            = "'self' data:"
+	communityLanguagePackRegistryOrigin = "https://cpamp-hq.github.io"
+	adminDocumentConnectSources         = "'self' " + communityLanguagePackRegistryOrigin
 
-	// cspNoncePlaceholder is the build-time token the Full Web entry must carry
 	// on every script element. Manager replaces it per response, so a served
 	// document is never cacheable with a stale nonce and no script element can
 	// be introduced without a nonce.
@@ -72,7 +73,7 @@ func documentCSP(nonce string) string {
 	policy.WriteString("style-src " + adminDocumentStyleSources + "; ")
 	policy.WriteString("img-src " + adminDocumentImageSources + "; ")
 	policy.WriteString("font-src " + adminDocumentFontSources + "; ")
-	policy.WriteString("connect-src 'self'")
+	policy.WriteString("connect-src " + adminDocumentConnectSources)
 	return policy.String()
 }
 

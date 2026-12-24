@@ -2,10 +2,15 @@ package fullweb
 
 import (
 	"bytes"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
-)
+	"testing/fstest"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/routing"
+)
 func TestApplyAdminDocumentCSPStampsEveryScript(t *testing.T) {
 	index := []byte(`<!doctype html><html><head>` +
 		`<script id="cpamp-routing-context" type="application/json" nonce="` + cspNoncePlaceholder + `">{}</script>` +
@@ -34,9 +39,30 @@ func TestApplyAdminDocumentCSPStampsEveryScript(t *testing.T) {
 	if nonce == "" || !strings.Contains(body, `nonce="`+nonce+`"`) {
 		t.Fatalf("policy nonce %q absent from document", nonce)
 	}
-	for _, directive := range []string{"worker-src 'self'", "object-src 'none'", "base-uri 'none'", "frame-src 'self'", "frame-ancestors 'self'", "form-action 'self'", "connect-src 'self'"} {
+	for _, directive := range []string{
+		"worker-src 'self'",
+		"object-src 'none'",
+		"base-uri 'none'",
+		"frame-src 'self'",
+		"frame-ancestors 'self'",
+		"form-action 'self'",
+		"style-src 'self' 'unsafe-inline'",
+		"img-src 'self' data:",
+		"font-src 'self' data:",
+		"connect-src 'self' https://cpamp-hq.github.io",
+	} {
 		if !strings.Contains(policy, directive) {
 			t.Fatalf("policy missing %q: %s", directive, policy)
+		}
+	}
+	// Ensure connect-src is bounded strictly to 'self' and the exact approved
+	// Registry origin without wildcards, bare schemes, or widened directives.
+	if !strings.HasSuffix(policy, "; connect-src 'self' https://cpamp-hq.github.io") {
+		t.Fatalf("connect-src directive drifted: %q", policy)
+	}
+	for _, forbidden := range []string{"connect-src *", "https: ", "https:;", "https://cpamp-hq.github.io/"} {
+		if strings.Contains(policy, forbidden) {
+			t.Fatalf("policy unexpectedly contains %q: %q", forbidden, policy)
 		}
 	}
 }
@@ -94,4 +120,59 @@ func TestAdminDocumentNonceIsUniquePerResponse(t *testing.T) {
 		}
 		seen[policy] = true
 	}
+}
+
+func TestFullWebAndBootstrapEmitBoundedConnectSrcCSP(t *testing.T) {
+	dist := fstest.MapFS{
+		"index.html": {Data: testNoncedIndexHTML()},
+	}
+	wantConnectSrc := "; connect-src 'self' https://cpamp-hq.github.io"
+
+	t.Run("bootstrap UI", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		BootstrapHandler{Dist: dist}.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, bootstrap.FixedBootstrapUIPath, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		assertValidAdminDocumentCSP(t, rec)
+		policy := rec.Header().Get("Content-Security-Policy")
+		if !strings.HasSuffix(policy, wantConnectSrc) {
+			t.Fatalf("bootstrap CSP = %q, want suffix %q", policy, wantConnectSrc)
+		}
+	})
+
+	t.Run("full web handler", func(t *testing.T) {
+		snap := routing.RoutingSnapshot{
+			State:                            routing.SnapshotVerifiedEffective,
+			VerifiedEffectiveControlBasePath: "/console",
+			Revision:                         1,
+		}
+		req := httptest.NewRequest(http.MethodGet, "/console/dashboard", nil)
+		req.Header.Set("Accept", "text/html")
+		rec := httptest.NewRecorder()
+		Handler{Snapshot: snap, Dist: dist}.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		assertValidAdminDocumentCSP(t, rec)
+		policy := rec.Header().Get("Content-Security-Policy")
+		if !strings.HasSuffix(policy, wantConnectSrc) {
+			t.Fatalf("fullweb CSP = %q, want suffix %q", policy, wantConnectSrc)
+		}
+	})
+
+	t.Run("initial handler", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/console/setup", nil)
+		req.Header.Set("Accept", "text/html")
+		rec := httptest.NewRecorder()
+		InitialHandler{Target: "/console", Dist: dist}.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		assertValidAdminDocumentCSP(t, rec)
+		policy := rec.Header().Get("Content-Security-Policy")
+		if !strings.HasSuffix(policy, wantConnectSrc) {
+			t.Fatalf("initial CSP = %q, want suffix %q", policy, wantConnectSrc)
+		}
+	})
 }

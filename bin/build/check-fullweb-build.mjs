@@ -205,50 +205,62 @@ assert(
   'Console seam not in same build'
 );
 
-// BootstrapHandler.loadingGraph() admits the lazy offline license dialog by
-// its exact manifest key. Drift in the dialog path or the Vite root silently
+// BootstrapHandler.loadingGraph() admits bounded lazy Bootstrap dialogs by
+// their exact manifest keys. Drift in a dialog path or the Vite root silently
 // drops that entry to 404 on the pre-auth Bootstrap UI, so the real build must
-// keep the key, both emitted assets, and a static closure free of Console and
-// heavy feature code.
-const licenseDialogKey = '../src/components/common/LicenseNoticesDialog.tsx';
-const licenseDialog = manifest[licenseDialogKey];
-assert(licenseDialog, `LicenseNoticesDialog manifest entry missing: ${licenseDialogKey}`);
-assert(
-  /^assets\/[^/]+\.js$/.test(licenseDialog.file || ''),
-  `LicenseNoticesDialog JS chunk missing: ${licenseDialog.file}`
-);
-assert(
-  Array.isArray(licenseDialog.css) &&
-    licenseDialog.css.length > 0 &&
-    licenseDialog.css.every((file) => /^assets\/[^/]+\.css$/.test(file)),
-  `LicenseNoticesDialog CSS chunk missing: ${JSON.stringify(licenseDialog.css)}`
-);
-for (const file of [licenseDialog.file, ...(licenseDialog.css || [])]) {
+// keep each key, its emitted JS/CSS assets, and a static closure free of
+// Console and heavy feature code.
+for (const { key: dialogKey, marker: dialogMarker, label: dialogLabel } of [
+  {
+    key: '../src/components/common/LicenseNoticesDialog.tsx',
+    marker: 'LicenseNoticesDialog.tsx',
+    label: 'LicenseNoticesDialog',
+  },
+  {
+    key: '../src/components/common/LanguageManagerDialog.tsx',
+    marker: 'LanguageManagerDialog.tsx',
+    label: 'LanguageManagerDialog',
+  },
+]) {
+  const dialogEntry = manifest[dialogKey];
+  assert(dialogEntry, `${dialogLabel} manifest entry missing: ${dialogKey}`);
   assert(
-    existsSync(path.join(dist, file)),
-    `missing LicenseNoticesDialog asset ${file}`
+    /^assets\/[^/]+\.js$/.test(dialogEntry.file || ''),
+    `${dialogLabel} JS chunk missing: ${dialogEntry.file}`
+  );
+  assert(
+    Array.isArray(dialogEntry.css) &&
+      dialogEntry.css.length > 0 &&
+      dialogEntry.css.every((file) => /^assets\/[^/]+\.css$/.test(file)),
+    `${dialogLabel} CSS chunk missing: ${JSON.stringify(dialogEntry.css)}`
+  );
+  for (const file of [dialogEntry.file, ...(dialogEntry.css || [])]) {
+    assert(
+      existsSync(path.join(dist, file)),
+      `missing ${dialogLabel} asset ${file}`
+    );
+  }
+  const dialogClosure = new Set();
+  function walkDialog(file) {
+    if (dialogClosure.has(file)) return;
+    dialogClosure.add(file);
+    for (const dependency of graph[file].imports) walkDialog(dependency);
+  }
+  walkDialog(dialogEntry.file);
+  const dialogModules = [...dialogClosure].flatMap(
+    (file) => graph[file].modules
+  );
+  assert(
+    dialogModules.some((id) => id.includes(dialogMarker)),
+    `${dialogLabel} module missing from its own chunk`
+  );
+  assert(
+    !dialogModules.some((id) =>
+      /ConsoleCarrier|\/features\/|codemirror|\/yaml\/|echarts/i.test(id)
+    ),
+    `${dialogLabel} statically imports Console/heavy code`
   );
 }
-const licenseDialogClosure = new Set();
-function walkLicenseDialog(file) {
-  if (licenseDialogClosure.has(file)) return;
-  licenseDialogClosure.add(file);
-  for (const dependency of graph[file].imports) walkLicenseDialog(dependency);
-}
-walkLicenseDialog(licenseDialog.file);
-const licenseDialogModules = [...licenseDialogClosure].flatMap(
-  (file) => graph[file].modules
-);
-assert(
-  licenseDialogModules.some((id) => id.includes('LicenseNoticesDialog.tsx')),
-  'LicenseNoticesDialog module missing from its own chunk'
-);
-assert(
-  !licenseDialogModules.some((id) =>
-    /ConsoleCarrier|\/features\/|codemirror|\/yaml\/|echarts/i.test(id)
-  ),
-  'LicenseNoticesDialog statically imports Console/heavy code'
-);
 const emitted = readdirSync(path.join(dist, 'assets'));
 assert(emitted.filter((name) => name.endsWith('.js')).length >= 2, 'JS not split');
 assert(emitted.filter((name) => name.endsWith('.css')).length >= 2, 'CSS not split');

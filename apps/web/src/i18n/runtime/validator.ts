@@ -213,10 +213,14 @@ export function validateLanguagePackArtifact(
 export function parseAndValidateLanguagePackJson(
   rawJson: string,
   sourceMessages: ReadonlyMap<string, string>,
-  options?: { contract?: MessageContractV1 }
+  options?: { contract?: MessageContractV1; rawByteLength?: number }
 ): PackValidationResult {
   const contract = options?.contract ?? DEFAULT_MESSAGE_CONTRACT;
-  const rawByteLength = utf8ByteLength(rawJson);
+  const encodedByteLength = utf8ByteLength(rawJson);
+  const rawByteLength =
+    typeof options?.rawByteLength === 'number' && Number.isFinite(options.rawByteLength)
+      ? Math.max(encodedByteLength, options.rawByteLength)
+      : encodedByteLength;
   if (rawByteLength > contract.limits.maxPackBytes) {
     return {
       ok: false,

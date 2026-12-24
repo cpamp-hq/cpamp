@@ -500,6 +500,7 @@ export function createIndexedDbLanguagePackStorage(
         let settled = false;
         let replaced = false;
         let conflictMeta: InstalledLanguagePackMeta | null = null;
+        let conflictReason: string | null = null;
         const done = (result: StorageWriteResult) => {
           if (settled) return;
           settled = true;
@@ -521,13 +522,24 @@ export function createIndexedDbLanguagePackStorage(
               existingRaw !== undefined && existingRaw !== null
                 ? parseStoredPackRecord(existingRaw)
                 : null;
-            if (
-              existing &&
-              existing.source !== parsed.source &&
-              !writeOptions?.allowSourceChange
-            ) {
-              conflictMeta = toInstalledPackMeta(existing);
-              return;
+            if (existing) {
+              const sourceChanged = existing.source !== parsed.source;
+              const expectedShaMismatch =
+                writeOptions?.expectedExistingSha256 !== undefined &&
+                existing.sha256 !== writeOptions.expectedExistingSha256;
+              const expectedSourceMismatch =
+                writeOptions?.expectedExistingSource !== undefined &&
+                existing.source !== writeOptions.expectedExistingSource;
+              if (sourceChanged && !writeOptions?.allowSourceChange) {
+                conflictMeta = toInstalledPackMeta(existing);
+                conflictReason = `Locale "${parsed.locale}" is already installed from ${conflictMeta.source}; explicit replaceExisting confirmation is required to replace with ${parsed.source}`;
+                return;
+              }
+              if (expectedShaMismatch || expectedSourceMismatch) {
+                conflictMeta = toInstalledPackMeta(existing);
+                conflictReason = `Installed language pack "${parsed.locale}" changed before confirmation; fresh confirmation is required`;
+                return;
+              }
             }
             replaced = Boolean(existing);
             try {
@@ -563,7 +575,9 @@ export function createIndexedDbLanguagePackStorage(
               done({
                 ok: false,
                 conflict: conflictMeta,
-                error: `Locale "${parsed.locale}" is already installed from ${conflictMeta.source}; explicit replaceExisting confirmation is required to replace with ${parsed.source}`,
+                error:
+                  conflictReason ??
+                  `Locale "${parsed.locale}" is already installed from ${conflictMeta.source}; explicit replaceExisting confirmation is required to replace with ${parsed.source}`,
               });
               return;
             }

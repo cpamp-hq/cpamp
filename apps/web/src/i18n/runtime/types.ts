@@ -151,6 +151,8 @@ export interface StorageReadResult<T> {
 
 export interface StorageWriteOptions {
   readonly allowSourceChange?: boolean;
+  readonly expectedExistingSha256?: string;
+  readonly expectedExistingSource?: LanguagePackSource;
 }
 
 export interface StorageWriteResult {
@@ -178,6 +180,8 @@ export interface LanguagePackStorage {
 export interface InstallPackOptions {
   readonly source: LanguagePackSource;
   readonly replaceExisting?: boolean;
+  readonly expectedExistingSha256?: string;
+  readonly expectedExistingSource?: LanguagePackSource;
   readonly activate?: boolean;
   readonly sha256?: string;
   readonly sourceRevision?: string | null;

@@ -55,17 +55,21 @@ import type {
   LanguagePackSource,
   RegistryCatalogV1,
 } from '@/i18n/runtime/types';
-import { isRuntimeDegraded, useLanguageRuntime } from '@/i18n/runtime/useLanguageRuntime';
+import {
+  isRuntimeDegraded,
+  resolveEffectiveActiveLocale,
+  useLanguageRuntime,
+} from '@/i18n/runtime/useLanguageRuntime';
 import styles from './LanguageManagerDialog.module.scss';
 
 export interface LanguageManagerDialogProps {
   open: boolean;
   onClose: () => void;
+  onMounted?: () => void;
   returnFocusRef?: RefObject<HTMLElement | null>;
   runtime?: LanguagePackRuntime;
   registryClient?: RegistryClient;
 }
-
 type FeedbackState =
   | {
       readonly tone: 'success' | 'danger' | 'info' | 'warning';
@@ -87,7 +91,7 @@ type PendingConflict =
       readonly existing: InstalledLanguagePackMeta;
       readonly incomingSource: LanguagePackSource;
       readonly entry: CatalogLanguageEntryV1;
-      readonly activate: boolean;
+      readonly staleRefreshed?: boolean;
     }
   | {
       readonly kind: 'custom';
@@ -97,8 +101,8 @@ type PendingConflict =
       readonly rawText: string;
       readonly rawByteLength: number;
       readonly activate: boolean;
+      readonly staleRefreshed?: boolean;
     };
-
 type LocaleBusyKind = 'installing' | 'updating' | 'removing';
 
 const MAX_DISPLAYED_VALIDATION_ERRORS = 6;
@@ -261,21 +265,52 @@ function classifyValidationErrors(
   };
 }
 
-async function readFileAsText(file: File): Promise<string> {
-  if (typeof file.text === 'function') {
-    return file.text();
+type ReadFileResult =
+  | { readonly ok: true; readonly text: string; readonly byteLength: number }
+  | { readonly ok: false; readonly reason: 'invalid_utf8' | 'read_error' };
+
+async function readFileAsStrictUtf8(file: File): Promise<ReadFileResult> {
+  let bytes: Uint8Array | null = null;
+  try {
+    if (typeof file.arrayBuffer === 'function') {
+      bytes = new Uint8Array(await file.arrayBuffer());
+    } else if (typeof FileReader !== 'undefined') {
+      bytes = await new Promise<Uint8Array>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (reader.result instanceof ArrayBuffer) {
+            resolve(new Uint8Array(reader.result));
+          } else {
+            reject(new Error('FileReader did not return ArrayBuffer'));
+          }
+        };
+        reader.onerror = () => reject(reader.error ?? new Error('File read failed'));
+        reader.readAsArrayBuffer(file);
+      });
+    } else if (typeof file.text === 'function') {
+      const text = await file.text();
+      return { ok: true, text, byteLength: Math.max(file.size, new TextEncoder().encode(text).byteLength) };
+    }
+  } catch {
+    return { ok: false, reason: 'read_error' };
   }
-  return new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
-    reader.onerror = () => reject(reader.error ?? new Error('File read failed'));
-    reader.readAsText(file);
-  });
+
+  if (!bytes) {
+    return { ok: false, reason: 'read_error' };
+  }
+
+  try {
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    return { ok: true, text, byteLength: Math.max(file.size, bytes.byteLength) };
+  } catch {
+    return { ok: false, reason: 'invalid_utf8' };
+  }
 }
 
 export function LanguageManagerDialog({
   open,
   onClose,
+  onMounted,
   returnFocusRef,
   runtime = languagePackRuntime,
   registryClient,
@@ -284,6 +319,11 @@ export function LanguageManagerDialog({
   const conflictTitleId = useId();
   const language = useLanguageManagerLanguage();
   const runtimeState = useLanguageRuntime(runtime);
+  const effectiveActiveLocale = resolveEffectiveActiveLocale(
+    runtimeState,
+    language,
+    runtime === languagePackRuntime
+  );
   const client = useMemo(
     () => registryClient ?? createRegistryClient(),
     [registryClient]
@@ -291,12 +331,16 @@ export function LanguageManagerDialog({
 
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const conflictCancelRef = useRef<HTMLButtonElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const onCloseRef = useRef(onClose);
   const mountedRef = useRef(true);
   const catalogAbortRef = useRef<AbortController | null>(null);
   const catalogRequestIdRef = useRef(0);
   const inFlightDownloadsRef = useRef<Map<LocaleId, AbortController>>(new Map());
+  const customImportAbortRef = useRef<AbortController | null>(null);
+  const importingCustomRef = useRef(false);
+  const pendingConflictRef = useRef<PendingConflict | null>(null);
 
   const [catalog, setCatalog] = useState<RegistryCatalogV1 | null>(null);
   const [catalogLoading, setCatalogLoading] = useState(false);
@@ -313,12 +357,27 @@ export function LanguageManagerDialog({
   }, [onClose]);
 
   useEffect(() => {
+    pendingConflictRef.current = pendingConflict;
+    if (pendingConflict) {
+      conflictCancelRef.current?.focus();
+    }
+  }, [pendingConflict]);
+
+  useEffect(() => {
+    if (open) {
+      onMounted?.();
+    }
+  }, [onMounted, open]);
+
+  useEffect(() => {
     mountedRef.current = true;
     const downloads = inFlightDownloadsRef.current;
     return () => {
       mountedRef.current = false;
       catalogAbortRef.current?.abort();
       catalogAbortRef.current = null;
+      customImportAbortRef.current?.abort();
+      customImportAbortRef.current = null;
       for (const controller of downloads.values()) {
         controller.abort();
       }
@@ -368,11 +427,15 @@ export function LanguageManagerDialog({
     if (!open) {
       catalogAbortRef.current?.abort();
       catalogAbortRef.current = null;
+      customImportAbortRef.current?.abort();
+      customImportAbortRef.current = null;
+      importingCustomRef.current = false;
       for (const controller of inFlightDownloadsRef.current.values()) {
         controller.abort();
       }
       inFlightDownloadsRef.current.clear();
       setBusyLocales({});
+      setImportingCustom(false);
       setPendingConflict(null);
       return;
     }
@@ -396,6 +459,11 @@ export function LanguageManagerDialog({
       if (event.key === 'Escape' && isTopmostModal(unregister.token)) {
         event.preventDefault();
         event.stopPropagation();
+        if (pendingConflictRef.current) {
+          setPendingConflict(null);
+          closeButtonRef.current?.focus();
+          return;
+        }
         onCloseRef.current();
         return;
       }
@@ -542,17 +610,42 @@ export function LanguageManagerDialog({
     [busyLocales, language, runtime, setLocaleBusy]
   );
 
+  // If an in-flight download or another tab mutates the installed pack while a
+  // replacement confirmation is open, refresh the shown record immediately so
+  // confirmation can never silently apply to an unseen newer version.
+  useEffect(() => {
+    setPendingConflict((current) => {
+      if (!current) return null;
+      const latest = installedByLocale.get(current.locale);
+      if (!latest) return null;
+      if (
+        latest.sha256 === current.existing.sha256 &&
+        latest.source === current.existing.source
+      ) {
+        return current;
+      }
+      return {
+        ...current,
+        existing: latest,
+        staleRefreshed: true,
+      };
+    });
+  }, [installedByLocale]);
+
   const handleInstallCommunity = useCallback(
     async (
       entry: CatalogLanguageEntryV1,
-      options?: { readonly replaceExisting?: boolean; readonly activate?: boolean }
+      options?: {
+        readonly replaceExisting?: boolean;
+        readonly expectedExistingSha256?: string;
+        readonly expectedExistingSource?: LanguagePackSource;
+      }
     ) => {
       if (busyLocales[entry.locale] || inFlightDownloadsRef.current.has(entry.locale)) {
         return;
       }
       const existing = installedByLocale.get(entry.locale);
       const isUpdate = Boolean(existing && existing.source === 'community');
-      const activate = options?.activate ?? runtimeState.selectedLocale === entry.locale;
 
       setFeedback(null);
       setPendingConflict(null);
@@ -561,9 +654,15 @@ export function LanguageManagerDialog({
       setLocaleBusy(entry.locale, isUpdate ? 'updating' : 'installing');
 
       try {
+        // Never snapshot `activate: true`: `manager.ts` checks
+        // `state.selectedLocale === canonical` at commit time, so a newer
+        // explicit language switch while downloading always wins, while an
+        // unchanged degraded or active selection restores automatically.
         const result = await runtime.installFromRegistry(entry, client, {
           replaceExisting: options?.replaceExisting,
-          activate,
+          expectedExistingSha256: options?.expectedExistingSha256,
+          expectedExistingSource: options?.expectedExistingSource,
+          activate: false,
           signal: controller.signal,
         });
         if (!mountedRef.current) return;
@@ -600,7 +699,7 @@ export function LanguageManagerDialog({
             existing: result.existing,
             incomingSource: result.incomingSource,
             entry,
-            activate,
+            staleRefreshed: Boolean(options?.replaceExisting),
           });
           return;
         }
@@ -623,15 +722,7 @@ export function LanguageManagerDialog({
         }
       }
     },
-    [
-      busyLocales,
-      client,
-      installedByLocale,
-      language,
-      runtime,
-      runtimeState.selectedLocale,
-      setLocaleBusy,
-    ]
+    [busyLocales, client, installedByLocale, language, runtime, setLocaleBusy]
   );
 
   const handleCancelDownload = useCallback((locale: LocaleId) => {
@@ -642,22 +733,39 @@ export function LanguageManagerDialog({
     async (
       rawText: string,
       rawByteLength: number,
-      options?: { readonly replaceExisting?: boolean; readonly activate?: boolean }
+      options?: {
+        readonly replaceExisting?: boolean;
+        readonly expectedExistingSha256?: string;
+        readonly expectedExistingSource?: LanguagePackSource;
+        readonly activate?: boolean;
+        readonly alreadyLocked?: boolean;
+      }
     ) => {
+      if (!options?.alreadyLocked) {
+        if (importingCustomRef.current) return;
+        importingCustomRef.current = true;
+        setImportingCustom(true);
+      }
       const activate = options?.activate ?? activateOnImport;
-      setImportingCustom(true);
       setCustomImportError(null);
       setFeedback(null);
       setPendingConflict(null);
+
+      customImportAbortRef.current?.abort();
+      const controller = new AbortController();
+      customImportAbortRef.current = controller;
 
       try {
         const result = await runtime.installPack(rawText, {
           source: 'custom',
           replaceExisting: options?.replaceExisting,
+          expectedExistingSha256: options?.expectedExistingSha256,
+          expectedExistingSource: options?.expectedExistingSource,
           activate,
           rawByteLength,
+          signal: controller.signal,
         });
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || controller.signal.aborted) return;
 
         if (result.ok) {
           const targetLang = result.activated ? result.record.locale : language;
@@ -673,6 +781,10 @@ export function LanguageManagerDialog({
           return;
         }
 
+        if (result.code === 'aborted') {
+          return;
+        }
+
         if (result.code === 'conflict') {
           setPendingConflict({
             kind: 'custom',
@@ -682,6 +794,7 @@ export function LanguageManagerDialog({
             rawText,
             rawByteLength,
             activate,
+            staleRefreshed: Boolean(options?.replaceExisting),
           });
           return;
         }
@@ -704,6 +817,10 @@ export function LanguageManagerDialog({
           overflowCount: 0,
         });
       } finally {
+        if (customImportAbortRef.current === controller) {
+          customImportAbortRef.current = null;
+        }
+        importingCustomRef.current = false;
         if (mountedRef.current) {
           setImportingCustom(false);
         }
@@ -716,12 +833,16 @@ export function LanguageManagerDialog({
     async (event: ChangeEvent<HTMLInputElement>) => {
       const file = event.target.files?.[0];
       event.target.value = '';
-      if (!file || importingCustom) return;
+      if (!file || importingCustomRef.current) return;
 
+      importingCustomRef.current = true;
+      setImportingCustom(true);
       setCustomImportError(null);
       setFeedback(null);
 
       if (file.size > MESSAGE_CONTRACT_LIMITS.maxPackBytes) {
+        importingCustomRef.current = false;
+        setImportingCustom(false);
         setCustomImportError({
           summary: languageManagerText(
             'custom_import_too_large',
@@ -738,13 +859,22 @@ export function LanguageManagerDialog({
         return;
       }
 
-      let rawText: string;
-      try {
-        rawText = await readFileAsText(file);
-      } catch {
-        if (!mountedRef.current) return;
+      const readResult = await readFileAsStrictUtf8(file);
+      if (!mountedRef.current || !open) {
+        importingCustomRef.current = false;
+        return;
+      }
+      if (!readResult.ok) {
+        importingCustomRef.current = false;
+        setImportingCustom(false);
         setCustomImportError({
-          summary: languageManagerText('custom_import_read_error', undefined, language),
+          summary: languageManagerText(
+            readResult.reason === 'invalid_utf8'
+              ? 'custom_import_invalid_utf8'
+              : 'custom_import_read_error',
+            undefined,
+            language
+          ),
           reasons: [],
           details: [],
           overflowCount: 0,
@@ -752,10 +882,31 @@ export function LanguageManagerDialog({
         return;
       }
 
-      if (!mountedRef.current) return;
-      await handleImportCustomText(rawText, file.size, { activate: activateOnImport });
+      if (readResult.byteLength > MESSAGE_CONTRACT_LIMITS.maxPackBytes) {
+        importingCustomRef.current = false;
+        setImportingCustom(false);
+        setCustomImportError({
+          summary: languageManagerText(
+            'custom_import_too_large',
+            {
+              size: formatBytes(readResult.byteLength, language),
+              limit: formatBytes(MESSAGE_CONTRACT_LIMITS.maxPackBytes, language),
+            },
+            language
+          ),
+          reasons: [],
+          details: [],
+          overflowCount: 0,
+        });
+        return;
+      }
+
+      await handleImportCustomText(readResult.text, readResult.byteLength, {
+        activate: activateOnImport,
+        alreadyLocked: true,
+      });
     },
-    [activateOnImport, handleImportCustomText, importingCustom, language]
+    [activateOnImport, handleImportCustomText, language, open]
   );
 
   const handleConfirmConflict = useCallback(() => {
@@ -765,11 +916,14 @@ export function LanguageManagerDialog({
     if (conflict.kind === 'community') {
       void handleInstallCommunity(conflict.entry, {
         replaceExisting: true,
-        activate: conflict.activate,
+        expectedExistingSha256: conflict.existing.sha256,
+        expectedExistingSource: conflict.existing.source,
       });
     } else {
       void handleImportCustomText(conflict.rawText, conflict.rawByteLength, {
         replaceExisting: true,
+        expectedExistingSha256: conflict.existing.sha256,
+        expectedExistingSource: conflict.existing.source,
         activate: conflict.activate,
       });
     }
@@ -795,9 +949,9 @@ export function LanguageManagerDialog({
         ? 'degraded_reason_load_failed'
         : 'degraded_reason_missing_pack';
 
-  const activeLocaleLabel = isTransitionalBundledLocale(runtimeState.activeLocale)
-    ? bundledLocaleNativeName(runtimeState.activeLocale)
-    : installedByLocale.get(runtimeState.activeLocale)?.nativeName ?? runtimeState.activeLocale;
+  const activeLocaleLabel = isTransitionalBundledLocale(effectiveActiveLocale)
+    ? bundledLocaleNativeName(effectiveActiveLocale)
+    : installedByLocale.get(effectiveActiveLocale)?.nativeName ?? effectiveActiveLocale;
 
   return createPortal(
     <div className={styles.layer}>
@@ -871,9 +1025,7 @@ export function LanguageManagerDialog({
                     className={`${styles.btn} ${styles.btnCompact} ${styles.btnPrimary}`}
                     data-testid="degraded-reinstall-btn"
                     disabled={Boolean(busyLocales[matchingDegradedCatalogEntry.locale])}
-                    onClick={() =>
-                      void handleInstallCommunity(matchingDegradedCatalogEntry, { activate: true })
-                    }
+                    onClick={() => void handleInstallCommunity(matchingDegradedCatalogEntry)}
                   >
                     <IconDownload size={14} />
                     <span>
@@ -967,6 +1119,18 @@ export function LanguageManagerDialog({
                       language
                     )}
                   </p>
+                  {pendingConflict.staleRefreshed && (
+                    <p
+                      className={styles.bannerDesc}
+                      data-testid="language-manager-conflict-stale-notice"
+                    >
+                      {languageManagerText(
+                        'conflict_stale_refreshed',
+                        { locale: pendingConflict.locale },
+                        language
+                      )}
+                    </p>
+                  )}
                 </div>
               </div>
               <div className={styles.bannerActions}>
@@ -979,6 +1143,7 @@ export function LanguageManagerDialog({
                   {languageManagerText('conflict_confirm', undefined, language)}
                 </button>
                 <button
+                  ref={conflictCancelRef}
                   type="button"
                   className={`${styles.btn} ${styles.btnCompact}`}
                   data-testid="language-manager-cancel-replace"
@@ -1030,7 +1195,7 @@ export function LanguageManagerDialog({
               {TRANSITIONAL_BUNDLED_LOCALES.map((locale) => {
                 const isBuiltIn = isBuiltInLocale(locale);
                 const overlayPack = !isBuiltIn ? installedByLocale.get(locale) : undefined;
-                const isActive = runtimeState.activeLocale === locale;
+                const isActive = effectiveActiveLocale === locale;
                 const displayName = overlayPack?.nativeName || bundledLocaleNativeName(locale);
                 const busy = busyLocales[locale];
 
@@ -1143,7 +1308,7 @@ export function LanguageManagerDialog({
               })}
 
               {extraInstalledPacks.map((pack) => {
-                const isActive = runtimeState.activeLocale === pack.locale;
+                const isActive = effectiveActiveLocale === pack.locale;
                 const busy = busyLocales[pack.locale];
 
                 return (
@@ -1464,6 +1629,8 @@ export function LanguageManagerDialog({
                   type="file"
                   accept=".json,.cpamp-lang.json,application/json"
                   className={styles.fileInput}
+                  tabIndex={-1}
+                  aria-hidden="true"
                   data-testid="custom-pack-file-input"
                   disabled={importingCustom || !runtimeState.storageAvailable}
                   onChange={(event) => void handleCustomFileChange(event)}

@@ -51,6 +51,7 @@ import {
   type InstallPackResult,
   type InstalledLanguagePackMeta,
   type InstalledLanguagePackRecord,
+  type LanguagePackSource,
   type LanguagePackStorage,
   type LanguageRuntimeState,
   type LanguageRuntimeStatus,
@@ -73,6 +74,8 @@ export interface LanguagePackRuntimeOptions {
 
 export interface InstallFromRegistryOptions extends RegistryRequestOptions {
   readonly replaceExisting?: boolean;
+  readonly expectedExistingSha256?: string;
+  readonly expectedExistingSource?: LanguagePackSource;
   readonly activate?: boolean;
 }
 
@@ -496,7 +499,9 @@ export function createLanguagePackRuntime(
     }
     const validation =
       typeof input === 'string'
-        ? parseAndValidateLanguagePackJson(input, baseline)
+        ? parseAndValidateLanguagePackJson(input, baseline, {
+            rawByteLength: installOptions.rawByteLength,
+          })
         : validateLanguagePackArtifact(input, baseline, {
             rawByteLength: installOptions.rawByteLength,
           });
@@ -537,19 +542,31 @@ export function createLanguagePackRuntime(
       return { ok: false, code: 'aborted', message: 'Language pack install was aborted' };
     }
     const existing = existingRead.ok ? existingRead.value : null;
-    if (
-      existing &&
-      existing.source !== installOptions.source &&
-      !installOptions.replaceExisting
-    ) {
-      return {
-        ok: false,
-        code: 'conflict',
-        locale: canonical,
-        existing: toInstalledPackMeta(existing),
-        incomingSource: installOptions.source,
-        message: `Locale "${canonical}" is already installed from ${existing.source}; explicit replaceExisting confirmation is required to replace with ${installOptions.source}`,
-      };
+    if (existing) {
+      const sourceChanged = existing.source !== installOptions.source;
+      const expectedShaMismatch =
+        installOptions.expectedExistingSha256 !== undefined &&
+        existing.sha256 !== installOptions.expectedExistingSha256;
+      const expectedSourceMismatch =
+        installOptions.expectedExistingSource !== undefined &&
+        existing.source !== installOptions.expectedExistingSource;
+      if (
+        (sourceChanged && !installOptions.replaceExisting) ||
+        expectedShaMismatch ||
+        expectedSourceMismatch
+      ) {
+        return {
+          ok: false,
+          code: 'conflict',
+          locale: canonical,
+          existing: toInstalledPackMeta(existing),
+          incomingSource: installOptions.source,
+          message:
+            expectedShaMismatch || expectedSourceMismatch
+              ? `Installed language pack "${canonical}" changed before confirmation; fresh confirmation is required`
+              : `Locale "${canonical}" is already installed from ${existing.source}; explicit replaceExisting confirmation is required to replace with ${installOptions.source}`,
+        };
+      }
     }
 
     let digest = installOptions.sha256;
@@ -598,6 +615,8 @@ export function createLanguagePackRuntime(
       // runtime i18next bundles or the active language.
       writeResult = await storage.putPack(record, {
         allowSourceChange: Boolean(installOptions.replaceExisting),
+        expectedExistingSha256: installOptions.expectedExistingSha256,
+        expectedExistingSource: installOptions.expectedExistingSource,
       });
     } finally {
       bumpLocaleEpoch(canonical);
@@ -891,17 +910,34 @@ export function createLanguagePackRuntime(
 
       // Fast-path conflict check before downloading over the network.
       const canonical = canonicalizeLocale(entry?.locale);
-      if (canonical && !installOptions?.replaceExisting && storage.isAvailable()) {
+      if (canonical && storage.isAvailable()) {
         const existingRead = await storage.getPack(canonical);
-        if (existingRead.ok && existingRead.value && existingRead.value.source !== 'community') {
-          return {
-            ok: false,
-            code: 'conflict',
-            locale: canonical,
-            existing: toInstalledPackMeta(existingRead.value),
-            incomingSource: 'community',
-            message: `Locale "${canonical}" is already installed from ${existingRead.value.source}; explicit replaceExisting confirmation is required to replace with community`,
-          };
+        if (existingRead.ok && existingRead.value) {
+          const existing = existingRead.value;
+          const sourceChanged = existing.source !== 'community';
+          const expectedShaMismatch =
+            installOptions?.expectedExistingSha256 !== undefined &&
+            existing.sha256 !== installOptions.expectedExistingSha256;
+          const expectedSourceMismatch =
+            installOptions?.expectedExistingSource !== undefined &&
+            existing.source !== installOptions.expectedExistingSource;
+          if (
+            (sourceChanged && !installOptions?.replaceExisting) ||
+            expectedShaMismatch ||
+            expectedSourceMismatch
+          ) {
+            return {
+              ok: false,
+              code: 'conflict',
+              locale: canonical,
+              existing: toInstalledPackMeta(existing),
+              incomingSource: 'community',
+              message:
+                expectedShaMismatch || expectedSourceMismatch
+                  ? `Installed language pack "${canonical}" changed before confirmation; fresh confirmation is required`
+                  : `Locale "${canonical}" is already installed from ${existing.source}; explicit replaceExisting confirmation is required to replace with community`,
+            };
+          }
         }
       }
 
@@ -932,6 +968,8 @@ export function createLanguagePackRuntime(
         return installValidatedPack(downloaded.pack, {
           source: 'community',
           replaceExisting: installOptions?.replaceExisting,
+          expectedExistingSha256: installOptions?.expectedExistingSha256,
+          expectedExistingSource: installOptions?.expectedExistingSource,
           activate: installOptions?.activate,
           sha256: downloaded.sha256,
           sourceRevision: downloaded.sourceRevision,

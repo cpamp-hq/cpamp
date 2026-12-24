@@ -67,12 +67,25 @@ function createMemoryStorage(
         return { ok: false, unavailable: true, error: 'IndexedDB unavailable' };
       }
       const existing = records.get(record.locale);
-      if (existing && existing.source !== record.source && !writeOptions?.allowSourceChange) {
-        return {
-          ok: false,
-          conflict: toInstalledPackMeta(existing),
-          error: `Locale "${record.locale}" conflict`,
-        };
+      if (existing) {
+        const sourceChanged = existing.source !== record.source;
+        const expectedShaMismatch =
+          writeOptions?.expectedExistingSha256 !== undefined &&
+          existing.sha256 !== writeOptions.expectedExistingSha256;
+        const expectedSourceMismatch =
+          writeOptions?.expectedExistingSource !== undefined &&
+          existing.source !== writeOptions.expectedExistingSource;
+        if (
+          (sourceChanged && !writeOptions?.allowSourceChange) ||
+          expectedShaMismatch ||
+          expectedSourceMismatch
+        ) {
+          return {
+            ok: false,
+            conflict: toInstalledPackMeta(existing),
+            error: `Locale "${record.locale}" conflict`,
+          };
+        }
       }
       records.set(record.locale, record);
       return { ok: true, replaced: Boolean(existing) };
@@ -167,13 +180,18 @@ function queryAllByTestId(root: ReactTestInstance, testId: string): ReactTestIns
   return root.findAllByProps({ 'data-testid': testId });
 }
 
-function makeMockFile(name: string, content: string, sizeOverride?: number): File {
-  const bytes = new TextEncoder().encode(content);
+function makeMockFile(
+  name: string,
+  content: string | Uint8Array,
+  sizeOverride?: number
+): File {
+  const bytes = typeof content === 'string' ? new TextEncoder().encode(content) : content;
   return {
     name,
     size: sizeOverride ?? bytes.byteLength,
     type: 'application/json',
-    text: async () => content,
+    arrayBuffer: async () => bytes.slice().buffer,
+    text: async () => new TextDecoder('utf-8').decode(bytes),
   } as unknown as File;
 }
 
@@ -787,5 +805,265 @@ describe('LanguageSwitcher and LanguageManagerDialog (I18N-D)', () => {
     });
     expect(rt.getState().installedPacks[0].source).toBe('custom');
     expect(rt.getState().installedPacks[0].nativeName).toBe('My Custom JA');
+  });
+
+  it('prevents stale replace confirmation from overwriting a pack updated while confirmation was pending', async () => {
+    const v1Pack = makePack('ja-JP', '日本語 v1');
+    const v2Pack = makePack('ja-JP', '日本語 v2');
+    const hashV1 = '1'.repeat(64);
+    const hashV2 = '2'.repeat(64);
+    const v1Record = await makeInstalledRecord(v1Pack, 'community', { sha256: hashV1 });
+    const v2Record = await makeInstalledRecord(v2Pack, 'community', { sha256: hashV2 });
+
+    const storage = createMemoryStorage([v1Record]);
+    const rt = createRuntime(storage);
+    await rt.refreshInstalledPacks();
+
+    const registryClient: RegistryClient = {
+      baseUrl: 'https://cpamp-hq.github.io/locales/',
+      fetchCatalog: vi.fn(async (): Promise<FetchCatalogResult> => ({
+        ok: true,
+        catalog: {
+          schemaVersion: 1,
+          messageContractVersion: 1,
+          sourceRevision: null,
+          languages: [],
+        },
+      })),
+      downloadLanguagePack: vi.fn(),
+    };
+
+    await act(async () => {
+      renderer = create(
+        <LanguageManagerDialog
+          open={true}
+          onClose={vi.fn()}
+          runtime={rt}
+          registryClient={registryClient}
+        />
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Capture conflict against v1.
+    const incomingCustom = makePack('ja-JP', 'Custom JA');
+    const customFile = makeMockFile('ja-JP.cpamp-lang.json', JSON.stringify(incomingCustom));
+    await act(async () => {
+      findByTestId(renderer!.root, 'custom-pack-file-input').props.onChange({
+        target: { files: [customFile], value: customFile.name },
+      });
+    });
+    await vi.waitFor(() => {
+      expect(findByTestId(renderer!.root, 'language-manager-conflict-panel')).toBeTruthy();
+    });
+    expect(textOf(findByTestId(renderer!.root, 'language-manager-conflict-panel'))).toContain(
+      '日本語 v1'
+    );
+
+    // Simulate another tab or concurrent update replacing v1 with v2 in storage
+    // BEFORE the user clicks Replace pack (without refreshing React state yet).
+    storage.records.set('ja-JP', v2Record);
+
+    // Confirming against stale v1 MUST be rejected and re-prompt with v2 instead of overwriting!
+    await act(async () => {
+      findByTestId(renderer!.root, 'language-manager-confirm-replace').props.onClick();
+    });
+    await vi.waitFor(() => {
+      expect(findByTestId(renderer!.root, 'language-manager-conflict-stale-notice')).toBeTruthy();
+    });
+    expect(storage.records.get('ja-JP')?.sha256).toBe(hashV2);
+    expect(storage.records.get('ja-JP')?.source).toBe('community');
+    expect(textOf(findByTestId(renderer!.root, 'language-manager-conflict-panel'))).toContain(
+      '日本語 v2'
+    );
+
+    // Second confirmation (now explicitly confirming v2) succeeds.
+    await act(async () => {
+      findByTestId(renderer!.root, 'language-manager-confirm-replace').props.onClick();
+    });
+    await vi.waitFor(() => {
+      expect(storage.records.get('ja-JP')?.source).toBe('custom');
+      expect(storage.records.get('ja-JP')?.nativeName).toBe('Custom JA');
+    });
+  });
+
+  it('does not undo a newer explicit language switch when an in-flight degraded reinstall finishes', async () => {
+    storedPrefs.set(
+      'cpamp-language-preference-v1',
+      JSON.stringify({ version: 1, selectedLocale: 'ja-JP' })
+    );
+    const storage = createMemoryStorage([]);
+    const rt = createRuntime(storage);
+    await rt.bootstrap();
+    expect(rt.getState().status).toBe('missing_pack');
+
+    const jaPack = makePack('ja-JP', '日本語');
+    const jaHash = '3'.repeat(64);
+    const jaEntry = makeCatalogEntry(jaPack, jaHash);
+
+    let resolveDownload!: (value: DownloadLanguagePackResult) => void;
+    const registryClient: RegistryClient = {
+      baseUrl: 'https://cpamp-hq.github.io/locales/',
+      fetchCatalog: vi.fn(async (): Promise<FetchCatalogResult> => ({
+        ok: true,
+        catalog: {
+          schemaVersion: 1,
+          messageContractVersion: 1,
+          sourceRevision: jaEntry.sourceRevision,
+          languages: [jaEntry],
+        },
+      })),
+      downloadLanguagePack: vi.fn(
+        () =>
+          new Promise<DownloadLanguagePackResult>((resolve) => {
+            resolveDownload = resolve;
+          })
+      ),
+    };
+
+    await act(async () => {
+      renderer = create(
+        <LanguageManagerDialog
+          open={true}
+          onClose={vi.fn()}
+          runtime={rt}
+          registryClient={registryClient}
+        />
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Start degraded reinstall for ja-JP.
+    await act(async () => {
+      findByTestId(renderer!.root, 'degraded-reinstall-btn').props.onClick();
+      await Promise.resolve();
+    });
+
+    // While download is pending, user explicitly chooses English.
+    await act(async () => {
+      findByTestId(renderer!.root, 'degraded-switch-builtin-btn').props.onClick();
+      await Promise.resolve();
+    });
+    expect(rt.getState().selectedLocale).toBe('en');
+    expect(rt.getState().activeLocale).toBe('en');
+
+    // Now the delayed download resolves: ja-JP is installed, but English stays active!
+    await act(async () => {
+      resolveDownload({
+        ok: true,
+        pack: jaPack,
+        sha256: jaHash,
+        size: jaEntry.size,
+        coverage: jaEntry.coverage,
+        sourceRevision: jaEntry.sourceRevision,
+      });
+    });
+    await vi.waitFor(() => {
+      expect(rt.getState().installedPacks.some((p) => p.locale === 'ja-JP')).toBe(true);
+    });
+    expect(rt.getState().selectedLocale).toBe('en');
+    expect(rt.getState().activeLocale).toBe('en');
+  });
+
+  it('rejects malformed UTF-8 bytes in Custom files instead of silently substituting U+FFFD', async () => {
+    const storage = createMemoryStorage([]);
+    const rt = createRuntime(storage);
+    const registryClient: RegistryClient = {
+      baseUrl: 'https://cpamp-hq.github.io/locales/',
+      fetchCatalog: vi.fn(async (): Promise<FetchCatalogResult> => ({
+        ok: true,
+        catalog: {
+          schemaVersion: 1,
+          messageContractVersion: 1,
+          sourceRevision: null,
+          languages: [],
+        },
+      })),
+      downloadLanguagePack: vi.fn(),
+    };
+
+    await act(async () => {
+      renderer = create(
+        <LanguageManagerDialog
+          open={true}
+          onClose={vi.fn()}
+          runtime={rt}
+          registryClient={registryClient}
+        />
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Embed invalid UTF-8 byte 0xff inside a valid JSON template.
+    const prefix = new TextEncoder().encode(
+      '{"schemaVersion":1,"messageContractVersion":1,"locale":"fr-FR","nativeName":"Fr","direction":"ltr","translations":{"common":{"save":"'
+    );
+    const suffix = new TextEncoder().encode('"}}}\n');
+    const badBytes = new Uint8Array(prefix.length + 1 + suffix.length);
+    badBytes.set(prefix, 0);
+    badBytes[prefix.length] = 0xff;
+    badBytes.set(suffix, prefix.length + 1);
+
+    await act(async () => {
+      findByTestId(renderer!.root, 'custom-pack-file-input').props.onChange({
+        target: { files: [makeMockFile('bad-utf8.cpamp-lang.json', badBytes)], value: 'bad.json' },
+      });
+    });
+    await vi.waitFor(() => {
+      expect(textOf(findByTestId(renderer!.root, 'custom-import-errors'))).toContain('UTF-8');
+    });
+    expect(rt.getState().installedPacks).toHaveLength(0);
+  });
+
+  it('cancels pending lazy-open intent when switcher menu is dismissed before chunk loads', async () => {
+    const storage = createMemoryStorage([]);
+    const rt = createRuntime(storage);
+    let resolveDialog!: (comp: typeof LanguageManagerDialog) => void;
+    const fetchCatalog = vi.fn<RegistryClient['fetchCatalog']>();
+    const registryClient: RegistryClient = {
+      baseUrl: 'https://cpamp-hq.github.io/locales/',
+      fetchCatalog,
+      downloadLanguagePack: vi.fn(),
+    };
+
+    await act(async () => {
+      renderer = create(
+        <LanguageSwitcher
+          variant="navbar"
+          runtime={rt}
+          registryClient={registryClient}
+          loadManagerDialog={() =>
+            new Promise((resolve) => {
+              resolveDialog = resolve;
+            })
+          }
+        />
+      );
+    });
+
+    // Open menu and click Manage languages…
+    await act(async () => {
+      findByTestId(renderer!.root, 'language-switcher-trigger').props.onClick();
+    });
+    await act(async () => {
+      findByTestId(renderer!.root, 'manage-languages-trigger').props.onClick();
+    });
+
+    // Dismiss menu by selecting a locale before the chunk finishes loading.
+    await act(async () => {
+      renderer!.root.findByProps({ role: 'menuitemradio', 'data-locale': 'zh-CN' }).props.onClick();
+    });
+
+    // Now chunk resolves — dialog MUST NOT pop open or fetch the Registry!
+    await act(async () => {
+      resolveDialog(LanguageManagerDialog);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(queryAllByTestId(renderer!.root, 'language-manager-dialog')).toHaveLength(0);
+    expect(fetchCatalog).not.toHaveBeenCalled();
   });
 });

@@ -14,7 +14,6 @@ import {
   IconSettings,
   IconTriangleAlert,
 } from '@/components/ui/icons';
-import { hasRegisteredLocaleResource } from '@/i18n/coordinator';
 import {
   bundledLocaleNativeName,
   languageManagerText,
@@ -30,7 +29,11 @@ import {
 import { languagePackRuntime, type LanguagePackRuntime } from '@/i18n/runtime/manager';
 import type { RegistryClient } from '@/i18n/runtime/registryClient';
 import type { InstalledLanguagePackMeta, LanguagePackSource } from '@/i18n/runtime/types';
-import { isRuntimeDegraded, useLanguageRuntime } from '@/i18n/runtime/useLanguageRuntime';
+import {
+  isRuntimeDegraded,
+  resolveEffectiveActiveLocale,
+  useLanguageRuntime,
+} from '@/i18n/runtime/useLanguageRuntime';
 import type { LanguageManagerDialogProps } from './LanguageManagerDialog';
 import styles from './LanguageSwitcher.module.scss';
 
@@ -103,14 +106,11 @@ export function LanguageSwitcher({
   const runtimeState = useLanguageRuntime(runtime);
   const degraded = isRuntimeDegraded(runtimeState);
 
-  const isDefaultRuntime = runtime === languagePackRuntime;
-  const activeLocale: LocaleId =
-    !degraded &&
-    isDefaultRuntime &&
-    (isTransitionalBundledLocale(coordinatorLanguage) ||
-      hasRegisteredLocaleResource(coordinatorLanguage))
-      ? coordinatorLanguage
-      : runtimeState.activeLocale;
+  const activeLocale = resolveEffectiveActiveLocale(
+    runtimeState,
+    coordinatorLanguage,
+    runtime === languagePackRuntime
+  );
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [managerOpen, setManagerOpen] = useState(false);
@@ -121,8 +121,10 @@ export function LanguageSwitcher({
   const [loadError, setLoadError] = useState<'transient' | 'persistent' | null>(null);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const loadInFlightRef = useRef(false);
+  const openIntentGenerationRef = useRef(0);
   const failureCountRef = useRef(0);
   const mountedRef = useRef(true);
 
@@ -133,26 +135,71 @@ export function LanguageSwitcher({
     };
   }, []);
 
+  const dismissMenu = useCallback(() => {
+    openIntentGenerationRef.current += 1;
+    setMenuOpen(false);
+  }, []);
+
   useEffect(() => {
-    if (
-      !menuOpen ||
-      typeof document === 'undefined' ||
-      typeof document.addEventListener !== 'function'
-    ) {
+    if (!menuOpen) return;
+    const menuEl = menuRef.current;
+    if (menuEl && typeof menuEl.querySelector === 'function') {
+      const checked = menuEl.querySelector<HTMLButtonElement>(
+        '[role="menuitemradio"][aria-checked="true"]'
+      );
+      const first = menuEl.querySelector<HTMLButtonElement>(
+        '[role="menuitemradio"], [role="menuitem"]'
+      );
+      (checked ?? first)?.focus();
+    }
+
+    if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') {
       return;
     }
 
     const handlePointerDown = (event: MouseEvent) => {
       if (!containerRef.current?.contains(event.target as Node)) {
-        setMenuOpen(false);
+        dismissMenu();
       }
     };
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        setMenuOpen(false);
+        event.preventDefault();
+        dismissMenu();
         triggerRef.current?.focus();
+        return;
       }
+      if (event.key === 'Tab') {
+        dismissMenu();
+        return;
+      }
+      if (
+        event.key !== 'ArrowDown' &&
+        event.key !== 'ArrowUp' &&
+        event.key !== 'Home' &&
+        event.key !== 'End'
+      ) {
+        return;
+      }
+      if (!menuEl || typeof menuEl.querySelectorAll !== 'function') return;
+      const items = Array.from(
+        menuEl.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"], [role="menuitem"]')
+      );
+      if (items.length === 0) return;
+      event.preventDefault();
+      const currentIndex = items.indexOf(document.activeElement as HTMLButtonElement);
+      let nextIndex = 0;
+      if (event.key === 'Home') {
+        nextIndex = 0;
+      } else if (event.key === 'End') {
+        nextIndex = items.length - 1;
+      } else if (event.key === 'ArrowDown') {
+        nextIndex = currentIndex >= 0 ? (currentIndex + 1) % items.length : 0;
+      } else if (event.key === 'ArrowUp') {
+        nextIndex = currentIndex >= 0 ? (currentIndex - 1 + items.length) % items.length : items.length - 1;
+      }
+      items[nextIndex]?.focus();
     };
 
     document.addEventListener('mousedown', handlePointerDown);
@@ -161,7 +208,7 @@ export function LanguageSwitcher({
       document.removeEventListener('mousedown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [menuOpen]);
+  }, [dismissMenu, menuOpen]);
 
   const installedByLocale = useMemo(() => {
     const map = new Map<LocaleId, InstalledLanguagePackMeta>();
@@ -223,6 +270,8 @@ export function LanguageSwitcher({
       if (next) {
         // Local IndexedDB metadata refresh only — strictly zero Registry network requests.
         void runtime.refreshInstalledPacks();
+      } else {
+        openIntentGenerationRef.current += 1;
       }
       return next;
     });
@@ -230,17 +279,17 @@ export function LanguageSwitcher({
 
   const handleSelectLocale = useCallback(
     (locale: LocaleId) => {
-      setMenuOpen(false);
+      dismissMenu();
       void runtime.selectLocale(locale, { persist: true });
       onSelectLocale?.(locale);
     },
-    [onSelectLocale, runtime]
+    [dismissMenu, onSelectLocale, runtime]
   );
 
   const handleOpenManager = useCallback(() => {
     if (loadInFlightRef.current) return;
+    const intentGeneration = ++openIntentGenerationRef.current;
     if (dialogComponent) {
-      failureCountRef.current = 0;
       setLoadError(null);
       setMenuOpen(false);
       setManagerOpen(true);
@@ -254,14 +303,19 @@ export function LanguageSwitcher({
     loader()
       .then((component) => {
         if (!mountedRef.current) return;
-        failureCountRef.current = 0;
-        setLoadError(null);
         setDialogComponent(() => component);
+        if (intentGeneration !== openIntentGenerationRef.current) {
+          return;
+        }
+        setLoadError(null);
         setMenuOpen(false);
         setManagerOpen(true);
       })
       .catch(() => {
         if (!mountedRef.current) return;
+        if (intentGeneration !== openIntentGenerationRef.current) {
+          return;
+        }
         failureCountRef.current += 1;
         setLoadError(failureCountRef.current >= 2 ? 'persistent' : 'transient');
       })
@@ -272,6 +326,11 @@ export function LanguageSwitcher({
         }
       });
   }, [dialogComponent, loadManagerDialog]);
+
+  const handleDialogMounted = useCallback(() => {
+    failureCountRef.current = 0;
+    setLoadError(null);
+  }, []);
 
   const handleCloseManager = useCallback(() => {
     setManagerOpen(false);
@@ -285,6 +344,7 @@ export function LanguageSwitcher({
     setLoadError(failureCountRef.current >= 2 ? 'persistent' : 'transient');
     setDialogComponent(null);
     setManagerOpen(false);
+    setMenuOpen(true);
   }, [loadManagerDialog]);
 
   const handleReloadPage = useCallback(() => {
@@ -343,6 +403,7 @@ export function LanguageSwitcher({
 
       {menuOpen && (
         <div
+          ref={menuRef}
           className={styles.popover}
           role="menu"
           aria-label={languageSwitchLabel(activeLocale)}
@@ -459,6 +520,7 @@ export function LanguageSwitcher({
           <Dialog
             open={managerOpen}
             onClose={handleCloseManager}
+            onMounted={handleDialogMounted}
             returnFocusRef={triggerRef}
             runtime={runtime}
             registryClient={registryClient}

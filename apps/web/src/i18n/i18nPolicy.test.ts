@@ -1,0 +1,296 @@
+import { createInstance } from 'i18next';
+import { afterEach, describe, expect, it } from 'vitest';
+import en from './locales/en.json';
+import zhCN from './locales/zh-CN.json';
+import { TRANSITIONAL_FALLBACK_LNG } from './fallback';
+import consoleI18n from './index';
+import { fullWebI18n, setFullWebLanguage } from './fullweb';
+
+const PLURAL_SUFFIXES = ['_zero', '_one', '_two', '_few', '_many', '_other'] as const;
+
+type LeafValue = string | string[];
+
+function flattenLeaves(
+  source: Record<string, unknown>,
+  prefix = '',
+  out = new Map<string, LeafValue>()
+): Map<string, LeafValue> {
+  for (const [key, value] of Object.entries(source)) {
+    const next = prefix ? `${prefix}.${key}` : key;
+    if (typeof value === 'string') {
+      out.set(next, value);
+    } else if (Array.isArray(value)) {
+      out.set(next, value.map(String));
+    } else if (value && typeof value === 'object') {
+      flattenLeaves(value as Record<string, unknown>, next, out);
+    } else {
+      throw new Error(`Unexpected translation value at ${next}: ${typeof value}`);
+    }
+  }
+  return out;
+}
+
+function splitPluralAndPlainKeys(leaves: Map<string, LeafValue>) {
+  const candidates = new Map<string, Set<string>>();
+  for (const key of leaves.keys()) {
+    const suffix = PLURAL_SUFFIXES.find((candidate) => key.endsWith(candidate));
+    if (!suffix) continue;
+    const base = key.slice(0, -suffix.length);
+    const suffixes = candidates.get(base) ?? new Set<string>();
+    suffixes.add(suffix);
+    candidates.set(base, suffixes);
+  }
+  const pluralFamilies = new Map<string, Set<string>>();
+  const pluralLeafKeys = new Set<string>();
+  for (const [base, suffixes] of candidates.entries()) {
+    if (suffixes.has('_other') || suffixes.size > 1) {
+      pluralFamilies.set(base, suffixes);
+      for (const suffix of suffixes) {
+        pluralLeafKeys.add(`${base}${suffix}`);
+      }
+    }
+  }
+  const plainKeys = new Set<string>();
+  for (const key of leaves.keys()) {
+    if (!pluralLeafKeys.has(key)) plainKeys.add(key);
+  }
+  return { plainKeys, pluralFamilies };
+}
+
+function interpolationPlaceholders(message: string): string[] {
+  const vars = new Set<string>();
+  for (const match of message.matchAll(/\{\{\s*([^{}]+?)\s*\}\}/g)) {
+    const name = match[1].split(',')[0].trim();
+    if (name) vars.add(name);
+  }
+  return [...vars].sort();
+}
+
+const rawSources = import.meta.glob<string>(
+  ['../**/*.ts', '../**/*.tsx', '!../**/*.test.ts', '!../**/*.test.tsx'],
+  { query: '?raw', import: 'default', eager: true }
+);
+
+function detectInlineFourLocaleDictionary(source: string): string | null {
+  if (/readonly\s*\[\s*string\s*,\s*string\s*,\s*string\s*,\s*string\s*\]/.test(source)) {
+    return '4-tuple inline dictionary';
+  }
+  const hasSeparateLocaleTables = ['en', 'zh', 'tw', 'ru'].every((name) =>
+    new RegExp(`\\bconst\\s+${name}\\b[^=]*=\\s*\\{`).test(source)
+  );
+  if (hasSeparateLocaleTables) {
+    return 'en/zh/tw/ru const inline tables';
+  }
+  const hasNestedLocaleObjects =
+    ['en', 'zh-CN', 'zh-TW', 'ru'].every((loc) =>
+      new RegExp(`(?:['"]${loc}['"]|\\b${loc}\\b)\\s*:\\s*\\{`).test(source)
+    ) && !/['"]zh-CN['"]\s*:\s*\{\s*translation\s*:/.test(source);
+  if (hasNestedLocaleObjects) {
+    return '4-locale nested inline object';
+  }
+  return null;
+}
+
+// Legacy inline 4-locale dictionaries scheduled for removal in I18N-A1.
+// No new inline 4-locale .ts dictionary modules may be added.
+const LEGACY_INLINE_DICTIONARY_ALLOWLIST: Record<string, true> = {
+  'i18n/appFooterLicense.ts': true,
+  'i18n/bootstrapDiscovery.ts': true,
+  'i18n/bootstrapJourney.ts': true,
+  'i18n/configurationReference.ts': true,
+  'i18n/configurationWorkspace.ts': true,
+  'i18n/consoleShell.ts': true,
+  'i18n/consoleWorkspace.ts': true,
+  'i18n/freshAccessInfo.ts': true,
+  'i18n/freshAdopt.ts': true,
+  'i18n/freshArtifact.ts': true,
+  'i18n/freshBootstrap.ts': true,
+  'i18n/freshExternal.ts': true,
+  'i18n/freshKeyWorkspace.ts': true,
+  'i18n/upgradeEntry.ts': true,
+  'i18n/upgradeWizard.ts': true,
+};
+
+describe('I18N-0 maintained locale parity (en <-> zh-CN)', () => {
+  const enLeaves = flattenLeaves(en as Record<string, unknown>);
+  const zhCNLeaves = flattenLeaves(zhCN as Record<string, unknown>);
+
+  it('enforces exact bidirectional plain-key and plural-family parity between en and zh-CN', () => {
+    const enSplit = splitPluralAndPlainKeys(enLeaves);
+    const zhSplit = splitPluralAndPlainKeys(zhCNLeaves);
+
+    const missingInZhCN = [...enSplit.plainKeys].filter((k) => !zhSplit.plainKeys.has(k)).sort();
+    const missingInEn = [...zhSplit.plainKeys].filter((k) => !enSplit.plainKeys.has(k)).sort();
+    expect(missingInZhCN, 'keys present in en.json but missing in zh-CN.json').toEqual([]);
+    expect(missingInEn, 'keys present in zh-CN.json but missing in en.json').toEqual([]);
+
+    const enFamilies = [...enSplit.pluralFamilies.keys()].sort();
+    const zhFamilies = [...zhSplit.pluralFamilies.keys()].sort();
+    expect(zhFamilies, 'plural families must match between en and zh-CN').toEqual(enFamilies);
+
+    for (const base of enFamilies) {
+      expect(enSplit.pluralFamilies.get(base)?.has('_one'), `en ${base}_one`).toBe(true);
+      expect(enSplit.pluralFamilies.get(base)?.has('_other'), `en ${base}_other`).toBe(true);
+      expect(zhSplit.pluralFamilies.get(base)?.has('_other'), `zh-CN ${base}_other`).toBe(true);
+    }
+  });
+
+  it('keeps value shapes, non-empty strings, and {{placeholder}} sets aligned between en and zh-CN', () => {
+    const mismatches: string[] = [];
+    for (const [key, enValue] of enLeaves.entries()) {
+      const zhValue = zhCNLeaves.get(key);
+      if (zhValue === undefined) continue;
+
+      if (Array.isArray(enValue) !== Array.isArray(zhValue)) {
+        mismatches.push(`${key}: value shape mismatch`);
+        continue;
+      }
+      if (Array.isArray(enValue) && Array.isArray(zhValue)) {
+        if (enValue.length === 0 || zhValue.length === 0) {
+          mismatches.push(`${key}: empty array`);
+        }
+        continue;
+      }
+      const enStr = enValue as string;
+      const zhStr = zhValue as string;
+      if (!enStr.trim() || !zhStr.trim()) {
+        mismatches.push(`${key}: empty string`);
+      }
+      const enVars = interpolationPlaceholders(enStr);
+      const zhVars = interpolationPlaceholders(zhStr);
+      if (enVars.join(',') !== zhVars.join(',')) {
+        mismatches.push(`${key}: placeholders en=[${enVars.join(',')}] zh-CN=[${zhVars.join(',')}]`);
+      }
+    }
+    expect(mismatches).toEqual([]);
+  });
+});
+
+describe('I18N-0 transitional fallback semantics', () => {
+  afterEach(async () => {
+    await consoleI18n.changeLanguage('zh-CN');
+    setFullWebLanguage('zh-CN');
+  });
+
+  it('falls back zh-TW -> [zh-CN, en] and ru / other non-Chinese locales -> en', () => {
+    const instance = createInstance();
+    void instance.init({
+      resources: {
+        en: {
+          translation: {
+            onlyEn: 'English only',
+            zhAndEn: 'English fallback',
+            allLocales: 'English all',
+          },
+        },
+        'zh-CN': {
+          translation: {
+            zhAndEn: '简体中文兜底',
+            allLocales: '简体中文',
+          },
+        },
+        'zh-TW': {
+          translation: {
+            allLocales: '繁體中文',
+          },
+        },
+        ru: {
+          translation: {
+            allLocales: 'Русский',
+          },
+        },
+      },
+      lng: 'zh-TW',
+      fallbackLng: TRANSITIONAL_FALLBACK_LNG,
+      initAsync: false,
+      interpolation: { escapeValue: false },
+    });
+
+    // zh-TW keeps its own keys, falls back to zh-CN next, then en
+    expect(instance.t('allLocales')).toBe('繁體中文');
+    expect(instance.t('zhAndEn')).toBe('简体中文兜底');
+    expect(instance.t('onlyEn')).toBe('English only');
+
+    // ru keeps its own keys and falls back directly to en (never zh-CN)
+    void instance.changeLanguage('ru');
+    expect(instance.t('allLocales')).toBe('Русский');
+    expect(instance.t('zhAndEn')).toBe('English fallback');
+    expect(instance.t('onlyEn')).toBe('English only');
+
+    // non-Chinese locales fall back to en (never zh-CN)
+    for (const lng of ['fr', 'ja-JP', 'de']) {
+      void instance.changeLanguage(lng);
+      expect(instance.t('zhAndEn'), `${lng} fallback`).toBe('English fallback');
+      expect(instance.t('onlyEn'), `${lng} fallback`).toBe('English only');
+    }
+  });
+
+  it('applies transitional fallback on live Console and Full Web i18n instances', async () => {
+    const keyZhAndEn = '__i18n0_probe_zh_and_en__';
+    const keyOnlyEn = '__i18n0_probe_only_en__';
+
+    consoleI18n.addResource('en', 'translation', keyZhAndEn, 'Console EN');
+    consoleI18n.addResource('zh-CN', 'translation', keyZhAndEn, 'Console 简中');
+    consoleI18n.addResource('en', 'translation', keyOnlyEn, 'Console EN Only');
+
+    fullWebI18n.addResource('en', 'translation', keyZhAndEn, 'FullWeb EN');
+    fullWebI18n.addResource('zh-CN', 'translation', keyZhAndEn, 'FullWeb 简中');
+    fullWebI18n.addResource('en', 'translation', keyOnlyEn, 'FullWeb EN Only');
+
+    try {
+      await consoleI18n.changeLanguage('zh-TW');
+      expect(consoleI18n.t(keyZhAndEn)).toBe('Console 简中');
+      expect(consoleI18n.t(keyOnlyEn)).toBe('Console EN Only');
+
+      await consoleI18n.changeLanguage('ru');
+      expect(consoleI18n.t(keyZhAndEn)).toBe('Console EN');
+      expect(consoleI18n.t(keyOnlyEn)).toBe('Console EN Only');
+
+      await consoleI18n.changeLanguage('fr');
+      expect(consoleI18n.t(keyZhAndEn)).toBe('Console EN');
+
+      setFullWebLanguage('zh-TW');
+      expect(fullWebI18n.t(keyZhAndEn)).toBe('FullWeb 简中');
+      expect(fullWebI18n.t(keyOnlyEn)).toBe('FullWeb EN Only');
+
+      setFullWebLanguage('ru');
+      expect(fullWebI18n.t(keyZhAndEn)).toBe('FullWeb EN');
+      expect(fullWebI18n.t(keyOnlyEn)).toBe('FullWeb EN Only');
+
+      setFullWebLanguage('fr');
+      expect(fullWebI18n.t(keyZhAndEn)).toBe('FullWeb EN');
+    } finally {
+      for (const instance of [consoleI18n, fullWebI18n]) {
+        for (const lng of ['en', 'zh-CN']) {
+          const bundle = instance.getResourceBundle(lng, 'translation') as
+            | Record<string, unknown>
+            | undefined;
+          if (bundle) {
+            delete bundle[keyZhAndEn];
+            delete bundle[keyOnlyEn];
+          }
+        }
+      }
+    }
+  });
+});
+
+describe('I18N-0 inline 4-locale TypeScript dictionary guard', () => {
+  it('forbids adding any new inline 4-locale .ts dictionary modules outside i18next', () => {
+    const offenders: string[] = [];
+
+    for (const [globPath, source] of Object.entries(rawSources)) {
+      const relative = globPath.startsWith('./')
+        ? `i18n/${globPath.slice(2)}`
+        : globPath.replace(/^\.\.\//, '');
+      if (LEGACY_INLINE_DICTIONARY_ALLOWLIST[relative]) continue;
+      const detected = detectInlineFourLocaleDictionary(source);
+      if (detected) {
+        offenders.push(`${relative} (${detected})`);
+      }
+    }
+
+    expect(Object.keys(rawSources).length).toBeGreaterThan(0);
+    expect(offenders).toEqual([]);
+  });
+});

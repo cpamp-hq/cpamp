@@ -10,6 +10,7 @@ import en from './locales/en.json';
 import ru from './locales/ru.json';
 import { getInitialLanguage } from '@/utils/language';
 import { TRANSITIONAL_FALLBACK_LNG } from './fallback';
+import { registerI18nInstance } from './coordinator';
 
 i18n.use(initReactI18next).init({
   resources: {
@@ -26,6 +27,11 @@ i18n.use(initReactI18next).init({
   react: {
     useSuspense: false
   }
+});
+
+registerI18nInstance({
+  id: 'console',
+  instance: i18n,
 });
 
 export default i18n;

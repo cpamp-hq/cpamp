@@ -4,7 +4,19 @@ import en from './locales/en.json';
 import zhCN from './locales/zh-CN.json';
 import { TRANSITIONAL_FALLBACK_LNG } from './fallback';
 import consoleI18n from './index';
-import { fullWebI18n, setFullWebLanguage } from './fullweb';
+import { fullWebI18n, fullWebText, setFullWebLanguage } from './fullweb';
+import {
+  registerI18nInstance,
+  registerLocaleResources,
+  setCoordinatedLanguage,
+  unregisterLocaleResources,
+} from './coordinator';
+import { appFooterLicenseText } from './appFooterLicense';
+import { configurationText } from './configurationWorkspace';
+import { adoptText } from './freshAdopt';
+import { externalWorkspaceText } from './freshExternal';
+import { keyWorkspaceText } from './freshKeyWorkspace';
+import { upgradeWizardText } from './upgradeWizard';
 
 const PLURAL_SUFFIXES = ['_zero', '_one', '_two', '_few', '_many', '_other'] as const;
 
@@ -91,26 +103,12 @@ function detectInlineFourLocaleDictionary(source: string): string | null {
   return null;
 }
 
-// Legacy inline 4-locale dictionaries scheduled for removal in I18N-A1.
-// No new inline 4-locale .ts dictionary modules may be added.
-const LEGACY_INLINE_DICTIONARY_ALLOWLIST: Record<string, true> = {
-  'i18n/appFooterLicense.ts': true,
-  'i18n/bootstrapDiscovery.ts': true,
-  'i18n/bootstrapJourney.ts': true,
-  'i18n/configurationReference.ts': true,
-  'i18n/configurationWorkspace.ts': true,
-  'i18n/consoleShell.ts': true,
-  'i18n/consoleWorkspace.ts': true,
-  'i18n/freshAccessInfo.ts': true,
-  'i18n/freshAdopt.ts': true,
-  'i18n/freshArtifact.ts': true,
-  'i18n/freshBootstrap.ts': true,
-  'i18n/freshExternal.ts': true,
-  'i18n/freshKeyWorkspace.ts': true,
-  'i18n/upgradeEntry.ts': true,
-  'i18n/upgradeWizard.ts': true,
+// All 15 legacy inline 4-locale dictionaries have been consolidated into JSON
+// resources (I18N-A1). Zero inline 4-locale .ts dictionary modules are allowed.
+const INTENTIONALLY_EMPTY_KEYS: Record<string, readonly ('en' | 'zh-CN')[]> = {
+  'upgrade_wizard.main.progressStageNote': ['zh-CN'],
+  'upgrade_entry.next': ['en', 'zh-CN'],
 };
-
 describe('I18N-0 maintained locale parity (en <-> zh-CN)', () => {
   const enLeaves = flattenLeaves(en as Record<string, unknown>);
   const zhCNLeaves = flattenLeaves(zhCN as Record<string, unknown>);
@@ -153,7 +151,11 @@ describe('I18N-0 maintained locale parity (en <-> zh-CN)', () => {
       }
       const enStr = enValue as string;
       const zhStr = zhValue as string;
-      if (!enStr.trim() || !zhStr.trim()) {
+      const allowedEmpty = INTENTIONALLY_EMPTY_KEYS[key] ?? [];
+      if (
+        (!enStr.trim() && !allowedEmpty.includes('en')) ||
+        (!zhStr.trim() && !allowedEmpty.includes('zh-CN'))
+      ) {
         mismatches.push(`${key}: empty string`);
       }
       const enVars = interpolationPlaceholders(enStr);
@@ -275,15 +277,14 @@ describe('I18N-0 transitional fallback semantics', () => {
   });
 });
 
-describe('I18N-0 inline 4-locale TypeScript dictionary guard', () => {
-  it('forbids adding any new inline 4-locale .ts dictionary modules outside i18next', () => {
+describe('I18N-0 / I18N-A1 inline 4-locale TypeScript dictionary guard', () => {
+  it('forbids any inline 4-locale .ts dictionary modules outside i18next', () => {
     const offenders: string[] = [];
 
     for (const [globPath, source] of Object.entries(rawSources)) {
       const relative = globPath.startsWith('./')
         ? `i18n/${globPath.slice(2)}`
         : globPath.replace(/^\.\.\//, '');
-      if (LEGACY_INLINE_DICTIONARY_ALLOWLIST[relative]) continue;
       const detected = detectInlineFourLocaleDictionary(source);
       if (detected) {
         offenders.push(`${relative} (${detected})`);
@@ -292,5 +293,74 @@ describe('I18N-0 inline 4-locale TypeScript dictionary guard', () => {
 
     expect(Object.keys(rawSources).length).toBeGreaterThan(0);
     expect(offenders).toEqual([]);
+  });
+});
+
+describe('I18N-A1 dual-entry coordinator and external resource injection', () => {
+  afterEach(async () => {
+    unregisterLocaleResources('ja-JP');
+    await consoleI18n.changeLanguage('zh-CN');
+    setFullWebLanguage('zh-CN');
+  });
+
+  it('injects an external locale bundle into Console, Full Web, Footer, and migrated wrappers with replace-not-merge semantics', () => {
+    registerLocaleResources('ja-JP', {
+      fullweb: { consoleTitle: 'CPAMP (JA)' },
+      upgrade_wizard: { main: { flowLabel: 'アップグレード (JA)' } },
+      configuration_workspace: { gateway: 'ゲートウェイ (JA)' },
+      fresh_adopt: { copy: { title: '移行 (JA)' } },
+      fresh_external: { blockerKeyRejectedTitle: 'キー拒否 (JA)' },
+      fresh_key_workspace: { copyKey: 'キーをコピー (JA)' },
+      app_footer_license: { trigger: 'ライセンス (JA)' },
+      common: { save: '保存する (JA)' },
+    });
+
+    setCoordinatedLanguage('ja-JP');
+
+    expect(consoleI18n.resolvedLanguage).toBe('ja-JP');
+    expect(fullWebI18n.resolvedLanguage).toBe('ja-JP');
+    expect(consoleI18n.t('common.save')).toBe('保存する (JA)');
+    expect(fullWebText('consoleTitle')).toBe('CPAMP (JA)');
+    expect(upgradeWizardText('flowLabel')).toBe('アップグレード (JA)');
+    expect(configurationText('gateway')).toBe('ゲートウェイ (JA)');
+    expect(adoptText('title')).toBe('移行 (JA)');
+    expect(externalWorkspaceText('blockerKeyRejectedTitle')).toBe('キー拒否 (JA)');
+    expect(keyWorkspaceText('copyKey')).toBe('キーをコピー (JA)');
+    expect(appFooterLicenseText('trigger', undefined, 'ja-JP')).toBe('ライセンス (JA)');
+
+    // Missing keys in an external non-Chinese locale fall back to en, never zh-CN.
+    expect(upgradeWizardText('stepPreflight')).toBe(en.upgrade_wizard.main.stepPreflight);
+
+    // Re-registering replaces rather than merges: removed keys fall back to en.
+    registerLocaleResources('ja-JP', {
+      fullweb: { consoleTitle: 'CPAMP v2 (JA)' },
+      upgrade_wizard: { main: { stepPreflight: '事前チェック (JA)' } },
+    });
+    expect(fullWebText('consoleTitle')).toBe('CPAMP v2 (JA)');
+    expect(upgradeWizardText('stepPreflight')).toBe('事前チェック (JA)');
+    expect(upgradeWizardText('flowLabel')).toBe(en.upgrade_wizard.main.flowLabel);
+
+    // A lazily registered i18next instance replays existing external bundles and coordinated language.
+    const lazyInstance = createInstance();
+    void lazyInstance.init({
+      resources: { en: { translation: { fullweb: { consoleTitle: 'CPAMP' } } } },
+      lng: 'en',
+      fallbackLng: TRANSITIONAL_FALLBACK_LNG,
+      initAsync: false,
+      interpolation: { escapeValue: false },
+    });
+    const unregisterLazy = registerI18nInstance({ id: 'test-lazy', instance: lazyInstance });
+    try {
+      expect(lazyInstance.resolvedLanguage).toBe('ja-JP');
+      expect(lazyInstance.t('fullweb.consoleTitle')).toBe('CPAMP v2 (JA)');
+    } finally {
+      unregisterLazy();
+    }
+
+    // Unregistering cleans all instances so keys revert to fallback.
+    unregisterLocaleResources('ja-JP');
+    expect(upgradeWizardText('stepPreflight', 'ja-JP')).toBe(
+      en.upgrade_wizard.main.stepPreflight
+    );
   });
 });

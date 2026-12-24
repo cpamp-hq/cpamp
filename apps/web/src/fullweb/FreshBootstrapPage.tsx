@@ -6,7 +6,8 @@ import {
 import { bootstrapJourneyText as journey } from '../i18n/bootstrapJourney';
 import { shellText } from '../i18n/consoleShell';
 import { bootstrapText, type FreshBootstrapTextKey } from '../i18n/freshBootstrap';
-import { fullWebLanguage, setFullWebLanguage } from '../i18n/fullweb';
+import { setFullWebLanguage } from '../i18n/fullweb';
+import { useFullWebLanguage } from './useFullWebLanguage';
 import {
   FRESH_LANGUAGES,
   isFreshLanguage,
@@ -329,16 +330,12 @@ export function FreshBootstrapPage({ handoff, transport }: FreshBootstrapPagePro
   // Full Web starts on the Console's saved language (see fullweb/freshLanguage),
   // so this is the same choice the Console header menu shows. Selecting here
   // re-renders every Bootstrap and wizard string and writes that same store.
-  const [language, setLanguage] = useState<Language>(() => {
-    const current = fullWebLanguage();
-    return isFreshLanguage(current) ? current : 'zh-CN';
-  });
+  const activeLanguage = useFullWebLanguage();
+  const language: Language = isFreshLanguage(activeLanguage) ? activeLanguage : 'zh-CN';
   const startedRef = useRef(false);
   const changeLanguage = useCallback((next: string) => {
     if (!isFreshLanguage(next)) return;
-    // Set the table before the state update so the re-render already reads it.
     setFullWebLanguage(next);
-    setLanguage(next);
     persistFreshLanguage(next);
   }, []);
   useEffect(() => {

@@ -4,12 +4,40 @@
  */
 
 import { create } from 'zustand';
-import { persist } from 'zustand/middleware';
+import { createJSONStorage, persist, type StateStorage } from 'zustand/middleware';
 import type { Language, LocaleId, TransitionalBundledLocale } from '@/types';
 import { LANGUAGE_ORDER, STORAGE_KEY_LANGUAGE } from '@/utils/constants';
 import i18n from '@/i18n';
 import { getCoordinatedLanguage, subscribeCoordinatedLanguage } from '@/i18n/coordinator';
 import { getInitialLanguage, isSupportedLanguage } from '@/utils/language';
+
+const safeLanguageStorage: StateStorage = {
+  getItem: (name) => {
+    if (typeof localStorage === 'undefined') return null;
+    try {
+      return localStorage.getItem(name);
+    } catch {
+      return null;
+    }
+  },
+  setItem: (name, value) => {
+    if (typeof localStorage === 'undefined') return;
+    try {
+      localStorage.setItem(name, value);
+    } catch {
+      // Best-effort persistence: never abort in-memory locale switches or
+      // external-pack cleanup when browser storage throws QuotaExceededError.
+    }
+  },
+  removeItem: (name) => {
+    if (typeof localStorage === 'undefined') return;
+    try {
+      localStorage.removeItem(name);
+    } catch {
+      // Best-effort cleanup.
+    }
+  },
+};
 
 interface LanguageState {
   language: Language;
@@ -40,6 +68,7 @@ export const useLanguageStore = create<LanguageState>()(
     }),
     {
       name: STORAGE_KEY_LANGUAGE,
+      storage: createJSONStorage(() => safeLanguageStorage),
       merge: (persistedState, currentState) => {
         const nextLanguage = (persistedState as Partial<LanguageState>)?.language;
         if (typeof nextLanguage === 'string' && isSupportedLanguage(nextLanguage)) {

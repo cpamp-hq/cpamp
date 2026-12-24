@@ -34,7 +34,12 @@ let coordinatorRevision = 0;
 function notifyListeners(): void {
   coordinatorRevision += 1;
   for (const listener of listeners) {
-    listener();
+    try {
+      listener();
+    } catch {
+      // Keep coordinator transitions and downstream subscribers isolated from
+      // individual listener failures (e.g. storage write errors).
+    }
   }
 }
 

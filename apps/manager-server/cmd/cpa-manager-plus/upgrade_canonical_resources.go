@@ -119,7 +119,7 @@ func (u *upgradeCanonicalServer) initCanonicalResources(
 		runtimeClient = deps.Runtime
 		artifactClient = deps.Artifact
 		if cfg.EmbeddedRuntimeConfigured() {
-			tokenSource := runtimeservice.NewFileRuntimeTokenSource(cfg.RuntimeTokenFile)
+			tokenSource := runtimeservice.NewBoundedFileRuntimeTokenSource(cfg.RuntimeTokenFile)
 			if runtimeClient == nil {
 				runtimeClient = runtimeservice.NewEmbeddedClientWithTokenSource(cfg.RuntimeURL, tokenSource)
 			}

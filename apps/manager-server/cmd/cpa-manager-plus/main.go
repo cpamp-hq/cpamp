@@ -323,7 +323,7 @@ func runServerWithOptions(options legacypreflight.Options) {
 		return
 	}
 	if cfg.EmbeddedRuntimeConfigured() {
-		tokenSource := runtimeservice.NewFileRuntimeTokenSource(cfg.RuntimeTokenFile)
+		tokenSource := runtimeservice.NewBoundedFileRuntimeTokenSource(cfg.RuntimeTokenFile)
 		startupHandler.SetUpgradeArtifact(runtimeservice.NewArtifactClientWithTokenSource(cfg.RuntimeURL, tokenSource))
 	}
 
@@ -789,7 +789,7 @@ func wireLegacyOrUpgradeRuntime(
 	var runtimeClient runtimeservice.RuntimeClient
 	var artifactClient *runtimeservice.ArtifactClient
 	if embedded {
-		tokenSource := runtimeservice.NewFileRuntimeTokenSource(cfg.RuntimeTokenFile)
+		tokenSource := runtimeservice.NewBoundedFileRuntimeTokenSource(cfg.RuntimeTokenFile)
 		runtimeClient = runtimeservice.NewEmbeddedClientWithTokenSource(cfg.RuntimeURL, tokenSource)
 		artifactClient = runtimeservice.NewArtifactClientWithTokenSource(cfg.RuntimeURL, tokenSource)
 		identityWorker, err := wireEmbeddedIdentity(serverApp, db, runtimeClient)

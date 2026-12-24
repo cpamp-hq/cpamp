@@ -1864,12 +1864,12 @@ func TestRuntimeTokenFileRejectsSymlinkAndOversizedFiles(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	linkClient := runtime.NewEmbeddedClientWithTokenSource(srv.URL, runtime.NewFileRuntimeTokenSource(linkPath))
+	linkClient := runtime.NewEmbeddedClientWithTokenSource(srv.URL, runtime.NewBoundedFileRuntimeTokenSource(linkPath))
 	if _, err := linkClient.Status(context.Background()); err == nil {
 		t.Fatalf("expected symlink Runtime token file to be rejected")
 	}
 
-	bigClient := runtime.NewEmbeddedClientWithTokenSource(srv.URL, runtime.NewFileRuntimeTokenSource(bigPath))
+	bigClient := runtime.NewEmbeddedClientWithTokenSource(srv.URL, runtime.NewBoundedFileRuntimeTokenSource(bigPath))
 	if _, err := bigClient.Status(context.Background()); err == nil {
 		t.Fatalf("expected oversized Runtime token file to be rejected")
 	}

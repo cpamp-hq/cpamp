@@ -8,6 +8,7 @@ import { persist } from 'zustand/middleware';
 import type { Language, LocaleId, TransitionalBundledLocale } from '@/types';
 import { LANGUAGE_ORDER, STORAGE_KEY_LANGUAGE } from '@/utils/constants';
 import i18n from '@/i18n';
+import { getCoordinatedLanguage, subscribeCoordinatedLanguage } from '@/i18n/coordinator';
 import { getInitialLanguage, isSupportedLanguage } from '@/utils/language';
 
 interface LanguageState {
@@ -53,3 +54,16 @@ export const useLanguageStore = create<LanguageState>()(
     }
   )
 );
+
+// When an active external locale pack is unregistered, coordinator transitions
+// i18n instances back to `'en'`. Reconcile the store so language menu state
+// never remains pinned to a removed external locale.
+subscribeCoordinatedLanguage(() => {
+  const current = useLanguageStore.getState().language;
+  if (!isSupportedLanguage(current)) {
+    const fallback = getCoordinatedLanguage('en');
+    if (fallback !== current && isSupportedLanguage(fallback)) {
+      useLanguageStore.setState({ language: fallback });
+    }
+  }
+});

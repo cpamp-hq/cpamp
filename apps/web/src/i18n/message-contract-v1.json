@@ -3,6 +3,7 @@
   "messageContractVersion": 1,
   "limits": {
     "maxPackBytes": 2097152,
+    "maxPackBytesScope": "artifact",
     "maxDepth": 8,
     "maxMessages": 20000
   },
@@ -11,9 +12,23 @@
     "prototype",
     "constructor"
   ],
+  "keyRules": {
+    "forbidDottedKeys": true
+  },
+  "placeholderRules": {
+    "doubleBrace": true,
+    "singleBrace": true,
+    "validatePluralVariantPlaceholders": true
+  },
   "allowedRichTags": [
     "code"
   ],
+  "richTagRules": {
+    "pairedOnly": true,
+    "forbidAttributes": true,
+    "forbidSelfClosing": true,
+    "forbidNumericTags": true
+  },
   "richMessages": {
     "oauth_model_alias.delete_alias_confirm": {
       "components": [

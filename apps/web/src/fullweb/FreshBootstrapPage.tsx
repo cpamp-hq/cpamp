@@ -331,9 +331,9 @@ export function FreshBootstrapPage({ handoff, transport }: FreshBootstrapPagePro
   // so this is the same choice the Console header menu shows. Selecting here
   // re-renders every Bootstrap and wizard string and writes that same store.
   const activeLanguage = useFullWebLanguage();
-  const selectorLanguage: TransitionalBundledLocale = isTransitionalBundledLocale(activeLanguage)
-    ? activeLanguage
-    : 'en';
+  const hasExternalActiveLanguage =
+    Boolean(activeLanguage) && !isTransitionalBundledLocale(activeLanguage);
+  const selectorLanguage = activeLanguage || 'en';
   const startedRef = useRef(false);
   const changeLanguage = useCallback((next: string) => {
     if (!isFreshLanguage(next)) return;
@@ -496,6 +496,11 @@ export function FreshBootstrapPage({ handoff, transport }: FreshBootstrapPagePro
               value={selectorLanguage}
               onChange={(event) => changeLanguage(event.target.value)}
             >
+              {hasExternalActiveLanguage && (
+                <option key={activeLanguage} value={activeLanguage}>
+                  {activeLanguage}
+                </option>
+              )}
               {FRESH_LANGUAGES.map((value) => (
                 <option key={value} value={value}>
                   {bootstrapText(LANGUAGE_NAME_KEYS[value])}

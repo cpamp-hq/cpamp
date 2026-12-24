@@ -2,9 +2,15 @@
  * Frozen CPAMP Language Pack v1 / Message Contract v1 definitions and
  * deterministic validators.
  *
- * Aligned 1:1 with `cpamp-hq/locales/schema/language-pack-v1.schema.json` and
- * `cpamp-hq/locales/scripts/{lib,validate,build}.mjs`, and directly reusable
- * by the I18N-B Browser Language Pack Runtime validator.
+ * Authoritative v1 acceptance contract for both the I18N-B Browser Language
+ * Pack Runtime validator and I18N-C Community Registry (`cpamp-hq/locales`)
+ * activation. When I18N-C flips `cpamp-hq/locales/contract/status.json` from
+ * `pending-i18n-a` to `active`, Registry CI must sync these exact v1 rules
+ * into `scripts/{lib,validate,build}.mjs`:
+ * - wrapped pack artifact byte cap (`maxPackBytes`, not only raw `translations.json`)
+ * - forbidden keys (`__proto__`, `prototype`, `constructor`) and forbidden dotted keys
+ * - both `{{double}}` and `{single}` placeholder parity (including target plural variants vs English `_other`)
+ * - strict `<Trans>` tag validation (paired, attribute-free, non-self-closing, non-numeric, allowlisted tags only)
  */
 
 import { canonicalizeLocale, isBuiltInLocale } from './locale';
@@ -14,6 +20,7 @@ export const MESSAGE_CONTRACT_VERSION = 1 as const;
 
 export const MESSAGE_CONTRACT_LIMITS = {
   maxPackBytes: 2 * 1024 * 1024,
+  maxPackBytesScope: 'artifact' as const,
   maxDepth: 8,
   maxMessages: 20_000,
 } as const;
@@ -59,11 +66,26 @@ export interface MessageContractV1 {
   readonly messageContractVersion: typeof MESSAGE_CONTRACT_VERSION;
   readonly limits: {
     readonly maxPackBytes: number;
+    readonly maxPackBytesScope: 'artifact';
     readonly maxDepth: number;
     readonly maxMessages: number;
   };
   readonly forbiddenKeys: readonly string[];
+  readonly keyRules: {
+    readonly forbidDottedKeys: true;
+  };
+  readonly placeholderRules: {
+    readonly doubleBrace: true;
+    readonly singleBrace: true;
+    readonly validatePluralVariantPlaceholders: true;
+  };
   readonly allowedRichTags: readonly AllowedRichTagName[];
+  readonly richTagRules: {
+    readonly pairedOnly: true;
+    readonly forbidAttributes: true;
+    readonly forbidSelfClosing: true;
+    readonly forbidNumericTags: true;
+  };
   readonly richMessages: Record<string, { readonly components: readonly AllowedRichTagName[] }>;
   readonly pluralFamilies: readonly string[];
 }
@@ -83,9 +105,11 @@ const PACK_TOP_LEVEL_KEYS: Record<string, true> = {
   direction: true,
   translations: true,
 };
-const RICH_TAG_TOKEN_RE = /<[/!?A-Za-z][^>]*>/g;
+// Matches any JSX/HTML/numeric tag token that react-i18next `<Trans>` or an
+// HTML parser could interpret, including indexed numeric tags such as `<0>`.
+const RICH_TAG_TOKEN_RE = /<[/!?A-Za-z0-9][^>]*>/g;
 const STRICT_PAIRED_TAG_RE = /^<(\/)?([A-Za-z][A-Za-z0-9_-]*)>$/;
-const UNCLOSED_TAG_RE = /<[/!?A-Za-z]/;
+const UNCLOSED_TAG_RE = /<[/!?A-Za-z]|<\/?[0-9]+(?:\s|$)/;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -99,11 +123,20 @@ function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((value, index) => value === b[index]);
 }
 
+function utf8ByteLength(text: string): number {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(text).byteLength;
+  }
+  return unescape(encodeURIComponent(text)).length;
+}
+
 /**
  * Walks a translation resource object and enforces Language Pack v1 leaf/tree
  * invariants:
  * - plain objects and string leaves only (arrays and primitives rejected)
  * - no `__proto__`, `prototype`, or `constructor` own keys
+ * - no literal `.` in keys and no duplicate flattened paths (prevents
+ *   nested-vs-dotted path shadowing against i18next's lookup precedence)
  * - bounded nesting depth (`<= maxDepth`) and leaf count (`<= maxMessages`)
  */
 export function flattenTranslationStrings(
@@ -138,8 +171,16 @@ export function flattenTranslationStrings(
         errors.push(`dangerous key is forbidden: ${next}`);
         continue;
       }
+      if (key.includes('.')) {
+        errors.push(`dotted translation key is forbidden: ${next}`);
+        continue;
+      }
       const child = node[key];
       if (typeof child === 'string') {
+        if (messages.has(next)) {
+          errors.push(`duplicate translation key path is forbidden: ${next}`);
+          continue;
+        }
         if (messages.size >= maxMessagesLimit) {
           errors.push(`message count exceeds ${maxMessagesLimit}`);
           return;
@@ -200,6 +241,7 @@ export function extractEnglishPluralFamilies(messages: ReadonlyMap<string, strin
  * Validates a single `<Trans>` rich message value against its allowed tag
  * whitelist:
  * - only bare paired tags `<tag>` and `</tag>` with no attributes or self-closing `/`
+ * - rejects numeric indexed tags (`<0>`, `</0>`) that `react-i18next` parses
  * - tag names must be in both the global `ALLOWED_RICH_TAG_NAMES` and key whitelist
  * - proper stack-ordered nesting and closure, with no unclosed `<tag` syntax
  */
@@ -216,7 +258,7 @@ export function validateRichMessageValue(
     const raw = match[0];
     const parsed = STRICT_PAIRED_TAG_RE.exec(raw);
     if (!parsed) {
-      errors.push(`rich message ${key} contains malformed or attributed tag: ${raw}`);
+      errors.push(`rich message ${key} contains malformed, numeric, or attributed tag: ${raw}`);
       continue;
     }
     const isClosing = parsed[1] === '/';
@@ -281,7 +323,21 @@ export function buildMessageContractV1(enRoot: unknown): MessageContractV1 {
     messageContractVersion: MESSAGE_CONTRACT_VERSION,
     limits: { ...MESSAGE_CONTRACT_LIMITS },
     forbiddenKeys: [...DANGEROUS_TRANSLATION_KEYS],
+    keyRules: {
+      forbidDottedKeys: true,
+    },
+    placeholderRules: {
+      doubleBrace: true,
+      singleBrace: true,
+      validatePluralVariantPlaceholders: true,
+    },
     allowedRichTags: [...ALLOWED_RICH_TAG_NAMES],
+    richTagRules: {
+      pairedOnly: true,
+      forbidAttributes: true,
+      forbidSelfClosing: true,
+      forbidNumericTags: true,
+    },
     richMessages,
     pluralFamilies: extractEnglishPluralFamilies(flattened.messages),
   };
@@ -369,8 +425,9 @@ export function validateTranslationsAgainstBaseline(
 }
 
 /**
- * Validates a full `language-pack-v1.schema.json` external pack payload against
- * the English baseline and Message Contract v1.
+ * Validates a full `language-pack-v1.schema.json` external pack artifact
+ * against the English baseline and Message Contract v1. Enforces `maxPackBytes`
+ * on the complete wrapped artifact (and any caller-supplied `rawByteLength`).
  */
 export function validateLanguagePackV1(
   pack: unknown,
@@ -389,6 +446,17 @@ export function validateLanguagePackV1(
 
   if (!isPlainObject(pack)) {
     return ['language pack root must be a plain object'];
+  }
+
+  if (typeof options?.rawByteLength !== 'number') {
+    try {
+      const serialized = JSON.stringify(pack);
+      if (serialized && utf8ByteLength(`${serialized}\n`) > limits.maxPackBytes) {
+        errors.push(`language pack exceeds ${limits.maxPackBytes} bytes`);
+      }
+    } catch {
+      errors.push('language pack is not JSON-serializable');
+    }
   }
 
   for (const key of Object.getOwnPropertyNames(pack)) {

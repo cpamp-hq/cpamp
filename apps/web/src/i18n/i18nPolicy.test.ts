@@ -12,8 +12,10 @@ import frozenMessageContractV1 from './message-contract-v1.json';
 import { TRANSITIONAL_FALLBACK_LNG } from './fallback';
 import consoleI18n from './index';
 import { fullWebI18n, fullWebText, setFullWebLanguage } from './fullweb';
+import { languageFromTag } from './browserLanguage';
 import {
   getExplicitCoordinatedLanguage,
+  normalizeCoordinatedLanguage,
   registerI18nInstance,
   registerLocaleResources,
   setCoordinatedLanguage,
@@ -47,7 +49,6 @@ import {
   formatLocaleTime,
 } from './intlFormat';
 import {
-  ALLOWED_RICH_TAG_NAMES,
   MESSAGE_CONTRACT_LIMITS,
   MESSAGE_CONTRACT_VERSION,
   RICH_MESSAGES_CONTRACT,
@@ -61,6 +62,7 @@ import {
 import { upgradeWizardText } from './upgradeWizard';
 import { useFullWebLanguage } from '@/fullweb/useFullWebLanguage';
 import { isFreshLanguage } from '@/fullweb/freshLanguage';
+import { formatUnixTimestamp } from '@/utils/format';
 import { isSupportedLanguage } from '@/utils/language';
 import { useLanguageStore } from '@/stores/useLanguageStore';
 Reflect.set(globalThis, 'IS_REACT_ACT_ENVIRONMENT', true);
@@ -1264,12 +1266,17 @@ function inspectTransUsages(source: string, relativePath: string): string[] {
           violations.push(
             `${relativePath}: <Trans i18nKey="${i18nKey}"> is not declared in RICH_MESSAGES_CONTRACT`
           );
-        } else if (componentsAttr?.initializer && ts.isJsxExpression(componentsAttr.initializer)) {
-          const expr = componentsAttr.initializer.expression;
-          const allowed = new Set<string>(
-            RICH_MESSAGES_CONTRACT[i18nKey as keyof typeof RICH_MESSAGES_CONTRACT].components
+        } else if (!componentsAttr?.initializer || !ts.isJsxExpression(componentsAttr.initializer)) {
+          violations.push(
+            `${relativePath}: <Trans i18nKey="${i18nKey}"> must pass components={getRichMessageComponents("${i18nKey}")}`
           );
-          if (expr && ts.isCallExpression(expr)) {
+        } else {
+          const expr = componentsAttr.initializer.expression;
+          if (!expr || !ts.isCallExpression(expr)) {
+            violations.push(
+              `${relativePath}: <Trans i18nKey="${i18nKey}"> must pass components={getRichMessageComponents("${i18nKey}")}`
+            );
+          } else {
             const callee = expr.expression.getText(sf);
             const arg = expr.arguments[0] ? evaluateStringExpression(expr.arguments[0]) : null;
             if (callee !== 'getRichMessageComponents' || arg !== i18nKey) {
@@ -1277,29 +1284,6 @@ function inspectTransUsages(source: string, relativePath: string): string[] {
                 `${relativePath}: <Trans i18nKey="${i18nKey}"> components call must be getRichMessageComponents("${i18nKey}")`
               );
             }
-          } else if (expr && ts.isObjectLiteralExpression(expr)) {
-            for (const p of expr.properties) {
-              if (!ts.isPropertyAssignment(p)) {
-                violations.push(
-                  `${relativePath}: <Trans i18nKey="${i18nKey}"> components must use explicit tag properties`
-                );
-                continue;
-              }
-              const compKey = propertyNameText(p.name);
-              if (
-                !compKey ||
-                !allowed.has(compKey) ||
-                !(ALLOWED_RICH_TAG_NAMES as readonly string[]).includes(compKey)
-              ) {
-                violations.push(
-                  `${relativePath}: <Trans i18nKey="${i18nKey}"> uses non-whitelisted component "${compKey}"`
-                );
-              }
-            }
-          } else {
-            violations.push(
-              `${relativePath}: <Trans i18nKey="${i18nKey}"> components must use getRichMessageComponents("${i18nKey}") or whitelisted object literal`
-            );
           }
         }
       }
@@ -1357,6 +1341,15 @@ describe('I18N-A2 Language Pack v1 contract & pure string leaves', () => {
       { maxDepth: 8 }
     );
     expect(tooDeep.errors).toEqual(['translation depth exceeds 8: a.b.c.d.e.f.g.h']);
+
+    // Literal dots in keys (and nested-vs-dotted path collisions) are forbidden.
+    const withDotted = flattenTranslationStrings({
+      oauth_model_alias: { delete_alias_confirm: '<script>x</script>' },
+      'oauth_model_alias.delete_alias_confirm': 'safe <code>{{alias}}</code>',
+    });
+    expect(withDotted.errors).toContain(
+      'dotted translation key is forbidden: oauth_model_alias.delete_alias_confirm'
+    );
   });
 
   it('freezes MESSAGE_CONTRACT_VERSION = 1 and matches message-contract-v1.json against en.json', () => {
@@ -1410,6 +1403,11 @@ describe('I18N-A2 Language Pack v1 contract & pure string leaves', () => {
       validateRichMessageValue('k', 'Extra </code> tag', ['code']).length
     ).toBeGreaterThan(0);
     expect(validateRichMessageValue('k', 'Dangling <code', ['code']).length).toBeGreaterThan(0);
+    expect(validateRichMessageValue('k', 'Numeric <0>{{alias}}</0>', ['code']).length).toBeGreaterThan(
+      0
+    );
+    expect(validateRichMessageValue('k', 'Self closing <0/>', ['code']).length).toBeGreaterThan(0);
+    expect(validateRichMessageValue('k', 'Unclosed <0', ['code']).length).toBeGreaterThan(0);
   });
 
   it('validates language-pack-v1 external packs and rejects malformed or unsafe payloads', () => {
@@ -1490,6 +1488,20 @@ describe('I18N-A2 Language Pack v1 contract & pure string leaves', () => {
       })
     ).toContain(`language pack exceeds ${MESSAGE_CONTRACT_LIMITS.maxPackBytes} bytes`);
 
+    // Oversized wrapped pack artifact is rejected even when rawByteLength is omitted.
+    expect(
+      validateLanguagePackV1(
+        {
+          ...validPack,
+          translations: {
+            common: { save: 'a'.repeat(MESSAGE_CONTRACT_LIMITS.maxPackBytes) },
+          },
+        },
+        enFlat,
+        { contract }
+      )
+    ).toContain(`language pack exceeds ${MESSAGE_CONTRACT_LIMITS.maxPackBytes} bytes`);
+
     // Plain labels ending in `_one` without sibling `_other` are not treated as plural families.
     const syntheticSource = new Map<string, string>([
       ['action.execute_one', 'Run step one'],
@@ -1532,6 +1544,10 @@ describe('I18N-A2 open LocaleId, Intl.* helpers, resolveContentLanguage, and key
     expect(resolveContentLanguage(undefined)).toBe('en');
     expect(getPrimaryLanguageSubtag('en-GB')).toBe('en');
     expect(getPrimaryLanguageSubtag('zh-Hant-TW')).toBe('zh');
+
+    // BCP-47 extension subtags resolve identically across browserLanguage and coordinator.
+    expect(languageFromTag('zh-HK-u-nu-hanidec')).toBe('zh-TW');
+    expect(normalizeCoordinatedLanguage('zh-HK-u-nu-hanidec')).toBe('zh-TW');
   });
 
   it('formats numbers, dates, times, and relative durations safely for arbitrary and invalid locales', () => {
@@ -1547,6 +1563,15 @@ describe('I18N-A2 open LocaleId, Intl.* helpers, resolveContentLanguage, and key
     expect(formatLocaleRelativeTime(2, 'hour', 'invalid_locale!!!')).toBe('in 2 hours');
     expect(formatLocaleRelativeTime(5, 'day', 'ja-JP')).toBe(
       new Intl.RelativeTimeFormat('ja-JP', { numeric: 'always', style: 'long' }).format(5, 'day')
+    );
+
+    // Well-formed but unsupported BCP-47 locales negotiate to 'en', never host default.
+    expect(formatLocaleNumber(12345.6, 'xx-YY')).toBe('12,345.6');
+    expect(formatLocaleRelativeTime(5, 'day', 'qaa')).toBe('in 5 days');
+    // Default formatLocaleDateTime (omitted options) and formatUnixTimestamp include time-of-day.
+    expect(formatLocaleDateTime(sampleDate, 'en')).toMatch(/\d{1,2}:\d{2}:\d{2}/);
+    expect(formatUnixTimestamp(Math.floor(sampleDate.getTime() / 1000), 'en')).toMatch(
+      /\d{1,2}:\d{2}:\d{2}/
     );
   });
 
@@ -1596,5 +1621,16 @@ describe('I18N-A2 open LocaleId, Intl.* helpers, resolveContentLanguage, and key
     expect(formatKeyOtherModelsSummary({ count: 2, amount: '$1.00', pct: 10 }, 'en')).toBe(
       '2 other models · $1.00 (10%)'
     );
+
+    // Reject dangerous and non-canonical locale ids in coordinator registration.
+    expect(() => registerLocaleResources('__proto__', {})).toThrow();
+    expect(() => registerLocaleResources('constructor', {})).toThrow();
+    expect(() => registerLocaleResources('toString', {})).toThrow();
+    expect(() => registerLocaleResources('ja-jp', {})).toThrow();
+
+    // Unregistering the active external pack reconciles useLanguageStore back to 'en'.
+    unregisterLocaleResources('ja-JP');
+    expect(useLanguageStore.getState().language).toBe('en');
+    expect(consoleI18n.resolvedLanguage).toBe('en');
   });
 });

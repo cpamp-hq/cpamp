@@ -5,6 +5,7 @@ import { AppLifecycle } from '../app/AppLifecycle';
 import { LoginPage, type ConsoleLoginAdapter } from '../features/login/LoginPage';
 import { useLanguageStore } from '../stores/useLanguageStore';
 import { useThemeStore } from '../stores/useThemeStore';
+import { isTransitionalBundledLocale } from '../i18n/locale';
 import { LANGUAGE_LABEL_KEYS, LANGUAGE_ORDER } from '../utils/constants';
 import { FullWebIcon } from './FullWebIcon';
 import logo from '../assets/brand/cpamp-logo-horizontal-color.svg?inline';
@@ -31,6 +32,11 @@ export function FullWebUpgradeHeader() {
               value={language}
               onChange={(event) => setLanguage(event.target.value)}
             >
+              {language && !isTransitionalBundledLocale(language) && (
+                <option key={language} value={language}>
+                  {language}
+                </option>
+              )}
               {LANGUAGE_ORDER.map((value) => (
                 <option key={value} value={value}>
                   {t(LANGUAGE_LABEL_KEYS[value])}

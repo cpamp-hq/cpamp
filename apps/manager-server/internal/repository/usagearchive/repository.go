@@ -12,6 +12,7 @@ import (
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/coverageincomplete"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/datamigration"
+	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/upgradebackfill"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageaggregate"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagecube"
@@ -2326,18 +2327,64 @@ func validateGatewayIdentityCoverage(ctx context.Context, tx *sql.Tx, run Run) e
 		select 1 from usage_archive_event_refs archived
 		left join usage_events e on e.id = archived.raw_event_id
 		left join gateway_usage_identity_projection_v1 p on p.usage_event_id = archived.raw_event_id
+		left join gateway_usage_identity_projection_v1 p_hash on p_hash.event_hash = archived.event_hash
 		where archived.run_id = ?
-			and (p.usage_event_id is null or p.schema_version <> 1 or p.event_hash <> archived.event_hash
-				or p.evidence_timestamp_ms <> archived.timestamp_ms
-				or (archived.raw_deleted_at_ms is null and
-					(e.id is null or e.event_hash <> archived.event_hash or e.timestamp_ms <> archived.timestamp_ms
-						or p.request_id <> coalesce(e.request_id, '')))
-				or (archived.raw_deleted_at_ms is not null and e.id is not null))
+			and (
+				(archived.raw_deleted_at_ms is null and (
+					p.usage_event_id is null or p.schema_version <> 1
+					or p.event_hash <> archived.event_hash
+					or p.evidence_timestamp_ms <> archived.timestamp_ms
+					or e.id is null or e.event_hash <> archived.event_hash
+					or e.timestamp_ms <> archived.timestamp_ms
+					or p.request_id <> coalesce(e.request_id, '')))
+				or (archived.raw_deleted_at_ms is not null and (
+					e.id is not null
+					or ((p.usage_event_id is not null or p_hash.usage_event_id is not null) and (
+						p.usage_event_id is null or p.schema_version <> 1
+						or p.event_hash <> archived.event_hash
+						or p.evidence_timestamp_ms <> archived.timestamp_ms))))
+			)
 	)`, run.ID).Scan(&incomplete); err != nil {
 		return err
 	}
 	if incomplete {
 		return fmt.Errorf("%w: canonical identity projection is missing or mismatches an archive event", ErrCoverageIncomplete)
+	}
+	var hasUnprojectedDeleted bool
+	if err := tx.QueryRowContext(ctx, `select exists (
+		select 1 from usage_archive_event_refs archived
+		left join gateway_usage_identity_projection_v1 p on p.usage_event_id = archived.raw_event_id
+		left join gateway_usage_identity_projection_v1 p_hash on p_hash.event_hash = archived.event_hash
+		where archived.run_id = ?
+			and archived.raw_deleted_at_ms is not null
+			and p.usage_event_id is null
+			and p_hash.usage_event_id is null
+	)`, run.ID).Scan(&hasUnprojectedDeleted); err != nil {
+		return err
+	}
+	gap, err := sqliterepo.LoadVerifiedLegacyIdentityArchiveGap(ctx, tx)
+	if err != nil {
+		return fmt.Errorf("%w: canonical identity legacy archive gap verification failed: %w", ErrCoverageIncomplete, err)
+	}
+	mustVerifyGap := hasUnprojectedDeleted
+	if !mustVerifyGap && gap != nil {
+		// Even if a deleted ref in this run currently has a matching projection
+		// row, a spurious projection inserted for a sealed legacy ref must not
+		// bypass seal verification.
+		if err := tx.QueryRowContext(ctx, `select exists (
+			select 1 from usage_archive_event_refs archived
+			where archived.run_id = ?
+				and archived.raw_deleted_at_ms is not null
+				and archived.raw_event_id >= ?
+				and archived.raw_event_id <= ?
+		)`, run.ID, gap.MinEventID, gap.MaxEventID).Scan(&mustVerifyGap); err != nil {
+			return err
+		}
+	}
+	if mustVerifyGap {
+		if _, err := sqliterepo.VerifyLegacyIdentityArchiveGapTx(ctx, tx); err != nil {
+			return fmt.Errorf("%w: canonical identity projection is missing or mismatches an archive event: %w", ErrCoverageIncomplete, err)
+		}
 	}
 	return nil
 }

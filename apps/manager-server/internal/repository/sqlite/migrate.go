@@ -85,6 +85,7 @@ const (
 	GatewayCredentialDeleteIntentItemsTable  = "gateway_credential_delete_intent_items"
 	GatewayUsageIdentityProjectionTable      = "gateway_usage_identity_projection_v1"
 	GatewayUsageIdentityProjectionStateTable = "gateway_usage_identity_projection_state"
+	GatewayUsageIdentityLegacyArchiveGapTable = "gateway_usage_identity_legacy_archive_gap"
 	GatewayQuotaPoliciesTable                = "gateway_quota_policies"
 	GatewayQuotaPolicyRulesTable             = "gateway_quota_policy_rules"
 	GatewayAPIKeyPolicyBindingsTable         = "gateway_api_key_policy_bindings"
@@ -252,6 +253,7 @@ const (
 			inference_committed integer not null default 0,
 			suggested_control_base_path text not null default '',
 			suggested_inference_base_path text not null default '',
+			legacy_archive_gap_state text not null default '' check(legacy_archive_gap_state in ('', 'none', 'sealed')),
 			created_at_ms integer not null,
 			updated_at_ms integer not null
 		)`
@@ -492,6 +494,10 @@ func Migrate(db *sql.DB) error {
 	if err := validateUsageDerivedSchemaVersions(db, usageHourlyAggregateSnapshot); err != nil {
 		return err
 	}
+	preMigrationLegacyGapEligible, err := inspectPreMigrationLegacyArchiveGapEligibility(db)
+	if err != nil {
+		return err
+	}
 	for _, pragma := range []string{
 		`pragma journal_mode = WAL`,
 		`pragma synchronous = FULL`,
@@ -518,6 +524,9 @@ func Migrate(db *sql.DB) error {
 		return err
 	}
 	if err := resetUsageDerivedDataWithoutSource(db, monitoringSnapshot); err != nil {
+		return err
+	}
+	if err := ensureUpgradeOperationColumns(db); err != nil {
 		return err
 	}
 
@@ -1611,6 +1620,7 @@ func Migrate(db *sql.DB) error {
 		`insert or ignore into gateway_usage_identity_projection_state (
 			state_name, schema_version, status, last_processed_event_id, target_event_id, processed_events, updated_at_ms
 		) values ('canonical_identity_v1', 1, 'pending', 0, 0, 0, 0)`,
+		createLegacyIdentityArchiveGapTable,
 		`create table if not exists gateway_source_binding_revision (
 			id integer primary key check(id = 1),
 			revision integer not null default 0
@@ -1635,6 +1645,11 @@ func Migrate(db *sql.DB) error {
 		// a lower bound for the life of this store. The row is evidence, not a
 		// derived table: no revision change or cleanup job may drop or rebuild it.
 		createUsageCoverageIncompleteDaysTable,
+	}
+	if !preMigrationLegacyGapEligible {
+		statements = append(statements,
+			`update upgrade_operations set legacy_archive_gap_state = '`+LegacyArchiveGapStateNone+`' where id = 1 and legacy_archive_gap_state = ''`,
+		)
 	}
 	if err := execStatementsInImmediateTx(ctx, db, statements); err != nil {
 		return err
@@ -1727,7 +1742,7 @@ func Migrate(db *sql.DB) error {
 	if err := ensureFreshKeyOrigins(db); err != nil {
 		return err
 	}
-	if err := ensureUpgradeOperationColumns(db); err != nil {
+	if err := ensureGatewayUsageIdentityLegacyArchiveGap(ctx, db, preMigrationLegacyGapEligible); err != nil {
 		return err
 	}
 	if err := ensureModelPriceColumns(db); err != nil {
@@ -1820,6 +1835,13 @@ func ensureUpgradeOperationColumns(db *sql.DB) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	var tableCount int
+	if err := tx.QueryRow(`select count(*) from sqlite_master where type = 'table' and name = 'upgrade_operations'`).Scan(&tableCount); err != nil {
+		return err
+	}
+	if tableCount == 0 {
+		return nil
+	}
 	for _, column := range []struct{ name, ddl string }{
 		{"revision", "revision integer not null default 0"},
 		{"last_forward_stage", "last_forward_stage text not null default ''"},
@@ -1828,6 +1850,7 @@ func ensureUpgradeOperationColumns(db *sql.DB) error {
 		// build may present a `complete` row as verified without it, and the
 		// gate is the only writer that fills it.
 		{"verification", "verification text not null default '{}'"},
+		{"legacy_archive_gap_state", "legacy_archive_gap_state text not null default '' check(legacy_archive_gap_state in ('', 'none', 'sealed'))"},
 	} {
 		found, err := tableHasColumn(tx, "upgrade_operations", column.name)
 		if err != nil {

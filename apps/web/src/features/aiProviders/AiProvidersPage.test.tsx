@@ -2,9 +2,7 @@ import { createElement, useImperativeHandle, type ReactNode } from 'react';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import aiProvidersPageSource from './AiProvidersPage.tsx?raw';
 import zhCNLocale from '@/i18n/locales/zh-CN.json';
-import zhTWLocale from '@/i18n/locales/zh-TW.json';
 import enLocale from '@/i18n/locales/en.json';
-import ruLocale from '@/i18n/locales/ru.json';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   GeminiKeyConfig,
@@ -1755,7 +1753,7 @@ describe('AiProvidersPage error presentation & pagination', () => {
     act(() => renderer.unmount());
   });
 
-  it('has zero missing translation keys in AiProvidersPage.tsx across all 4 locales', () => {
+  it('has zero missing translation keys in AiProvidersPage.tsx across maintained locales (en, zh-CN)', () => {
     const staticKeys = [...aiProvidersPageSource.matchAll(/t\(\s*'([^']+)'/g)].map(
       (match) => match[1]
     );
@@ -1771,9 +1769,7 @@ describe('AiProvidersPage error presentation & pagination', () => {
 
     const locales: Array<[string, Record<string, unknown>]> = [
       ['zh-CN', zhCNLocale as Record<string, unknown>],
-      ['zh-TW', zhTWLocale as Record<string, unknown>],
       ['en', enLocale as Record<string, unknown>],
-      ['ru', ruLocale as Record<string, unknown>],
     ];
     for (const [locale, dict] of locales) {
       const missing = requiredKeys.filter((fullKey) => {

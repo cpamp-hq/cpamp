@@ -1,5 +1,6 @@
 import { createInstance } from 'i18next';
 import { browserLanguage } from './browserLanguage';
+import { TRANSITIONAL_FALLBACK_LNG } from './fallback';
 import { fullweb as zhCN } from './locales/zh-CN.json';
 import { fullweb as zhTW } from './locales/zh-TW.json';
 import { fullweb as en } from './locales/en.json';
@@ -18,7 +19,7 @@ void i18n.init({
   },
   lng: browserLanguage(),
   supportedLngs: ['zh-CN', 'zh-TW', 'en', 'ru'],
-  fallbackLng: 'zh-CN',
+  fallbackLng: TRANSITIONAL_FALLBACK_LNG,
   initAsync: false,
   interpolation: { escapeValue: false },
 });

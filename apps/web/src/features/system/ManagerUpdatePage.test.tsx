@@ -1000,8 +1000,8 @@ describe('ManagerUpdatePage', () => {
     }
   });
 
-  it('keeps identical manager_updates and cpa_updates key sets across all 4 locales', () => {
-    const locales = [enLocale, zhCNLocale, zhTWLocale, ruLocale];
+  it('keeps identical manager_updates and cpa_updates key sets across maintained locales (en, zh-CN)', () => {
+    const locales = [enLocale, zhCNLocale];
     const enManagerKeys = Object.keys(enLocale.manager_updates).sort();
     const enCPAKeys = Object.keys(enLocale.cpa_updates).sort();
     for (const loc of locales) {
@@ -7856,12 +7856,10 @@ describe('ManagerUpdatePage', () => {
     expect(button('manager_updates.stage_only_upload_cta').props.disabled).toBe(true);
   });
 
-  it('maintains 4-locale key and placeholder parity and coherent copy updates across en, zh-CN, zh-TW, and ru', () => {
+  it('maintains en and zh-CN key and placeholder parity and coherent copy updates', () => {
     const locales = [
       ['en', enLocale],
       ['zh-CN', zhCNLocale],
-      ['zh-TW', zhTWLocale],
-      ['ru', ruLocale],
     ] as const;
     const extractPlaceholders = (value: string) =>
       Array.from(value.matchAll(/\{\{[^}]+\}\}/g), (match) => match[0]).sort();

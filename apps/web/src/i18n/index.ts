@@ -9,6 +9,7 @@ import zhTW from './locales/zh-TW.json';
 import en from './locales/en.json';
 import ru from './locales/ru.json';
 import { getInitialLanguage } from '@/utils/language';
+import { TRANSITIONAL_FALLBACK_LNG } from './fallback';
 
 i18n.use(initReactI18next).init({
   resources: {
@@ -18,7 +19,7 @@ i18n.use(initReactI18next).init({
     ru: { translation: ru }
   },
   lng: getInitialLanguage(),
-  fallbackLng: 'zh-CN',
+  fallbackLng: TRANSITIONAL_FALLBACK_LNG,
   interpolation: {
     escapeValue: false // React 已经转义
   },

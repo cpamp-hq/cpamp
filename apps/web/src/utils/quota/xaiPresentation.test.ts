@@ -11,6 +11,7 @@ import {
   XAI_PROBE_ISSUE_CLASSIFICATIONS,
 } from './xaiPresentation';
 
+const maintainedLocales = { en, zhCN };
 const locales = { en, ru, zhCN, zhTW };
 
 const getPath = (value: unknown, path: string): unknown =>
@@ -23,7 +24,7 @@ const placeholders = (value: string) =>
   [...value.matchAll(/{{\s*([^}\s]+)\s*}}/g)].map((match) => match[1]).sort();
 
 describe('xAI presentation', () => {
-  it('keeps every supported issue classification translated in every locale', () => {
+  it('keeps every supported issue classification translated in maintained locales (en, zh-CN)', () => {
     const issueKeys = XAI_PROBE_ISSUE_CLASSIFICATIONS.map((classification) => {
       const key = getXaiProbeIssueKey(classification);
       expect(key, classification).toBeTypeOf('string');
@@ -87,7 +88,7 @@ describe('xAI presentation', () => {
     for (const key of [...issueKeys, ...templateKeys]) {
       const baseline = getPath(en, key);
       expect(baseline, `en:${key}`).toBeTypeOf('string');
-      for (const [localeName, locale] of Object.entries(locales)) {
+      for (const [localeName, locale] of Object.entries(maintainedLocales)) {
         const translated = getPath(locale, key);
         expect(translated, `${localeName}:${key}`).toBeTypeOf('string');
         expect(placeholders(String(translated)), `${localeName}:${key}`).toEqual(

@@ -63,10 +63,23 @@ function createMemoryStorage(
       return { ok: true, value: metas };
     },
     async putPack(record, writeOptions) {
+      if (writeOptions?.signal?.aborted) {
+        return { ok: false, aborted: true, error: 'Language pack write was aborted' };
+      }
       if (!available) {
         return { ok: false, unavailable: true, error: 'IndexedDB unavailable' };
       }
       const existing = records.get(record.locale);
+      const hasExpectedExisting =
+        writeOptions?.expectedExistingSha256 !== undefined ||
+        writeOptions?.expectedExistingSource !== undefined;
+      if (!existing && hasExpectedExisting) {
+        return {
+          ok: false,
+          preconditionFailed: true,
+          error: `Installed language pack "${record.locale}" was removed before confirmation`,
+        };
+      }
       if (existing) {
         const sourceChanged = existing.source !== record.source;
         const expectedShaMismatch =
@@ -1065,5 +1078,187 @@ describe('LanguageSwitcher and LanguageManagerDialog (I18N-D)', () => {
     });
     expect(queryAllByTestId(renderer!.root, 'language-manager-dialog')).toHaveLength(0);
     expect(fetchCatalog).not.toHaveBeenCalled();
+  });
+
+  it('refuses confirmed replacement when the target pack was deleted before confirmation, during download, or before transactional write', async () => {
+    const customJa = makePack('ja-JP', 'カスタム日本語');
+    const communityJa = makePack('ja-JP', '日本語 (Community)');
+    const customHash = '5'.repeat(64);
+    const communityHash = '6'.repeat(64);
+    const customRecord = await makeInstalledRecord(customJa, 'custom', { sha256: customHash });
+    const communityEntry = makeCatalogEntry(communityJa, communityHash);
+
+    // Case 1: Deleted before confirmation -> fast-path rejects without downloading or inserting.
+    const storage1 = createMemoryStorage([customRecord]);
+    const rt1 = createRuntime(storage1);
+    await rt1.refreshInstalledPacks();
+    const downloadSpy1 = vi.fn();
+    const client1: RegistryClient = {
+      baseUrl: 'https://cpamp-hq.github.io/locales/',
+      fetchCatalog: vi.fn(async (): Promise<FetchCatalogResult> => ({
+        ok: true,
+        catalog: {
+          schemaVersion: 1,
+          messageContractVersion: 1,
+          sourceRevision: communityEntry.sourceRevision,
+          languages: [communityEntry],
+        },
+      })),
+      downloadLanguagePack: downloadSpy1,
+    };
+
+    await act(async () => {
+      renderer = create(
+        <LanguageManagerDialog
+          open={true}
+          onClose={vi.fn()}
+          runtime={rt1}
+          registryClient={client1}
+        />
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      findByTestId(renderer!.root, 'community-install-ja-JP').props.onClick();
+    });
+    await vi.waitFor(() => {
+      expect(findByTestId(renderer!.root, 'language-manager-conflict-panel')).toBeTruthy();
+    });
+
+    // Another tab removes ja-JP before user clicks Confirm.
+    storage1.records.delete('ja-JP');
+
+    await act(async () => {
+      findByTestId(renderer!.root, 'language-manager-confirm-replace').props.onClick();
+    });
+    await vi.waitFor(() => {
+      expect(textOf(findByTestId(renderer!.root, 'language-manager-feedback'))).toContain(
+        'removed before confirmation'
+      );
+    });
+    expect(downloadSpy1).not.toHaveBeenCalled();
+    expect(storage1.records.has('ja-JP')).toBe(false);
+
+    // Case 2: Deleted while Community download is in flight -> installValidatedPack rejects & keeps row absent.
+    const storage2 = createMemoryStorage([customRecord]);
+    const rt2 = createLanguagePackRuntime({
+      storage: storage2,
+      loadEnglishBaseline: async () => EN_BASELINE,
+    });
+    const client2: RegistryClient = {
+      baseUrl: 'https://cpamp-hq.github.io/locales/',
+      fetchCatalog: vi.fn(),
+      downloadLanguagePack: vi.fn(async (): Promise<DownloadLanguagePackResult> => {
+        // Simulate another tab removing the Custom pack while download is pending.
+        storage2.records.delete('ja-JP');
+        return {
+          ok: true,
+          pack: communityJa,
+          sha256: communityHash,
+          size: communityEntry.size,
+          coverage: communityEntry.coverage,
+          sourceRevision: communityEntry.sourceRevision,
+        };
+      }),
+    };
+    const duringDownloadResult = await rt2.installFromRegistry(communityEntry, client2, {
+      replaceExisting: true,
+      expectedExistingSha256: customHash,
+      expectedExistingSource: 'custom',
+    });
+    expect(duringDownloadResult.ok).toBe(false);
+    if (!duringDownloadResult.ok) {
+      expect(duringDownloadResult.code).toBe('precondition_failed');
+    }
+    expect(storage2.records.has('ja-JP')).toBe(false);
+    rt2.dispose();
+
+    // Case 3: Deleted between manager pre-check getPack and storage transactional putPack.
+    const storage3 = createMemoryStorage([customRecord]);
+    const originalPut = storage3.putPack.bind(storage3);
+    storage3.putPack = async (record, writeOptions) => {
+      storage3.records.delete(record.locale);
+      return originalPut(record, writeOptions);
+    };
+    const rt3 = createLanguagePackRuntime({
+      storage: storage3,
+      loadEnglishBaseline: async () => EN_BASELINE,
+    });
+    const txRaceResult = await rt3.installPack(JSON.stringify(communityJa), {
+      source: 'custom',
+      replaceExisting: true,
+      expectedExistingSha256: customHash,
+      expectedExistingSource: 'custom',
+    });
+    expect(txRaceResult.ok).toBe(false);
+    if (!txRaceResult.ok) {
+      expect(txRaceResult.code).toBe('precondition_failed');
+    }
+    expect(storage3.records.has('ja-JP')).toBe(false);
+    rt3.dispose();
+  });
+
+  it('honors a renewed Manage languages click while a previously dismissed lazy load is still pending', async () => {
+    const storage = createMemoryStorage([]);
+    const rt = createRuntime(storage);
+    let resolveDialog!: (comp: typeof LanguageManagerDialog) => void;
+    const loaderSpy = vi.fn(
+      () =>
+        new Promise<typeof LanguageManagerDialog>((resolve) => {
+          resolveDialog = resolve;
+        })
+    );
+    const registryClient: RegistryClient = {
+      baseUrl: 'https://cpamp-hq.github.io/locales/',
+      fetchCatalog: vi.fn(async (): Promise<FetchCatalogResult> => ({
+        ok: true,
+        catalog: {
+          schemaVersion: 1,
+          messageContractVersion: 1,
+          sourceRevision: null,
+          languages: [],
+        },
+      })),
+      downloadLanguagePack: vi.fn(),
+    };
+
+    await act(async () => {
+      renderer = create(
+        <LanguageSwitcher
+          variant="navbar"
+          runtime={rt}
+          registryClient={registryClient}
+          loadManagerDialog={loaderSpy}
+        />
+      );
+    });
+
+    // Click Manage -> dismiss menu -> reopen menu -> click Manage again before first load settles.
+    await act(async () => {
+      findByTestId(renderer!.root, 'language-switcher-trigger').props.onClick();
+    });
+    await act(async () => {
+      findByTestId(renderer!.root, 'manage-languages-trigger').props.onClick();
+    });
+    await act(async () => {
+      findByTestId(renderer!.root, 'language-switcher-trigger').props.onClick();
+    });
+    await act(async () => {
+      findByTestId(renderer!.root, 'language-switcher-trigger').props.onClick();
+    });
+    await act(async () => {
+      findByTestId(renderer!.root, 'manage-languages-trigger').props.onClick();
+    });
+
+    expect(loaderSpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveDialog(LanguageManagerDialog);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(findByTestId(renderer!.root, 'language-manager-dialog')).toBeTruthy();
   });
 });

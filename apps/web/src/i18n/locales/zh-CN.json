@@ -9528,6 +9528,7 @@
     "conflict_title": "确认替换已安装的 {{locale}} 语言包？",
     "conflict_body": "语种 {{locale}}（{{existingName}}）当前已安装了来源为“{{existingSource}}”的语言包。继续操作将使用“{{incomingSource}}”语言包覆盖当前已安装版本。",
     "conflict_stale_refreshed": "确认替换前已安装的 {{locale}} 语言包已发生变更。请核对上方最新信息后再次确认是否替换。",
+    "conflict_removed_before_confirm": "确认替换前原 {{locale}} 语言包已被删除。如需安装，请重新发起下载安装或本地导入。",
     "conflict_confirm": "确认替换",
     "error_reason_builtin_protected": "内置语言（zh-CN、en）受保护，不可被外部语言包覆盖。",
     "error_reason_schema_version": "不支持的 schemaVersion 或 messageContractVersion。",

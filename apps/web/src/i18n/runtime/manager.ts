@@ -474,6 +474,21 @@ export function createLanguagePackRuntime(
     }
   });
 
+  const refreshInstalledPacks = async (): Promise<readonly InstalledLanguagePackMeta[]> => {
+    const result = await storage.listPackMetas();
+    if (!result.ok) {
+      if (result.unavailable) {
+        setState({ storageAvailable: false });
+      }
+      return state.installedPacks;
+    }
+    setState({
+      installedPacks: result.value,
+      storageAvailable: true,
+    });
+    return result.value;
+  };
+
   const installValidatedPack = async (
     input: string | unknown,
     installOptions: InstallPackOptions
@@ -542,6 +557,18 @@ export function createLanguagePackRuntime(
       return { ok: false, code: 'aborted', message: 'Language pack install was aborted' };
     }
     const existing = existingRead.ok ? existingRead.value : null;
+    const hasExpectedExisting =
+      installOptions.expectedExistingSha256 !== undefined ||
+      installOptions.expectedExistingSource !== undefined;
+    if (!existing && hasExpectedExisting) {
+      void refreshInstalledPacks();
+      return {
+        ok: false,
+        code: 'precondition_failed',
+        locale: canonical,
+        message: `Installed language pack "${canonical}" was removed before confirmation; fresh install is required`,
+      };
+    }
     if (existing) {
       const sourceChanged = existing.source !== installOptions.source;
       const expectedShaMismatch =
@@ -617,12 +644,31 @@ export function createLanguagePackRuntime(
         allowSourceChange: Boolean(installOptions.replaceExisting),
         expectedExistingSha256: installOptions.expectedExistingSha256,
         expectedExistingSource: installOptions.expectedExistingSource,
+        signal,
       });
     } finally {
       bumpLocaleEpoch(canonical);
       activeLocaleMutations.delete(canonical);
     }
     if (!writeResult.ok) {
+      if (writeResult.aborted) {
+        return {
+          ok: false,
+          code: 'aborted',
+          message: writeResult.error ?? 'Language pack install was aborted',
+        };
+      }
+      if (writeResult.preconditionFailed) {
+        void refreshInstalledPacks();
+        return {
+          ok: false,
+          code: 'precondition_failed',
+          locale: canonical,
+          message:
+            writeResult.error ??
+            `Installed language pack "${canonical}" was removed before confirmation; fresh install is required`,
+        };
+      }
       if (writeResult.conflict) {
         return {
           ok: false,
@@ -798,20 +844,7 @@ export function createLanguagePackRuntime(
       }
     },
 
-    async refreshInstalledPacks(): Promise<readonly InstalledLanguagePackMeta[]> {
-      const result = await storage.listPackMetas();
-      if (!result.ok) {
-        if (result.unavailable) {
-          setState({ storageAvailable: false });
-        }
-        return state.installedPacks;
-      }
-      setState({
-        installedPacks: result.value,
-        storageAvailable: true,
-      });
-      return result.value;
-    },
+    refreshInstalledPacks,
 
     async selectLocale(
       locale: LocaleId,
@@ -912,6 +945,18 @@ export function createLanguagePackRuntime(
       const canonical = canonicalizeLocale(entry?.locale);
       if (canonical && storage.isAvailable()) {
         const existingRead = await storage.getPack(canonical);
+        const hasExpectedExisting =
+          installOptions?.expectedExistingSha256 !== undefined ||
+          installOptions?.expectedExistingSource !== undefined;
+        if (existingRead.ok && !existingRead.value && hasExpectedExisting) {
+          void refreshInstalledPacks();
+          return {
+            ok: false,
+            code: 'precondition_failed',
+            locale: canonical,
+            message: `Installed language pack "${canonical}" was removed before confirmation; fresh install is required`,
+          };
+        }
         if (existingRead.ok && existingRead.value) {
           const existing = existingRead.value;
           const sourceChanged = existing.source !== 'community';

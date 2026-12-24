@@ -153,12 +153,15 @@ export interface StorageWriteOptions {
   readonly allowSourceChange?: boolean;
   readonly expectedExistingSha256?: string;
   readonly expectedExistingSource?: LanguagePackSource;
+  readonly signal?: AbortSignal;
 }
 
 export interface StorageWriteResult {
   readonly ok: boolean;
   readonly replaced?: boolean;
   readonly conflict?: InstalledLanguagePackMeta;
+  readonly preconditionFailed?: boolean;
+  readonly aborted?: boolean;
   readonly unavailable?: boolean;
   readonly quotaExceeded?: boolean;
   readonly error?: string;
@@ -214,6 +217,12 @@ export type InstallPackResult =
       readonly locale: LocaleId;
       readonly existing: InstalledLanguagePackMeta;
       readonly incomingSource: LanguagePackSource;
+      readonly message: string;
+    }
+  | {
+      readonly ok: false;
+      readonly code: 'precondition_failed';
+      readonly locale: LocaleId;
       readonly message: string;
     }
   | {

@@ -487,7 +487,22 @@ export function createIndexedDbLanguagePackStorage(
         };
       }
 
+      if (writeOptions?.signal?.aborted) {
+        return {
+          ok: false,
+          aborted: true,
+          error: 'Language pack write was aborted',
+        };
+      }
+
       const db = await openDatabase();
+      if (writeOptions?.signal?.aborted) {
+        return {
+          ok: false,
+          aborted: true,
+          error: 'Language pack write was aborted',
+        };
+      }
       if (!db) {
         return {
           ok: false,
@@ -501,6 +516,8 @@ export function createIndexedDbLanguagePackStorage(
         let replaced = false;
         let conflictMeta: InstalledLanguagePackMeta | null = null;
         let conflictReason: string | null = null;
+        let preconditionFailed = false;
+        let abortedBeforePut = false;
         const done = (result: StorageWriteResult) => {
           if (settled) return;
           settled = true;
@@ -517,12 +534,25 @@ export function createIndexedDbLanguagePackStorage(
           let putReq: IDBRequest | null = null;
 
           getReq.onsuccess = () => {
+            if (writeOptions?.signal?.aborted) {
+              abortedBeforePut = true;
+              return;
+            }
             const existingRaw = getReq.result;
             const existing =
               existingRaw !== undefined && existingRaw !== null
                 ? parseStoredPackRecord(existingRaw)
                 : null;
-            if (existing) {
+            const hasExpectedExisting =
+              writeOptions?.expectedExistingSha256 !== undefined ||
+              writeOptions?.expectedExistingSource !== undefined;
+            if (!existing) {
+              if (hasExpectedExisting) {
+                preconditionFailed = true;
+                conflictReason = `Installed language pack "${parsed.locale}" was removed before confirmation; fresh install is required`;
+                return;
+              }
+            } else {
               const sourceChanged = existing.source !== parsed.source;
               const expectedShaMismatch =
                 writeOptions?.expectedExistingSha256 !== undefined &&
@@ -571,6 +601,24 @@ export function createIndexedDbLanguagePackStorage(
           };
 
           tx.oncomplete = () => {
+            if (abortedBeforePut) {
+              done({
+                ok: false,
+                aborted: true,
+                error: 'Language pack write was aborted',
+              });
+              return;
+            }
+            if (preconditionFailed) {
+              done({
+                ok: false,
+                preconditionFailed: true,
+                error:
+                  conflictReason ??
+                  `Installed language pack "${parsed.locale}" was removed before confirmation; fresh install is required`,
+              });
+              return;
+            }
             if (conflictMeta) {
               done({
                 ok: false,

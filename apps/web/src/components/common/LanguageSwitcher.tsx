@@ -124,7 +124,7 @@ export function LanguageSwitcher({
   const menuRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const loadInFlightRef = useRef(false);
-  const openIntentGenerationRef = useRef(0);
+  const wantOpenAfterLoadRef = useRef(false);
   const failureCountRef = useRef(0);
   const mountedRef = useRef(true);
 
@@ -136,10 +136,9 @@ export function LanguageSwitcher({
   }, []);
 
   const dismissMenu = useCallback(() => {
-    openIntentGenerationRef.current += 1;
+    wantOpenAfterLoadRef.current = false;
     setMenuOpen(false);
   }, []);
-
   useEffect(() => {
     if (!menuOpen) return;
     const menuEl = menuRef.current;
@@ -271,7 +270,7 @@ export function LanguageSwitcher({
         // Local IndexedDB metadata refresh only — strictly zero Registry network requests.
         void runtime.refreshInstalledPacks();
       } else {
-        openIntentGenerationRef.current += 1;
+        wantOpenAfterLoadRef.current = false;
       }
       return next;
     });
@@ -287,14 +286,14 @@ export function LanguageSwitcher({
   );
 
   const handleOpenManager = useCallback(() => {
-    if (loadInFlightRef.current) return;
-    const intentGeneration = ++openIntentGenerationRef.current;
+    wantOpenAfterLoadRef.current = true;
     if (dialogComponent) {
       setLoadError(null);
       setMenuOpen(false);
       setManagerOpen(true);
       return;
     }
+    if (loadInFlightRef.current) return;
 
     loadInFlightRef.current = true;
     setManagerLoading(true);
@@ -304,18 +303,20 @@ export function LanguageSwitcher({
       .then((component) => {
         if (!mountedRef.current) return;
         setDialogComponent(() => component);
-        if (intentGeneration !== openIntentGenerationRef.current) {
+        if (!wantOpenAfterLoadRef.current) {
           return;
         }
+        wantOpenAfterLoadRef.current = false;
         setLoadError(null);
         setMenuOpen(false);
         setManagerOpen(true);
       })
       .catch(() => {
         if (!mountedRef.current) return;
-        if (intentGeneration !== openIntentGenerationRef.current) {
+        if (!wantOpenAfterLoadRef.current) {
           return;
         }
+        wantOpenAfterLoadRef.current = false;
         failureCountRef.current += 1;
         setLoadError(failureCountRef.current >= 2 ? 'persistent' : 'transient');
       })
@@ -495,6 +496,7 @@ export function LanguageSwitcher({
               <div className={styles.loadErrorActions}>
                 <button
                   type="button"
+                  role="menuitem"
                   className={styles.loadErrorBtn}
                   onClick={handleOpenManager}
                 >
@@ -503,6 +505,7 @@ export function LanguageSwitcher({
                 {loadError === 'persistent' && (
                   <button
                     type="button"
+                    role="menuitem"
                     className={styles.loadErrorBtn}
                     onClick={handleReloadPage}
                   >

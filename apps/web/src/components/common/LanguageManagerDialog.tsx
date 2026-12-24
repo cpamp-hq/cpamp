@@ -704,6 +704,17 @@ export function LanguageManagerDialog({
           return;
         }
 
+        if (result.code === 'precondition_failed') {
+          setFeedback({
+            tone: 'warning',
+            text: languageManagerText(
+              'conflict_removed_before_confirm',
+              { locale: result.locale },
+              language
+            ),
+          });
+          return;
+        }
         setFeedback({
           tone: 'danger',
           text: languageManagerText(
@@ -799,6 +810,17 @@ export function LanguageManagerDialog({
           return;
         }
 
+        if (result.code === 'precondition_failed') {
+          setFeedback({
+            tone: 'warning',
+            text: languageManagerText(
+              'conflict_removed_before_confirm',
+              { locale: result.locale },
+              language
+            ),
+          });
+          return;
+        }
         if (result.code === 'validation_failed') {
           setCustomImportError(classifyValidationErrors(result.errors, language));
           return;
@@ -1147,7 +1169,10 @@ export function LanguageManagerDialog({
                   type="button"
                   className={`${styles.btn} ${styles.btnCompact}`}
                   data-testid="language-manager-cancel-replace"
-                  onClick={() => setPendingConflict(null)}
+                  onClick={() => {
+                    setPendingConflict(null);
+                    closeButtonRef.current?.focus();
+                  }}
                 >
                   {languageManagerText('cancel', undefined, language)}
                 </button>

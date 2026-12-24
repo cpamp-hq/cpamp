@@ -1671,6 +1671,45 @@ describe('I18N-A2 Language Pack v1 contract & pure string leaves', () => {
       unregisterLocaleResources('ja-JP');
     }
 
+    // String-valued CLDR plural/ordinal suffixes of ordinary counted English strings and
+    // rich messages are also validated against their unsuffixed English baseline.
+    const suffixedStringErrors = validateLanguagePackV1(
+      {
+        ...validPack,
+        translations: {
+          accounts: { selected_count_other: '{{wrong}} selected' },
+          monitoring: { page_size_option_other: '{{wrong}} / page' },
+          oauth_model_alias: {
+            delete_alias_confirm_other: '<script>x</script><code>{{alias}}</code>',
+          },
+        },
+      },
+      enFlat,
+      { contract }
+    );
+    expect(suffixedStringErrors).toContain(
+      'interpolation mismatch at accounts.selected_count_other: source={{count}}|{} target={{wrong}}|{}'
+    );
+    expect(suffixedStringErrors).toContain(
+      'interpolation mismatch at monitoring.page_size_option_other: source={{count}}|{} target={{wrong}}|{}'
+    );
+    expect(suffixedStringErrors).toContain(
+      'rich component <script> is not allowed at oauth_model_alias.delete_alias_confirm_other'
+    );
+    expect(
+      validateLanguagePackV1(
+        {
+          ...validPack,
+          translations: {
+            accounts: { selected_count_other: '{{count}} 件選択中' },
+            monitoring: { page_size_option_other: '{{count}} / ページ' },
+          },
+        },
+        enFlat,
+        { contract }
+      )
+    ).toEqual([]);
+
     // Reserved i18next mode identifier `cimode` is rejected at both validation and registration.
     expect(
       validateLanguagePackV1({ ...validPack, locale: 'cimode', translations: {} }, enFlat, {

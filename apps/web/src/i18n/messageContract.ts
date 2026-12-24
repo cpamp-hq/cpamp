@@ -107,6 +107,7 @@ export interface FlattenTranslationResult {
 }
 
 const PLURAL_SUFFIXES = ['_zero', '_one', '_two', '_few', '_many', '_other'] as const;
+const RUNTIME_PLURAL_SUFFIX_RE = /(?:_ordinal)?_(?:zero|one|two|few|many|other)$/;
 const PACK_TOP_LEVEL_KEYS: Record<string, true> = {
   schemaVersion: true,
   messageContractVersion: true,
@@ -503,28 +504,54 @@ export function validateTranslationsAgainstBaseline(
       }
     }
   }
-  // 1. Interpolation placeholder validation (`{{double}}` and `{single}`).
+  const richMessages: Record<string, RichMessageContractEntry> =
+    contract?.richMessages ?? RICH_MESSAGES_CONTRACT;
+
+  // 1. Interpolation placeholder (`{{double}}` and `{single}`) and rich `<Trans>`
+  //    tag validation across exact English keys AND runtime-reachable CLDR
+  //    cardinal/ordinal suffixed variants of English strings or plural families.
   for (const [key, targetMessage] of target.entries()) {
-    const sourceMessage = sourceMessages.get(key);
-    if (sourceMessage === undefined) continue;
-    const expected = extractPlaceholders(sourceMessage);
-    const actual = extractPlaceholders(targetMessage);
-    if (
-      !sameStringArray(expected.double, actual.double) ||
-      !sameStringArray(expected.single, actual.single)
-    ) {
-      if (
-        !appendError(
-          errors,
-          `interpolation mismatch at ${key}: source={{${expected.double.join(',')}}}|{${expected.single.join(',')}} target={{${actual.double.join(',')}}}|{${actual.single.join(',')}}`
-        )
-      ) {
-        return errors;
+    let sourceKey: string | undefined;
+    if (sourceMessages.has(key)) {
+      sourceKey = key;
+    } else if (RUNTIME_PLURAL_SUFFIX_RE.test(key)) {
+      const unsuffixed = key.replace(RUNTIME_PLURAL_SUFFIX_RE, '');
+      if (sourceMessages.has(unsuffixed)) {
+        sourceKey = unsuffixed;
+      } else if (pluralBaseSet.has(unsuffixed) && sourceMessages.has(`${unsuffixed}_other`)) {
+        sourceKey = `${unsuffixed}_other`;
       }
+    }
+    if (sourceKey === undefined) continue;
+
+    const sourceMessage = sourceMessages.get(sourceKey);
+    if (sourceMessage !== undefined) {
+      const expected = extractPlaceholders(sourceMessage);
+      const actual = extractPlaceholders(targetMessage);
+      if (
+        !sameStringArray(expected.double, actual.double) ||
+        !sameStringArray(expected.single, actual.single)
+      ) {
+        if (
+          !appendError(
+            errors,
+            `interpolation mismatch at ${key}: source={{${expected.double.join(',')}}}|{${expected.single.join(',')}} target={{${actual.double.join(',')}}}|{${actual.single.join(',')}}`
+          )
+        ) {
+          return errors;
+        }
+      }
+    }
+
+    if (Object.prototype.hasOwnProperty.call(richMessages, sourceKey)) {
+      appendErrors(
+        errors,
+        validateRichMessageValue(key, targetMessage, richMessages[sourceKey].components)
+      );
     }
   }
 
-  // 2. Plural family completeness + cross-category placeholder validation.
+  // 2. Formal English plural family completeness validation.
   //    Use explicit `'en'` fallback negotiation so unsupported BCP-47 tags
   //    (e.g. `qaa-ZZ`) validate deterministically across host locales.
   const requiredCategories = new Intl.PluralRules(
@@ -546,38 +573,6 @@ export function validateTranslationsAgainstBaseline(
         }
       }
     }
-
-    const sourceOther = sourceMessages.get(`${base}_other`);
-    if (sourceOther !== undefined) {
-      const expected = extractPlaceholders(sourceOther);
-      for (const suffix of targetSuffixes) {
-        const key = `${base}${suffix}`;
-        const value = target.get(key);
-        if (value === undefined) continue;
-        const actual = extractPlaceholders(value);
-        if (
-          !sameStringArray(expected.double, actual.double) ||
-          !sameStringArray(expected.single, actual.single)
-        ) {
-          if (
-            !appendError(
-              errors,
-              `plural interpolation mismatch at ${key}: source={{${expected.double.join(',')}}}|{${expected.single.join(',')}} target={{${actual.double.join(',')}}}|{${actual.single.join(',')}}`
-            )
-          ) {
-            return errors;
-          }
-        }
-      }
-    }
-  }
-
-  // 3. Rich `<Trans>` message whitelist validation.
-  const richMessages = contract?.richMessages ?? RICH_MESSAGES_CONTRACT;
-  for (const [key, spec] of Object.entries(richMessages)) {
-    const message = target.get(key);
-    if (message === undefined) continue;
-    appendErrors(errors, validateRichMessageValue(key, message, spec.components));
   }
 
   return errors;

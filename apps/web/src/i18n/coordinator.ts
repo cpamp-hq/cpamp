@@ -343,8 +343,12 @@ export function unregisterLocaleResources(locale: string): void {
 
   // Phase 2: if the removed external pack was active, lock the coordinated
   // fallback to `en` (so any lazily mounted entry keeps `en` rather than
-  // reverting to saved/browser defaults), update `<html lang>` BEFORE any
-  // languageChanged/removed observer fires, and switch active instances.
+  // reverting to saved/browser defaults) and update `<html lang>` before
+  // transitioning instances. Because Phase 1 already removed the bundle from
+  // every store, all `t()` lookups and `<html lang>` already resolve to `en`
+  // even during per-instance `languageChanged` events; cross-entry settled
+  // `resolvedLanguage` atomicity is guaranteed on `removed` and coordinator
+  // subscriber notifications once all instances finish transitioning.
   if (wasActive) {
     coordinatedLanguage = 'en';
     syncingLanguage = true;

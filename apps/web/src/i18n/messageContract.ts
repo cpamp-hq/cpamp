@@ -8,7 +8,8 @@
  * `pending-i18n-a` to `active`, Registry CI must sync these exact v1 rules
  * into `scripts/{lib,validate,build}.mjs`:
  * - wrapped pack artifact byte cap (`maxPackBytes`, not only raw `translations.json`)
- * - forbidden keys (`__proto__`, `prototype`, `constructor`) and forbidden dotted keys
+ * - forbidden keys (`__proto__`, `prototype`, `constructor`), forbidden dotted keys,
+ *   and rejection of object/string path type mismatches against English baseline
  * - both `{{double}}` and `{single}` placeholder parity (including target plural variants vs English `_other`)
  * - strict `<Trans>` tag validation (paired, attribute-free, non-self-closing, non-numeric, allowlisted tags only)
  */
@@ -24,6 +25,8 @@ export const MESSAGE_CONTRACT_LIMITS = {
   maxDepth: 8,
   maxMessages: 20_000,
 } as const;
+
+export const MAX_VALIDATION_ERRORS = 100;
 
 export const DANGEROUS_TRANSLATION_KEYS = [
   '__proto__',
@@ -92,6 +95,7 @@ export interface MessageContractV1 {
 
 export interface FlattenTranslationResult {
   readonly messages: Map<string, string>;
+  readonly objectPaths: Set<string>;
   readonly maxDepth: number;
   readonly errors: string[];
 }
@@ -105,9 +109,10 @@ const PACK_TOP_LEVEL_KEYS: Record<string, true> = {
   direction: true,
   translations: true,
 };
-// Matches any JSX/HTML/numeric tag token that react-i18next `<Trans>` or an
-// HTML parser could interpret, including indexed numeric tags such as `<0>`.
-const RICH_TAG_TOKEN_RE = /<[/!?A-Za-z0-9][^>]*>/g;
+// Matches any JSX/HTML tag token or react-i18next indexed numeric tag (`<0>`,
+// `</0>`, `<0/>`, `<0 attr=...>`) without spanning across another `<` or
+// matching plain numeric comparisons such as `For values <2, use <code>...</code>`.
+const RICH_TAG_TOKEN_RE = /<[/!?A-Za-z][^<>]*>|<\/?[0-9]+(?:\s[^<>]*|\/)?>/g;
 const STRICT_PAIRED_TAG_RE = /^<(\/)?([A-Za-z][A-Za-z0-9_-]*)>$/;
 const UNCLOSED_TAG_RE = /<[/!?A-Za-z]|<\/?[0-9]+(?:\s|$)/;
 
@@ -130,6 +135,34 @@ function utf8ByteLength(text: string): number {
   return unescape(encodeURIComponent(text)).length;
 }
 
+function appendError(target: string[], message: string): boolean {
+  if (target.length >= MAX_VALIDATION_ERRORS) {
+    return false;
+  }
+  target.push(message);
+  return target.length < MAX_VALIDATION_ERRORS;
+}
+
+function appendErrors(target: string[], incoming: readonly string[]): void {
+  for (let i = 0; i < incoming.length; i += 1) {
+    if (!appendError(target, incoming[i])) {
+      return;
+    }
+  }
+}
+
+function collectParentObjectPaths(messages: ReadonlyMap<string, string>): Set<string> {
+  const parents = new Set<string>();
+  for (const key of messages.keys()) {
+    let dot = key.indexOf('.');
+    while (dot !== -1) {
+      parents.add(key.slice(0, dot));
+      dot = key.indexOf('.', dot + 1);
+    }
+  }
+  return parents;
+}
+
 /**
  * Walks a translation resource object and enforces Language Pack v1 leaf/tree
  * invariants:
@@ -137,7 +170,10 @@ function utf8ByteLength(text: string): number {
  * - no `__proto__`, `prototype`, or `constructor` own keys
  * - no literal `.` in keys and no duplicate flattened paths (prevents
  *   nested-vs-dotted path shadowing against i18next's lookup precedence)
- * - bounded nesting depth (`<= maxDepth`) and leaf count (`<= maxMessages`)
+ * - records visited object paths (including empty `{}`) so callers can reject
+ *   objects placed where the English baseline defines a string message
+ * - bounded nesting depth (`<= maxDepth`), leaf count (`<= maxMessages`), and
+ *   bounded diagnostic collection (`<= MAX_VALIDATION_ERRORS`)
  */
 export function flattenTranslationStrings(
   root: unknown,
@@ -146,58 +182,69 @@ export function flattenTranslationStrings(
   const maxDepthLimit = options?.maxDepth ?? MESSAGE_CONTRACT_LIMITS.maxDepth;
   const maxMessagesLimit = options?.maxMessages ?? MESSAGE_CONTRACT_LIMITS.maxMessages;
   const messages = new Map<string, string>();
+  const objectPaths = new Set<string>();
   const errors: string[] = [];
   let maxDepthObserved = 0;
 
   if (!isPlainObject(root)) {
-    errors.push('translations root must be a plain object');
-    return { messages, maxDepth: 0, errors };
+    appendError(errors, 'translations root must be a plain object');
+    return { messages, objectPaths, maxDepth: 0, errors };
   }
 
   const walk = (node: Record<string, unknown>, keyPath: string, depth: number) => {
+    if (errors.length >= MAX_VALIDATION_ERRORS) {
+      return;
+    }
     if (depth > maxDepthObserved) {
       maxDepthObserved = depth;
     }
     if (depth > maxDepthLimit) {
-      errors.push(`translation depth exceeds ${maxDepthLimit}: ${keyPath || '<root>'}`);
+      appendError(errors, `translation depth exceeds ${maxDepthLimit}: ${keyPath || '<root>'}`);
       return;
     }
     // Use `Object.getOwnPropertyNames` so an own `"__proto__"` key produced by
     // `JSON.parse` is always inspected even though `Object.keys` may skip
     // non-enumerable properties.
     for (const key of Object.getOwnPropertyNames(node)) {
+      if (errors.length >= MAX_VALIDATION_ERRORS) {
+        return;
+      }
       const next = keyPath ? `${keyPath}.${key}` : key;
       if ((DANGEROUS_TRANSLATION_KEYS as readonly string[]).includes(key)) {
-        errors.push(`dangerous key is forbidden: ${next}`);
+        appendError(errors, `dangerous key is forbidden: ${next}`);
         continue;
       }
       if (key.includes('.')) {
-        errors.push(`dotted translation key is forbidden: ${next}`);
+        appendError(errors, `dotted translation key is forbidden: ${next}`);
         continue;
       }
       const child = node[key];
       if (typeof child === 'string') {
         if (messages.has(next)) {
-          errors.push(`duplicate translation key path is forbidden: ${next}`);
+          appendError(errors, `duplicate translation key path is forbidden: ${next}`);
           continue;
         }
         if (messages.size >= maxMessagesLimit) {
-          errors.push(`message count exceeds ${maxMessagesLimit}`);
+          appendError(errors, `message count exceeds ${maxMessagesLimit}`);
           return;
         }
         messages.set(next, child);
       } else if (Array.isArray(child)) {
-        errors.push(`array-valued message is forbidden: ${next}`);
+        appendError(errors, `array-valued message is forbidden: ${next}`);
       } else if (isPlainObject(child)) {
+        objectPaths.add(next);
         walk(child, next, depth + 1);
       } else {
-        errors.push(`Language Pack v1 allows only object/string values: ${next} (${typeof child})`);
+        appendError(
+          errors,
+          `Language Pack v1 allows only object/string values: ${next} (${typeof child})`
+        );
       }
     }
   };
 
   walk(root, '', 1);
-  return { messages, maxDepth: maxDepthObserved, errors };
+  return { messages, objectPaths, maxDepth: maxDepthObserved, errors };
 }
 
 /**
@@ -258,7 +305,10 @@ export function validateRichMessageValue(
     const raw = match[0];
     const parsed = STRICT_PAIRED_TAG_RE.exec(raw);
     if (!parsed) {
-      errors.push(`rich message ${key} contains malformed, numeric, or attributed tag: ${raw}`);
+      appendError(
+        errors,
+        `rich message ${key} contains malformed, numeric, or attributed tag: ${raw}`
+      );
       continue;
     }
     const isClosing = parsed[1] === '/';
@@ -267,13 +317,13 @@ export function validateRichMessageValue(
       !(ALLOWED_RICH_TAG_NAMES as readonly string[]).includes(tagName) ||
       !allowed.has(tagName)
     ) {
-      errors.push(`rich component <${tagName}> is not allowed at ${key}`);
+      appendError(errors, `rich component <${tagName}> is not allowed at ${key}`);
       continue;
     }
     if (isClosing) {
       const top = stack.pop();
       if (top !== tagName) {
-        errors.push(`unbalanced rich component </${tagName}> at ${key}`);
+        appendError(errors, `unbalanced rich component </${tagName}> at ${key}`);
       }
     } else {
       stack.push(tagName);
@@ -282,11 +332,11 @@ export function validateRichMessageValue(
 
   const stripped = message.replace(RICH_TAG_TOKEN_RE, '');
   if (UNCLOSED_TAG_RE.test(stripped)) {
-    errors.push(`rich message ${key} contains unclosed tag syntax`);
+    appendError(errors, `rich message ${key} contains unclosed tag syntax`);
   }
 
   for (const unclosed of stack) {
-    errors.push(`unbalanced rich component <${unclosed}> at ${key}`);
+    appendError(errors, `unbalanced rich component <${unclosed}> at ${key}`);
   }
 
   return errors;
@@ -356,13 +406,41 @@ export function validateTranslationsAgainstBaseline(
   const errors: string[] = [];
   const canonical = canonicalizeLocale(locale);
   if (!canonical) {
-    errors.push(`invalid BCP-47 locale: ${locale}`);
+    appendError(errors, `invalid BCP-47 locale: ${locale}`);
     return errors;
   }
 
   const flattened = flattenTranslationStrings(targetRoot, contract?.limits);
-  errors.push(...flattened.errors);
+  appendErrors(errors, flattened.errors);
   const target = flattened.messages;
+
+  // 0. Reject object nodes placed at known English string paths (including `{}`)
+  //    and string leaves placed where English defines a namespace object.
+  for (const objectPath of flattened.objectPaths) {
+    if (sourceMessages.has(objectPath)) {
+      if (
+        !appendError(
+          errors,
+          `object value is forbidden where English defines a string message: ${objectPath}`
+        )
+      ) {
+        return errors;
+      }
+    }
+  }
+  const sourceParentPaths = collectParentObjectPaths(sourceMessages);
+  for (const key of target.keys()) {
+    if (sourceParentPaths.has(key)) {
+      if (
+        !appendError(
+          errors,
+          `string value is forbidden where English defines a namespace object: ${key}`
+        )
+      ) {
+        return errors;
+      }
+    }
+  }
 
   // 1. Interpolation placeholder validation (`{{double}}` and `{single}`).
   for (const [key, targetMessage] of target.entries()) {
@@ -374,9 +452,14 @@ export function validateTranslationsAgainstBaseline(
       !sameStringArray(expected.double, actual.double) ||
       !sameStringArray(expected.single, actual.single)
     ) {
-      errors.push(
-        `interpolation mismatch at ${key}: source={{${expected.double.join(',')}}}|{${expected.single.join(',')}} target={{${actual.double.join(',')}}}|{${actual.single.join(',')}}`
-      );
+      if (
+        !appendError(
+          errors,
+          `interpolation mismatch at ${key}: source={{${expected.double.join(',')}}}|{${expected.single.join(',')}} target={{${actual.double.join(',')}}}|{${actual.single.join(',')}}`
+        )
+      ) {
+        return errors;
+      }
     }
   }
 
@@ -389,7 +472,14 @@ export function validateTranslationsAgainstBaseline(
 
     for (const category of requiredCategories) {
       if (!target.has(`${base}_${category}`)) {
-        errors.push(`plural family ${base} is partial for ${canonical}; missing _${category}`);
+        if (
+          !appendError(
+            errors,
+            `plural family ${base} is partial for ${canonical}; missing _${category}`
+          )
+        ) {
+          return errors;
+        }
       }
     }
 
@@ -405,9 +495,14 @@ export function validateTranslationsAgainstBaseline(
           !sameStringArray(expected.double, actual.double) ||
           !sameStringArray(expected.single, actual.single)
         ) {
-          errors.push(
-            `plural interpolation mismatch at ${key}: source={{${expected.double.join(',')}}}|{${expected.single.join(',')}} target={{${actual.double.join(',')}}}|{${actual.single.join(',')}}`
-          );
+          if (
+            !appendError(
+              errors,
+              `plural interpolation mismatch at ${key}: source={{${expected.double.join(',')}}}|{${expected.single.join(',')}} target={{${actual.double.join(',')}}}|{${actual.single.join(',')}}`
+            )
+          ) {
+            return errors;
+          }
         }
       }
     }
@@ -418,7 +513,7 @@ export function validateTranslationsAgainstBaseline(
   for (const [key, spec] of Object.entries(richMessages)) {
     const message = target.get(key);
     if (message === undefined) continue;
-    errors.push(...validateRichMessageValue(key, message, spec.components));
+    appendErrors(errors, validateRichMessageValue(key, message, spec.components));
   }
 
   return errors;
@@ -427,7 +522,8 @@ export function validateTranslationsAgainstBaseline(
 /**
  * Validates a full `language-pack-v1.schema.json` external pack artifact
  * against the English baseline and Message Contract v1. Enforces `maxPackBytes`
- * on the complete wrapped artifact (and any caller-supplied `rawByteLength`).
+ * on the complete wrapped artifact (exact `rawByteLength` when supplied, or
+ * compact UTF-8 `JSON.stringify(pack)` byte length otherwise).
  */
 export function validateLanguagePackV1(
   pack: unknown,
@@ -441,7 +537,7 @@ export function validateLanguagePackV1(
     typeof options?.rawByteLength === 'number' &&
     options.rawByteLength > limits.maxPackBytes
   ) {
-    errors.push(`language pack exceeds ${limits.maxPackBytes} bytes`);
+    appendError(errors, `language pack exceeds ${limits.maxPackBytes} bytes`);
   }
 
   if (!isPlainObject(pack)) {
@@ -451,39 +547,39 @@ export function validateLanguagePackV1(
   if (typeof options?.rawByteLength !== 'number') {
     try {
       const serialized = JSON.stringify(pack);
-      if (serialized && utf8ByteLength(`${serialized}\n`) > limits.maxPackBytes) {
-        errors.push(`language pack exceeds ${limits.maxPackBytes} bytes`);
+      if (serialized && utf8ByteLength(serialized) > limits.maxPackBytes) {
+        appendError(errors, `language pack exceeds ${limits.maxPackBytes} bytes`);
       }
     } catch {
-      errors.push('language pack is not JSON-serializable');
+      appendError(errors, 'language pack is not JSON-serializable');
     }
   }
 
   for (const key of Object.getOwnPropertyNames(pack)) {
     if ((DANGEROUS_TRANSLATION_KEYS as readonly string[]).includes(key)) {
-      errors.push(`dangerous top-level key is forbidden: ${key}`);
+      appendError(errors, `dangerous top-level key is forbidden: ${key}`);
     } else if (!Object.prototype.hasOwnProperty.call(PACK_TOP_LEVEL_KEYS, key)) {
-      errors.push(`unexpected top-level property: ${key}`);
+      appendError(errors, `unexpected top-level property: ${key}`);
     }
   }
 
   if (pack.schemaVersion !== LANGUAGE_PACK_SCHEMA_VERSION) {
-    errors.push(`schemaVersion must be ${LANGUAGE_PACK_SCHEMA_VERSION}`);
+    appendError(errors, `schemaVersion must be ${LANGUAGE_PACK_SCHEMA_VERSION}`);
   }
   if (pack.messageContractVersion !== MESSAGE_CONTRACT_VERSION) {
-    errors.push(`messageContractVersion must be ${MESSAGE_CONTRACT_VERSION}`);
+    appendError(errors, `messageContractVersion must be ${MESSAGE_CONTRACT_VERSION}`);
   }
 
   if (typeof pack.locale !== 'string') {
-    errors.push('locale must be a string');
+    appendError(errors, 'locale must be a string');
   } else {
     const canonical = canonicalizeLocale(pack.locale);
     if (!canonical) {
-      errors.push(`invalid BCP-47 locale: ${pack.locale}`);
+      appendError(errors, `invalid BCP-47 locale: ${pack.locale}`);
     } else if (canonical !== pack.locale) {
-      errors.push(`locale must be canonical (${canonical})`);
+      appendError(errors, `locale must be canonical (${canonical})`);
     } else if (isBuiltInLocale(canonical)) {
-      errors.push(`built-in locale "${canonical}" cannot be provided as an external pack`);
+      appendError(errors, `built-in locale "${canonical}" cannot be provided as an external pack`);
     }
   }
 
@@ -492,16 +588,17 @@ export function validateLanguagePackV1(
     !pack.nativeName.trim() ||
     pack.nativeName.length > 128
   ) {
-    errors.push('nativeName must be a non-empty string up to 128 characters');
+    appendError(errors, 'nativeName must be a non-empty string up to 128 characters');
   }
 
   if (pack.direction !== 'ltr' && pack.direction !== 'rtl') {
-    errors.push('direction must be "ltr" or "rtl"');
+    appendError(errors, 'direction must be "ltr" or "rtl"');
   }
 
   if (typeof pack.locale === 'string' && canonicalizeLocale(pack.locale)) {
-    errors.push(
-      ...validateTranslationsAgainstBaseline(
+    appendErrors(
+      errors,
+      validateTranslationsAgainstBaseline(
         pack.locale,
         sourceMessages,
         pack.translations,
@@ -509,7 +606,7 @@ export function validateLanguagePackV1(
       )
     );
   } else {
-    errors.push(...flattenTranslationStrings(pack.translations, limits).errors);
+    appendErrors(errors, flattenTranslationStrings(pack.translations, limits).errors);
   }
 
   return errors;

@@ -49,6 +49,7 @@ import {
   formatLocaleTime,
 } from './intlFormat';
 import {
+  MAX_VALIDATION_ERRORS,
   MESSAGE_CONTRACT_LIMITS,
   MESSAGE_CONTRACT_VERSION,
   RICH_MESSAGES_CONTRACT,
@@ -1408,6 +1409,10 @@ describe('I18N-A2 Language Pack v1 contract & pure string leaves', () => {
     );
     expect(validateRichMessageValue('k', 'Self closing <0/>', ['code']).length).toBeGreaterThan(0);
     expect(validateRichMessageValue('k', 'Unclosed <0', ['code']).length).toBeGreaterThan(0);
+    // Plain numeric comparison text before an allowed <code> tag must not false-positive.
+    expect(
+      validateRichMessageValue('k', 'For values <2, use <code>{{alias}}</code>', ['code'])
+    ).toEqual([]);
   });
 
   it('validates language-pack-v1 external packs and rejects malformed or unsafe payloads', () => {
@@ -1502,6 +1507,85 @@ describe('I18N-A2 Language Pack v1 contract & pure string leaves', () => {
       )
     ).toContain(`language pack exceeds ${MESSAGE_CONTRACT_LIMITS.maxPackBytes} bytes`);
 
+    // Exact maxPackBytes compact JSON artifact passes both with and without rawByteLength,
+    // and maxPackBytes + 1 byte fails.
+    const exactShell = {
+      ...validPack,
+      translations: { common: { save: '' } },
+    };
+    const shellBytes = new TextEncoder().encode(JSON.stringify(exactShell)).byteLength;
+    const exactFitPack = {
+      ...exactShell,
+      translations: {
+        common: { save: 'a'.repeat(MESSAGE_CONTRACT_LIMITS.maxPackBytes - shellBytes) },
+      },
+    };
+    expect(new TextEncoder().encode(JSON.stringify(exactFitPack)).byteLength).toBe(
+      MESSAGE_CONTRACT_LIMITS.maxPackBytes
+    );
+    expect(validateLanguagePackV1(exactFitPack, enFlat, { contract })).toEqual([]);
+    expect(
+      validateLanguagePackV1(exactFitPack, enFlat, {
+        contract,
+        rawByteLength: MESSAGE_CONTRACT_LIMITS.maxPackBytes,
+      })
+    ).toEqual([]);
+    const oneByteOverPack = {
+      ...exactShell,
+      translations: {
+        common: { save: 'a'.repeat(MESSAGE_CONTRACT_LIMITS.maxPackBytes - shellBytes + 1) },
+      },
+    };
+    expect(validateLanguagePackV1(oneByteOverPack, enFlat, { contract })).toContain(
+      `language pack exceeds ${MESSAGE_CONTRACT_LIMITS.maxPackBytes} bytes`
+    );
+
+    // Object node at a known English string path (including empty `{}`) and string at a
+    // known English namespace object path are both rejected before registration.
+    expect(
+      validateLanguagePackV1(
+        { ...validPack, translations: { common: { save: { label: '保存' } } } },
+        enFlat,
+        { contract }
+      )
+    ).toContain('object value is forbidden where English defines a string message: common.save');
+    expect(
+      validateLanguagePackV1(
+        { ...validPack, translations: { common: { save: {} } } },
+        enFlat,
+        { contract }
+      )
+    ).toContain('object value is forbidden where English defines a string message: common.save');
+    expect(
+      validateLanguagePackV1({ ...validPack, translations: { common: 'not-an-object' } }, enFlat, {
+        contract,
+      })
+    ).toContain('string value is forbidden where English defines a namespace object: common');
+
+    // Validate -> register -> lookup regression: empty valid pack falls back cleanly to English string.
+    const emptyValidPack = { ...validPack, translations: {} };
+    expect(validateLanguagePackV1(emptyValidPack, enFlat, { contract })).toEqual([]);
+    registerLocaleResources('ja-JP', emptyValidPack.translations);
+    try {
+      setCoordinatedLanguage('ja-JP');
+      expect(consoleI18n.t('common.save')).toBe(en.common.save);
+    } finally {
+      unregisterLocaleResources('ja-JP');
+    }
+
+    // Large invalid payload with >130,000 dotted keys returns bounded errors without stack overflow.
+    const manyDotted: Record<string, string> = {};
+    for (let i = 0; i < 130_000; i += 1) {
+      manyDotted[`a.${i}`] = 'x';
+    }
+    const boundedErrors = validateLanguagePackV1(
+      { ...validPack, translations: manyDotted },
+      enFlat,
+      { contract, rawByteLength: 1024 }
+    );
+    expect(boundedErrors.length).toBeGreaterThan(0);
+    expect(boundedErrors.length).toBeLessThanOrEqual(MAX_VALIDATION_ERRORS);
+
     // Plain labels ending in `_one` without sibling `_other` are not treated as plural families.
     const syntheticSource = new Map<string, string>([
       ['action.execute_one', 'Run step one'],
@@ -1548,6 +1632,11 @@ describe('I18N-A2 open LocaleId, Intl.* helpers, resolveContentLanguage, and key
     // BCP-47 extension subtags resolve identically across browserLanguage and coordinator.
     expect(languageFromTag('zh-HK-u-nu-hanidec')).toBe('zh-TW');
     expect(normalizeCoordinatedLanguage('zh-HK-u-nu-hanidec')).toBe('zh-TW');
+    // Explicit BCP-47 script subtag takes precedence over region subtag.
+    expect(languageFromTag('zh-Hans-HK')).toBe('zh-CN');
+    expect(normalizeCoordinatedLanguage('zh-Hans-HK')).toBe('zh-CN');
+    expect(languageFromTag('zh-Hant-CN')).toBe('zh-TW');
+    expect(normalizeCoordinatedLanguage('zh-Hant-CN')).toBe('zh-TW');
   });
 
   it('formats numbers, dates, times, and relative durations safely for arbitrary and invalid locales', () => {
@@ -1632,5 +1721,89 @@ describe('I18N-A2 open LocaleId, Intl.* helpers, resolveContentLanguage, and key
     unregisterLocaleResources('ja-JP');
     expect(useLanguageStore.getState().language).toBe('en');
     expect(consoleI18n.resolvedLanguage).toBe('en');
+  });
+
+  it('keeps Upgrade selector bound to an active empty external pack and survives storage QuotaExceededError on removal', async () => {
+    vi.resetModules();
+    const stored = new Map<string, string>();
+    let throwQuota = false;
+    const root = {
+      lang: 'zh-CN',
+      setAttribute: () => {},
+      removeAttribute: () => {},
+      classList: { add: () => {}, remove: () => {}, toggle: () => {} },
+      style: {},
+    };
+    vi.stubGlobal('document', {
+      documentElement: root,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    });
+    vi.stubGlobal('window', {
+      location: { href: 'http://localhost/' },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => true,
+      matchMedia: () => ({
+        matches: false,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      }),
+    });
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        if (throwQuota) {
+          throw new DOMException('QuotaExceededError', 'QuotaExceededError');
+        }
+        stored.set(key, value);
+      },
+      removeItem: (key: string) => stored.delete(key),
+      clear: () => stored.clear(),
+    });
+
+    let unsubscribe = () => {};
+    let renderer: ReactTestRenderer | undefined;
+    try {
+      // Dynamic imports isolate this test's module graph after earlier vi.resetModules() cases.
+      const freshCoord = await import('./coordinator');
+      const freshConsole = (await import('./index')).default;
+      const { useLanguageStore: freshLanguageStore } = await import('@/stores/useLanguageStore');
+      const { FullWebUpgradeHeader } = await import('@/fullweb/FullWebLoginPage');
+
+      const downstreamListener = vi.fn();
+      unsubscribe = freshCoord.subscribeCoordinatedLanguage(downstreamListener);
+
+      freshCoord.registerLocaleResources('ja-JP', {});
+      freshLanguageStore.getState().setLanguage('ja-JP');
+
+      await act(async () => {
+        renderer = create(
+          createElement(I18nextProvider, { i18n: freshConsole }, createElement(FullWebUpgradeHeader))
+        );
+      });
+
+      const select = renderer!.root.findByType('select');
+      expect(select.props.value).toBe('ja-JP');
+      const optionValues = select.findAllByType('option').map((opt) => opt.props.value);
+      expect(optionValues).toContain('ja-JP');
+      expect(optionValues).toContain('en');
+
+      await act(async () => {
+        renderer?.unmount();
+      });
+
+      downstreamListener.mockClear();
+      throwQuota = true;
+      expect(() => freshCoord.unregisterLocaleResources('ja-JP')).not.toThrow();
+      expect(downstreamListener).toHaveBeenCalledTimes(1);
+      expect(freshLanguageStore.getState().language).toBe('en');
+      expect(freshConsole.resolvedLanguage).toBe('en');
+    } finally {
+      throwQuota = false;
+      unsubscribe();
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
   });
 });

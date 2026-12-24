@@ -5,6 +5,7 @@ import { AppLifecycle } from '../app/AppLifecycle';
 import { LoginPage, type ConsoleLoginAdapter } from '../features/login/LoginPage';
 import { useLanguageStore } from '../stores/useLanguageStore';
 import { useThemeStore } from '../stores/useThemeStore';
+import { hasRegisteredLocaleResource } from '../i18n/coordinator';
 import { isTransitionalBundledLocale } from '../i18n/locale';
 import { LANGUAGE_LABEL_KEYS, LANGUAGE_ORDER } from '../utils/constants';
 import { FullWebIcon } from './FullWebIcon';
@@ -15,7 +16,11 @@ import logoOnDark from '../assets/brand/cpamp-logo-horizontal-on-dark.svg?inline
 // as its login form, without bringing legacy stores into the Bootstrap core.
 export function FullWebUpgradeHeader() {
   const { t, i18n } = useTranslation();
-  const language = i18n.resolvedLanguage || i18n.language;
+  const rawLanguage = i18n.language?.trim();
+  const language =
+    rawLanguage && hasRegisteredLocaleResource(rawLanguage)
+      ? rawLanguage
+      : i18n.resolvedLanguage || rawLanguage || 'en';
   const setLanguage = useLanguageStore((state) => state.setLanguage);
   const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
   const setTheme = useThemeStore((state) => state.setTheme);

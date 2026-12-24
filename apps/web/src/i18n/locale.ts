@@ -118,15 +118,20 @@ export function classifyBundledLocaleAlias(
   const primary = subtags[0];
   if (!primary) return null;
   if (primary === 'zh') {
+    let regionTraditional = false;
     for (let i = 1; i < subtags.length; i += 1) {
       const subtag = subtags[i];
       // Stop at BCP-47 extension / private-use singletons (`-u-`, `-t-`, `-x-`).
       if (subtag.length === 1) break;
+      // Explicit BCP-47 script subtags take precedence over region subtags
+      // (e.g. `zh-Hans-HK` -> `zh-CN`, `zh-Hant-CN` -> `zh-TW`).
+      if (subtag === 'hans') return 'zh-CN';
+      if (subtag === 'hant') return 'zh-TW';
       if (Object.prototype.hasOwnProperty.call(TRADITIONAL_CHINESE_SUBTAGS, subtag)) {
-        return 'zh-TW';
+        regionTraditional = true;
       }
     }
-    return 'zh-CN';
+    return regionTraditional ? 'zh-TW' : 'zh-CN';
   }
   if (primary === 'ru') return 'ru';
   if (primary === 'en') return 'en';

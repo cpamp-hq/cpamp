@@ -12,6 +12,7 @@ import { canonicalizeLocale, isBuiltInLocale, isReservedLocaleId, type LocaleId 
 import {
   DANGEROUS_TRANSLATION_KEYS,
   LANGUAGE_PACK_SCHEMA_VERSION,
+  MESSAGE_CONTRACT_LIMITS,
   MESSAGE_CONTRACT_VERSION,
 } from '../messageContract';
 import {
@@ -22,9 +23,9 @@ import {
   type InstalledLanguagePackRecord,
   type LanguagePackStorage,
   type StorageReadResult,
+  type StorageWriteOptions,
   type StorageWriteResult,
 } from './types';
-
 const FORBIDDEN_KEYS: Record<string, true> = Object.fromEntries(
   DANGEROUS_TRANSLATION_KEYS.map((key) => [key, true as const])
 );
@@ -66,13 +67,24 @@ function isQuotaError(error: unknown): boolean {
   return name === 'QuotaExceededError' || /quota/i.test(message);
 }
 
-function hasForbiddenOwnKeyRecursive(node: Record<string, unknown>): boolean {
+function hasForbiddenOrUnboundedTree(
+  node: Record<string, unknown>,
+  depth = 1,
+  seen = new WeakSet<object>()
+): boolean {
+  if (depth > MESSAGE_CONTRACT_LIMITS.maxDepth + 1) {
+    return true;
+  }
+  if (seen.has(node)) {
+    return true;
+  }
+  seen.add(node);
   for (const key of Object.getOwnPropertyNames(node)) {
     if (Object.prototype.hasOwnProperty.call(FORBIDDEN_KEYS, key)) {
       return true;
     }
     const child = node[key];
-    if (isPlainObject(child) && hasForbiddenOwnKeyRecursive(child)) {
+    if (isPlainObject(child) && hasForbiddenOrUnboundedTree(child, depth + 1, seen)) {
       return true;
     }
   }
@@ -154,7 +166,7 @@ function parseStoredPackRecord(raw: unknown): InstalledLanguagePackRecord | null
   if (typeof raw.installedAt !== 'string' || !raw.installedAt.trim()) {
     return null;
   }
-  if (!isPlainObject(raw.translations) || hasForbiddenOwnKeyRecursive(raw.translations)) {
+  if (!isPlainObject(raw.translations) || hasForbiddenOrUnboundedTree(raw.translations)) {
     return null;
   }
 
@@ -217,25 +229,28 @@ export function createIndexedDbLanguagePackStorage(
     }
 
     lastOpenError = null;
-    openPromise = new Promise<IDBDatabase | null>((resolve) => {
+    let request: IDBOpenDBRequest;
+    try {
+      request = factory.open(dbName, LANGUAGE_PACK_DB_VERSION);
+    } catch (error) {
+      lastOpenError = errorMessage(error, 'IndexedDB open threw an error');
+      return Promise.resolve(null);
+    }
+
+    let pendingPromise!: Promise<IDBDatabase | null>;
+    pendingPromise = new Promise<IDBDatabase | null>((resolve) => {
       let settled = false;
       const finish = (db: IDBDatabase | null, err?: string) => {
         if (settled) return;
         settled = true;
         if (!db) {
-          openPromise = null;
+          if (openPromise === pendingPromise) {
+            openPromise = null;
+          }
           lastOpenError = err ?? 'Failed to open language pack IndexedDB';
         }
         resolve(db);
       };
-
-      let request: IDBOpenDBRequest;
-      try {
-        request = factory.open(dbName, LANGUAGE_PACK_DB_VERSION);
-      } catch (error) {
-        finish(null, errorMessage(error, 'IndexedDB open threw an error'));
-        return;
-      }
 
       request.onupgradeneeded = () => {
         try {
@@ -263,6 +278,16 @@ export function createIndexedDbLanguagePackStorage(
 
       request.onsuccess = () => {
         const db = request.result;
+        // If the open attempt already failed (e.g. after `onblocked`), close the
+        // late connection immediately instead of leaking or caching it.
+        if (settled) {
+          try {
+            db.close();
+          } catch {
+            // Ignore close errors on late connection teardown.
+          }
+          return;
+        }
         if (!db.objectStoreNames.contains(LANGUAGE_PACK_STORE_NAME)) {
           try {
             db.close();
@@ -286,7 +311,8 @@ export function createIndexedDbLanguagePackStorage(
       };
     });
 
-    return openPromise;
+    openPromise = pendingPromise;
+    return pendingPromise;
   };
 
   return {
@@ -448,7 +474,10 @@ export function createIndexedDbLanguagePackStorage(
       });
     },
 
-    async putPack(record: InstalledLanguagePackRecord): Promise<StorageWriteResult> {
+    async putPack(
+      record: InstalledLanguagePackRecord,
+      writeOptions?: StorageWriteOptions
+    ): Promise<StorageWriteResult> {
       const parsed = parseStoredPackRecord(record);
       if (!parsed) {
         return {
@@ -468,6 +497,8 @@ export function createIndexedDbLanguagePackStorage(
 
       return new Promise<StorageWriteResult>((resolve) => {
         let settled = false;
+        let replaced = false;
+        let conflictMeta: InstalledLanguagePackMeta | null = null;
         const done = (result: StorageWriteResult) => {
           if (settled) return;
           settled = true;
@@ -475,25 +506,71 @@ export function createIndexedDbLanguagePackStorage(
         };
 
         try {
+          // Perform source-conflict inspection and write inside a single
+          // `readwrite` transaction so concurrent same-origin tabs are serialized
+          // by IndexedDB and cannot silently overwrite Community <-> Custom packs.
           const tx = db.transaction(LANGUAGE_PACK_STORE_NAME, 'readwrite');
           const store = tx.objectStore(LANGUAGE_PACK_STORE_NAME);
-          const req = store.put(parsed);
+          const getReq = store.get(parsed.locale);
+          let putReq: IDBRequest | null = null;
 
-          req.onerror = () => {
-            const err = req.error;
+          getReq.onsuccess = () => {
+            const existingRaw = getReq.result;
+            const existing =
+              existingRaw !== undefined && existingRaw !== null
+                ? parseStoredPackRecord(existingRaw)
+                : null;
+            if (
+              existing &&
+              existing.source !== parsed.source &&
+              !writeOptions?.allowSourceChange
+            ) {
+              conflictMeta = toInstalledPackMeta(existing);
+              return;
+            }
+            replaced = Boolean(existing);
+            try {
+              putReq = store.put(parsed);
+              putReq.onerror = () => {
+                const err = putReq?.error;
+                done({
+                  ok: false,
+                  quotaExceeded: isQuotaError(err),
+                  error: errorMessage(err, 'IndexedDB write request failed'),
+                });
+              };
+            } catch (error) {
+              done({
+                ok: false,
+                quotaExceeded: isQuotaError(error),
+                error: errorMessage(error, 'IndexedDB write threw an exception'),
+              });
+            }
+          };
+
+          getReq.onerror = () => {
+            const err = getReq.error;
             done({
               ok: false,
               quotaExceeded: isQuotaError(err),
-              error: errorMessage(err, 'IndexedDB write request failed'),
+              error: errorMessage(err, 'IndexedDB conflict-check read failed'),
             });
           };
 
           tx.oncomplete = () => {
-            done({ ok: true });
+            if (conflictMeta) {
+              done({
+                ok: false,
+                conflict: conflictMeta,
+                error: `Locale "${parsed.locale}" is already installed from ${conflictMeta.source}; explicit replaceExisting confirmation is required to replace with ${parsed.source}`,
+              });
+              return;
+            }
+            done({ ok: true, replaced });
           };
 
           tx.onabort = () => {
-            const err = tx.error ?? req.error;
+            const err = tx.error ?? putReq?.error ?? getReq.error;
             done({
               ok: false,
               quotaExceeded: isQuotaError(err),
@@ -502,7 +579,7 @@ export function createIndexedDbLanguagePackStorage(
           };
 
           tx.onerror = () => {
-            const err = tx.error ?? req.error;
+            const err = tx.error ?? putReq?.error ?? getReq.error;
             done({
               ok: false,
               quotaExceeded: isQuotaError(err),

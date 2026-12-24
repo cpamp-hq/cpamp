@@ -401,6 +401,10 @@ export function hasRegisteredLocaleResource(locale: string): boolean {
   return registeredBundles.has(locale.trim());
 }
 
+export function getRegisteredLocaleResource(locale: string): LocaleResourceTree | null {
+  return registeredBundles.get(locale.trim()) ?? null;
+}
+
 export function listRegisteredLocaleResources(): LocaleId[] {
   return [...registeredBundles.keys()];
 }

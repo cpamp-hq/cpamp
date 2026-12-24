@@ -92,118 +92,138 @@ function createFakeIdb(): FakeIdbControl {
           }
         },
         transaction: (_storeName: string, mode: IDBTransactionMode) => {
+          let pendingRequests = 0;
+          let failed = false;
           const tx: Record<string, unknown> = {
             error: null,
             oncomplete: null,
             onabort: null,
             onerror: null,
             abort: () => {},
-            objectStore: () => ({
-              get: (key: string) => {
-                const req: Record<string, unknown> = {
-                  result: undefined,
-                  error: null,
-                  onsuccess: null,
-                  onerror: null,
-                };
-                schedule(() => {
-                  if (control.failReadWith) {
-                    req.error = control.failReadWith;
-                    tx.error = control.failReadWith;
-                    (req.onerror as (() => void) | null)?.();
-                    (tx.onerror as (() => void) | null)?.();
-                    return;
-                  }
-                  req.result = rows.get(key);
-                  (req.onsuccess as (() => void) | null)?.();
+            objectStore: () => {
+              const finishRequest = () => {
+                pendingRequests -= 1;
+                if (pendingRequests === 0 && !failed) {
                   (tx.oncomplete as (() => void) | null)?.();
-                });
-                return req;
-              },
-              getAll: () => {
-                const req: Record<string, unknown> = {
-                  result: undefined,
-                  error: null,
-                  onsuccess: null,
-                  onerror: null,
-                };
-                schedule(() => {
-                  if (control.failReadWith) {
-                    req.error = control.failReadWith;
-                    tx.error = control.failReadWith;
-                    (req.onerror as (() => void) | null)?.();
-                    return;
-                  }
-                  req.result = [...rows.values()];
-                  (req.onsuccess as (() => void) | null)?.();
-                  (tx.oncomplete as (() => void) | null)?.();
-                });
-                return req;
-              },
-              put: (value: InstalledLanguagePackRecord) => {
-                if (mode !== 'readwrite') {
-                  throw new Error('readonly transaction');
                 }
-                const req: Record<string, unknown> = {
-                  result: undefined,
-                  error: null,
-                  onsuccess: null,
-                  onerror: null,
-                };
-                schedule(() => {
-                  if (control.failWriteWith) {
-                    req.error = control.failWriteWith;
-                    tx.error = control.failWriteWith;
-                    (req.onerror as (() => void) | null)?.();
-                    return;
+              };
+              return {
+                get: (key: string) => {
+                  pendingRequests += 1;
+                  const req: Record<string, unknown> = {
+                    result: undefined,
+                    error: null,
+                    onsuccess: null,
+                    onerror: null,
+                  };
+                  schedule(() => {
+                    if (control.failReadWith) {
+                      failed = true;
+                      req.error = control.failReadWith;
+                      tx.error = control.failReadWith;
+                      (req.onerror as (() => void) | null)?.();
+                      (tx.onerror as (() => void) | null)?.();
+                      return;
+                    }
+                    req.result = rows.get(key);
+                    (req.onsuccess as (() => void) | null)?.();
+                    finishRequest();
+                  });
+                  return req;
+                },
+                getAll: () => {
+                  pendingRequests += 1;
+                  const req: Record<string, unknown> = {
+                    result: undefined,
+                    error: null,
+                    onsuccess: null,
+                    onerror: null,
+                  };
+                  schedule(() => {
+                    if (control.failReadWith) {
+                      failed = true;
+                      req.error = control.failReadWith;
+                      tx.error = control.failReadWith;
+                      (req.onerror as (() => void) | null)?.();
+                      return;
+                    }
+                    req.result = [...rows.values()];
+                    (req.onsuccess as (() => void) | null)?.();
+                    finishRequest();
+                  });
+                  return req;
+                },
+                put: (value: InstalledLanguagePackRecord) => {
+                  if (mode !== 'readwrite') {
+                    throw new Error('readonly transaction');
                   }
-                  if (control.abortWriteWith) {
-                    tx.error = control.abortWriteWith;
-                    (tx.onabort as (() => void) | null)?.();
-                    return;
-                  }
-                  rows.set(value.locale, structuredClone(value));
-                  req.result = value.locale;
-                  (req.onsuccess as (() => void) | null)?.();
-                  (tx.oncomplete as (() => void) | null)?.();
-                });
-                return req;
-              },
-              delete: (key: string) => {
-                const req: Record<string, unknown> = {
-                  result: undefined,
-                  error: null,
-                  onsuccess: null,
-                  onerror: null,
-                };
-                schedule(() => {
-                  if (control.failDeleteWith) {
-                    req.error = control.failDeleteWith;
-                    tx.error = control.failDeleteWith;
-                    (req.onerror as (() => void) | null)?.();
-                    return;
-                  }
-                  rows.delete(key);
-                  (req.onsuccess as (() => void) | null)?.();
-                  (tx.oncomplete as (() => void) | null)?.();
-                });
-                return req;
-              },
-              clear: () => {
-                const req: Record<string, unknown> = {
-                  result: undefined,
-                  error: null,
-                  onsuccess: null,
-                  onerror: null,
-                };
-                schedule(() => {
-                  rows.clear();
-                  (req.onsuccess as (() => void) | null)?.();
-                  (tx.oncomplete as (() => void) | null)?.();
-                });
-                return req;
-              },
-            }),
+                  pendingRequests += 1;
+                  const req: Record<string, unknown> = {
+                    result: undefined,
+                    error: null,
+                    onsuccess: null,
+                    onerror: null,
+                  };
+                  schedule(() => {
+                    if (control.failWriteWith) {
+                      failed = true;
+                      req.error = control.failWriteWith;
+                      tx.error = control.failWriteWith;
+                      (req.onerror as (() => void) | null)?.();
+                      return;
+                    }
+                    if (control.abortWriteWith) {
+                      failed = true;
+                      tx.error = control.abortWriteWith;
+                      (tx.onabort as (() => void) | null)?.();
+                      return;
+                    }
+                    rows.set(value.locale, structuredClone(value));
+                    req.result = value.locale;
+                    (req.onsuccess as (() => void) | null)?.();
+                    finishRequest();
+                  });
+                  return req;
+                },
+                delete: (key: string) => {
+                  pendingRequests += 1;
+                  const req: Record<string, unknown> = {
+                    result: undefined,
+                    error: null,
+                    onsuccess: null,
+                    onerror: null,
+                  };
+                  schedule(() => {
+                    if (control.failDeleteWith) {
+                      failed = true;
+                      req.error = control.failDeleteWith;
+                      tx.error = control.failDeleteWith;
+                      (req.onerror as (() => void) | null)?.();
+                      return;
+                    }
+                    rows.delete(key);
+                    (req.onsuccess as (() => void) | null)?.();
+                    finishRequest();
+                  });
+                  return req;
+                },
+                clear: () => {
+                  pendingRequests += 1;
+                  const req: Record<string, unknown> = {
+                    result: undefined,
+                    error: null,
+                    onsuccess: null,
+                    onerror: null,
+                  };
+                  schedule(() => {
+                    rows.clear();
+                    (req.onsuccess as (() => void) | null)?.();
+                    finishRequest();
+                  });
+                  return req;
+                },
+              };
+            },
           };
           return tx;
         },
@@ -383,5 +403,46 @@ describe('IndexedDB Language Pack Storage (fail-soft)', () => {
     expect((await store.putPack(makeRecord({ locale: 'en' }))).ok).toBe(false);
     expect((await store.putPack(makeRecord({ locale: 'zh-CN' }))).ok).toBe(false);
     expect(idb.rows.size).toBe(0);
+  });
+
+  it('enforces single-transaction Community vs Custom conflict protection and recovers after transient open throw', async () => {
+    const idb = createFakeIdb();
+    idb.failOpenWith = 'throw';
+    const store = createIndexedDbLanguagePackStorage({ idbFactory: idb.factory });
+
+    // Transient open throw must fail soft WITHOUT poisoning subsequent retries.
+    expect(await store.getPack('ja-JP')).toMatchObject({ ok: false, unavailable: true });
+    idb.failOpenWith = undefined;
+
+    expect(await store.putPack(makeRecord({ source: 'community' }))).toMatchObject({
+      ok: true,
+      replaced: false,
+    });
+
+    // Cross-source overwrite rejected inside the same readwrite transaction.
+    const conflict = await store.putPack(makeRecord({ source: 'custom', nativeName: 'Custom' }), {
+      allowSourceChange: false,
+    });
+    expect(conflict.ok).toBe(false);
+    expect(conflict.conflict?.source).toBe('community');
+    expect((await store.getPack('ja-JP')).value?.source).toBe('community');
+
+    // Explicit allowSourceChange replaces cleanly.
+    expect(
+      await store.putPack(makeRecord({ source: 'custom', nativeName: 'Custom' }), {
+        allowSourceChange: true,
+      })
+    ).toMatchObject({ ok: true, replaced: true });
+    expect((await store.getPack('ja-JP')).value?.source).toBe('custom');
+
+    // Cyclic corrupted record in IndexedDB fails soft without stack overflow.
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    idb.rows.set('es-ES', { ...makeRecord({ locale: 'es-ES' }), translations: cyclic });
+    expect(await store.getPack('es-ES')).toMatchObject({
+      ok: false,
+      corrupted: true,
+      value: null,
+    });
   });
 });

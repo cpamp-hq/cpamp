@@ -255,6 +255,34 @@ class SizeExceededError extends Error {
   }
 }
 
+function createAbortError(message = 'Registry request was aborted'): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(createAbortError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(createAbortError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      }
+    );
+  });
+}
+
 async function readBoundedBytes(response: Response, maxBytes: number): Promise<Uint8Array> {
   const contentLengthHeader = response.headers?.get?.('content-length');
   if (contentLengthHeader) {
@@ -386,12 +414,24 @@ export function createRegistryClient(options?: RegistryClientOptions): RegistryC
 
         let rawBytes: Uint8Array;
         try {
-          rawBytes = await readBoundedBytes(response, MAX_CATALOG_BYTES);
+          rawBytes = await raceWithAbort(
+            readBoundedBytes(response, MAX_CATALOG_BYTES),
+            abortState.signal
+          );
         } catch (error) {
           if (error instanceof SizeExceededError) {
             return { ok: false, code: 'size_exceeded', message: error.message };
           }
           const classified = classifyFetchError(error, abortState, requestOptions?.signal);
+          return { ok: false, ...classified };
+        }
+
+        if (abortState.signal.aborted) {
+          const classified = classifyFetchError(
+            createAbortError(),
+            abortState,
+            requestOptions?.signal
+          );
           return { ok: false, ...classified };
         }
 
@@ -417,7 +457,6 @@ export function createRegistryClient(options?: RegistryClientOptions): RegistryC
             errors: validation.errors,
           };
         }
-
         return { ok: true, catalog: validation.catalog };
       } finally {
         abortState.cleanup();
@@ -529,7 +568,10 @@ export function createRegistryClient(options?: RegistryClientOptions): RegistryC
 
         let rawBytes: Uint8Array;
         try {
-          rawBytes = await readBoundedBytes(response, MESSAGE_CONTRACT_LIMITS.maxPackBytes);
+          rawBytes = await raceWithAbort(
+            readBoundedBytes(response, MESSAGE_CONTRACT_LIMITS.maxPackBytes),
+            abortState.signal
+          );
         } catch (error) {
           if (error instanceof SizeExceededError) {
             return { ok: false, code: 'size_exceeded', message: error.message };
@@ -550,8 +592,12 @@ export function createRegistryClient(options?: RegistryClientOptions): RegistryC
 
         let actualSha256: string;
         try {
-          actualSha256 = await sha256Hex(rawBytes);
+          actualSha256 = await raceWithAbort(sha256Hex(rawBytes), abortState.signal);
         } catch (error) {
+          if (abortState.signal.aborted) {
+            const classified = classifyFetchError(error, abortState, requestOptions?.signal);
+            return { ok: false, ...classified };
+          }
           return {
             ok: false,
             code: 'sha256_unavailable',
@@ -595,8 +641,12 @@ export function createRegistryClient(options?: RegistryClientOptions): RegistryC
 
         let englishBaseline: ReadonlyMap<string, string>;
         try {
-          englishBaseline = await loadBaseline();
+          englishBaseline = await raceWithAbort(loadBaseline(), abortState.signal);
         } catch (error) {
+          if (abortState.signal.aborted) {
+            const classified = classifyFetchError(error, abortState, requestOptions?.signal);
+            return { ok: false, ...classified };
+          }
           const detail = error instanceof Error ? error.message : String(error);
           return {
             ok: false,
@@ -604,6 +654,15 @@ export function createRegistryClient(options?: RegistryClientOptions): RegistryC
             message: `Unable to load English baseline for validation: ${detail}`,
             errors: [detail],
           };
+        }
+
+        if (abortState.signal.aborted) {
+          const classified = classifyFetchError(
+            createAbortError(),
+            abortState,
+            requestOptions?.signal
+          );
+          return { ok: false, ...classified };
         }
 
         const validation = validateLanguagePackArtifact(parsed, englishBaseline, {
@@ -627,6 +686,15 @@ export function createRegistryClient(options?: RegistryClientOptions): RegistryC
               `Language pack locale "${validation.pack.locale}" does not match catalog locale "${canonical}"`,
             ],
           };
+        }
+
+        if (abortState.signal.aborted) {
+          const classified = classifyFetchError(
+            createAbortError(),
+            abortState,
+            requestOptions?.signal
+          );
+          return { ok: false, ...classified };
         }
 
         return {

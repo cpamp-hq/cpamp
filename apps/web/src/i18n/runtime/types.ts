@@ -149,8 +149,14 @@ export interface StorageReadResult<T> {
   readonly error?: string;
 }
 
+export interface StorageWriteOptions {
+  readonly allowSourceChange?: boolean;
+}
+
 export interface StorageWriteResult {
   readonly ok: boolean;
+  readonly replaced?: boolean;
+  readonly conflict?: InstalledLanguagePackMeta;
   readonly unavailable?: boolean;
   readonly quotaExceeded?: boolean;
   readonly error?: string;
@@ -160,7 +166,10 @@ export interface LanguagePackStorage {
   isAvailable(): boolean;
   getPack(locale: LocaleId): Promise<StorageReadResult<InstalledLanguagePackRecord | null>>;
   listPackMetas(): Promise<StorageReadResult<InstalledLanguagePackMeta[]>>;
-  putPack(record: InstalledLanguagePackRecord): Promise<StorageWriteResult>;
+  putPack(
+    record: InstalledLanguagePackRecord,
+    options?: StorageWriteOptions
+  ): Promise<StorageWriteResult>;
   deletePack(locale: LocaleId): Promise<StorageWriteResult>;
   clear(): Promise<StorageWriteResult>;
   close?(): void;

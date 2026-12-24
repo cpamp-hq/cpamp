@@ -20,9 +20,18 @@ export function AppLifecycle() {
   useEffect(() => {
     // Preserve an active language already selected in this runtime session by
     // another coordinated entry (such as Full Web Bootstrap or an installed
-    // external pack), and never overwrite a pending/degraded external
-    // `selectedLocale` with an interim `'en'` fallback.
-    if (getExplicitCoordinatedLanguage()) {
+    // external pack), and reconcile Zustand store state to match it even if
+    // browser storage writes were blocked.
+    const explicit = getExplicitCoordinatedLanguage();
+    if (explicit) {
+      const current = useLanguageStore.getState();
+      if (current.language !== explicit || current.activeLocale !== explicit) {
+        useLanguageStore.setState({
+          language: explicit,
+          activeLocale: explicit,
+          ...(current.runtimeStatus === 'ready' ? { selectedLocale: explicit } : {}),
+        });
+      }
       return;
     }
     void bootstrapLanguagePackRuntime();

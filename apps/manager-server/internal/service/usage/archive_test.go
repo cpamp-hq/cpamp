@@ -4319,3 +4319,89 @@ func TestUsageArchiveDeleteGateRejectsMidRecoveryAndResumesAfterRecovery(t *test
 		t.Fatalf("preserved canonical projections = %d, err = %v; want 4", projCount, err)
 	}
 }
+
+func TestUsageArchiveDeletePacesBetweenBatchesAndHonorsCancellation(t *testing.T) {
+	service, st, _, _ := newRawArchiveTestService(t, 3, 1)
+	ctx := context.Background()
+
+	insertArchiveTestEvents(t, st, archiveTestServiceEvents(3))
+	catchUpUsageAggregate(t, st)
+
+	created, err := service.CreateArchive(ctx, 3_500)
+	if err != nil {
+		t.Fatalf("create archive: %v", err)
+	}
+	if _, err := service.ResumeArchive(ctx, created.Run.ID); err != nil {
+		t.Fatalf("archive run: %v", err)
+	}
+	if _, err := service.VerifyArchive(ctx, created.Run.ID); err != nil {
+		t.Fatalf("verify run: %v", err)
+	}
+
+	// Cancellation while actively blocked inside waitArchiveDeleteBatchPause must
+	// exit promptly with context.Canceled without waiting for the full pause.
+	const longPause = 5 * time.Second
+	service.archive.deleteBatchPause = longPause
+	waitEntered := make(chan struct{})
+	waitReturned := make(chan error, 1)
+	cancelCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	service.archive.deleteBatchWait = func(waitCtx context.Context, pause time.Duration) error {
+		if pause != longPause {
+			t.Errorf("pause = %v, want %v", pause, longPause)
+		}
+		close(waitEntered)
+		err := waitArchiveDeleteBatchPause(waitCtx, pause)
+		waitReturned <- err
+		return err
+	}
+	go func() {
+		<-waitEntered
+		cancel()
+	}()
+	waitStart := time.Now()
+	if _, err := service.DeleteArchive(cancelCtx, created.Run.ID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("DeleteArchive canceled while waiting = %v, want context.Canceled", err)
+	}
+	if waitErr := <-waitReturned; !errors.Is(waitErr, context.Canceled) {
+		t.Fatalf("waitArchiveDeleteBatchPause error = %v, want context.Canceled", waitErr)
+	}
+	if elapsed := time.Since(waitStart); elapsed >= longPause {
+		t.Fatalf("DeleteArchive cancellation while waiting took %v, expected exit before longPause=%v", elapsed, longPause)
+	}
+
+	// Reset to a fresh 3-event run and assert exactly one wait per non-final
+	// commit (2 waits for 3 batches) and zero wait after completion.
+	service2, st2, _, _ := newRawArchiveTestService(t, 3, 1)
+	insertArchiveTestEvents(t, st2, archiveTestServiceEvents(3))
+	catchUpUsageAggregate(t, st2)
+	created2, err := service2.CreateArchive(ctx, 3_500)
+	if err != nil {
+		t.Fatalf("create second archive: %v", err)
+	}
+	if _, err := service2.ResumeArchive(ctx, created2.Run.ID); err != nil {
+		t.Fatalf("archive second run: %v", err)
+	}
+	if _, err := service2.VerifyArchive(ctx, created2.Run.ID); err != nil {
+		t.Fatalf("verify second run: %v", err)
+	}
+	var waitCalls int
+	service2.archive.deleteBatchPause = defaultArchiveDeleteBatchPause
+	service2.archive.deleteBatchWait = func(_ context.Context, pause time.Duration) error {
+		if pause != defaultArchiveDeleteBatchPause {
+			t.Errorf("pause = %v, want %v", pause, defaultArchiveDeleteBatchPause)
+		}
+		waitCalls++
+		return nil
+	}
+	status, err := service2.DeleteArchive(ctx, created2.Run.ID)
+	if err != nil {
+		t.Fatalf("delete second archive: %v", err)
+	}
+	if status.Run.DeletedEventCount != 3 || status.Run.Status != usagearchive.StatusCompleted {
+		t.Fatalf("unexpected final status: %+v", status.Run)
+	}
+	if waitCalls != 2 {
+		t.Fatalf("inter-batch wait calls = %d, want 2 (none after final batch)", waitCalls)
+	}
+}

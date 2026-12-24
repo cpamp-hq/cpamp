@@ -83,7 +83,19 @@ type Admission struct {
 	// fenced, classified and read under the process lock, and the caller may
 	// project public discovery from it instead of re-inspecting a store this
 	// process is already the owner of. It is the evidence, never a grant.
-	Report Report
+	Report     Report
+	walWitness atomic.Pointer[sqlite.ValidatedWALWitness]
+}
+
+// ValidatedWALWitness returns the opaque WAL witness verified under this
+// admission's held process lock, or nil when none was established or after the
+// admission has been closed. Callers must still re-verify live file identity
+// and change stamps via MatchesPaths before skipping a redundant WAL scan.
+func (a *Admission) ValidatedWALWitness() *sqlite.ValidatedWALWitness {
+	if a == nil {
+		return nil
+	}
+	return a.walWitness.Load()
 }
 
 // RetainMarker makes the ownership marker permanent after writable DB open.
@@ -99,8 +111,8 @@ func (a *Admission) Close() error {
 		return nil
 	}
 	a.closeOnce.Do(func() {
+		a.walWitness.Store(nil)
 		if a.fresh && !a.markerPermanent.Load() {
-			// Once database creation was attempted, do not inspect or roll back it.
 			if _, err := os.Lstat(a.paths.Database); os.IsNotExist(err) {
 				// Use an independent, bounded context after caller cancellation.
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -226,14 +238,27 @@ var (
 )
 
 func inspectWithInPlaceWAL(ctx context.Context, paths sqlite.InspectionPaths, options Options, lock *processlock.Lock, createdLock bool, allowInPlaceWALRead bool) (report Report, err error) {
+	return inspectWithInPlaceWALAndWitness(ctx, paths, options, lock, createdLock, allowInPlaceWALRead, nil, nil)
+}
+
+func inspectWithInPlaceWALAndWitness(ctx context.Context, paths sqlite.InspectionPaths, options Options, lock *processlock.Lock, createdLock bool, allowInPlaceWALRead bool, walWitness *sqlite.ValidatedWALWitness, expectedVersion *sqlite.ObservedSourceVersion) (report Report, err error) {
 	if beforeFullSourceInspection != nil {
 		beforeFullSourceInspection()
+	}
+	inPlaceAllowed := allowInPlaceWALRead && lock != nil && !options.readOnlySnapshot && !options.ObserveOnly
+	var witness *sqlite.ValidatedWALWitness
+	var boundVersion *sqlite.ObservedSourceVersion
+	if inPlaceAllowed {
+		witness = walWitness
+		boundVersion = expectedVersion
 	}
 	inspectionOptions := sqlite.InspectionOptions{
 		SourceStopped:       options.SourceStopped,
 		ManagerLock:         lock,
 		ReadOnlySnapshot:    options.readOnlySnapshot,
-		AllowInPlaceWALRead: allowInPlaceWALRead && lock != nil && !options.readOnlySnapshot && !options.ObserveOnly,
+		AllowInPlaceWALRead: inPlaceAllowed,
+		ValidatedWALWitness: witness,
+		ExpectedVersion:     boundVersion,
 	}
 	var observed sqlite.LegacyInspection
 	var credentialRevision string
@@ -397,15 +422,22 @@ func AdmitStartup(ctx context.Context, paths sqlite.InspectionPaths, options Opt
 			return &Admission{Lock: lock, PendingFresh: receipt}, nil
 		}
 	}
+	var freshProvenanceVersion *sqlite.ObservedSourceVersion
+	var freshInPlaceOwned bool
+	if options.FreshAdmission && lock != nil && lockMatchesDatabasePath(lock, paths.Database) {
+		freshProvenanceVersion, freshInPlaceOwned = hasDurableFreshOwnershipProvenance(ctx, paths.Database, lock)
+	}
 	allowInPlaceWALRead := lock != nil &&
 		lockMatchesDatabasePath(lock, paths.Database) &&
-		(upgradeEvidence.inPlaceOwned || hasValidFreshReceipt(lock))
+		(upgradeEvidence.inPlaceOwned || freshInPlaceOwned)
 	if beforeInitializedV2Admission != nil {
 		beforeInitializedV2Admission()
 	}
-	if fastReport, fastAdmitted, fastErr := admitInitializedV2(ctx, paths, options, lock, upgradeStage, allowInPlaceWALRead, upgradeEvidence); fastErr != nil {
+	fastReport, fastAdmitted, fastWitness, fastErr := admitInitializedV2(ctx, paths, options, lock, upgradeStage, allowInPlaceWALRead, upgradeEvidence, freshProvenanceVersion)
+	if fastErr != nil {
 		return nil, fastErr
-	} else if fastAdmitted {
+	}
+	if fastAdmitted {
 		if err := lock.Validate(); err != nil {
 			return nil, err
 		}
@@ -413,16 +445,33 @@ func AdmitStartup(ctx context.Context, paths sqlite.InspectionPaths, options Opt
 			return nil, err
 		}
 		owned = true
-		return &Admission{
+		fastReport.Observed.ClearValidatedWALWitness()
+		admitted := &Admission{
 			Lock:              lock,
 			ConnectionStorage: fastReport.Observed.ConnectionStorage,
 			UpgradeStage:      upgradeStage,
 			UpgradeReason:     upgradeReason,
 			Report:            fastReport,
-		}, nil
+		}
+		admitted.walWitness.Store(fastWitness)
+		return admitted, nil
 	}
-	before, err := inspectWithInPlaceWAL(ctx, paths, options, lock, false, allowInPlaceWALRead)
+	fallbackWitness := fastWitness
+	if fallbackWitness == nil {
+		fallbackWitness = upgradeEvidence.walWitness
+	}
+	fallbackExpectedVersion := freshProvenanceVersion
+	if fallbackExpectedVersion == nil {
+		fallbackExpectedVersion = upgradeEvidence.sourceVersion
+	}
+	before, err := inspectWithInPlaceWALAndWitness(ctx, paths, options, lock, false, allowInPlaceWALRead, fallbackWitness, fallbackExpectedVersion)
 	if err != nil {
+		if errors.Is(err, sqlite.ErrSourceVersionChanged) {
+			if freshProvenanceVersion != nil {
+				return nil, errors.New("Manager source changed after Fresh ownership verification")
+			}
+			return nil, errors.New("Manager source changed after Upgrade operation verification")
+		}
 		return nil, err
 	}
 	if _, isDBUpgrade, _ := unwrapDatabaseUpgradeAdmission(upgradeReader); isDBUpgrade && upgradeStage == UpgradeStageComplete {
@@ -434,6 +483,8 @@ func AdmitStartup(ctx context.Context, paths sqlite.InspectionPaths, options Opt
 		}
 	} else if upgradeEvidence.sourceVersion != nil && !upgradeEvidence.sourceVersion.MatchesInspection(paths.Database, paths.DataKey, before.Observed) {
 		return nil, errors.New("Manager source changed after Upgrade operation verification")
+	} else if freshProvenanceVersion != nil && !freshProvenanceVersion.MatchesInspection(paths.Database, paths.DataKey, before.Observed) {
+		return nil, errors.New("Manager source changed after Fresh ownership verification")
 	}
 	if !options.FreshAdmission && before.Observed.FreshOwnershipCheckpointPresent {
 		return nil, errors.New("Fresh store requires its product-owned admission path")
@@ -498,8 +549,15 @@ func AdmitStartup(ctx context.Context, paths sqlite.InspectionPaths, options Opt
 		freshAdmission.ConnectionStorage = before.Observed.ConnectionStorage
 		return freshAdmission, nil
 	}
-	return &Admission{Lock: lock, ConnectionStorage: before.Observed.ConnectionStorage,
-		UpgradeStage: upgradeStage, UpgradeReason: upgradeReason, Report: before}, nil
+	var admittedWitness *sqlite.ValidatedWALWitness
+	if allowInPlaceWALRead {
+		admittedWitness = before.Observed.ValidatedWALWitness()
+	}
+	before.Observed.ClearValidatedWALWitness()
+	admitted := &Admission{Lock: lock, ConnectionStorage: before.Observed.ConnectionStorage,
+		UpgradeStage: upgradeStage, UpgradeReason: upgradeReason, Report: before}
+	admitted.walWitness.Store(admittedWitness)
+	return admitted, nil
 }
 
 func acquireStartupLock(databasePath string, fresh bool) (*processlock.Lock, error) {

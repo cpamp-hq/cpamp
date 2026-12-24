@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1337,8 +1338,10 @@ func TestNormalizeDeferredUsageEventRowDelegatesToCanonicalNormalizer(t *testing
 	if !row.cacheInputMode.Valid || row.cacheInputMode.String != usage.CacheInputModeSeparate {
 		t.Fatalf("cacheInputMode = %+v, want %q", row.cacheInputMode, usage.CacheInputModeSeparate)
 	}
-	if row.normalizedUncachedInputTokens != 100 || row.normalizedTotalInputTokens != 125 || row.normalizedCacheReadTokens != 25 {
-		t.Fatalf("normalized tokens = (uncached=%d total=%d read=%d), want (100, 125, 25)",
+	if !row.normalizedUncachedInputTokens.Valid || row.normalizedUncachedInputTokens.Int64 != 100 ||
+		!row.normalizedTotalInputTokens.Valid || row.normalizedTotalInputTokens.Int64 != 125 ||
+		!row.normalizedCacheReadTokens.Valid || row.normalizedCacheReadTokens.Int64 != 25 {
+		t.Fatalf("normalized tokens = (uncached=%+v total=%+v read=%+v), want valid (100, 125, 25)",
 			row.normalizedUncachedInputTokens, row.normalizedTotalInputTokens, row.normalizedCacheReadTokens)
 	}
 	if !row.serviceTier.Valid || row.serviceTier.String != "priority" {
@@ -1350,6 +1353,241 @@ func TestNormalizeDeferredUsageEventRowDelegatesToCanonicalNormalizer(t *testing
 	if !row.generate.Valid || row.generate.Int64 != 1 || !row.stream.Valid || row.stream.Int64 != 1 {
 		t.Fatalf("generate/stream = (%+v, %+v), want valid 1/1", row.generate, row.stream)
 	}
+}
+
+func TestNormalizeDeferredUsageEventRowCorrectsDerivedTotalParity(t *testing.T) {
+	baseTS := time.Date(2026, time.December, 20, 12, 0, 0, 0, time.UTC).UnixMilli()
+
+	claudeRow := deferredUsageEventRow{
+		timestampMS:     baseTS,
+		provider:        sql.NullString{String: "anthropic", Valid: true},
+		model:           "claude-sonnet-4-5",
+		inputTokens:     80,
+		outputTokens:    40,
+		reasoningTokens: 10,
+		cacheReadTokens: 20,
+		totalTokens:     130,
+		rawJSON:         sql.NullString{String: `{"model":"claude-sonnet-4-5","tokens":{"input_tokens":80,"output_tokens":40,"reasoning_tokens":10,"cache_read_tokens":20}}`, Valid: true},
+	}
+	normalizeDeferredUsageEventRow(&claudeRow)
+	if !claudeRow.normalizedTotalInputTokens.Valid || claudeRow.normalizedTotalInputTokens.Int64 != 100 || claudeRow.totalTokens != 140 {
+		t.Fatalf("claude deferred row = (I=%+v T=%d), want (100, 140)", claudeRow.normalizedTotalInputTokens, claudeRow.totalTokens)
+	}
+
+	geminiAliasRow := deferredUsageEventRow{
+		timestampMS:     baseTS,
+		authType:        sql.NullString{String: "aistudio", Valid: true},
+		model:           "custom-alias",
+		inputTokens:     100,
+		outputTokens:    30,
+		reasoningTokens: 10,
+		cachedTokens:    20,
+		totalTokens:     0,
+		rawJSON:         sql.NullString{String: `{"model":"custom-alias","auth_type":"aistudio","tokens":{"input_tokens":100,"output_tokens":30,"reasoning_tokens":10,"cached_tokens":20}}`, Valid: true},
+	}
+	normalizeDeferredUsageEventRow(&geminiAliasRow)
+	if !geminiAliasRow.normalizedTotalInputTokens.Valid || geminiAliasRow.normalizedTotalInputTokens.Int64 != 100 || geminiAliasRow.totalTokens != 140 {
+		t.Fatalf("gemini alias deferred row = (I=%+v T=%d), want (100, 140)", geminiAliasRow.normalizedTotalInputTokens, geminiAliasRow.totalTokens)
+	}
+}
+
+func TestDeferredCopyInReconcileVerifyWithCorrectedHotDerivedTotal(t *testing.T) {
+	ctx := context.Background()
+	hotTS := time.Date(2026, time.March, 20, 16, 15, 0, 0, time.UTC)
+	seedHotClaudeSQL := fmt.Sprintf(`insert into usage_events (
+		event_hash, timestamp_ms, timestamp, provider, executor_type, model, requested_model, resolved_model,
+		api_key_hash, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, total_tokens,
+		raw_json, created_at_ms
+	) values (
+		'hot-ta2-claude-130', %d, '%s', 'anthropic', 'claude', 'claude-sonnet-4-5', 'claude-sonnet-4-5', 'claude-sonnet-4-5',
+		'key-ta2', 80, 40, 10, 20, 130,
+		'{"model":"claude-sonnet-4-5","tokens":{"input_tokens":80,"output_tokens":40,"reasoning_tokens":10,"cache_read_tokens":20}}', %d
+	)`, hotTS.UnixMilli(), hotTS.Format(time.RFC3339), hotTS.UnixMilli())
+
+	t.Run("corrected hot derived total passes CopyIn, Reconcile, and Verify", func(t *testing.T) {
+		volume, _, _ := newDeferredLegacyVolume(t, true, true)
+		execRawSQL(t, volume.databasePath(), seedHotClaudeSQL)
+		targetRoot := canonicalTempDir(t)
+		bundleDir := canonicalTempDir(t)
+
+		lock, err := processlock.AcquireExistingReadOnly(volume.databasePath())
+		if err != nil {
+			t.Fatalf("acquire source lock: %v", err)
+		}
+		_, err = CopyIn(ctx, Options{
+			LegacyRoot:      volume.root,
+			DeclaredVersion: pinnedSourceVersion(),
+			TargetRoot:      targetRoot,
+			BundleDir:       bundleDir,
+			HistoryMode:     model.UpgradeHistoryModeDeferred,
+			Lock:            lock,
+		})
+		_ = lock.Close()
+		if err != nil {
+			t.Fatalf("deferred CopyIn: %v", err)
+		}
+
+		targetDBPath := TargetDatabasePath(targetRoot)
+		targetDB, err := managersqlite.Open(targetDBPath)
+		if err != nil {
+			t.Fatalf("open target db: %v", err)
+		}
+		var gotInput, gotTotal int64
+		if err := targetDB.QueryRow(`select normalized_total_input_tokens, total_tokens from usage_events where event_hash = 'hot-ta2-claude-130'`).
+			Scan(&gotInput, &gotTotal); err != nil {
+			_ = targetDB.Close()
+			t.Fatalf("query copied hot Claude event: %v", err)
+		}
+		_ = targetDB.Close()
+		if gotInput != 100 || gotTotal != 140 {
+			t.Fatalf("copied hot Claude event = (I=%d T=%d), want (100, 140)", gotInput, gotTotal)
+		}
+
+		lock, err = processlock.AcquireExistingReadOnly(volume.databasePath())
+		if err != nil {
+			t.Fatalf("acquire source lock for reconcile: %v", err)
+		}
+		targetLock, err := processlock.Acquire(targetDBPath)
+		if err != nil {
+			_ = lock.Close()
+			t.Fatalf("acquire target lock for reconcile: %v", err)
+		}
+		recReport, err := Reconcile(ctx, Options{
+			LegacyRoot: volume.root,
+			TargetRoot: targetRoot,
+			BundleDir:  bundleDir,
+			Lock:       lock,
+			TargetLock: targetLock,
+		})
+		_ = targetLock.Close()
+		_ = lock.Close()
+		if err != nil {
+			t.Fatalf("deferred Reconcile with corrected hot total: %v", err)
+		}
+		if len(recReport.MismatchDays) != 0 || len(recReport.IncompleteDays) != 0 {
+			t.Fatalf("unexpected mismatch/incomplete days: %+v", recReport)
+		}
+
+		_, err = ExternalConnect(ctx, ExternalConnectOptions{
+			TargetRoot:    targetRoot,
+			BaseURL:       verifyExternalAddress,
+			ManagementKey: externalTestKey,
+			observeExternalVersion: func(context.Context, string, string) (cpa.ExternalVersionReport, error) {
+				return cpa.ClassifyExternalVersion("v8.0.55"), nil
+			},
+			readExternalKeys: func(context.Context, string, string) (cpa.ExternalKeySnapshot, error) {
+				return cpa.ExternalKeySnapshot{Keys: []string{"client-key-1"}, SourceSHA256: strings.Repeat("a", 64)}, nil
+			},
+			readV8Config: func(context.Context, string, string) (cpa.V8ConfigObservation, error) {
+				return cpa.V8ConfigObservation{BaseURL: verifyExternalAddress, ClientKeyCount: 1}, nil
+			},
+			proveModelSurface: func(context.Context, string, string) error { return nil },
+		})
+		if err != nil {
+			t.Fatalf("ExternalConnect: %v", err)
+		}
+		key, _, err := security.LoadOrCreateDataKey("", filepath.Join(targetRoot, dataKeyFileName))
+		if err != nil {
+			t.Fatalf("load data key: %v", err)
+		}
+		protector, err := security.NewProtector(key)
+		if err != nil {
+			t.Fatalf("new protector: %v", err)
+		}
+		v2DB, err := managersqlite.Open(targetDBPath)
+		if err != nil {
+			t.Fatalf("open v2 db: %v", err)
+		}
+		if err := store.New(v2DB, protector).SaveManagerConfig(ctx, model.ManagerConfig{
+			CPAConnection: model.ManagerCPAConnectionConfig{
+				CPABaseURL:    verifyExternalAddress,
+				ManagementKey: externalTestKey,
+			},
+		}); err != nil {
+			_ = v2DB.Close()
+			t.Fatalf("save CPA connection: %v", err)
+		}
+		_ = v2DB.Close()
+
+		verifyRes, err := Verify(ctx, VerifyOptions{
+			LegacyRoot:      volume.root,
+			TargetRoot:      targetRoot,
+			ControlBasePath: "/cpamp-deferred-ta2",
+			BundleDir:       bundleDir,
+			observeExternalVersion: func(context.Context, string, string) (cpa.ExternalVersionReport, error) {
+				return cpa.ClassifyExternalVersion("v8.0.55"), nil
+			},
+			readExternalKeys: func(context.Context, string, string) (cpa.ExternalKeySnapshot, error) {
+				return cpa.ExternalKeySnapshot{Keys: []string{"client-key-1"}, SourceSHA256: strings.Repeat("a", 64)}, nil
+			},
+			readV8Config: func(context.Context, string, string) (cpa.V8ConfigObservation, error) {
+				return cpa.V8ConfigObservation{BaseURL: verifyExternalAddress, ClientKeyCount: 1}, nil
+			},
+			proveModelSurface: func(context.Context, string, string) error { return nil },
+		})
+		if err != nil || !verifyRes.Complete || verifyRes.Stage != model.UpgradeStageComplete {
+			t.Fatalf("deferred Verify with corrected hot total = (complete=%t stage=%s err=%v), want complete", verifyRes.Complete, verifyRes.Stage, err)
+		}
+	})
+
+	t.Run("tampering target hot total to normalizable 150 still fails pre-completion Reconcile", func(t *testing.T) {
+		volume, _, _ := newDeferredLegacyVolume(t, true, true)
+		execRawSQL(t, volume.databasePath(), seedHotClaudeSQL)
+		targetRoot := canonicalTempDir(t)
+		bundleDir := canonicalTempDir(t)
+
+		lock, err := processlock.AcquireExistingReadOnly(volume.databasePath())
+		if err != nil {
+			t.Fatalf("acquire source lock: %v", err)
+		}
+		_, err = CopyIn(ctx, Options{
+			LegacyRoot:      volume.root,
+			DeclaredVersion: pinnedSourceVersion(),
+			TargetRoot:      targetRoot,
+			BundleDir:       bundleDir,
+			HistoryMode:     model.UpgradeHistoryModeDeferred,
+			Lock:            lock,
+		})
+		_ = lock.Close()
+		if err != nil {
+			t.Fatalf("deferred CopyIn: %v", err)
+		}
+
+		// Tamper target total_tokens to 150 (a value that normalization would rewrite back to 140),
+		// proving target observation stays raw and catches target corruption.
+		targetDBPath := TargetDatabasePath(targetRoot)
+		tamperDB, err := managersqlite.Open(targetDBPath)
+		if err != nil {
+			t.Fatalf("open target db for tamper check: %v", err)
+		}
+		if _, err := tamperDB.Exec(`update usage_events set total_tokens = 150 where event_hash = 'hot-ta2-claude-130'`); err != nil {
+			_ = tamperDB.Close()
+			t.Fatalf("tamper target hot event: %v", err)
+		}
+		_ = tamperDB.Close()
+
+		lock, err = processlock.AcquireExistingReadOnly(volume.databasePath())
+		if err != nil {
+			t.Fatalf("acquire source lock for tamper reconcile: %v", err)
+		}
+		targetLock, err := processlock.Acquire(targetDBPath)
+		if err != nil {
+			_ = lock.Close()
+			t.Fatalf("acquire target lock for tamper reconcile: %v", err)
+		}
+		tamperReport, tamperErr := Reconcile(ctx, Options{
+			LegacyRoot: volume.root,
+			TargetRoot: targetRoot,
+			BundleDir:  bundleDir,
+			Lock:       lock,
+			TargetLock: targetLock,
+		})
+		_ = targetLock.Close()
+		_ = lock.Close()
+		if tamperErr == nil || len(tamperReport.MismatchDays) == 0 {
+			t.Fatalf("expected tamper reconcile mismatch, got report=%+v err=%v", tamperReport, tamperErr)
+		}
+	})
 }
 
 func TestMaterializeThinTargetVerifiesDigestAndRejectsSymlink(t *testing.T) {

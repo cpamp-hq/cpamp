@@ -1224,10 +1224,10 @@ type deferredUsageEventRow struct {
 	cacheTokens                   int64
 	cacheReadTokens               int64
 	cacheCreationTokens           int64
-	normalizedUncachedInputTokens int64
-	normalizedTotalInputTokens    int64
-	normalizedCacheReadTokens     int64
-	normalizedCacheCreationTokens int64
+	normalizedUncachedInputTokens sql.NullInt64
+	normalizedTotalInputTokens    sql.NullInt64
+	normalizedCacheReadTokens     sql.NullInt64
+	normalizedCacheCreationTokens sql.NullInt64
 	totalTokens                   int64
 	latencyMS                     sql.NullInt64
 	ttftMS                        sql.NullInt64
@@ -1312,10 +1312,10 @@ func buildDeferredUsageEventSelectSQL(cols map[string]bool) string {
 		intExpr("cache_tokens"),
 		intExpr("cache_read_tokens"),
 		intExpr("cache_creation_tokens"),
-		intExpr("normalized_uncached_input_tokens"),
-		intExpr("normalized_total_input_tokens"),
-		intExpr("normalized_cache_read_tokens"),
-		intExpr("normalized_cache_creation_tokens"),
+		expr("normalized_uncached_input_tokens", "null"),
+		expr("normalized_total_input_tokens", "null"),
+		expr("normalized_cache_read_tokens", "null"),
+		expr("normalized_cache_creation_tokens", "null"),
 		intExpr("total_tokens"),
 		expr("latency_ms", "null"),
 		expr("ttft_ms", "null"),
@@ -1366,10 +1366,10 @@ func normalizeDeferredUsageEventRow(row *deferredUsageEventRow) {
 		CacheCreationTokens:           row.cacheCreationTokens,
 		TotalTokens:                   row.totalTokens,
 		RawJSON:                       row.rawJSON,
-		NormalizedUncachedInputTokens: sql.NullInt64{Int64: row.normalizedUncachedInputTokens, Valid: true},
-		NormalizedTotalInputTokens:    sql.NullInt64{Int64: row.normalizedTotalInputTokens, Valid: true},
-		NormalizedCacheReadTokens:     sql.NullInt64{Int64: row.normalizedCacheReadTokens, Valid: true},
-		NormalizedCacheCreationTokens: sql.NullInt64{Int64: row.normalizedCacheCreationTokens, Valid: true},
+		NormalizedUncachedInputTokens: row.normalizedUncachedInputTokens,
+		NormalizedTotalInputTokens:    row.normalizedTotalInputTokens,
+		NormalizedCacheReadTokens:     row.normalizedCacheReadTokens,
+		NormalizedCacheCreationTokens: row.normalizedCacheCreationTokens,
 		ResponseMetadataJSON:          row.responseMetadataJSON,
 		HeaderQuotaRecoverAtMS:        row.headerQuotaRecoverAtMS,
 		HeaderQuotaUsedPercent:        row.headerQuotaUsedPercent,
@@ -1380,10 +1380,11 @@ func normalizeDeferredUsageEventRow(row *deferredUsageEventRow) {
 	}
 	upgradebackfill.NormalizeUsageEventFields(&in)
 	row.cacheInputMode = in.CacheInputMode
-	row.normalizedUncachedInputTokens = in.NormalizedUncachedInputTokens.Int64
-	row.normalizedTotalInputTokens = in.NormalizedTotalInputTokens.Int64
-	row.normalizedCacheReadTokens = in.NormalizedCacheReadTokens.Int64
-	row.normalizedCacheCreationTokens = in.NormalizedCacheCreationTokens.Int64
+	row.normalizedUncachedInputTokens = in.NormalizedUncachedInputTokens
+	row.normalizedTotalInputTokens = in.NormalizedTotalInputTokens
+	row.normalizedCacheReadTokens = in.NormalizedCacheReadTokens
+	row.normalizedCacheCreationTokens = in.NormalizedCacheCreationTokens
+	row.totalTokens = in.TotalTokens
 	row.requestServiceTier = in.RequestServiceTier
 	row.serviceTier = in.ServiceTier
 	row.responseMetadataJSON = in.ResponseMetadataJSON

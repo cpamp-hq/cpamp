@@ -35,7 +35,7 @@ function toValidDate(value: Date | number): Date | null {
   return Number.isNaN(date.getTime()) ? null : date;
 }
 
-function buildLocaleCandidates(locale?: string | null): string | string[] {
+export function buildIntlLocaleCandidates(locale?: string | null): string | string[] {
   const safeLocale = resolveSafeIntlLocale(locale, 'en');
   return safeLocale === 'en' ? 'en' : [safeLocale, 'en'];
 }
@@ -46,7 +46,7 @@ export function formatLocaleNumber(
   options?: Intl.NumberFormatOptions
 ): string {
   if (!Number.isFinite(value)) return String(value);
-  const locales = buildLocaleCandidates(locale);
+  const locales = buildIntlLocaleCandidates(locale);
   try {
     return new Intl.NumberFormat(locales, options).format(value);
   } catch {
@@ -65,7 +65,7 @@ export function formatLocaleDateTime(
 ): string {
   const date = toValidDate(value);
   if (!date) return '';
-  const locales = buildLocaleCandidates(locale);
+  const locales = buildIntlLocaleCandidates(locale);
   try {
     return new Intl.DateTimeFormat(locales, options).format(date);
   } catch {
@@ -99,7 +99,7 @@ export function formatLocaleRelativeTime(
   locale?: string | null,
   options: Intl.RelativeTimeFormatOptions = { numeric: 'always', style: 'long' }
 ): string {
-  const locales = buildLocaleCandidates(locale);
+  const locales = buildIntlLocaleCandidates(locale);
   try {
     return new Intl.RelativeTimeFormat(locales, options).format(value, unit);
   } catch {

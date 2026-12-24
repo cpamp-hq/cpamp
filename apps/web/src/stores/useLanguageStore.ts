@@ -13,26 +13,27 @@ import { getInitialLanguage, isSupportedLanguage } from '@/utils/language';
 
 const safeLanguageStorage: StateStorage = {
   getItem: (name) => {
-    if (typeof localStorage === 'undefined') return null;
     try {
-      return localStorage.getItem(name);
+      return typeof localStorage === 'undefined' ? null : localStorage.getItem(name);
     } catch {
       return null;
     }
   },
   setItem: (name, value) => {
-    if (typeof localStorage === 'undefined') return;
     try {
-      localStorage.setItem(name, value);
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(name, value);
+      }
     } catch {
       // Best-effort persistence: never abort in-memory locale switches or
-      // external-pack cleanup when browser storage throws QuotaExceededError.
+      // external-pack cleanup when browser storage throws QuotaExceededError or SecurityError.
     }
   },
   removeItem: (name) => {
-    if (typeof localStorage === 'undefined') return;
     try {
-      localStorage.removeItem(name);
+      if (typeof localStorage !== 'undefined') {
+        localStorage.removeItem(name);
+      }
     } catch {
       // Best-effort cleanup.
     }

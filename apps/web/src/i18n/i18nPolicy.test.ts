@@ -29,6 +29,7 @@ import {
   formatKeyListFooterCount,
   formatKeyModelsPopoverTitle,
   formatKeyOtherModelsSummary,
+  formatKeyPageSizeOption,
   formatKeyPaginationInfo,
   formatKeySortFieldCalls,
   formatKeyTableCount,
@@ -64,6 +65,7 @@ import { upgradeWizardText } from './upgradeWizard';
 import { useFullWebLanguage } from '@/fullweb/useFullWebLanguage';
 import { isFreshLanguage } from '@/fullweb/freshLanguage';
 import { formatUnixTimestamp } from '@/utils/format';
+import { formatGenericQuotaMetricValue } from '@/utils/quota/genericQuota';
 import { isSupportedLanguage } from '@/utils/language';
 import { useLanguageStore } from '@/stores/useLanguageStore';
 Reflect.set(globalThis, 'IS_REACT_ACT_ENVIRONMENT', true);
@@ -1573,6 +1575,73 @@ describe('I18N-A2 Language Pack v1 contract & pure string leaves', () => {
       unregisterLocaleResources('ja-JP');
     }
 
+
+    // Object or non-plural string at a plural family base / variant path is rejected.
+    expect(
+      validateLanguagePackV1(
+        { ...validPack, translations: { fresh_key_workspace: { tableCount: {} } } },
+        enFlat,
+        { contract }
+      )
+    ).toContain('object value is forbidden at plural message path: fresh_key_workspace.tableCount');
+    expect(
+      validateLanguagePackV1(
+        { ...validPack, translations: { fresh_key_workspace: { tableCount_other: {} } } },
+        enFlat,
+        { contract }
+      )
+    ).toContain(
+      'object value is forbidden where English defines a string message: fresh_key_workspace.tableCount_other'
+    );
+    expect(
+      validateLanguagePackV1(
+        { ...validPack, translations: { fresh_key_workspace: { tableCount_few: {} } } },
+        enFlat,
+        { contract }
+      )
+    ).toContain(
+      'object value is forbidden at plural message path: fresh_key_workspace.tableCount_few'
+    );
+    expect(
+      validateLanguagePackV1(
+        { ...validPack, translations: { fresh_key_workspace: { tableCount: 'raw' } } },
+        enFlat,
+        { contract }
+      )
+    ).toContain(
+      'non-plural string value is forbidden at plural family base: fresh_key_workspace.tableCount'
+    );
+
+    // Reserved Full Web module namespaces nested under `fullweb.*` are rejected by contract
+    // validation and stripped defensively by Full Web bundle projection.
+    expect(
+      validateLanguagePackV1(
+        {
+          ...validPack,
+          translations: {
+            fullweb: {
+              fresh_key_workspace: { pageSizeOption: { label: '件/ページ' } },
+            },
+          },
+        },
+        enFlat,
+        { contract }
+      )
+    ).toContain(
+      'reserved Full Web module namespace cannot be nested under fullweb: fullweb.fresh_key_workspace'
+    );
+    registerLocaleResources('ja-JP', {
+      fullweb: {
+        fresh_key_workspace: { pageSizeOption: { label: '件/ページ' } },
+      },
+    });
+    try {
+      setFullWebLanguage('ja-JP');
+      expect(formatKeyPageSizeOption(20, 'ja-JP')).toBe('20 / page');
+      expect(formatKeyTableCount(2, 'ja-JP')).toBe('2 items');
+    } finally {
+      unregisterLocaleResources('ja-JP');
+    }
     // Large invalid payload with >130,000 dotted keys returns bounded errors without stack overflow.
     const manyDotted: Record<string, string> = {};
     for (let i = 0; i < 130_000; i += 1) {
@@ -1662,6 +1731,10 @@ describe('I18N-A2 open LocaleId, Intl.* helpers, resolveContentLanguage, and key
     expect(formatUnixTimestamp(Math.floor(sampleDate.getTime() / 1000), 'en')).toMatch(
       /\d{1,2}:\d{2}:\d{2}/
     );
+    // Generic quota currency formatting negotiates unsupported BCP-47 tags to 'en'.
+    expect(
+      formatGenericQuotaMetricValue({ value: 1234.56, currency: 'USD', format: 'currency' }, 'qaa-ZZ')
+    ).toBe('$1,234.56');
   });
 
   it('accepts registered external LocaleId in language store, Fresh language guard, and freshKeyWorkspace formatters', () => {
@@ -1799,6 +1872,16 @@ describe('I18N-A2 open LocaleId, Intl.* helpers, resolveContentLanguage, and key
       expect(downstreamListener).toHaveBeenCalledTimes(1);
       expect(freshLanguageStore.getState().language).toBe('en');
       expect(freshConsole.resolvedLanguage).toBe('en');
+
+      // Blocked localStorage getter (SecurityError) must not throw during setLanguage.
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        get() {
+          throw new DOMException('Blocked storage', 'SecurityError');
+        },
+      });
+      expect(() => freshLanguageStore.getState().setLanguage('ru')).not.toThrow();
+      expect(freshLanguageStore.getState().language).toBe('ru');
     } finally {
       throwQuota = false;
       unsubscribe();

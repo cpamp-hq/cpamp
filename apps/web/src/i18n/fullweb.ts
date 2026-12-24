@@ -2,6 +2,8 @@ import { createInstance } from 'i18next';
 import { browserLanguage } from './browserLanguage';
 import { TRANSITIONAL_FALLBACK_LNG } from './fallback';
 import {
+  getExplicitCoordinatedLanguage,
+  hasRegisteredLocaleResource,
   normalizeCoordinatedLanguage,
   registerI18nInstance,
   subscribeCoordinatedLanguage,
@@ -215,7 +217,13 @@ export const fullWebText = (key: keyof typeof enFullweb): string => i18n.t(key);
 export function setFullWebLanguage(language: string) {
   void i18n.changeLanguage(normalizeCoordinatedLanguage(language, i18n));
 }
-export const fullWebLanguage = () => i18n.resolvedLanguage || 'zh-CN';
+export const fullWebLanguage = () => {
+  const active = getExplicitCoordinatedLanguage();
+  if (active && i18n.language === active && hasRegisteredLocaleResource(active)) {
+    return active;
+  }
+  return i18n.resolvedLanguage || 'zh-CN';
+};
 // The Full Web text helpers are plain functions that read `fullWebLanguage()` at
 // render, so a language switch or external pack update only reaches them when
 // the surface that renders them re-renders. A component subscribes here to own

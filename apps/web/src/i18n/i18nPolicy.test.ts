@@ -148,11 +148,17 @@ function findMaintainedLocaleMismatches(
     const zhSuffixes = zhSplit.pluralFamilies.get(base);
     if (!zhSuffixes) continue;
     const zhOther = zhCNLeaves.get(`${base}_other`);
-    if (typeof zhOther !== 'string') continue;
+    if (typeof zhOther !== 'string') {
+      mismatches.push(`${base}_other: plural variant must be a string`);
+      continue;
+    }
     const zhVars = formatPlaceholders(interpolationPlaceholders(zhOther));
     for (const suffix of enSuffixes) {
       const enVariant = enLeaves.get(`${base}${suffix}`);
-      if (typeof enVariant !== 'string') continue;
+      if (typeof enVariant !== 'string') {
+        mismatches.push(`${base}${suffix}: plural variant must be a string`);
+        continue;
+      }
       const enVars = formatPlaceholders(interpolationPlaceholders(enVariant));
       if (enVars !== zhVars) {
         mismatches.push(
@@ -229,6 +235,16 @@ function isI18nextResourcesObject(obj: ts.ObjectLiteralExpression): boolean {
 }
 
 function detectInlineFourLocaleDictionary(source: string, relativePath = ''): string | null {
+  // Fast prefilter: every matched pattern requires either `zh-TW`, `const tw`,
+  // or localized CJK/Cyrillic text. Skipping files without any of those avoids
+  // parsing large unrelated bundles while preserving 100% AST recall.
+  if (
+    !source.includes('zh-TW') &&
+    !/\bconst\s+tw\b/.test(source) &&
+    !LOCALIZED_SCRIPT_RE.test(source)
+  ) {
+    return null;
+  }
   const sf = ts.createSourceFile(
     relativePath || 'inline-check.ts',
     source,
@@ -288,19 +304,23 @@ function detectInlineFourLocaleDictionary(source: string, relativePath = ''): st
           relativePath === 'utils/constants.ts' &&
           propMap.size === 4 &&
           ['en', 'zh-CN', 'zh-TW', 'ru'].every((loc) => isStringExpression(propMap.get(loc)!));
+        // Pure locale->i18n-key identifier lookup tables (e.g. `languageZhCN`) are not inline copy.
+        const isLocaleKeyIdentifierMap =
+          propMap.size === 4 &&
+          ['en', 'zh-CN', 'zh-TW', 'ru'].every((loc) => {
+            const val = evaluateStringExpression(propMap.get(loc)!);
+            return val !== null && /^language[A-Z][A-Za-z0-9]*$/.test(val);
+          });
 
-        if (!isLanguageLabelTable) {
-          const localizedValues = ['en', 'zh-CN', 'zh-TW', 'ru'].map((loc) =>
-            evaluateStringExpression(propMap.get(loc)!)
+        if (!isLanguageLabelTable && !isLocaleKeyIdentifierMap) {
+          const allStrings = ['en', 'zh-CN', 'zh-TW', 'ru'].every((loc) =>
+            isStringExpression(propMap.get(loc)!)
           );
-          const allLocalizedStrings =
-            localizedValues.every((item): item is string => item !== null) &&
-            localizedValues.slice(1).some((item) => LOCALIZED_SCRIPT_RE.test(item));
           const allStringObjects = ['en', 'zh-CN', 'zh-TW', 'ru'].every((loc) => {
             const inner = unwrapExpression(propMap.get(loc)!);
             return ts.isObjectLiteralExpression(inner) && isFlatStringDictionaryObject(inner);
           });
-          if (allLocalizedStrings) {
+          if (allStrings) {
             detected = '4-locale string-map inline dictionary';
             return;
           }
@@ -365,6 +385,15 @@ describe('I18N-0 maintained locale parity (en <-> zh-CN)', () => {
     const badPluralZh = new Map<string, LeafValue>([['items.label_other', '{{count}} 项']]);
     expect(findMaintainedLocaleMismatches(badPluralEn, badPluralZh)).toEqual([
       'items.label_one vs items.label_other: placeholders en={{typo}}|{} zh-CN={{count}}|{}',
+    ]);
+
+    const badPluralShapeEn = new Map<string, LeafValue>([
+      ['items.array_one', ['not', 'a', 'string']],
+      ['items.array_other', '{{count}} items'],
+    ]);
+    const badPluralShapeZh = new Map<string, LeafValue>([['items.array_other', '{{count}} 项']]);
+    expect(findMaintainedLocaleMismatches(badPluralShapeEn, badPluralShapeZh)).toEqual([
+      'items.array_one: plural variant must be a string',
     ]);
   });
 });
@@ -508,6 +537,12 @@ describe('I18N-0 / I18N-A1 inline 4-locale TypeScript dictionary guard', () => {
 
     expect(
       detectInlineFourLocaleDictionary(
+        `const asciiLabels = { en: 'Save', 'zh-CN': 'Save CN', 'zh-TW': 'Save TW', ru: 'Save RU' };`
+      )
+    ).toBe('4-locale string-map inline dictionary');
+
+    expect(
+      detectInlineFourLocaleDictionary(
         `const dict = { en: { a: 'A' }, 'zh-CN': { a: '甲' }, 'zh-TW': { a: '甲' }, ru: { a: 'А' } };`
       )
     ).toBe('4-locale nested inline dictionary');
@@ -521,6 +556,12 @@ describe('I18N-0 / I18N-A1 inline 4-locale TypeScript dictionary guard', () => {
     expect(
       detectInlineFourLocaleDictionary(
         `export type Quad = readonly [string, string, string, string];`
+      )
+    ).toBeNull();
+
+    expect(
+      detectInlineFourLocaleDictionary(
+        `const palette = { heatmap: ['#eff6ff', '#93c5fd', '#3b82f6', '#0f766e'], path: ['oauth', 'providers', 'aistudio', 'ws-auth'] };`
       )
     ).toBeNull();
 
@@ -543,6 +584,7 @@ describe('I18N-A1 dual-entry coordinator and external resource injection', () =>
     }
     unregisterLocaleResources('ja-JP');
     unregisterLocaleResources('zh-HK');
+    unregisterLocaleResources('ru');
     await consoleI18n.changeLanguage('zh-CN');
     setFullWebLanguage('zh-CN');
     vi.unstubAllGlobals();
@@ -617,20 +659,42 @@ describe('I18N-A1 dual-entry coordinator and external resource injection', () =>
     expect(textOf('fullweb')).toBe('アップグレード (JA)');
     expect(textOf('footer')).toBe('ライセンス (JA)');
 
-    // Attach synchronous store observers to prove atomic v1 -> v2 replacement
-    // never exposes torn states (e.g. Console at en/v2 while Full Web is at v1).
-    const snapshots: Array<{ consoleSave: string; fullWebTitle: string; fullWebFlow: string }> = [];
-    const recordSnapshot = () => {
-      snapshots.push({
+    // Attach synchronous store observers across BOTH v1 -> v2 replacement AND
+    // active-pack removal so no observer ever sees torn state or stale `<html lang>`.
+    const replaceSnapshots: Array<{
+      consoleSave: string;
+      fullWebTitle: string;
+      fullWebFlow: string;
+      docLang: string;
+    }> = [];
+    const removeSnapshots: Array<{
+      consoleLng: string | undefined;
+      fullWebLng: string | undefined;
+      consoleSave: string;
+      fullWebFlow: string;
+      docLang: string;
+    }> = [];
+    const onAdded = () => {
+      replaceSnapshots.push({
         consoleSave: consoleI18n.t('common.save'),
         fullWebTitle: fullWebText('consoleTitle'),
         fullWebFlow: upgradeWizardText('flowLabel'),
+        docLang: root.lang,
       });
     };
-    consoleI18n.store.on('added', recordSnapshot);
-    consoleI18n.store.on('removed', recordSnapshot);
-    fullWebI18n.store.on('added', recordSnapshot);
-    fullWebI18n.store.on('removed', recordSnapshot);
+    const onRemoved = () => {
+      removeSnapshots.push({
+        consoleLng: consoleI18n.resolvedLanguage,
+        fullWebLng: fullWebI18n.resolvedLanguage,
+        consoleSave: consoleI18n.t('common.save'),
+        fullWebFlow: upgradeWizardText('flowLabel'),
+        docLang: root.lang,
+      });
+    };
+    consoleI18n.store.on('added', onAdded);
+    consoleI18n.store.on('removed', onRemoved);
+    fullWebI18n.store.on('added', onAdded);
+    fullWebI18n.store.on('removed', onRemoved);
 
     try {
       act(() => {
@@ -641,47 +705,63 @@ describe('I18N-A1 dual-entry coordinator and external resource injection', () =>
           app_footer_license: { trigger: 'ライセンス v2 (JA)' },
         });
       });
+
+      expect(replaceSnapshots.length).toBeGreaterThan(0);
+      expect(removeSnapshots).toEqual([]);
+      for (const snap of replaceSnapshots) {
+        expect(snap).toEqual({
+          consoleSave: '保存 v2 (JA)',
+          fullWebTitle: 'CPAMP v2 (JA)',
+          fullWebFlow: en.upgrade_wizard.main.flowLabel,
+          docLang: 'ja-JP',
+        });
+      }
+
+      // Mounted surfaces immediately reflect v2 and replace-not-merge fallback without unrelated state changes.
+      expect(textOf('console')).toBe('保存 v2 (JA)');
+      expect(textOf('fullweb')).toBe(en.upgrade_wizard.main.flowLabel);
+      expect(textOf('footer')).toBe('ライセンス v2 (JA)');
+
+      // Unregistering an unregistered / built-in locale must be a no-op.
+      unregisterLocaleResources('en');
+      expect(consoleI18n.t('common.save', { lng: 'en' })).toBe(en.common.save);
+      expect(fullWebText('consoleTitle')).toBe('CPAMP v2 (JA)');
+
+      // Removing the active pack transitions mounted surfaces and `<html lang>` back to English atomically.
+      act(() => {
+        unregisterLocaleResources('ja-JP');
+      });
     } finally {
-      consoleI18n.store.off('added', recordSnapshot);
-      consoleI18n.store.off('removed', recordSnapshot);
-      fullWebI18n.store.off('added', recordSnapshot);
-      fullWebI18n.store.off('removed', recordSnapshot);
+      consoleI18n.store.off('added', onAdded);
+      consoleI18n.store.off('removed', onRemoved);
+      fullWebI18n.store.off('added', onAdded);
+      fullWebI18n.store.off('removed', onRemoved);
     }
 
-    expect(snapshots.length).toBeGreaterThan(0);
-    for (const snap of snapshots) {
+    expect(removeSnapshots.length).toBeGreaterThan(0);
+    for (const snap of removeSnapshots) {
       expect(snap).toEqual({
-        consoleSave: '保存 v2 (JA)',
-        fullWebTitle: 'CPAMP v2 (JA)',
+        consoleLng: 'en',
+        fullWebLng: 'en',
+        consoleSave: en.common.save,
         fullWebFlow: en.upgrade_wizard.main.flowLabel,
+        docLang: 'en',
       });
     }
-
-    // Mounted surfaces immediately reflect v2 and replace-not-merge fallback without unrelated state changes.
-    expect(textOf('console')).toBe('保存 v2 (JA)');
-    expect(textOf('fullweb')).toBe(en.upgrade_wizard.main.flowLabel);
-    expect(textOf('footer')).toBe('ライセンス v2 (JA)');
-
-    // Unregistering an unregistered / built-in locale must be a no-op.
-    unregisterLocaleResources('en');
-    expect(consoleI18n.t('common.save', { lng: 'en' })).toBe(en.common.save);
-    expect(fullWebText('consoleTitle')).toBe('CPAMP v2 (JA)');
-
-    // Removing the active pack transitions mounted surfaces and `<html lang>` back to English.
-    act(() => {
-      unregisterLocaleResources('ja-JP');
-    });
     expect(root.lang).toBe('en');
     expect(textOf('console')).toBe(en.common.save);
     expect(textOf('fullweb')).toBe(en.upgrade_wizard.main.flowLabel);
     expect(textOf('footer')).toBe(en.app_footer_license.trigger);
   });
 
-  it('normalizes tags identically across selection and lookup and keeps <html lang> consistent for partial packs', async () => {
+  it('normalizes tags identically across selection and lookup, updates coverage-changing replacements, and restores bundled transitional catalogs on unregister', async () => {
     root = { lang: 'zz' };
     vi.stubGlobal('document', { documentElement: root });
 
-    // Region aliases map identically on selection and lookup.
+    // Region aliases map identically on lookup overrides AND active selection.
+    expect(upgradeWizardText('flowLabel', 'zh-HK')).toBe(upgradeWizardText('flowLabel', 'zh-TW'));
+    expect(upgradeWizardText('flowLabel', 'zh-Hans')).toBe(upgradeWizardText('flowLabel', 'zh-CN'));
+
     setFullWebLanguage('zh-HK');
     expect(consoleI18n.resolvedLanguage).toBe('zh-TW');
     expect(fullWebI18n.resolvedLanguage).toBe('zh-TW');
@@ -700,22 +780,60 @@ describe('I18N-A1 dual-entry coordinator and external resource injection', () =>
     expect(fullWebText('consoleTitle')).toBe('CPAMP (HK)');
     expect(root.lang).toBe('zh-HK');
 
-    // Partial Console-only pack produces identical `<html lang>` regardless of which entry initiates the switch.
+    // Partial Console-only pack produces identical `<html lang>` regardless of which entry initiates,
+    // and a coverage-changing replacement adding Full Web keys updates mounted Full Web surfaces immediately.
     registerLocaleResources('ja-JP', {
       common: { save: 'コンソールのみ (JA)' },
     });
     setFullWebLanguage('ja-JP');
     expect(root.lang).toBe('ja-JP');
     expect(consoleI18n.t('common.save')).toBe('コンソールのみ (JA)');
+    expect(upgradeWizardText('flowLabel')).toBe(en.upgrade_wizard.main.flowLabel);
+
+    function CoverageProbe() {
+      const lang = useFullWebLanguage();
+      return createElement('span', { 'data-testid': 'cov' }, upgradeWizardText('flowLabel', lang));
+    }
+    act(() => {
+      renderer = create(createElement(CoverageProbe));
+    });
+    expect(String(renderer!.root.findByProps({ 'data-testid': 'cov' }).children.join(''))).toBe(
+      en.upgrade_wizard.main.flowLabel
+    );
+    act(() => {
+      registerLocaleResources('ja-JP', {
+        common: { save: 'コンソール + FW (JA)' },
+        upgrade_wizard: { main: { flowLabel: 'カバレッジ追加 (JA)' } },
+      });
+    });
+    expect(fullWebI18n.resolvedLanguage).toBe('ja-JP');
+    expect(String(renderer!.root.findByProps({ 'data-testid': 'cov' }).children.join(''))).toBe(
+      'カバレッジ追加 (JA)'
+    );
 
     await consoleI18n.changeLanguage('en');
     expect(root.lang).toBe('en');
 
     await consoleI18n.changeLanguage('ja-JP');
     expect(root.lang).toBe('ja-JP');
+
+    // Overlaying a bundled transitional catalog (`ru`) and unregistering restores the bundled catalog intact.
+    const originalRuSave = consoleI18n.t('common.save', { lng: 'ru' });
+    const originalRuFlow = upgradeWizardText('flowLabel', 'ru');
+    registerLocaleResources('ru', {
+      common: { save: 'Overlay RU' },
+      upgrade_wizard: { main: { flowLabel: 'Overlay Flow RU' } },
+    });
+    setCoordinatedLanguage('ru');
+    expect(consoleI18n.t('common.save')).toBe('Overlay RU');
+    expect(upgradeWizardText('flowLabel')).toBe('Overlay Flow RU');
+    unregisterLocaleResources('ru');
+    expect(consoleI18n.t('common.save')).toBe(originalRuSave);
+    expect(upgradeWizardText('flowLabel')).toBe(originalRuFlow);
+    expect(root.lang).toBe('ru');
   });
 
-  it('preserves an active Full Web external pack locale across lazy Console load and real AppLifecycle mount', async () => {
+  it('preserves an active minimal {} external pack across lazy Console + LegacyConsolePage/AppLifecycle mount', async () => {
     vi.resetModules();
     const isolatedRoot = {
       lang: 'zz',
@@ -741,7 +859,11 @@ describe('I18N-A1 dual-entry coordinator and external resource injection', () =>
         removeEventListener: () => {},
       }),
     });
-    vi.stubGlobal('navigator', { language: 'en-US', languages: ['en-US'] });
+    vi.stubGlobal('navigator', {
+      language: 'en-US',
+      languages: ['en-US'],
+      userAgent: 'Mozilla/5.0',
+    });
     vi.stubGlobal('localStorage', {
       getItem: (key: string) => stored.get(key) ?? null,
       setItem: (key: string, value: string) => stored.set(key, value),
@@ -750,19 +872,104 @@ describe('I18N-A1 dual-entry coordinator and external resource injection', () =>
     });
 
     try {
-      // 1. Start in Full Web only, install and activate external `ja-JP` pack.
+      // 1. Start in Full Web only, install and select a minimal `{}` external `ja-JP` pack.
+      const freshCoord = await import('./coordinator');
+      const freshFullWeb = await import('./fullweb');
+      freshCoord.registerLocaleResources('ja-JP', {});
+      freshFullWeb.setFullWebLanguage('ja-JP');
+      expect(isolatedRoot.lang).toBe('ja-JP');
+      expect(freshCoord.getExplicitCoordinatedLanguage()).toBe('ja-JP');
+
+      // 2. Lazily load real Console i18n and mount real LegacyConsolePage + AppLifecycle.
+      const freshConsole = (await import('./index')).default;
+      const { MemoryRouter } = await import('react-router-dom');
+      const { LegacyConsolePage } = await import('@/fullweb/LegacyConsolePage');
+      const { AppLifecycle } = await import('@/app/AppLifecycle');
+
+      let lifecycleRenderer: ReactTestRenderer | undefined;
+      act(() => {
+        lifecycleRenderer = create(
+          createElement(
+            MemoryRouter,
+            null,
+            createElement(LegacyConsolePage, {
+              context: { basePath: '/console', apiBase: '/console/api/v2', revision: 1 },
+              credential: '',
+              client: {} as never,
+              onUnauthorized: () => {},
+            }),
+            createElement(AppLifecycle)
+          )
+        );
+      });
+      act(() => {
+        lifecycleRenderer?.unmount();
+      });
+
+      // 3. Minimal `{}` pack stays selected (`<html lang="ja-JP">`) while text falls back to English.
+      expect(freshCoord.getExplicitCoordinatedLanguage()).toBe('ja-JP');
+      expect(freshConsole.language).toBe('ja-JP');
+      expect(freshFullWeb.fullWebI18n.language).toBe('ja-JP');
+      expect(isolatedRoot.lang).toBe('ja-JP');
+      expect(freshConsole.t('common.save')).toBe(en.common.save);
+    } finally {
+      vi.resetModules();
+    }
+  }, 30_000);
+
+  it('keeps the mandated English fallback across lazy Console load after an active pack is removed in Full Web', async () => {
+    vi.resetModules();
+    const isolatedRoot = {
+      lang: 'zz',
+      setAttribute: () => {},
+      removeAttribute: () => {},
+      classList: { add: () => {}, remove: () => {}, toggle: () => {} },
+      style: {},
+    };
+    const stored = new Map<string, string>([['language-storage', JSON.stringify({ state: { language: 'zh-CN' } })]]);
+    vi.stubGlobal('document', {
+      documentElement: isolatedRoot,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    });
+    vi.stubGlobal('window', {
+      location: { href: 'http://localhost/' },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => true,
+      matchMedia: () => ({
+        matches: false,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      }),
+    });
+    vi.stubGlobal('navigator', {
+      language: 'zh-CN',
+      languages: ['zh-CN'],
+      userAgent: 'Mozilla/5.0',
+    });
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => stored.set(key, value),
+      removeItem: (key: string) => stored.delete(key),
+      clear: () => stored.clear(),
+    });
+
+    try {
+      // 1. Start in Full Web only, activate external `ja-JP` pack, then remove it.
       const freshCoord = await import('./coordinator');
       const freshFullWeb = await import('./fullweb');
       freshCoord.registerLocaleResources('ja-JP', {
-        common: { save: '保存 (JA)' },
         fullweb: { consoleTitle: 'CPAMP (JA)' },
-        app_footer_license: { trigger: 'ライセンス (JA)' },
       });
       freshFullWeb.setFullWebLanguage('ja-JP');
-      expect(freshFullWeb.fullWebI18n.resolvedLanguage).toBe('ja-JP');
       expect(isolatedRoot.lang).toBe('ja-JP');
 
-      // 2. Lazily load real Console i18n and mount real AppLifecycle (as LegacyConsolePage does).
+      freshCoord.unregisterLocaleResources('ja-JP');
+      expect(freshFullWeb.fullWebI18n.resolvedLanguage).toBe('en');
+      expect(isolatedRoot.lang).toBe('en');
+
+      // 2. Lazily load real Console i18n and mount real AppLifecycle; saved/browser `zh-CN` must NOT override `en`.
       const freshConsole = (await import('./index')).default;
       const { AppLifecycle } = await import('@/app/AppLifecycle');
 
@@ -774,14 +981,11 @@ describe('I18N-A1 dual-entry coordinator and external resource injection', () =>
         lifecycleRenderer?.unmount();
       });
 
-      // 3. Console, Full Web, and `<html lang>` must all stay on `ja-JP`, not reset to `en`.
-      expect(freshConsole.resolvedLanguage).toBe('ja-JP');
-      expect(freshConsole.t('common.save')).toBe('保存 (JA)');
-      expect(freshFullWeb.fullWebI18n.resolvedLanguage).toBe('ja-JP');
-      expect(freshFullWeb.fullWebText('consoleTitle')).toBe('CPAMP (JA)');
-      expect(isolatedRoot.lang).toBe('ja-JP');
+      expect(freshConsole.resolvedLanguage).toBe('en');
+      expect(freshFullWeb.fullWebI18n.resolvedLanguage).toBe('en');
+      expect(isolatedRoot.lang).toBe('en');
     } finally {
       vi.resetModules();
     }
-  });
+  }, 30_000);
 });

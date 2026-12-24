@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -66,7 +65,7 @@ func (s *FileRuntimeTokenSource) Token(ctx context.Context) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	data, err := os.ReadFile(s.path)
+	data, err := readBoundedRegularTokenFile(s.path)
 	if err != nil {
 		return "", fmt.Errorf("read Runtime transport token file: %w", err)
 	}

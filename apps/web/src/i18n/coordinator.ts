@@ -335,21 +335,20 @@ export function unregisterLocaleResources(locale: string): void {
     return;
   }
 
-  const wasActive =
+  // Determine active-pack removal from the selected locale only — never from a
+  // parent/fallback `resolvedLanguage` (e.g. removing fallback `pt` while
+  // `pt-BR` remains installed and selected must preserve `pt-BR`).
+  const wasSelected =
     coordinatedLanguage === trimmed ||
-    [...instances.values()].some(
-      (entry) => entry.instance.language === trimmed || entry.instance.resolvedLanguage === trimmed
-    );
+    [...instances.values()].some((entry) => entry.instance.language === trimmed);
 
-  // Phase 2: if the removed external pack was active, lock the coordinated
+  // Phase 2: if the removed external pack was selected, lock the coordinated
   // fallback to `en` (so any lazily mounted entry keeps `en` rather than
   // reverting to saved/browser defaults) and update `<html lang>` before
-  // transitioning instances. Because Phase 1 already removed the bundle from
-  // every store, all `t()` lookups and `<html lang>` already resolve to `en`
-  // even during per-instance `languageChanged` events; cross-entry settled
-  // `resolvedLanguage` atomicity is guaranteed on `removed` and coordinator
-  // subscriber notifications once all instances finish transitioning.
-  if (wasActive) {
+  // transitioning instances. Otherwise refresh any entry whose fallback
+  // `resolvedLanguage` pointed at the removed parent pack without altering the
+  // still-valid selection.
+  if (wasSelected) {
     coordinatedLanguage = 'en';
     syncingLanguage = true;
     applyDocumentLanguage();
@@ -360,6 +359,17 @@ export function unregisterLocaleResources(locale: string): void {
           entry.instance.resolvedLanguage === trimmed
         ) {
           void entry.instance.changeLanguage('en');
+        }
+      }
+    } finally {
+      syncingLanguage = false;
+    }
+  } else {
+    syncingLanguage = true;
+    try {
+      for (const entry of instances.values()) {
+        if (entry.instance.resolvedLanguage === trimmed && entry.instance.language) {
+          void entry.instance.changeLanguage(entry.instance.language);
         }
       }
     } finally {
@@ -393,6 +403,10 @@ export function setCoordinatedLanguage(language: string): void {
  */
 export function getExplicitCoordinatedLanguage(): string | null {
   return coordinatedLanguage;
+}
+
+export function isCoordinatorSyncing(): boolean {
+  return syncingLanguage;
 }
 
 export function getCoordinatedLanguage(fallback = 'zh-CN'): string {

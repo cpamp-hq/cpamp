@@ -10,6 +10,8 @@ import { TRANSITIONAL_FALLBACK_LNG } from './fallback';
 import consoleI18n from './index';
 import { fullWebI18n, fullWebText, setFullWebLanguage } from './fullweb';
 import {
+  getExplicitCoordinatedLanguage,
+  registerI18nInstance,
   registerLocaleResources,
   setCoordinatedLanguage,
   unregisterLocaleResources,
@@ -594,6 +596,9 @@ describe('I18N-A1 dual-entry coordinator and external resource injection', () =>
     unregisterLocaleResources('ja-JP');
     unregisterLocaleResources('zh-HK');
     unregisterLocaleResources('ru');
+    unregisterLocaleResources('ru-RU');
+    unregisterLocaleResources('pt');
+    unregisterLocaleResources('pt-BR');
     await consoleI18n.changeLanguage('zh-CN');
     setFullWebLanguage('zh-CN');
     vi.unstubAllGlobals();
@@ -964,8 +969,8 @@ describe('I18N-A1 dual-entry coordinator and external resource injection', () =>
       expect(isolatedRoot.lang).toBe('ja-JP');
       expect(freshConsole.t('common.save')).toBe(en.common.save);
 
-      // 4. Full-Web-only partial pack also survives real FullWebLoginPage + FullWebUpgradeHeader mount
-      //    without losing its Full Web translations or resetting `<html lang>`.
+      // 4. Full-Web-only partial pack also survives real LegacyConsolePage + FullWebLoginPage +
+      //    FullWebUpgradeHeader mount without losing its Full Web translations or resetting `<html lang>`.
       freshCoord.registerLocaleResources('ja-JP', {
         fullweb: { consoleTitle: 'CPAMP 部分 (JA)' },
         upgrade_wizard: { main: { flowLabel: 'アップグレード部分 (JA)' } },
@@ -975,7 +980,17 @@ describe('I18N-A1 dual-entry coordinator and external resource injection', () =>
           createElement(
             'div',
             null,
-            createElement(MemoryRouter, null, createElement(FullWebUpgradeHeader)),
+            createElement(
+              MemoryRouter,
+              null,
+              createElement(LegacyConsolePage, {
+                context: { basePath: '/console', apiBase: '/console/api/v2', revision: 1 },
+                credential: '',
+                client: {} as never,
+                onUnauthorized: () => {},
+              }),
+              createElement(FullWebUpgradeHeader)
+            ),
             createElement(FullWebLoginPage, { adapter: noopAdapter })
           )
         );
@@ -983,6 +998,7 @@ describe('I18N-A1 dual-entry coordinator and external resource injection', () =>
       act(() => {
         lifecycleRenderer?.unmount();
       });
+      expect(freshCoord.getExplicitCoordinatedLanguage()).toBe('ja-JP');
       expect(isolatedRoot.lang).toBe('ja-JP');
       expect(freshFullWeb.fullWebText('consoleTitle')).toBe('CPAMP 部分 (JA)');
       expect(freshUpgradeText('flowLabel')).toBe('アップグレード部分 (JA)');
@@ -1063,4 +1079,123 @@ describe('I18N-A1 dual-entry coordinator and external resource injection', () =>
       vi.resetModules();
     }
   }, 30_000);
+
+  it('preserves a selected regional pack when its fallback parent pack is unregistered across mounted and lazy entries', () => {
+    root = { lang: 'zz' };
+    vi.stubGlobal('document', { documentElement: root });
+
+    registerLocaleResources('pt', {
+      fullweb: { consoleTitle: 'CPAMP (PT)' },
+      upgrade_wizard: { main: { flowLabel: 'Atualização (PT)' } },
+    });
+    registerLocaleResources('pt-BR', {
+      common: { save: 'Salvar (PT-BR)' },
+    });
+
+    setCoordinatedLanguage('pt-BR');
+    expect(getExplicitCoordinatedLanguage()).toBe('pt-BR');
+    expect(consoleI18n.language).toBe('pt-BR');
+    expect(fullWebI18n.language).toBe('pt-BR');
+    expect(consoleI18n.t('common.save')).toBe('Salvar (PT-BR)');
+    expect(fullWebText('consoleTitle')).toBe('CPAMP (PT)');
+    expect(root.lang).toBe('pt-BR');
+
+    // Removing fallback `pt` must NOT invalidate the still-installed `pt-BR` selection.
+    unregisterLocaleResources('pt');
+    expect(getExplicitCoordinatedLanguage()).toBe('pt-BR');
+    expect(consoleI18n.language).toBe('pt-BR');
+    expect(consoleI18n.resolvedLanguage).toBe('pt-BR');
+    expect(fullWebI18n.language).toBe('pt-BR');
+    expect(fullWebI18n.resolvedLanguage).toBe('en');
+    expect(root.lang).toBe('pt-BR');
+    expect(consoleI18n.t('common.save')).toBe('Salvar (PT-BR)');
+    expect(fullWebText('consoleTitle')).toBe(en.fullweb.consoleTitle);
+
+    // A lazily registered entry must still inherit `pt-BR`, not `en`.
+    const lazyInstance = createInstance();
+    void lazyInstance.init({
+      resources: { en: { translation: { common: { save: 'Save' } } } },
+      lng: 'en',
+      fallbackLng: TRANSITIONAL_FALLBACK_LNG,
+      initAsync: false,
+      interpolation: { escapeValue: false },
+    });
+    const unregisterLazy = registerI18nInstance({ id: 'test-lazy-ptbr', instance: lazyInstance });
+    try {
+      expect(lazyInstance.language).toBe('pt-BR');
+      expect(lazyInstance.resolvedLanguage).toBe('pt-BR');
+      expect(lazyInstance.t('common.save')).toBe('Salvar (PT-BR)');
+    } finally {
+      unregisterLazy();
+    }
+  });
+
+  it('keeps regional-alias active pack removal (zh-HK and ru-RU) consistent inside synchronous languageChanged and removed observers', () => {
+    root = { lang: 'zz' };
+    vi.stubGlobal('document', { documentElement: root });
+
+    for (const locale of ['zh-HK', 'ru-RU'] as const) {
+      registerLocaleResources(locale, {
+        common: { save: `Save (${locale})` },
+        upgrade_wizard: { main: { flowLabel: `Flow (${locale})` } },
+      });
+      setCoordinatedLanguage(locale);
+      expect(root.lang).toBe(locale);
+
+      const duringLanguageChanged: Array<{ flow: string; save: string; docLang: string }> = [];
+      const duringRemoved: Array<{
+        consoleLng: string | undefined;
+        fullWebLng: string | undefined;
+        flow: string;
+        docLang: string;
+      }> = [];
+
+      const onLangChanged = () => {
+        duringLanguageChanged.push({
+          flow: upgradeWizardText('flowLabel'),
+          save: consoleI18n.t('common.save'),
+          docLang: root.lang,
+        });
+      };
+      const onRemoved = () => {
+        duringRemoved.push({
+          consoleLng: consoleI18n.resolvedLanguage,
+          fullWebLng: fullWebI18n.resolvedLanguage,
+          flow: upgradeWizardText('flowLabel'),
+          docLang: root.lang,
+        });
+      };
+
+      consoleI18n.on('languageChanged', onLangChanged);
+      fullWebI18n.on('languageChanged', onLangChanged);
+      consoleI18n.store.on('removed', onRemoved);
+      fullWebI18n.store.on('removed', onRemoved);
+      try {
+        unregisterLocaleResources(locale);
+      } finally {
+        consoleI18n.off('languageChanged', onLangChanged);
+        fullWebI18n.off('languageChanged', onLangChanged);
+        consoleI18n.store.off('removed', onRemoved);
+        fullWebI18n.store.off('removed', onRemoved);
+      }
+
+      expect(duringLanguageChanged.length).toBeGreaterThan(0);
+      for (const snap of duringLanguageChanged) {
+        expect(snap, `${locale} languageChanged snapshot`).toEqual({
+          flow: en.upgrade_wizard.main.flowLabel,
+          save: en.common.save,
+          docLang: 'en',
+        });
+      }
+      expect(duringRemoved.length).toBeGreaterThan(0);
+      for (const snap of duringRemoved) {
+        expect(snap, `${locale} removed snapshot`).toEqual({
+          consoleLng: 'en',
+          fullWebLng: 'en',
+          flow: en.upgrade_wizard.main.flowLabel,
+          docLang: 'en',
+        });
+      }
+    }
+  });
 });

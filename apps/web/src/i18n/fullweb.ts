@@ -4,6 +4,7 @@ import { TRANSITIONAL_FALLBACK_LNG } from './fallback';
 import {
   getExplicitCoordinatedLanguage,
   hasRegisteredLocaleResource,
+  isCoordinatorSyncing,
   normalizeCoordinatedLanguage,
   registerI18nInstance,
   subscribeCoordinatedLanguage,
@@ -219,7 +220,10 @@ export function setFullWebLanguage(language: string) {
 }
 export const fullWebLanguage = () => {
   const active = getExplicitCoordinatedLanguage();
-  if (active && i18n.language === active && hasRegisteredLocaleResource(active)) {
+  if (
+    active &&
+    (isCoordinatorSyncing() || (i18n.language === active && hasRegisteredLocaleResource(active)))
+  ) {
     return active;
   }
   return i18n.resolvedLanguage || 'zh-CN';

@@ -6,6 +6,7 @@ import {
   isReservedLocaleId,
   type LocaleId,
 } from './locale';
+import { installDeterministicPluralRules } from './runtime/pluralRules';
 export type LocaleResourceTree = Record<string, unknown>;
 
 export interface RegisteredI18nEntry {
@@ -192,6 +193,7 @@ export function registerI18nInstance(entry: RegisteredI18nEntry): () => void {
     existingCleanup();
   }
 
+  installDeterministicPluralRules(entry.instance);
   instances.set(entry.id, entry);
 
   for (const [locale, bundle] of registeredBundles.entries()) {

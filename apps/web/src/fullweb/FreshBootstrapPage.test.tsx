@@ -1161,8 +1161,11 @@ describe('FreshBootstrapPage product preview workflow', () => {
     // script instead of keeping the previous one.
     expect(wizard).toMatch(CYRILLIC);
     expect(wizard).not.toMatch(CJK);
-    // The same persisted store the Console header menu writes.
-    expect(JSON.parse(storage.get(FRESH_LANGUAGE_STORAGE_KEY) ?? '').state.language).toBe('ru');
+    // The dedicated v2 language preference key shared with the Console store.
+    expect(JSON.parse(storage.get(FRESH_LANGUAGE_STORAGE_KEY) ?? '')).toEqual({
+      version: 1,
+      selectedLocale: 'ru',
+    });
     await act(async () => renderer.unmount());
 
     // A fresh document starts on that stored choice, not the browser language.
@@ -1175,10 +1178,9 @@ describe('FreshBootstrapPage product preview workflow', () => {
   it('renders Traditional Chinese copy distinct from Simplified when the Console stores zh-TW', async () => {
     storage.set(
       FRESH_LANGUAGE_STORAGE_KEY,
-      JSON.stringify({ state: { language: 'zh-TW' }, version: 0 })
+      JSON.stringify({ version: 1, selectedLocale: 'zh-TW' })
     );
     expect(activateFreshLanguage()).toBe('zh-TW');
-
     const renderGate = async (language: 'zh-CN' | 'zh-TW') => {
       setFullWebLanguage(language);
       let renderer!: ReactTestRenderer;
@@ -1389,11 +1391,11 @@ describe('FreshBootstrapPage product preview workflow', () => {
       await act(async () => switcher.props.onChange({ target: { value: language } }));
       // The page's own control kept the choice and wrote the Console's store.
       expect(findByTestId(renderer.root, 'bootstrap-language').props.value).toBe(language);
-      expect(JSON.parse(localStorage.getItem(FRESH_LANGUAGE_STORAGE_KEY) ?? 'null')).toMatchObject({
-        state: { language },
+      expect(JSON.parse(localStorage.getItem(FRESH_LANGUAGE_STORAGE_KEY) ?? 'null')).toEqual({
+        version: 1,
+        selectedLocale: language,
       });
     };
-
     const simplified = snapshot('zh-CN');
     await switchTo('zh-TW');
     const traditional = snapshot('zh-TW');

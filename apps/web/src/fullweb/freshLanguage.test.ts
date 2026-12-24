@@ -3,12 +3,13 @@ import { getInitialLanguage } from '../utils/language';
 import { fullWebLanguage, setFullWebLanguage } from '../i18n/fullweb';
 import {
   FRESH_LANGUAGE_STORAGE_KEY,
+  LEGACY_FRESH_LANGUAGE_STORAGE_KEY,
   activateFreshLanguage,
   isFreshLanguage,
   persistFreshLanguage,
   persistedFreshLanguage,
+  persistedSelectedFreshLocale,
 } from './freshLanguage';
-
 const storage = new Map<string, string>();
 
 describe('Bootstrap entry language preference', () => {
@@ -40,40 +41,58 @@ describe('Bootstrap entry language preference', () => {
     expect(useLanguageStore.getState().language).toBe('ru');
   });
 
-  it('reads payloads the Console store and older builds leave behind', () => {
+  it('reads dedicated v2 preference payloads and legacy payloads read-only', () => {
     persistFreshLanguage('ru');
     expect(persistedFreshLanguage()).toBe('ru');
+    expect(JSON.parse(storage.get(FRESH_LANGUAGE_STORAGE_KEY) ?? '')).toEqual({
+      version: 1,
+      selectedLocale: 'ru',
+    });
 
-    // An older plain value still resolves; an unsupported one never does.
-    storage.set(FRESH_LANGUAGE_STORAGE_KEY, 'en');
+    // Legacy plain and zustand payloads remain readable when v2 key is absent.
+    storage.clear();
+    storage.set(LEGACY_FRESH_LANGUAGE_STORAGE_KEY, 'en');
     expect(persistedFreshLanguage()).toBe('en');
-    storage.set(FRESH_LANGUAGE_STORAGE_KEY, JSON.stringify({ state: { language: 'fr' } }));
+    storage.set(LEGACY_FRESH_LANGUAGE_STORAGE_KEY, JSON.stringify({ state: { language: 'fr' } }));
     expect(persistedFreshLanguage()).toBeNull();
-    storage.set(FRESH_LANGUAGE_STORAGE_KEY, 'not-json');
+    expect(persistedSelectedFreshLocale()).toBe('fr');
+    storage.set(LEGACY_FRESH_LANGUAGE_STORAGE_KEY, 'not-json');
     expect(persistedFreshLanguage()).toBeNull();
   });
 
-  it('keeps the rest of the stored Console state when writing the language', () => {
-    storage.set(
-      FRESH_LANGUAGE_STORAGE_KEY,
-      JSON.stringify({ state: { language: 'zh-CN', sidebarCollapsed: true }, version: 3 })
-    );
+  it('writes only the dedicated v2 preference key without overwriting legacy cli-proxy-language', () => {
+    const legacyPayload = JSON.stringify({
+      state: { language: 'zh-TW', sidebarCollapsed: true },
+      version: 3,
+    });
+    storage.set(LEGACY_FRESH_LANGUAGE_STORAGE_KEY, legacyPayload);
 
     persistFreshLanguage('ru');
 
     expect(JSON.parse(storage.get(FRESH_LANGUAGE_STORAGE_KEY) ?? '')).toEqual({
-      state: { language: 'ru', sidebarCollapsed: true },
-      version: 3,
+      version: 1,
+      selectedLocale: 'ru',
     });
+    expect(storage.get(LEGACY_FRESH_LANGUAGE_STORAGE_KEY)).toBe(legacyPayload);
   });
 
-  it('selects the stored language for the first Bootstrap render', () => {
-    storage.set(FRESH_LANGUAGE_STORAGE_KEY, JSON.stringify({ state: { language: 'zh-TW' } }));
+  it('selects the stored language for the first Bootstrap render and falls back to en for unhydrated external locales', () => {
+    storage.set(
+      LEGACY_FRESH_LANGUAGE_STORAGE_KEY,
+      JSON.stringify({ state: { language: 'zh-TW' } })
+    );
 
     expect(activateFreshLanguage()).toBe('zh-TW');
     expect(fullWebLanguage()).toBe('zh-TW');
-  });
 
+    storage.set(
+      FRESH_LANGUAGE_STORAGE_KEY,
+      JSON.stringify({ version: 1, selectedLocale: 'ja-JP' })
+    );
+    expect(activateFreshLanguage()).toBe('en');
+    expect(fullWebLanguage()).toBe('en');
+    expect(persistedSelectedFreshLocale()).toBe('ja-JP');
+  });
   it('falls back to the browser language when the page may not touch storage', () => {
     vi.stubGlobal('navigator', { languages: ['ru-RU'], language: 'ru-RU' });
     // A blocked or opaque origin throws on the global property itself, before

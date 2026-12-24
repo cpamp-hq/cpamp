@@ -55,6 +55,7 @@ import {
   type LanguageRuntimeState,
   type LanguageRuntimeStatus,
   type PreferenceSource,
+  type StorageWriteResult,
   type UninstallPackResult,
 } from './types';
 import {
@@ -178,9 +179,15 @@ export function createLanguagePackRuntime(
   let mutationChain: Promise<unknown> = Promise.resolve();
   let bootstrapInFlight: Promise<LanguageRuntimeState> | null = null;
   let selectionGeneration = 0;
-  let packMutationEpoch = 0;
+  const localeMutationEpoch = new Map<string, number>();
+  const activeLocaleMutations = new Set<string>();
   let internalCoordinatorUpdate = false;
   const listeners = new Set<() => void>();
+
+  const getLocaleEpoch = (locale: LocaleId): number => localeMutationEpoch.get(locale) ?? 0;
+  const bumpLocaleEpoch = (locale: LocaleId): void => {
+    localeMutationEpoch.set(locale, getLocaleEpoch(locale) + 1);
+  };
   const emit = () => {
     for (const listener of listeners) {
       try {
@@ -219,9 +226,15 @@ export function createLanguagePackRuntime(
     timeoutMs: number,
     generation: number
   ): Promise<LanguageRuntimeState> => {
-    const startPackEpoch = packMutationEpoch;
+    const startEpoch = getLocaleEpoch(locale);
     if (!storage.isAvailable()) {
-      if (generation !== selectionGeneration || startPackEpoch !== packMutationEpoch) return state;
+      if (
+        generation !== selectionGeneration ||
+        activeLocaleMutations.has(locale) ||
+        getLocaleEpoch(locale) !== startEpoch
+      ) {
+        return state;
+      }
       applyCoordinatorLocale('en');
       setState({
         selectedLocale: locale,
@@ -272,11 +285,13 @@ export function createLanguagePackRuntime(
       })(),
       timeoutMs
     );
-
-    if (generation !== selectionGeneration || startPackEpoch !== packMutationEpoch) {
+    if (
+      generation !== selectionGeneration ||
+      activeLocaleMutations.has(locale) ||
+      getLocaleEpoch(locale) !== startEpoch
+    ) {
       return state;
     }
-
     if (bounded.timedOut) {
       applyCoordinatorLocale('en');
       setState({
@@ -372,10 +387,14 @@ export function createLanguagePackRuntime(
     timeoutMs: number,
     generation: number
   ): Promise<void> => {
-    if (!storage.isAvailable() || hasRegisteredLocaleResource(locale)) {
+    if (
+      !storage.isAvailable() ||
+      hasRegisteredLocaleResource(locale) ||
+      activeLocaleMutations.has(locale)
+    ) {
       return;
     }
-    const startPackEpoch = packMutationEpoch;
+    const startEpoch = getLocaleEpoch(locale);
     const bounded = await runBounded(
       (async () => {
         const readResult = await storage.getPack(locale);
@@ -404,7 +423,8 @@ export function createLanguagePackRuntime(
     );
     if (
       generation !== selectionGeneration ||
-      startPackEpoch !== packMutationEpoch ||
+      activeLocaleMutations.has(locale) ||
+      getLocaleEpoch(locale) !== startEpoch ||
       bounded.timedOut ||
       bounded.error ||
       !bounded.value
@@ -565,15 +585,24 @@ export function createLanguagePackRuntime(
       installedAt: now(),
       translations: pack.translations,
     };
-    // Invalidate any older in-flight hydration before committing to storage.
-    packMutationEpoch += 1;
-    // Persist FIRST with atomic single-transaction source-conflict checking so
-    // concurrent same-origin tabs cannot silently overwrite Community <-> Custom
-    // packs. Any conflict or storage failure aborts cleanly before mutating
-    // runtime i18next bundles or the active language.
-    const writeResult = await storage.putPack(record, {
-      allowSourceChange: Boolean(installOptions.replaceExisting),
-    });
+    // Guard the storage commit window with per-locale mutation tracking so no
+    // concurrent same-locale hydration can overwrite the committed pack, while
+    // unrelated locales remain unaffected.
+    activeLocaleMutations.add(canonical);
+    bumpLocaleEpoch(canonical);
+    let writeResult: StorageWriteResult;
+    try {
+      // Persist FIRST with atomic single-transaction source-conflict checking so
+      // concurrent same-origin tabs cannot silently overwrite Community <-> Custom
+      // packs. Any conflict or storage failure aborts cleanly before mutating
+      // runtime i18next bundles or the active language.
+      writeResult = await storage.putPack(record, {
+        allowSourceChange: Boolean(installOptions.replaceExisting),
+      });
+    } finally {
+      bumpLocaleEpoch(canonical);
+      activeLocaleMutations.delete(canonical);
+    }
     if (!writeResult.ok) {
       if (writeResult.conflict) {
         return {
@@ -939,118 +968,123 @@ export function createLanguagePackRuntime(
             message: 'IndexedDB is unavailable; language pack cannot be uninstalled',
           };
         }
-        // Invalidate any in-flight external or transitional overlay hydration
-        // before inspecting/removing resources so an older hydration cannot
-        // resurrect a pack after uninstall succeeds.
-        packMutationEpoch += 1;
-
-        const existingRead = await storage.getPack(canonical);
-        const previousLiveBundle = getRegisteredLocaleResource(canonical);
-        const hadInMemory = previousLiveBundle !== null;
-        if (!existingRead.ok && !existingRead.corrupted && !hadInMemory) {
-          if (existingRead.unavailable) {
-            setState({ storageAvailable: false });
+        // Gate the ENTIRE uninstall window (read -> unregister -> delete) for
+        // this locale so no hydration starting before OR during uninstall can
+        // read the pre-delete record and resurrect it after deletion succeeds.
+        activeLocaleMutations.add(canonical);
+        bumpLocaleEpoch(canonical);
+        try {
+          const existingRead = await storage.getPack(canonical);
+          const previousLiveBundle = getRegisteredLocaleResource(canonical);
+          const hadInMemory = previousLiveBundle !== null;
+          if (!existingRead.ok && !existingRead.corrupted && !hadInMemory) {
+            if (existingRead.unavailable) {
+              setState({ storageAvailable: false });
+            }
+            return {
+              ok: false,
+              code: existingRead.unavailable ? 'storage_unavailable' : 'storage_error',
+              message: existingRead.error ?? 'Failed to inspect language pack before uninstall',
+            };
           }
-          return {
-            ok: false,
-            code: existingRead.unavailable ? 'storage_unavailable' : 'storage_error',
-            message: existingRead.error ?? 'Failed to inspect language pack before uninstall',
-          };
-        }
-        const existingRecord = existingRead.ok ? existingRead.value : null;
-        const hadRecord = Boolean(existingRecord || existingRead.corrupted);
-        const rollbackBundle = previousLiveBundle ?? existingRecord?.translations ?? null;
-        const isActiveOrSelected =
-          state.activeLocale === canonical ||
-          state.selectedLocale === canonical ||
-          getCoordinatedLanguage('en') === canonical;
+          const existingRecord = existingRead.ok ? existingRead.value : null;
+          const hadRecord = Boolean(existingRecord || existingRead.corrupted);
+          const rollbackBundle = previousLiveBundle ?? existingRecord?.translations ?? null;
+          const isActiveOrSelected =
+            state.activeLocale === canonical ||
+            state.selectedLocale === canonical ||
+            getCoordinatedLanguage('en') === canonical;
 
-        const isTransitional = isTransitionalBundledLocale(canonical);
-        const prevSelected = state.selectedLocale;
-        const prevActive = state.activeLocale;
-        const prevStatus = state.status;
-        const prevError = state.error;
+          const isTransitional = isTransitionalBundledLocale(canonical);
+          const prevSelected = state.selectedLocale;
+          const prevActive = state.activeLocale;
+          const prevStatus = state.status;
+          const prevError = state.error;
 
-        let fellBackTo: LocaleId | null = null;
-        let uninstallGeneration: number | null = null;
+          let fellBackTo: LocaleId | null = null;
+          let uninstallGeneration: number | null = null;
 
-        // 1. If removing the currently active non-bundled external pack, switch
-        //    safely back to `'en'` BEFORE removing in-memory resources and storage.
-        if (isActiveOrSelected && !isTransitional) {
-          fellBackTo = 'en';
-          uninstallGeneration = ++selectionGeneration;
-          applyCoordinatorLocale('en');
-          if (state.selectedLocale === canonical) {
-            writeLanguagePreference('en');
+          // 1. If removing the currently active non-bundled external pack, switch
+          //    safely back to `'en'` BEFORE removing in-memory resources and storage.
+          if (isActiveOrSelected && !isTransitional) {
+            fellBackTo = 'en';
+            uninstallGeneration = ++selectionGeneration;
+            applyCoordinatorLocale('en');
+            if (state.selectedLocale === canonical) {
+              writeLanguagePreference('en');
+            }
+            setState({
+              selectedLocale: state.selectedLocale === canonical ? 'en' : state.selectedLocale,
+              activeLocale: 'en',
+              status: 'ready',
+              error: null,
+            });
           }
-          setState({
-            selectedLocale: state.selectedLocale === canonical ? 'en' : state.selectedLocale,
-            activeLocale: 'en',
-            status: 'ready',
-            error: null,
-          });
-        }
 
-        // 2. Remove in-memory resources (for transitional locales, coordinator
-        //    automatically restores the original bundled catalog).
-        if (hadInMemory) {
-          internalCoordinatorUpdate = true;
-          try {
-            unregisterLocaleResources(canonical);
-          } finally {
-            internalCoordinatorUpdate = false;
-          }
-        }
-
-        // 3. Delete record from IndexedDB; if deletion fails, restore the
-        //    captured live bundle and only revert active selection if no newer
-        //    user selection occurred while storage deletion was in flight.
-        const deleteResult = await storage.deletePack(canonical);
-        if (!deleteResult.ok) {
-          const selectionUnchanged =
-            uninstallGeneration === null || selectionGeneration === uninstallGeneration;
-          if (hadInMemory && rollbackBundle) {
+          // 2. Remove in-memory resources (for transitional locales, coordinator
+          //    automatically restores the original bundled catalog).
+          if (hadInMemory) {
             internalCoordinatorUpdate = true;
             try {
-              registerLocaleResources(canonical, rollbackBundle);
-              if (fellBackTo && selectionUnchanged) {
-                setCoordinatedLanguage(prevActive);
-              }
+              unregisterLocaleResources(canonical);
             } finally {
               internalCoordinatorUpdate = false;
             }
           }
-          if (fellBackTo && selectionUnchanged) {
-            if (prevSelected === canonical) {
-              writeLanguagePreference(prevSelected);
-            }
-            setState({
-              selectedLocale: prevSelected,
-              activeLocale: prevActive,
-              status: prevStatus,
-              error: prevError,
-            });
-          }
-          if (deleteResult.unavailable) {
-            setState({ storageAvailable: false });
-          }
-          return {
-            ok: false,
-            code: deleteResult.unavailable ? 'storage_unavailable' : 'storage_error',
-            message: deleteResult.error ?? 'Failed to remove language pack from IndexedDB',
-          };
-        }
-        setState({
-          installedPacks: state.installedPacks.filter((item) => item.locale !== canonical),
-          storageAvailable: true,
-        });
 
-        return {
-          ok: true,
-          locale: canonical,
-          removed: hadRecord || hadInMemory,
-          fellBackTo,
-        };
+          // 3. Delete record from IndexedDB; if deletion fails, restore the
+          //    captured live bundle and only revert active selection if no newer
+          //    user selection occurred while storage deletion was in flight.
+          const deleteResult = await storage.deletePack(canonical);
+          if (!deleteResult.ok) {
+            const selectionUnchanged =
+              uninstallGeneration === null || selectionGeneration === uninstallGeneration;
+            if (hadInMemory && rollbackBundle) {
+              internalCoordinatorUpdate = true;
+              try {
+                registerLocaleResources(canonical, rollbackBundle);
+                if (fellBackTo && selectionUnchanged) {
+                  setCoordinatedLanguage(prevActive);
+                }
+              } finally {
+                internalCoordinatorUpdate = false;
+              }
+            }
+            if (fellBackTo && selectionUnchanged) {
+              if (prevSelected === canonical) {
+                writeLanguagePreference(prevSelected);
+              }
+              setState({
+                selectedLocale: prevSelected,
+                activeLocale: prevActive,
+                status: prevStatus,
+                error: prevError,
+              });
+            }
+            if (deleteResult.unavailable) {
+              setState({ storageAvailable: false });
+            }
+            return {
+              ok: false,
+              code: deleteResult.unavailable ? 'storage_unavailable' : 'storage_error',
+              message: deleteResult.error ?? 'Failed to remove language pack from IndexedDB',
+            };
+          }
+          setState({
+            installedPacks: state.installedPacks.filter((item) => item.locale !== canonical),
+            storageAvailable: true,
+          });
+
+          return {
+            ok: true,
+            locale: canonical,
+            removed: hadRecord || hadInMemory,
+            fellBackTo,
+          };
+        } finally {
+          bumpLocaleEpoch(canonical);
+          activeLocaleMutations.delete(canonical);
+        }
       });
     },
 

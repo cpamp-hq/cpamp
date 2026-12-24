@@ -785,4 +785,87 @@ describe('Shared Browser Language Pack Runtime (I18N-B)', () => {
       'A&amp;B'
     );
   });
+
+  it('blocks zh-TW overlay hydration started during an in-flight uninstall read and isolates unrelated locale mutations', async () => {
+    const baseStorage = createMemoryPackStorage();
+    const installer = createTrackedRuntime(baseStorage);
+    await installer.installPack(
+      makePack('zh-TW', '繁體中文（自訂）', { common: { save: '自訂覆寫' } }),
+      { source: 'custom', activate: false }
+    );
+    await installer.installPack(
+      makePack('ja-JP', '日本語', { common: { save: '保存テスト' } }),
+      { source: 'custom', activate: false }
+    );
+    unregisterLocaleResources('zh-TW');
+    unregisterLocaleResources('ja-JP');
+    setCoordinatedLanguage('zh-CN');
+
+    // 1. Start uninstallPack('zh-TW') and pause inside its storage.getPack read.
+    //    Start selectLocale('zh-TW') while uninstall is paused, then let uninstall finish.
+    let signalUninstallRead!: () => void;
+    const uninstallReadReached = new Promise<void>((resolve) => {
+      signalUninstallRead = resolve;
+    });
+    let releaseUninstallRead!: () => void;
+    const uninstallReadGate = new Promise<void>((resolve) => {
+      releaseUninstallRead = resolve;
+    });
+    let signalJaRead!: () => void;
+    const jaReadReached = new Promise<void>((resolve) => {
+      signalJaRead = resolve;
+    });
+    let releaseJaRead!: () => void;
+    const jaReadGate = new Promise<void>((resolve) => {
+      releaseJaRead = resolve;
+    });
+
+    let pausedUninstallOnce = false;
+    let pausedJaOnce = false;
+    const gatedStorage: LanguagePackStorage = {
+      ...baseStorage,
+      async getPack(locale) {
+        if (locale === 'zh-TW' && !pausedUninstallOnce) {
+          pausedUninstallOnce = true;
+          signalUninstallRead();
+          await uninstallReadGate;
+        }
+        if (locale === 'ja-JP' && !pausedJaOnce) {
+          pausedJaOnce = true;
+          signalJaRead();
+          await jaReadGate;
+        }
+        return baseStorage.getPack(locale);
+      },
+    };
+    const runtime = createTrackedRuntime(gatedStorage, 5000);
+
+    const pendingUninstall = runtime.uninstallPack('zh-TW');
+    await uninstallReadReached;
+    // Attempt to select/hydrate zh-TW while uninstallPack('zh-TW') is awaiting getPack.
+    const pendingSelectZhTw = runtime.selectLocale('zh-TW');
+    releaseUninstallRead();
+
+    expect(await pendingUninstall).toMatchObject({ ok: true, locale: 'zh-TW', removed: true });
+    await pendingSelectZhTw;
+    expect(hasRegisteredLocaleResource('zh-TW')).toBe(false);
+    expect(consoleI18n.t('common.save')).not.toBe('自訂覆寫');
+
+    // 2. Selecting external ja-JP must NOT be dropped or left stuck in 'loading'
+    //    when an unrelated locale (ko-KR) is installed concurrently.
+    const pendingJaSelect = runtime.selectLocale('ja-JP');
+    await jaReadReached;
+    expect(runtime.getState().status).toBe('loading');
+    const koInstall = await runtime.installPack(
+      makePack('ko-KR', '한국어', { common: { save: '저장' } }),
+      { source: 'custom', activate: false }
+    );
+    expect(koInstall.ok).toBe(true);
+    releaseJaRead();
+
+    const jaState = await pendingJaSelect;
+    expect(jaState.status).toBe('ready');
+    expect(jaState.activeLocale).toBe('ja-JP');
+    expect(consoleI18n.t('common.save')).toBe('保存テスト');
+  });
 });

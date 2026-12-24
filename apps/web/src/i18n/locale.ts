@@ -34,6 +34,29 @@ export const TRANSITIONAL_BUNDLED_LOCALES = [
   'ru',
 ] as const satisfies readonly TransitionalBundledLocale[];
 
+/**
+ * Top-level module namespaces projected directly onto the Full Web i18next root.
+ * Shared by `fullweb.ts` and `messageContract.ts` so `fullweb.*` keys can never
+ * shadow or collide with top-level Full Web module namespaces.
+ */
+export const FULLWEB_MODULE_NAMESPACES = [
+  'app_footer_license',
+  'bootstrap_discovery',
+  'bootstrap_journey',
+  'configuration_reference',
+  'configuration_workspace',
+  'console_shell',
+  'console_workspace',
+  'fresh_access_info',
+  'fresh_adopt',
+  'fresh_artifact',
+  'fresh_bootstrap',
+  'fresh_external',
+  'fresh_key_workspace',
+  'upgrade_entry',
+  'upgrade_wizard',
+] as const;
+
 export const MIN_LOCALE_LENGTH = 2;
 export const MAX_LOCALE_LENGTH = 64;
 

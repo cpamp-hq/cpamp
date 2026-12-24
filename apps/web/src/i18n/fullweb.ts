@@ -10,6 +10,7 @@ import {
   subscribeCoordinatedLanguage,
   type LocaleResourceTree,
 } from './coordinator';
+import { FULLWEB_MODULE_NAMESPACES } from './locale';
 import {
   app_footer_license as zhCNAppFooterLicense,
   bootstrap_discovery as zhCNBootstrapDiscovery,
@@ -83,32 +84,19 @@ import {
   upgrade_wizard as ruUpgradeWizard,
 } from './locales/ru.json';
 
-const FULLWEB_MODULE_NAMESPACES = [
-  'app_footer_license',
-  'bootstrap_discovery',
-  'bootstrap_journey',
-  'configuration_reference',
-  'configuration_workspace',
-  'console_shell',
-  'console_workspace',
-  'fresh_access_info',
-  'fresh_adopt',
-  'fresh_artifact',
-  'fresh_bootstrap',
-  'fresh_external',
-  'fresh_key_workspace',
-  'upgrade_entry',
-  'upgrade_wizard',
-] as const;
-
 function projectFullWebBundle(root: LocaleResourceTree): LocaleResourceTree {
   const fullwebSection =
     root.fullweb && typeof root.fullweb === 'object' && !Array.isArray(root.fullweb)
       ? (root.fullweb as LocaleResourceTree)
       : {};
-  const projected: LocaleResourceTree = { ...fullwebSection };
+  const projected: LocaleResourceTree = {};
+  for (const key of Object.keys(fullwebSection)) {
+    if (!(FULLWEB_MODULE_NAMESPACES as readonly string[]).includes(key)) {
+      projected[key] = fullwebSection[key];
+    }
+  }
   for (const ns of FULLWEB_MODULE_NAMESPACES) {
-    if (root[ns] !== undefined) {
+    if (Object.prototype.hasOwnProperty.call(root, ns) && root[ns] !== undefined) {
       projected[ns] = root[ns];
     }
   }

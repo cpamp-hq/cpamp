@@ -14,7 +14,7 @@
  * - strict `<Trans>` tag validation (paired, attribute-free, non-self-closing, non-numeric, allowlisted tags only)
  */
 
-import { canonicalizeLocale, isBuiltInLocale } from './locale';
+import { FULLWEB_MODULE_NAMESPACES, canonicalizeLocale, isBuiltInLocale } from './locale';
 
 export const LANGUAGE_PACK_SCHEMA_VERSION = 1 as const;
 export const MESSAGE_CONTRACT_VERSION = 1 as const;
@@ -414,14 +414,41 @@ export function validateTranslationsAgainstBaseline(
   appendErrors(errors, flattened.errors);
   const target = flattened.messages;
 
-  // 0. Reject object nodes placed at known English string paths (including `{}`)
-  //    and string leaves placed where English defines a namespace object.
+  const pluralFamilies = contract?.pluralFamilies ?? extractEnglishPluralFamilies(sourceMessages);
+  const pluralBaseSet = new Set(pluralFamilies);
+  const pluralVariantSet = new Set<string>();
+  for (const base of pluralFamilies) {
+    for (const suffix of PLURAL_SUFFIXES) {
+      pluralVariantSet.add(`${base}${suffix}`);
+    }
+  }
+  const reservedFullWebPrefixes = FULLWEB_MODULE_NAMESPACES.map((ns) => `fullweb.${ns}`);
+  const isReservedFullWebPath = (path: string): boolean =>
+    reservedFullWebPrefixes.some((prefix) => path === prefix || path.startsWith(`${prefix}.`));
+
+  // 0. Reject object nodes placed at English string paths, plural family bases,
+  //    plural variant paths, or reserved Full Web module namespaces under `fullweb.*`;
+  //    likewise reject string leaves placed at namespace objects, plural bases, or
+  //    reserved `fullweb.*` paths.
   for (const objectPath of flattened.objectPaths) {
     if (sourceMessages.has(objectPath)) {
       if (
         !appendError(
           errors,
           `object value is forbidden where English defines a string message: ${objectPath}`
+        )
+      ) {
+        return errors;
+      }
+    } else if (pluralBaseSet.has(objectPath) || pluralVariantSet.has(objectPath)) {
+      if (!appendError(errors, `object value is forbidden at plural message path: ${objectPath}`)) {
+        return errors;
+      }
+    } else if (isReservedFullWebPath(objectPath)) {
+      if (
+        !appendError(
+          errors,
+          `reserved Full Web module namespace cannot be nested under fullweb: ${objectPath}`
         )
       ) {
         return errors;
@@ -439,9 +466,21 @@ export function validateTranslationsAgainstBaseline(
       ) {
         return errors;
       }
+    } else if (pluralBaseSet.has(key) && !sourceMessages.has(key)) {
+      if (!appendError(errors, `non-plural string value is forbidden at plural family base: ${key}`)) {
+        return errors;
+      }
+    } else if (isReservedFullWebPath(key)) {
+      if (
+        !appendError(
+          errors,
+          `reserved Full Web module namespace cannot be nested under fullweb: ${key}`
+        )
+      ) {
+        return errors;
+      }
     }
   }
-
   // 1. Interpolation placeholder validation (`{{double}}` and `{single}`).
   for (const [key, targetMessage] of target.entries()) {
     const sourceMessage = sourceMessages.get(key);
@@ -464,7 +503,6 @@ export function validateTranslationsAgainstBaseline(
   }
 
   // 2. Plural family completeness + cross-category placeholder validation.
-  const pluralFamilies = contract?.pluralFamilies ?? extractEnglishPluralFamilies(sourceMessages);
   const requiredCategories = new Intl.PluralRules(canonical).resolvedOptions().pluralCategories;
   for (const base of pluralFamilies) {
     const targetSuffixes = PLURAL_SUFFIXES.filter((suffix) => target.has(`${base}${suffix}`));

@@ -1,10 +1,8 @@
 import { BrowserRouter, MemoryRouter } from 'react-router-dom';
-import { useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import '../i18n';
 import { AppLifecycle } from '../app/AppLifecycle';
 import { LoginPage, type ConsoleLoginAdapter } from '../features/login/LoginPage';
-import { setFullWebLanguage } from '../i18n/fullweb';
 import { useLanguageStore } from '../stores/useLanguageStore';
 import { useThemeStore } from '../stores/useThemeStore';
 import { LANGUAGE_LABEL_KEYS, LANGUAGE_ORDER } from '../utils/constants';
@@ -20,9 +18,6 @@ export function FullWebUpgradeHeader() {
   const setLanguage = useLanguageStore((state) => state.setLanguage);
   const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
   const setTheme = useThemeStore((state) => state.setTheme);
-  useEffect(() => {
-    setFullWebLanguage(language);
-  }, [language]);
   return (
     <>
       <AppLifecycle />
@@ -59,13 +54,6 @@ export function FullWebUpgradeHeader() {
 }
 
 export function FullWebLoginPage({ adapter }: { adapter: ConsoleLoginAdapter }) {
-  const { i18n } = useTranslation();
-  const language = i18n.resolvedLanguage || i18n.language;
-  useEffect(() => {
-    // The existing login owns language selection. Carry it into the Fresh
-    // journey rather than switching back to navigator.language after login.
-    setFullWebLanguage(language);
-  }, [language]);
   const Router = typeof window.history?.replaceState === 'function' ? BrowserRouter : MemoryRouter;
   return (
     <Router>

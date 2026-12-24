@@ -276,7 +276,7 @@ function sanitizeMimeTypeToken(raw: string | null): string | undefined {
   return MIME_TYPE_TOKEN_RE.test(firstSegment) ? firstSegment : undefined;
 }
 
-function formatDiscoveryFailure(failure: DiscoveryFailure, language: Language): string {
+function formatDiscoveryFailure(failure: DiscoveryFailure, language: string): string {
   switch (failure.kind) {
     case 'http_status':
       if (failure.status === 401 || failure.status === 403) {
@@ -331,7 +331,7 @@ export function FreshBootstrapPage({ handoff, transport }: FreshBootstrapPagePro
   // so this is the same choice the Console header menu shows. Selecting here
   // re-renders every Bootstrap and wizard string and writes that same store.
   const activeLanguage = useFullWebLanguage();
-  const language: Language = isFreshLanguage(activeLanguage) ? activeLanguage : 'zh-CN';
+  const selectorLanguage: Language = isFreshLanguage(activeLanguage) ? activeLanguage : 'en';
   const startedRef = useRef(false);
   const changeLanguage = useCallback((next: string) => {
     if (!isFreshLanguage(next)) return;
@@ -491,7 +491,7 @@ export function FreshBootstrapPage({ handoff, transport }: FreshBootstrapPagePro
               data-testid="bootstrap-language"
               aria-label={bootstrapText('languageSwitch')}
               title={bootstrapText('languageSwitch')}
-              value={language}
+              value={selectorLanguage}
               onChange={(event) => changeLanguage(event.target.value)}
             >
               {FRESH_LANGUAGES.map((value) => (
@@ -692,7 +692,7 @@ docker start <v2_container>`}
                                 className="alert-desc"
                                 data-testid="bootstrap-discovery-diagnostic"
                               >
-                                {formatDiscoveryFailure(discoveryFailure, language)}
+                                {formatDiscoveryFailure(discoveryFailure, activeLanguage)}
                               </div>
                             )}
                           {discoveryChecked &&

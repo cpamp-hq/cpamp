@@ -235,12 +235,13 @@ function isI18nextResourcesObject(obj: ts.ObjectLiteralExpression): boolean {
 }
 
 function detectInlineFourLocaleDictionary(source: string, relativePath = ''): string | null {
-  // Fast prefilter: every matched pattern requires either `zh-TW`, `const tw`,
-  // or localized CJK/Cyrillic text. Skipping files without any of those avoids
-  // parsing large unrelated bundles while preserving 100% AST recall.
+  // Fast prefilter: every matched pattern requires either `zh-TW`, a `tw`
+  // locale table binding, or localized CJK/Cyrillic text. Skipping files
+  // without any of those avoids parsing large unrelated bundles while
+  // preserving 100% AST recall.
   if (
     !source.includes('zh-TW') &&
-    !/\bconst\s+tw\b/.test(source) &&
+    !/\btw\b/.test(source) &&
     !LOCALIZED_SCRIPT_RE.test(source)
   ) {
     return null;
@@ -555,13 +556,21 @@ describe('I18N-0 / I18N-A1 inline 4-locale TypeScript dictionary guard', () => {
 
     expect(
       detectInlineFourLocaleDictionary(
+        `const en = { a: 'A' }, zh = { a: 'B' }, tw = { a: 'C' }, ru = { a: 'D' };`
+      )
+    ).toBe('en/zh/tw/ru const inline tables');
+
+    expect(
+      detectInlineFourLocaleDictionary(
         `export type Quad = readonly [string, string, string, string];`
       )
     ).toBeNull();
 
+    // Include a prefilter-passing token (`zh-TW`) so this runtime tuple literal
+    // actually enters the AST visitor and proves AST-level rejection.
     expect(
       detectInlineFourLocaleDictionary(
-        `const palette = { heatmap: ['#eff6ff', '#93c5fd', '#3b82f6', '#0f766e'], path: ['oauth', 'providers', 'aistudio', 'ws-auth'] };`
+        `const localeHint = 'zh-TW'; const palette = { heatmap: ['#eff6ff', '#93c5fd', '#3b82f6', '#0f766e'], path: ['oauth', 'providers', 'aistudio', 'ws-auth'] };`
       )
     ).toBeNull();
 
@@ -691,6 +700,18 @@ describe('I18N-A1 dual-entry coordinator and external resource injection', () =>
         docLang: root.lang,
       });
     };
+    const langChangeSnapshots: Array<{
+      consoleSave: string;
+      fullWebFlow: string;
+      docLang: string;
+    }> = [];
+    const onLanguageChanged = () => {
+      langChangeSnapshots.push({
+        consoleSave: consoleI18n.t('common.save'),
+        fullWebFlow: upgradeWizardText('flowLabel'),
+        docLang: root.lang,
+      });
+    };
     consoleI18n.store.on('added', onAdded);
     consoleI18n.store.on('removed', onRemoved);
     fullWebI18n.store.on('added', onAdded);
@@ -727,17 +748,31 @@ describe('I18N-A1 dual-entry coordinator and external resource injection', () =>
       expect(consoleI18n.t('common.save', { lng: 'en' })).toBe(en.common.save);
       expect(fullWebText('consoleTitle')).toBe('CPAMP v2 (JA)');
 
-      // Removing the active pack transitions mounted surfaces and `<html lang>` back to English atomically.
+      // Removing the active pack transitions lookups and `<html lang>` before any
+      // `languageChanged` or `removed` observer fires, and settles both entries
+      // before `removed` observers run.
+      consoleI18n.on('languageChanged', onLanguageChanged);
+      fullWebI18n.on('languageChanged', onLanguageChanged);
       act(() => {
         unregisterLocaleResources('ja-JP');
       });
     } finally {
+      consoleI18n.off('languageChanged', onLanguageChanged);
+      fullWebI18n.off('languageChanged', onLanguageChanged);
       consoleI18n.store.off('added', onAdded);
       consoleI18n.store.off('removed', onRemoved);
       fullWebI18n.store.off('added', onAdded);
       fullWebI18n.store.off('removed', onRemoved);
     }
 
+    expect(langChangeSnapshots.length).toBeGreaterThan(0);
+    for (const snap of langChangeSnapshots) {
+      expect(snap).toEqual({
+        consoleSave: en.common.save,
+        fullWebFlow: en.upgrade_wizard.main.flowLabel,
+        docLang: 'en',
+      });
+    }
     expect(removeSnapshots.length).toBeGreaterThan(0);
     for (const snap of removeSnapshots) {
       expect(snap).toEqual({
@@ -880,25 +915,41 @@ describe('I18N-A1 dual-entry coordinator and external resource injection', () =>
       expect(isolatedRoot.lang).toBe('ja-JP');
       expect(freshCoord.getExplicitCoordinatedLanguage()).toBe('ja-JP');
 
-      // 2. Lazily load real Console i18n and mount real LegacyConsolePage + AppLifecycle.
+      // 2. Lazily load real Console i18n and mount real LegacyConsolePage,
+      //    FullWebUpgradeHeader, FullWebLoginPage, and AppLifecycle.
       const freshConsole = (await import('./index')).default;
       const { MemoryRouter } = await import('react-router-dom');
       const { LegacyConsolePage } = await import('@/fullweb/LegacyConsolePage');
+      const { FullWebLoginPage, FullWebUpgradeHeader } = await import('@/fullweb/FullWebLoginPage');
       const { AppLifecycle } = await import('@/app/AppLifecycle');
+      const { upgradeWizardText: freshUpgradeText } = await import('./upgradeWizard');
+
+      const noopAdapter = {
+        address: 'http://localhost',
+        error: '',
+        restore: async () => {},
+        authenticate: async () => false,
+      };
 
       let lifecycleRenderer: ReactTestRenderer | undefined;
       act(() => {
         lifecycleRenderer = create(
           createElement(
-            MemoryRouter,
+            'div',
             null,
-            createElement(LegacyConsolePage, {
-              context: { basePath: '/console', apiBase: '/console/api/v2', revision: 1 },
-              credential: '',
-              client: {} as never,
-              onUnauthorized: () => {},
-            }),
-            createElement(AppLifecycle)
+            createElement(
+              MemoryRouter,
+              null,
+              createElement(LegacyConsolePage, {
+                context: { basePath: '/console', apiBase: '/console/api/v2', revision: 1 },
+                credential: '',
+                client: {} as never,
+                onUnauthorized: () => {},
+              }),
+              createElement(FullWebUpgradeHeader),
+              createElement(AppLifecycle)
+            ),
+            createElement(FullWebLoginPage, { adapter: noopAdapter })
           )
         );
       });
@@ -912,6 +963,29 @@ describe('I18N-A1 dual-entry coordinator and external resource injection', () =>
       expect(freshFullWeb.fullWebI18n.language).toBe('ja-JP');
       expect(isolatedRoot.lang).toBe('ja-JP');
       expect(freshConsole.t('common.save')).toBe(en.common.save);
+
+      // 4. Full-Web-only partial pack also survives real FullWebLoginPage + FullWebUpgradeHeader mount
+      //    without losing its Full Web translations or resetting `<html lang>`.
+      freshCoord.registerLocaleResources('ja-JP', {
+        fullweb: { consoleTitle: 'CPAMP 部分 (JA)' },
+        upgrade_wizard: { main: { flowLabel: 'アップグレード部分 (JA)' } },
+      });
+      act(() => {
+        lifecycleRenderer = create(
+          createElement(
+            'div',
+            null,
+            createElement(MemoryRouter, null, createElement(FullWebUpgradeHeader)),
+            createElement(FullWebLoginPage, { adapter: noopAdapter })
+          )
+        );
+      });
+      act(() => {
+        lifecycleRenderer?.unmount();
+      });
+      expect(isolatedRoot.lang).toBe('ja-JP');
+      expect(freshFullWeb.fullWebText('consoleTitle')).toBe('CPAMP 部分 (JA)');
+      expect(freshUpgradeText('flowLabel')).toBe('アップグレード部分 (JA)');
     } finally {
       vi.resetModules();
     }
@@ -926,7 +1000,8 @@ describe('I18N-A1 dual-entry coordinator and external resource injection', () =>
       classList: { add: () => {}, remove: () => {}, toggle: () => {} },
       style: {},
     };
-    const stored = new Map<string, string>([['language-storage', JSON.stringify({ state: { language: 'zh-CN' } })]]);
+    // Seed saved Console preference (`cli-proxy-language` -> `ru`) distinct from browser (`zh-CN`).
+    const stored = new Map<string, string>([['cli-proxy-language', 'ru']]);
     vi.stubGlobal('document', {
       documentElement: isolatedRoot,
       addEventListener: () => {},

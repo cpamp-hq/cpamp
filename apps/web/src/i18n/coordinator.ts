@@ -3,9 +3,9 @@ import {
   canonicalizeLocale,
   classifyBundledLocaleAlias,
   isBuiltInLocale,
+  isReservedLocaleId,
   type LocaleId,
 } from './locale';
-
 export type LocaleResourceTree = Record<string, unknown>;
 
 export interface RegisteredI18nEntry {
@@ -243,6 +243,9 @@ export function registerLocaleResources(locale: string, translations: LocaleReso
   }
   if ((FORBIDDEN_LOCALE_KEYS as readonly string[]).includes(trimmed)) {
     throw new Error(`Forbidden locale id "${trimmed}"`);
+  }
+  if (isReservedLocaleId(trimmed)) {
+    throw new Error(`Reserved locale id "${trimmed}" cannot be registered`);
   }
   const canonical = canonicalizeLocale(trimmed);
   if (!canonical || canonical !== trimmed) {

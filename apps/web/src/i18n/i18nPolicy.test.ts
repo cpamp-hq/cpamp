@@ -1642,6 +1642,71 @@ describe('I18N-A2 Language Pack v1 contract & pure string leaves', () => {
     } finally {
       unregisterLocaleResources('ja-JP');
     }
+
+    // Structural closure: object nodes outside known English namespace paths (including
+    // CLDR-suffixed variants of ordinary counted English strings) are rejected, and validated
+    // partial packs preserve English fallback on counted lookups.
+    expect(
+      validateLanguagePackV1(
+        {
+          ...validPack,
+          translations: {
+            accounts: { selected_count_other: {} },
+            monitoring: { page_size_option_other: {} },
+          },
+        },
+        enFlat,
+        { contract }
+      )
+    ).toEqual([
+      'object value is forbidden outside known English namespace paths: accounts.selected_count_other',
+      'object value is forbidden outside known English namespace paths: monitoring.page_size_option_other',
+    ]);
+    registerLocaleResources('ja-JP', { accounts: {}, monitoring: {} });
+    try {
+      setCoordinatedLanguage('ja-JP');
+      expect(consoleI18n.t('accounts.selected_count', { count: 2 })).toBe('2 credentials selected');
+      expect(consoleI18n.t('monitoring.page_size_option', { count: 20 })).toBe('20 / page');
+    } finally {
+      unregisterLocaleResources('ja-JP');
+    }
+
+    // Reserved i18next mode identifier `cimode` is rejected at both validation and registration.
+    expect(
+      validateLanguagePackV1({ ...validPack, locale: 'cimode', translations: {} }, enFlat, {
+        contract,
+      })
+    ).toContain('reserved locale "cimode" cannot be used as an external pack');
+    expect(() => registerLocaleResources('cimode', {})).toThrow();
+
+    // Unsupported BCP-47 locale `qaa-ZZ` deterministically negotiates plural rules to English (`one`/`other`).
+    expect(
+      validateLanguagePackV1(
+        {
+          ...validPack,
+          locale: 'qaa-ZZ',
+          translations: { fresh_key_workspace: { tableCount_other: '{{count}} items' } },
+        },
+        enFlat,
+        { contract }
+      )
+    ).toContain('plural family fresh_key_workspace.tableCount is partial for qaa-ZZ; missing _one');
+    expect(
+      validateLanguagePackV1(
+        {
+          ...validPack,
+          locale: 'qaa-ZZ',
+          translations: {
+            fresh_key_workspace: {
+              tableCount_one: '{{count}} item',
+              tableCount_other: '{{count}} items',
+            },
+          },
+        },
+        enFlat,
+        { contract }
+      )
+    ).toEqual([]);
     // Large invalid payload with >130,000 dotted keys returns bounded errors without stack overflow.
     const manyDotted: Record<string, string> = {};
     for (let i = 0; i < 130_000; i += 1) {

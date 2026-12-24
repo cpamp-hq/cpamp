@@ -19,6 +19,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/routing"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/upgradesurface"
+	labscontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/labs"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/fullweb"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/requestbody"
@@ -29,6 +30,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
 	cpaupdateservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaupdate"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshrouting"
+	labssvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/labs"
 	proxysvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/proxy"
 	runtimeservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/runtime"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/updatecheck"
@@ -63,6 +65,8 @@ type upgradeCanonicalServer struct {
 	runtimeJournal     *freshRuntimeJournal
 	updates            *updatecheck.Service
 	configService      *upgradeConfigService
+	labs               *labssvc.Service
+	labsHandler        *labscontroller.Handler
 	runtimeLifecycleMu runtimeLifecycleMutex
 	pluginCapability   *pluginCapabilityProbe
 	managedLifecycleEpoch atomic.Uint64
@@ -609,7 +613,7 @@ func (u *upgradeCanonicalServer) serveHTTP(w http.ResponseWriter, r *http.Reques
 	if proxysvc.RequestWithinControlPrefix(r, prefix) {
 		inner := u.fullWebHandler(snap, http.HandlerFunc(u.serveCanonicalAPI))
 		guarded := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if proxysvc.IsNonCanonicalBridgedControlRequest(r, prefix) {
+			if proxysvc.IsNonCanonicalBridgedControlRequest(r, prefix) || labscontroller.IsNonCanonicalControlRequest(r, prefix) {
 				w.Header().Set("Cache-Control", "no-store")
 				http.NotFound(w, r)
 				return
@@ -744,6 +748,8 @@ func (u *upgradeCanonicalServer) serveCanonicalAPI(w http.ResponseWriter, r *htt
 		u.serveExternalUsage(w, r, resource)
 	case resource == "external/rebind" || strings.HasPrefix(resource, "external/rebind/"):
 		u.serveExternalRebind(w, r, resource)
+	case resource == "labs" || strings.HasPrefix(resource, "labs/"):
+		u.serveLabs(w, r, resource)
 	case strings.HasPrefix(resource, "cpamp/"):
 		u.serveCPAMPBridge(w, r, op)
 	default:

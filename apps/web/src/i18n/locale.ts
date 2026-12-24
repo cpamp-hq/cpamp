@@ -57,6 +57,16 @@ export const FULLWEB_MODULE_NAMESPACES = [
   'upgrade_wizard',
 ] as const;
 
+/**
+ * Special runtime locale identifiers reserved by i18next (e.g. `cimode`
+ * returns raw translation keys instead of resolved messages).
+ */
+export const RESERVED_LOCALE_IDS = ['cimode'] as const;
+
+export function isReservedLocaleId(value: string): boolean {
+  return (RESERVED_LOCALE_IDS as readonly string[]).includes(value.trim().toLowerCase());
+}
+
 export const MIN_LOCALE_LENGTH = 2;
 export const MAX_LOCALE_LENGTH = 64;
 

@@ -14,7 +14,13 @@
  * - strict `<Trans>` tag validation (paired, attribute-free, non-self-closing, non-numeric, allowlisted tags only)
  */
 
-import { FULLWEB_MODULE_NAMESPACES, canonicalizeLocale, isBuiltInLocale } from './locale';
+import {
+  FULLWEB_MODULE_NAMESPACES,
+  canonicalizeLocale,
+  isBuiltInLocale,
+  isReservedLocaleId,
+} from './locale';
+import { buildIntlLocaleCandidates } from './intlFormat';
 
 export const LANGUAGE_PACK_SCHEMA_VERSION = 1 as const;
 export const MESSAGE_CONTRACT_VERSION = 1 as const;
@@ -404,6 +410,10 @@ export function validateTranslationsAgainstBaseline(
   contract?: Pick<MessageContractV1, 'richMessages' | 'pluralFamilies' | 'limits'>
 ): string[] {
   const errors: string[] = [];
+  if (isReservedLocaleId(locale)) {
+    appendError(errors, `reserved locale "${locale}" cannot be validated as an external pack`);
+    return errors;
+  }
   const canonical = canonicalizeLocale(locale);
   if (!canonical) {
     appendError(errors, `invalid BCP-47 locale: ${locale}`);
@@ -426,10 +436,14 @@ export function validateTranslationsAgainstBaseline(
   const isReservedFullWebPath = (path: string): boolean =>
     reservedFullWebPrefixes.some((prefix) => path === prefix || path.startsWith(`${prefix}.`));
 
-  // 0. Reject object nodes placed at English string paths, plural family bases,
-  //    plural variant paths, or reserved Full Web module namespaces under `fullweb.*`;
-  //    likewise reject string leaves placed at namespace objects, plural bases, or
-  //    reserved `fullweb.*` paths.
+  const sourceParentPaths = collectParentObjectPaths(sourceMessages);
+
+  // 0. Enforce structural closure: every object node in `target` MUST lie in
+  //    `sourceParentPaths` (the exact set of known English namespace paths),
+  //    preventing ANY object node from shadowing English strings, plural bases,
+  //    CLDR/ordinal/context suffixed lookups, or reserved `fullweb.*` modules;
+  //    likewise reject string leaves at namespace objects, plural-only bases,
+  //    or reserved `fullweb.*` paths.
   for (const objectPath of flattened.objectPaths) {
     if (sourceMessages.has(objectPath)) {
       if (
@@ -453,9 +467,17 @@ export function validateTranslationsAgainstBaseline(
       ) {
         return errors;
       }
+    } else if (!sourceParentPaths.has(objectPath)) {
+      if (
+        !appendError(
+          errors,
+          `object value is forbidden outside known English namespace paths: ${objectPath}`
+        )
+      ) {
+        return errors;
+      }
     }
   }
-  const sourceParentPaths = collectParentObjectPaths(sourceMessages);
   for (const key of target.keys()) {
     if (sourceParentPaths.has(key)) {
       if (
@@ -503,7 +525,11 @@ export function validateTranslationsAgainstBaseline(
   }
 
   // 2. Plural family completeness + cross-category placeholder validation.
-  const requiredCategories = new Intl.PluralRules(canonical).resolvedOptions().pluralCategories;
+  //    Use explicit `'en'` fallback negotiation so unsupported BCP-47 tags
+  //    (e.g. `qaa-ZZ`) validate deterministically across host locales.
+  const requiredCategories = new Intl.PluralRules(
+    buildIntlLocaleCandidates(canonical)
+  ).resolvedOptions().pluralCategories;
   for (const base of pluralFamilies) {
     const targetSuffixes = PLURAL_SUFFIXES.filter((suffix) => target.has(`${base}${suffix}`));
     if (targetSuffixes.length === 0) continue;
@@ -610,6 +636,8 @@ export function validateLanguagePackV1(
 
   if (typeof pack.locale !== 'string') {
     appendError(errors, 'locale must be a string');
+  } else if (isReservedLocaleId(pack.locale)) {
+    appendError(errors, `reserved locale "${pack.locale}" cannot be used as an external pack`);
   } else {
     const canonical = canonicalizeLocale(pack.locale);
     if (!canonical) {

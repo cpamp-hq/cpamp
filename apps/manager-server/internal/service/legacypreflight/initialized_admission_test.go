@@ -2492,6 +2492,43 @@ func TestAdmitStartupWALWitnessSingleScanAndDeferredBackfill(t *testing.T) {
 		}
 	})
 
+	snapshotSwappedTreeWhileLockHeld := func(t *testing.T, root, lockPath string, beforeTree map[string]legacyPreflightTreeEntry) (map[string]legacyPreflightTreeEntry, error) {
+		t.Helper()
+		cleanLock := filepath.Clean(lockPath)
+		snapshot := map[string]legacyPreflightTreeEntry{}
+		err := filepath.Walk(root, func(path string, info os.FileInfo, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			relative, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			entry := legacyPreflightTreeEntry{Mode: info.Mode().String(), Size: info.Size()}
+			if info.Mode().IsRegular() {
+				if filepath.Clean(path) == cleanLock {
+					prev, ok := beforeTree[relative]
+					if !ok {
+						return fmt.Errorf("held lock file %s missing from pre-admission snapshot", relative)
+					}
+					if entry.Mode != prev.Mode || entry.Size != prev.Size {
+						return fmt.Errorf("held lock file %s metadata changed during swap: before=%+v after=%+v", relative, prev, entry)
+					}
+					entry.Digest = prev.Digest
+				} else {
+					data, err := os.ReadFile(path)
+					if err != nil {
+						return err
+					}
+					entry.Digest = sha256.Sum256(data)
+				}
+			}
+			snapshot[relative] = entry
+			return nil
+		})
+		return snapshot, err
+	}
+
 	t.Run("fresh-provenance-db-wal-swapped-to-1x-before-inspect-refused-without-shm", func(t *testing.T) {
 		freshPaths, _ := completedFreshFixture(t, completedFreshFixtureOptions{
 			strategy:        bootstrap.ConnectExternal,
@@ -2513,6 +2550,8 @@ func TestAdmitStartupWALWitnessSingleScanAndDeferredBackfill(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		root := filepath.Dir(freshPaths.Database)
+		beforeTree := legacyPreflightDirectorySnapshot(t, root)
 		var swappedTree map[string]legacyPreflightTreeEntry
 		var swapErr error
 		var walScans atomic.Int64
@@ -2530,7 +2569,7 @@ func TestAdmitStartupWALWitnessSingleScanAndDeferredBackfill(t *testing.T) {
 				swapErr = err
 				return
 			}
-			swappedTree = legacyPreflightDirectorySnapshot(t, filepath.Dir(freshPaths.Database))
+			swappedTree, swapErr = snapshotSwappedTreeWhileLockHeld(t, root, freshPaths.Database+".manager.lock", beforeTree)
 		}
 		t.Cleanup(func() { beforeInitializedV2Admission = prevBefore })
 
@@ -2556,7 +2595,7 @@ func TestAdmitStartupWALWitnessSingleScanAndDeferredBackfill(t *testing.T) {
 		if _, shmErr := os.Lstat(freshPaths.Database + "-shm"); !os.IsNotExist(shmErr) {
 			t.Fatalf("mid-admission 1.x swap created -shm on replacement 1.x volume: err=%v", shmErr)
 		}
-		afterTree := legacyPreflightDirectorySnapshot(t, filepath.Dir(freshPaths.Database))
+		afterTree := legacyPreflightDirectorySnapshot(t, root)
 		if !reflect.DeepEqual(swappedTree, afterTree) {
 			t.Fatalf("mid-admission 1.x swap mutated replacement 1.x tree:\nbefore=%v\nafter=%v", swappedTree, afterTree)
 		}
@@ -2583,6 +2622,8 @@ func TestAdmitStartupWALWitnessSingleScanAndDeferredBackfill(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		root := filepath.Dir(freshPaths.Database)
+		beforeTree := legacyPreflightDirectorySnapshot(t, root)
 		var swappedTree map[string]legacyPreflightTreeEntry
 		var swapErr error
 		counters := installAdmissionCounters(t)
@@ -2597,7 +2638,7 @@ func TestAdmitStartupWALWitnessSingleScanAndDeferredBackfill(t *testing.T) {
 				swapErr = err
 				return
 			}
-			swappedTree = legacyPreflightDirectorySnapshot(t, filepath.Dir(freshPaths.Database))
+			swappedTree, swapErr = snapshotSwappedTreeWhileLockHeld(t, root, freshPaths.Database+".manager.lock", beforeTree)
 		}
 		t.Cleanup(func() { afterFreshProvenanceProbe = prevProbe })
 
@@ -2620,7 +2661,7 @@ func TestAdmitStartupWALWitnessSingleScanAndDeferredBackfill(t *testing.T) {
 		if _, shmErr := os.Lstat(freshPaths.Database + "-shm"); !os.IsNotExist(shmErr) {
 			t.Fatalf("mid-probe 1.x swap created -shm on replacement 1.x volume: err=%v", shmErr)
 		}
-		afterTree := legacyPreflightDirectorySnapshot(t, filepath.Dir(freshPaths.Database))
+		afterTree := legacyPreflightDirectorySnapshot(t, root)
 		if !reflect.DeepEqual(swappedTree, afterTree) {
 			t.Fatalf("mid-probe 1.x swap mutated replacement 1.x tree:\nbefore=%v\nafter=%v", swappedTree, afterTree)
 		}

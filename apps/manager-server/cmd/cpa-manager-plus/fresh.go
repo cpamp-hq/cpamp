@@ -18,6 +18,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/routing"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/freshbootstrap"
 	healthcontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/health"
+	labscontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/labs"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/upgradewizard"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/fullweb"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
@@ -40,6 +41,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeys"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshrouting"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshstrategy"
+	labssvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/labs"
 	modelpricesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/modelprice"
 	proxysvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/proxy"
 	runtimeservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/runtime"
@@ -208,6 +210,8 @@ type freshApplication struct {
 	keyApply           *freshkeyapply.Service
 	updates            *updatecheck.Service
 	gatewayConfig      *freshconfig.Service
+	labs               *labssvc.Service
+	labsHandler        *labscontroller.Handler
 	// pluginCapability is the short-lived proof behind X-CPA-SUPPORT-PLUGIN.
 	// It is nil until the application knows which connection it serves.
 	pluginCapability *pluginCapabilityProbe
@@ -346,6 +350,7 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 		closeCtx:    closeCtx,
 		closeCancel: closeCancel,
 	}
+	a.initLabsWiring(opened.DB)
 	if opened != nil && opened.Record.Operation.Routing.Committed {
 		a.routingCommitted.Store(true)
 	}
@@ -1306,7 +1311,7 @@ func (a *freshApplication) canonical(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
-		if proxysvc.IsNonCanonicalBridgedControlRequest(r, effectivePrefix) {
+		if proxysvc.IsNonCanonicalBridgedControlRequest(r, effectivePrefix) || labscontroller.IsNonCanonicalControlRequest(r, effectivePrefix) {
 			w.Header().Set("Cache-Control", "no-store")
 			http.NotFound(w, r)
 			return
@@ -1321,7 +1326,7 @@ func (a *freshApplication) canonical(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if proxysvc.IsNonCanonicalBridgedControlRequest(r, op.Routing.Target) {
+	if proxysvc.IsNonCanonicalBridgedControlRequest(r, op.Routing.Target) || labscontroller.IsNonCanonicalControlRequest(r, op.Routing.Target) {
 		w.Header().Set("Cache-Control", "no-store")
 		http.NotFound(w, r)
 		return
@@ -1476,6 +1481,13 @@ func (a *freshApplication) canonicalAPI(w http.ResponseWriter, r *http.Request) 
 		a.runtimeArtifact(w, r, op, resource)
 	case resource == "runtime/operations" || strings.HasPrefix(resource, "runtime/operations/"):
 		a.runtimeOperations(w, r, op, resource)
+	case resource == "labs" || strings.HasPrefix(resource, "labs/"):
+		if !op.ProductComplete {
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusPreconditionRequired)
+			return
+		}
+		a.serveLabs(w, r, resource)
 	case resource == "operation" && r.Method == http.MethodGet:
 		doc, err := a.routing.OperationView(r.Context(), op)
 		if err != nil {

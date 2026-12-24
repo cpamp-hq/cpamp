@@ -16,6 +16,7 @@ import { usePanelFeatureAvailability } from '../hooks/usePanelFeatureAvailabilit
 import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { useRequestMonitoringSwitch } from '../hooks/useRequestMonitoringSwitch';
 import { configurationText as c } from '../i18n/configurationWorkspace';
+import { resolveContentLanguage } from '../i18n/locale';
 import {
   getUsageServiceErrorCode,
   usageServiceApi,
@@ -226,7 +227,8 @@ export function FreshSystemWorkspace({
   );
   const [reloading, setReloading] = useState(false);
   const reloadingRef = useRef(false);
-  const docsLanguage = i18n.resolvedLanguage?.startsWith('zh') ? '' : 'en/';
+  const docsLanguage =
+    resolveContentLanguage(i18n.resolvedLanguage || i18n.language) === 'zh' ? '' : 'en/';
   const showExternalUsage =
     strategy === 'connect_external' && Boolean(client && credential && onUnauthorized);
   const showQueueAndTlsFields =

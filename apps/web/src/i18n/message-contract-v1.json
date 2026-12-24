@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 1,
+  "messageContractVersion": 1,
+  "limits": {
+    "maxPackBytes": 2097152,
+    "maxDepth": 8,
+    "maxMessages": 20000
+  },
+  "forbiddenKeys": [
+    "__proto__",
+    "prototype",
+    "constructor"
+  ],
+  "allowedRichTags": [
+    "code"
+  ],
+  "richMessages": {
+    "oauth_model_alias.delete_alias_confirm": {
+      "components": [
+        "code"
+      ]
+    },
+    "oauth_model_alias.delete_link_confirm": {
+      "components": [
+        "code"
+      ]
+    }
+  },
+  "pluralFamilies": [
+    "ai_providers.models_count_pill",
+    "database_maintenance.offline_job_count",
+    "database_maintenance.query_index_count",
+    "fresh_key_workspace.cardOtherModelsCalls",
+    "fresh_key_workspace.cardOtherModelsPctOnly",
+    "fresh_key_workspace.cardOtherModelsSummary",
+    "fresh_key_workspace.listFooterListed",
+    "fresh_key_workspace.listFooterTotal",
+    "fresh_key_workspace.modelsSummaryLine",
+    "fresh_key_workspace.tableCount",
+    "plugin_management.config_field_count",
+    "plugin_management.menu_count",
+    "usage_stats.model_price_attention_tooltip"
+  ]
+}

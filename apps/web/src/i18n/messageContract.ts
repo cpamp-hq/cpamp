@@ -1,0 +1,448 @@
+/**
+ * Frozen CPAMP Language Pack v1 / Message Contract v1 definitions and
+ * deterministic validators.
+ *
+ * Aligned 1:1 with `cpamp-hq/locales/schema/language-pack-v1.schema.json` and
+ * `cpamp-hq/locales/scripts/{lib,validate,build}.mjs`, and directly reusable
+ * by the I18N-B Browser Language Pack Runtime validator.
+ */
+
+import { canonicalizeLocale, isBuiltInLocale } from './locale';
+
+export const LANGUAGE_PACK_SCHEMA_VERSION = 1 as const;
+export const MESSAGE_CONTRACT_VERSION = 1 as const;
+
+export const MESSAGE_CONTRACT_LIMITS = {
+  maxPackBytes: 2 * 1024 * 1024,
+  maxDepth: 8,
+  maxMessages: 20_000,
+} as const;
+
+export const DANGEROUS_TRANSLATION_KEYS = [
+  '__proto__',
+  'prototype',
+  'constructor',
+] as const;
+
+/**
+ * Paired attribute-free JSX/HTML tags permitted inside `<Trans>` rich messages.
+ */
+export const ALLOWED_RICH_TAG_NAMES = ['code'] as const;
+export type AllowedRichTagName = (typeof ALLOWED_RICH_TAG_NAMES)[number];
+
+export interface RichMessageContractEntry {
+  readonly components: readonly AllowedRichTagName[];
+}
+
+/**
+ * Exhaustive allowlist of message keys rendered through `<Trans>` and the
+ * exact paired attribute-free components each key may reference.
+ */
+export const RICH_MESSAGES_CONTRACT = {
+  'oauth_model_alias.delete_alias_confirm': {
+    components: ['code'],
+  },
+  'oauth_model_alias.delete_link_confirm': {
+    components: ['code'],
+  },
+} as const satisfies Record<string, RichMessageContractEntry>;
+
+export type RichMessageKey = keyof typeof RICH_MESSAGES_CONTRACT;
+
+export interface PlaceholderSpec {
+  readonly double: readonly string[];
+  readonly single: readonly string[];
+}
+
+export interface MessageContractV1 {
+  readonly schemaVersion: typeof LANGUAGE_PACK_SCHEMA_VERSION;
+  readonly messageContractVersion: typeof MESSAGE_CONTRACT_VERSION;
+  readonly limits: {
+    readonly maxPackBytes: number;
+    readonly maxDepth: number;
+    readonly maxMessages: number;
+  };
+  readonly forbiddenKeys: readonly string[];
+  readonly allowedRichTags: readonly AllowedRichTagName[];
+  readonly richMessages: Record<string, { readonly components: readonly AllowedRichTagName[] }>;
+  readonly pluralFamilies: readonly string[];
+}
+
+export interface FlattenTranslationResult {
+  readonly messages: Map<string, string>;
+  readonly maxDepth: number;
+  readonly errors: string[];
+}
+
+const PLURAL_SUFFIXES = ['_zero', '_one', '_two', '_few', '_many', '_other'] as const;
+const PACK_TOP_LEVEL_KEYS: Record<string, true> = {
+  schemaVersion: true,
+  messageContractVersion: true,
+  locale: true,
+  nativeName: true,
+  direction: true,
+  translations: true,
+};
+const RICH_TAG_TOKEN_RE = /<[/!?A-Za-z][^>]*>/g;
+const STRICT_PAIRED_TAG_RE = /^<(\/)?([A-Za-z][A-Za-z0-9_-]*)>$/;
+const UNCLOSED_TAG_RE = /<[/!?A-Za-z]/;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((value, index) => value === b[index]);
+}
+
+/**
+ * Walks a translation resource object and enforces Language Pack v1 leaf/tree
+ * invariants:
+ * - plain objects and string leaves only (arrays and primitives rejected)
+ * - no `__proto__`, `prototype`, or `constructor` own keys
+ * - bounded nesting depth (`<= maxDepth`) and leaf count (`<= maxMessages`)
+ */
+export function flattenTranslationStrings(
+  root: unknown,
+  options?: { maxDepth?: number; maxMessages?: number }
+): FlattenTranslationResult {
+  const maxDepthLimit = options?.maxDepth ?? MESSAGE_CONTRACT_LIMITS.maxDepth;
+  const maxMessagesLimit = options?.maxMessages ?? MESSAGE_CONTRACT_LIMITS.maxMessages;
+  const messages = new Map<string, string>();
+  const errors: string[] = [];
+  let maxDepthObserved = 0;
+
+  if (!isPlainObject(root)) {
+    errors.push('translations root must be a plain object');
+    return { messages, maxDepth: 0, errors };
+  }
+
+  const walk = (node: Record<string, unknown>, keyPath: string, depth: number) => {
+    if (depth > maxDepthObserved) {
+      maxDepthObserved = depth;
+    }
+    if (depth > maxDepthLimit) {
+      errors.push(`translation depth exceeds ${maxDepthLimit}: ${keyPath || '<root>'}`);
+      return;
+    }
+    // Use `Object.getOwnPropertyNames` so an own `"__proto__"` key produced by
+    // `JSON.parse` is always inspected even though `Object.keys` may skip
+    // non-enumerable properties.
+    for (const key of Object.getOwnPropertyNames(node)) {
+      const next = keyPath ? `${keyPath}.${key}` : key;
+      if ((DANGEROUS_TRANSLATION_KEYS as readonly string[]).includes(key)) {
+        errors.push(`dangerous key is forbidden: ${next}`);
+        continue;
+      }
+      const child = node[key];
+      if (typeof child === 'string') {
+        if (messages.size >= maxMessagesLimit) {
+          errors.push(`message count exceeds ${maxMessagesLimit}`);
+          return;
+        }
+        messages.set(next, child);
+      } else if (Array.isArray(child)) {
+        errors.push(`array-valued message is forbidden: ${next}`);
+      } else if (isPlainObject(child)) {
+        walk(child, next, depth + 1);
+      } else {
+        errors.push(`Language Pack v1 allows only object/string values: ${next} (${typeof child})`);
+      }
+    }
+  };
+
+  walk(root, '', 1);
+  return { messages, maxDepth: maxDepthObserved, errors };
+}
+
+/**
+ * Extracts deterministic sorted `{{double}}` and `{single}` placeholder names.
+ */
+export function extractPlaceholders(message: string): PlaceholderSpec {
+  const doubleVars = new Set<string>();
+  for (const match of message.matchAll(/\{\{\s*([^{}]+?)\s*\}\}/g)) {
+    const name = match[1].split(',')[0].trim();
+    if (name) doubleVars.add(name);
+  }
+  const withoutDouble = message.replace(/\{\{[^{}]*?\}\}/g, '');
+  const singleVars = new Set<string>();
+  for (const match of withoutDouble.matchAll(/\{([A-Za-z_][A-Za-z0-9_]*)\}/g)) {
+    singleVars.add(match[1]);
+  }
+  return {
+    double: [...doubleVars].sort(),
+    single: [...singleVars].sort(),
+  };
+}
+
+/**
+ * Extracts English `*_one` / `*_other` plural family base keys (sorted).
+ * Keys that merely end in `_one` without a sibling `_other` are plain labels.
+ */
+export function extractEnglishPluralFamilies(messages: ReadonlyMap<string, string>): string[] {
+  const families: string[] = [];
+  for (const key of messages.keys()) {
+    if (key.endsWith('_one')) {
+      const base = key.slice(0, -4);
+      if (messages.has(`${base}_other`)) {
+        families.push(base);
+      }
+    }
+  }
+  return families.sort();
+}
+
+/**
+ * Validates a single `<Trans>` rich message value against its allowed tag
+ * whitelist:
+ * - only bare paired tags `<tag>` and `</tag>` with no attributes or self-closing `/`
+ * - tag names must be in both the global `ALLOWED_RICH_TAG_NAMES` and key whitelist
+ * - proper stack-ordered nesting and closure, with no unclosed `<tag` syntax
+ */
+export function validateRichMessageValue(
+  key: string,
+  message: string,
+  allowedComponents: readonly string[]
+): string[] {
+  const errors: string[] = [];
+  const allowed = new Set(allowedComponents);
+  const stack: string[] = [];
+
+  for (const match of message.matchAll(RICH_TAG_TOKEN_RE)) {
+    const raw = match[0];
+    const parsed = STRICT_PAIRED_TAG_RE.exec(raw);
+    if (!parsed) {
+      errors.push(`rich message ${key} contains malformed or attributed tag: ${raw}`);
+      continue;
+    }
+    const isClosing = parsed[1] === '/';
+    const tagName = parsed[2];
+    if (
+      !(ALLOWED_RICH_TAG_NAMES as readonly string[]).includes(tagName) ||
+      !allowed.has(tagName)
+    ) {
+      errors.push(`rich component <${tagName}> is not allowed at ${key}`);
+      continue;
+    }
+    if (isClosing) {
+      const top = stack.pop();
+      if (top !== tagName) {
+        errors.push(`unbalanced rich component </${tagName}> at ${key}`);
+      }
+    } else {
+      stack.push(tagName);
+    }
+  }
+
+  const stripped = message.replace(RICH_TAG_TOKEN_RE, '');
+  if (UNCLOSED_TAG_RE.test(stripped)) {
+    errors.push(`rich message ${key} contains unclosed tag syntax`);
+  }
+
+  for (const unclosed of stack) {
+    errors.push(`unbalanced rich component <${unclosed}> at ${key}`);
+  }
+
+  return errors;
+}
+
+/**
+ * Builds the deterministic `messageContractVersion: 1` contract descriptor
+ * from the English source dictionary.
+ */
+export function buildMessageContractV1(enRoot: unknown): MessageContractV1 {
+  const flattened = flattenTranslationStrings(enRoot);
+  if (flattened.errors.length > 0) {
+    throw new Error(`English baseline violates Message Contract v1:\n${flattened.errors.join('\n')}`);
+  }
+
+  const richMessages: Record<string, { readonly components: readonly AllowedRichTagName[] }> = {};
+  for (const key of Object.keys(RICH_MESSAGES_CONTRACT).sort() as RichMessageKey[]) {
+    const entry = RICH_MESSAGES_CONTRACT[key];
+    const message = flattened.messages.get(key);
+    if (message === undefined) {
+      throw new Error(`Rich message key missing from English baseline: ${key}`);
+    }
+    const richErrors = validateRichMessageValue(key, message, entry.components);
+    if (richErrors.length > 0) {
+      throw new Error(`English baseline rich message invalid:\n${richErrors.join('\n')}`);
+    }
+    richMessages[key] = {
+      components: [...entry.components].sort(),
+    };
+  }
+
+  return {
+    schemaVersion: LANGUAGE_PACK_SCHEMA_VERSION,
+    messageContractVersion: MESSAGE_CONTRACT_VERSION,
+    limits: { ...MESSAGE_CONTRACT_LIMITS },
+    forbiddenKeys: [...DANGEROUS_TRANSLATION_KEYS],
+    allowedRichTags: [...ALLOWED_RICH_TAG_NAMES],
+    richMessages,
+    pluralFamilies: extractEnglishPluralFamilies(flattened.messages),
+  };
+}
+
+/**
+ * Validates a target locale's translation tree against the frozen English
+ * baseline and Message Contract v1 rules.
+ */
+export function validateTranslationsAgainstBaseline(
+  locale: string,
+  sourceMessages: ReadonlyMap<string, string>,
+  targetRoot: unknown,
+  contract?: Pick<MessageContractV1, 'richMessages' | 'pluralFamilies' | 'limits'>
+): string[] {
+  const errors: string[] = [];
+  const canonical = canonicalizeLocale(locale);
+  if (!canonical) {
+    errors.push(`invalid BCP-47 locale: ${locale}`);
+    return errors;
+  }
+
+  const flattened = flattenTranslationStrings(targetRoot, contract?.limits);
+  errors.push(...flattened.errors);
+  const target = flattened.messages;
+
+  // 1. Interpolation placeholder validation (`{{double}}` and `{single}`).
+  for (const [key, targetMessage] of target.entries()) {
+    const sourceMessage = sourceMessages.get(key);
+    if (sourceMessage === undefined) continue;
+    const expected = extractPlaceholders(sourceMessage);
+    const actual = extractPlaceholders(targetMessage);
+    if (
+      !sameStringArray(expected.double, actual.double) ||
+      !sameStringArray(expected.single, actual.single)
+    ) {
+      errors.push(
+        `interpolation mismatch at ${key}: source={{${expected.double.join(',')}}}|{${expected.single.join(',')}} target={{${actual.double.join(',')}}}|{${actual.single.join(',')}}`
+      );
+    }
+  }
+
+  // 2. Plural family completeness + cross-category placeholder validation.
+  const pluralFamilies = contract?.pluralFamilies ?? extractEnglishPluralFamilies(sourceMessages);
+  const requiredCategories = new Intl.PluralRules(canonical).resolvedOptions().pluralCategories;
+  for (const base of pluralFamilies) {
+    const targetSuffixes = PLURAL_SUFFIXES.filter((suffix) => target.has(`${base}${suffix}`));
+    if (targetSuffixes.length === 0) continue;
+
+    for (const category of requiredCategories) {
+      if (!target.has(`${base}_${category}`)) {
+        errors.push(`plural family ${base} is partial for ${canonical}; missing _${category}`);
+      }
+    }
+
+    const sourceOther = sourceMessages.get(`${base}_other`);
+    if (sourceOther !== undefined) {
+      const expected = extractPlaceholders(sourceOther);
+      for (const suffix of targetSuffixes) {
+        const key = `${base}${suffix}`;
+        const value = target.get(key);
+        if (value === undefined) continue;
+        const actual = extractPlaceholders(value);
+        if (
+          !sameStringArray(expected.double, actual.double) ||
+          !sameStringArray(expected.single, actual.single)
+        ) {
+          errors.push(
+            `plural interpolation mismatch at ${key}: source={{${expected.double.join(',')}}}|{${expected.single.join(',')}} target={{${actual.double.join(',')}}}|{${actual.single.join(',')}}`
+          );
+        }
+      }
+    }
+  }
+
+  // 3. Rich `<Trans>` message whitelist validation.
+  const richMessages = contract?.richMessages ?? RICH_MESSAGES_CONTRACT;
+  for (const [key, spec] of Object.entries(richMessages)) {
+    const message = target.get(key);
+    if (message === undefined) continue;
+    errors.push(...validateRichMessageValue(key, message, spec.components));
+  }
+
+  return errors;
+}
+
+/**
+ * Validates a full `language-pack-v1.schema.json` external pack payload against
+ * the English baseline and Message Contract v1.
+ */
+export function validateLanguagePackV1(
+  pack: unknown,
+  sourceMessages: ReadonlyMap<string, string>,
+  options?: { rawByteLength?: number; contract?: MessageContractV1 }
+): string[] {
+  const errors: string[] = [];
+  const limits = options?.contract?.limits ?? MESSAGE_CONTRACT_LIMITS;
+
+  if (
+    typeof options?.rawByteLength === 'number' &&
+    options.rawByteLength > limits.maxPackBytes
+  ) {
+    errors.push(`language pack exceeds ${limits.maxPackBytes} bytes`);
+  }
+
+  if (!isPlainObject(pack)) {
+    return ['language pack root must be a plain object'];
+  }
+
+  for (const key of Object.getOwnPropertyNames(pack)) {
+    if ((DANGEROUS_TRANSLATION_KEYS as readonly string[]).includes(key)) {
+      errors.push(`dangerous top-level key is forbidden: ${key}`);
+    } else if (!Object.prototype.hasOwnProperty.call(PACK_TOP_LEVEL_KEYS, key)) {
+      errors.push(`unexpected top-level property: ${key}`);
+    }
+  }
+
+  if (pack.schemaVersion !== LANGUAGE_PACK_SCHEMA_VERSION) {
+    errors.push(`schemaVersion must be ${LANGUAGE_PACK_SCHEMA_VERSION}`);
+  }
+  if (pack.messageContractVersion !== MESSAGE_CONTRACT_VERSION) {
+    errors.push(`messageContractVersion must be ${MESSAGE_CONTRACT_VERSION}`);
+  }
+
+  if (typeof pack.locale !== 'string') {
+    errors.push('locale must be a string');
+  } else {
+    const canonical = canonicalizeLocale(pack.locale);
+    if (!canonical) {
+      errors.push(`invalid BCP-47 locale: ${pack.locale}`);
+    } else if (canonical !== pack.locale) {
+      errors.push(`locale must be canonical (${canonical})`);
+    } else if (isBuiltInLocale(canonical)) {
+      errors.push(`built-in locale "${canonical}" cannot be provided as an external pack`);
+    }
+  }
+
+  if (
+    typeof pack.nativeName !== 'string' ||
+    !pack.nativeName.trim() ||
+    pack.nativeName.length > 128
+  ) {
+    errors.push('nativeName must be a non-empty string up to 128 characters');
+  }
+
+  if (pack.direction !== 'ltr' && pack.direction !== 'rtl') {
+    errors.push('direction must be "ltr" or "rtl"');
+  }
+
+  if (typeof pack.locale === 'string' && canonicalizeLocale(pack.locale)) {
+    errors.push(
+      ...validateTranslationsAgainstBaseline(
+        pack.locale,
+        sourceMessages,
+        pack.translations,
+        options?.contract
+      )
+    );
+  } else {
+    errors.push(...flattenTranslationStrings(pack.translations, limits).errors);
+  }
+
+  return errors;
+}

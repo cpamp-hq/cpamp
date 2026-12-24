@@ -25,7 +25,7 @@ export interface AccountPolicyViewItem {
   nested: boolean;
   titleKey: string;
   descriptionKey: string;
-  behaviorKey: string;
+  behaviorKeys: readonly string[];
   summaryKey: string;
   toggleLabelKey: string;
   effectiveStateKey: string;
@@ -59,13 +59,21 @@ const capabilityMetadata: Record<
   AccountPolicyCapabilityKey,
   Pick<
     AccountPolicyViewItem,
-    'titleKey' | 'descriptionKey' | 'behaviorKey' | 'summaryKey' | 'toggleLabelKey' | 'nested'
+    'titleKey' | 'descriptionKey' | 'behaviorKeys' | 'summaryKey' | 'toggleLabelKey' | 'nested'
   >
 > = {
   providerQuotaCooldown: {
     titleKey: 'accountPolicy.providerQuotaCooldown_title',
     descriptionKey: 'accountPolicy.providerQuotaCooldown_description',
-    behaviorKey: 'accountPolicy.providerQuotaCooldown_behavior',
+    behaviorKeys: [
+      'accountPolicy.providerQuotaCooldown_behavior_1',
+      'accountPolicy.providerQuotaCooldown_behavior_2',
+      'accountPolicy.providerQuotaCooldown_behavior_3',
+      'accountPolicy.providerQuotaCooldown_behavior_4',
+      'accountPolicy.providerQuotaCooldown_behavior_5',
+      'accountPolicy.providerQuotaCooldown_behavior_6',
+      'accountPolicy.providerQuotaCooldown_behavior_7',
+    ],
     summaryKey: 'accountPolicy.providerQuotaCooldown_summary',
     toggleLabelKey: 'accountPolicy.providerQuotaCooldown_toggle',
     nested: false,
@@ -73,7 +81,12 @@ const capabilityMetadata: Record<
   authIssueQueue: {
     titleKey: 'accountPolicy.authIssueQueue_title',
     descriptionKey: 'accountPolicy.authIssueQueue_description',
-    behaviorKey: 'accountPolicy.authIssueQueue_behavior',
+    behaviorKeys: [
+      'accountPolicy.authIssueQueue_behavior_1',
+      'accountPolicy.authIssueQueue_behavior_2',
+      'accountPolicy.authIssueQueue_behavior_3',
+      'accountPolicy.authIssueQueue_behavior_4',
+    ],
     summaryKey: 'accountPolicy.authIssueQueue_summary',
     toggleLabelKey: 'accountPolicy.authIssueQueue_toggle',
     nested: false,
@@ -81,7 +94,15 @@ const capabilityMetadata: Record<
   authIssueAutoDisable: {
     titleKey: 'accountPolicy.authIssueAutoDisable_title',
     descriptionKey: 'accountPolicy.authIssueAutoDisable_description',
-    behaviorKey: 'accountPolicy.authIssueAutoDisable_behavior',
+    behaviorKeys: [
+      'accountPolicy.authIssueAutoDisable_behavior_1',
+      'accountPolicy.authIssueAutoDisable_behavior_2',
+      'accountPolicy.authIssueAutoDisable_behavior_3',
+      'accountPolicy.authIssueAutoDisable_behavior_4',
+      'accountPolicy.authIssueAutoDisable_behavior_5',
+      'accountPolicy.authIssueAutoDisable_behavior_6',
+      'accountPolicy.authIssueAutoDisable_behavior_7',
+    ],
     summaryKey: 'accountPolicy.authIssueAutoDisable_summary',
     toggleLabelKey: 'accountPolicy.authIssueAutoDisable_toggle',
     nested: true,

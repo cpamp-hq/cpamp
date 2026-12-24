@@ -14820,12 +14820,16 @@ describe('AccountsPage replacement flows', () => {
     expect(headerText).toContain('剩余');
     expect(headerText).toContain('80%');
     expect(windowCard.props.title).toContain('5h: 剩余 80%');
-    expect(headerText).not.toContain('5 天后');
+    const expectedZhFiveDays = new Intl.RelativeTimeFormat('zh-CN', {
+      numeric: 'always',
+      style: 'long',
+    }).format(5, 'day');
+    expect(headerText).not.toContain(expectedZhFiveDays);
 
     // Usage line contains reset time at bottom right
     const usageLineNode = windowCard.children[2];
     const usageLineText = readText(usageLineNode);
-    expect(usageLineText).toContain('5 天后');
+    expect(usageLineText).toContain(expectedZhFiveDays);
   });
 
   it('loads history for a deep-linked credential outside the visible page', async () => {

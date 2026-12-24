@@ -13,7 +13,7 @@ import {
   isFreshLanguage,
   persistFreshLanguage,
 } from './freshLanguage';
-import type { Language } from '../types';
+import { isTransitionalBundledLocale, type TransitionalBundledLocale } from '../i18n/locale';
 import logo from '../assets/brand/cpamp-logo-horizontal-color.svg?inline';
 import logoOnDark from '../assets/brand/cpamp-logo-horizontal-on-dark.svg?inline';
 import { FullWebIcon } from './FullWebIcon';
@@ -62,7 +62,7 @@ function feedbackText(feedback: ActionFeedback, part: 'title' | 'detail'): strin
 }
 
 // Every language names itself, exactly as the Console header menu does.
-const LANGUAGE_NAME_KEYS: Record<Language, FreshBootstrapTextKey> = {
+const LANGUAGE_NAME_KEYS: Record<TransitionalBundledLocale, FreshBootstrapTextKey> = {
   'zh-CN': 'languageZhCN',
   'zh-TW': 'languageZhTW',
   en: 'languageEnglish',
@@ -331,7 +331,9 @@ export function FreshBootstrapPage({ handoff, transport }: FreshBootstrapPagePro
   // so this is the same choice the Console header menu shows. Selecting here
   // re-renders every Bootstrap and wizard string and writes that same store.
   const activeLanguage = useFullWebLanguage();
-  const selectorLanguage: Language = isFreshLanguage(activeLanguage) ? activeLanguage : 'en';
+  const selectorLanguage: TransitionalBundledLocale = isTransitionalBundledLocale(activeLanguage)
+    ? activeLanguage
+    : 'en';
   const startedRef = useRef(false);
   const changeLanguage = useCallback((next: string) => {
     if (!isFreshLanguage(next)) return;

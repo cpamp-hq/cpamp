@@ -1,4 +1,5 @@
 import type { i18n as I18nInstance } from 'i18next';
+import { isBuiltInLocale, type LocaleId } from './locale';
 
 export type LocaleResourceTree = Record<string, unknown>;
 
@@ -13,10 +14,6 @@ export interface RegisteredI18nEntry {
 }
 
 const DEFAULT_NS = 'translation';
-const BUILTIN_MAINTAINED_LOCALES: Record<string, true> = {
-  en: true,
-  'zh-CN': true,
-};
 const TRADITIONAL_CHINESE_TAGS = ['zh-tw', 'zh-hk', 'zh-mo'] as const;
 
 const instances = new Map<string, RegisteredI18nEntry>();
@@ -240,7 +237,7 @@ export function registerLocaleResources(locale: string, translations: LocaleReso
   if (!trimmed) {
     throw new Error('Locale id must be non-empty');
   }
-  if (BUILTIN_MAINTAINED_LOCALES[trimmed]) {
+  if (isBuiltInLocale(trimmed)) {
     throw new Error(`Built-in locale "${trimmed}" cannot be overwritten by an external pack`);
   }
 
@@ -388,7 +385,7 @@ export function hasRegisteredLocaleResource(locale: string): boolean {
   return registeredBundles.has(locale.trim());
 }
 
-export function listRegisteredLocaleResources(): string[] {
+export function listRegisteredLocaleResources(): LocaleId[] {
   return [...registeredBundles.keys()];
 }
 

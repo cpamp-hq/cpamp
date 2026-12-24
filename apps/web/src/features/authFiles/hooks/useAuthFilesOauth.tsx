@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Trans, useTranslation } from 'react-i18next';
+import { getRichMessageComponents } from '@/i18n/richText';
 import { authFilesApi, type AuthFilesApiRequestScope } from '@/services/api';
 import { useNotificationStore } from '@/stores';
 import type { AuthFileItem, OAuthModelAliasEntry } from '@/types';
@@ -562,7 +563,7 @@ export function useAuthFilesOauth(options: UseAuthFilesOauthOptions): UseAuthFil
           <Trans
             i18nKey="oauth_model_alias.delete_link_confirm"
             values={{ provider, sourceModel: nameTrim, alias: aliasTrim }}
-            components={{ code: <code /> }}
+            components={getRichMessageComponents('oauth_model_alias.delete_link_confirm')}
           />
         ),
         variant: 'danger',
@@ -684,7 +685,7 @@ export function useAuthFilesOauth(options: UseAuthFilesOauthOptions): UseAuthFil
           <Trans
             i18nKey="oauth_model_alias.delete_alias_confirm"
             values={{ alias: aliasTrim }}
-            components={{ code: <code /> }}
+            components={getRichMessageComponents('oauth_model_alias.delete_alias_confirm')}
           />
         ),
         variant: 'danger',

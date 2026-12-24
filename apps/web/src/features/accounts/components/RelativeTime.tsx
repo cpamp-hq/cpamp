@@ -10,6 +10,7 @@
  * 不依赖 i18n, 由调用方传入 locale 或已格式化字符串 — 这样组件保持 pure / 易测。
  */
 import { useEffect, useState, type JSX } from 'react';
+import { formatLocaleDateTime } from '@/i18n/intlFormat';
 
 export type RelativeTimeMode = 'absolute' | 'relative' | 'both';
 
@@ -32,20 +33,15 @@ const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 const WEEK = 7 * DAY;
 
-const defaultFormatAbsolute = (ts: number, locale: string): string => {
-  try {
-    return new Intl.DateTimeFormat(locale || 'zh-CN', {
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    }).format(new Date(ts));
-  } catch {
-    return new Date(ts).toISOString();
-  }
-};
+const defaultFormatAbsolute = (ts: number, locale: string): string =>
+  formatLocaleDateTime(ts, locale || 'en', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
 
 const formatRelative = (diffMs: number): string => {
   const abs = Math.abs(diffMs);

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { fullWebLanguage } from '../i18n/fullweb';
+import { getPrimaryLanguageSubtag } from '../i18n/locale';
 import {
   blockedCodeText,
   checkNameText,
@@ -3455,7 +3456,7 @@ function Reconciliation({ status, language }: { status: UpgradeStatus; language:
 // listed exactly as recorded: this page has no mapping for a value it has not
 // seen, and dropping one would hide work the operator still owes.
 function formatManualItem(item: string, language: string) {
-  if (language.startsWith('en')) return <span>{item}</span>;
+  if (getPrimaryLanguageSubtag(language) === 'en') return <span>{item}</span>;
   const match = item.match(/^(section|config|credential|key):([^:]+):\s*(.+?)\s*\(([a-z0-9_]+)\)$/i);
   if (!match) return <span>{item}</span>;
   const [, , targetName, , reasonCode] = match;

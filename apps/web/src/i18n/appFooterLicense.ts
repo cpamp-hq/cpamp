@@ -2,18 +2,20 @@ import { useSyncExternalStore } from 'react';
 import { createInstance } from 'i18next';
 import {
   getCoordinatorRevision,
+  normalizeCoordinatedLanguage,
   registerI18nInstance,
   subscribeCoordinatedLanguage,
   translateWithInstance,
   type LocaleResourceTree,
 } from './coordinator';
 import { TRANSITIONAL_FALLBACK_LNG } from './fallback';
+import type { LocaleId } from './locale';
 import { app_footer_license as enAppFooterLicense } from './locales/en.json';
 import { app_footer_license as zhCNAppFooterLicense } from './locales/zh-CN.json';
 import { app_footer_license as zhTWAppFooterLicense } from './locales/zh-TW.json';
 import { app_footer_license as ruAppFooterLicense } from './locales/ru.json';
 
-export type FooterLicenseLanguage = 'en' | 'zh-CN' | 'zh-TW' | 'ru' | (string & {});
+export type FooterLicenseLanguage = LocaleId;
 export type FooterLicenseKey = keyof typeof enAppFooterLicense;
 
 // Keep AppFooter and LicenseNoticesDialog decoupled from both the Console
@@ -43,24 +45,14 @@ registerI18nInstance({
 
 const resolveLanguage = (raw: string | undefined): FooterLicenseLanguage => {
   const trimmed = (raw || '').trim();
-  if (trimmed && footerI18n.hasResourceBundle(trimmed, 'translation')) {
-    return trimmed;
+  if (!trimmed) return 'en';
+  const normalized = normalizeCoordinatedLanguage(trimmed, footerI18n);
+  // Non-Chinese locales must never fall back to a Chinese translation:
+  // unsupported tags (such as `ja` or `de` when no external pack is installed)
+  // resolve to English.
+  if (footerI18n.hasResourceBundle(normalized, 'translation')) {
+    return normalized;
   }
-  const normalized = trimmed.toLowerCase();
-  // Non-Chinese locales must never fall back to a Chinese translation: map
-  // Russian to its bundled copy and every other non-Chinese tag (including
-  // unsupported ones such as `ja` or `de`) to English unless an external pack
-  // is registered for it.
-  if (normalized === 'ru' || normalized.startsWith('ru-')) return 'ru';
-  if (
-    normalized === 'zh-tw' ||
-    normalized === 'zh-hk' ||
-    normalized === 'zh-mo' ||
-    normalized.startsWith('zh-hant')
-  ) {
-    return 'zh-TW';
-  }
-  if (normalized === 'zh' || normalized.startsWith('zh-')) return 'zh-CN';
   return 'en';
 };
 

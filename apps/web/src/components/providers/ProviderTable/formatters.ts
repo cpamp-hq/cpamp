@@ -1,3 +1,5 @@
+import { formatLocaleDateTime, formatLocaleTime } from '@/i18n/intlFormat';
+
 export const formatCompactTokens = (value: number): string => {
   if (!Number.isFinite(value) || value <= 0) return '0';
   if (value >= 1_000_000_000) return `${(value / 1_000_000_000).toFixed(1).replace(/\.0$/, '')}B`;
@@ -24,7 +26,7 @@ export const formatCompactTimestamp = (
   if (!Number.isFinite(date.getTime())) {
     return { compact: null, full: null };
   }
-  const full = date.toLocaleString(locale, {
+  const full = formatLocaleDateTime(date, locale, {
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
@@ -37,13 +39,13 @@ export const formatCompactTimestamp = (
   const sameDay =
     sameYear && date.getMonth() === now.getMonth() && date.getDate() === now.getDate();
   const compact = sameDay
-    ? date.toLocaleTimeString(locale, {
+    ? formatLocaleTime(date, locale, {
         hour: '2-digit',
         minute: '2-digit',
         hour12: false,
       })
     : sameYear
-      ? date.toLocaleString(locale, {
+      ? formatLocaleDateTime(date, locale, {
           month: '2-digit',
           day: '2-digit',
           hour: '2-digit',

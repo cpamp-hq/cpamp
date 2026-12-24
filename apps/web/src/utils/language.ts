@@ -1,9 +1,13 @@
-import type { Language } from '@/types';
+import type { Language, TransitionalBundledLocale } from '@/types';
 import { browserLanguage } from '@/i18n/browserLanguage';
+import { hasRegisteredLocaleResource } from '@/i18n/coordinator';
 import { STORAGE_KEY_LANGUAGE, SUPPORTED_LANGUAGES } from '@/utils/constants';
 
+export const isBundledLanguage = (value: string): value is TransitionalBundledLocale =>
+  SUPPORTED_LANGUAGES.includes(value as TransitionalBundledLocale);
+
 export const isSupportedLanguage = (value: string): value is Language =>
-  SUPPORTED_LANGUAGES.includes(value as Language);
+  isBundledLanguage(value) || hasRegisteredLocaleResource(value);
 
 const parseStoredLanguage = (value: string): Language | null => {
   try {

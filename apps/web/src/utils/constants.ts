@@ -3,12 +3,11 @@
  * 从原项目 src/utils/constants.js 迁移
  */
 
-import type { Language } from '@/types';
+import type { TransitionalBundledLocale } from '@/types';
 
-const defineLanguageOrder = <T extends readonly Language[]>(
-  languages: T & ([Language] extends [T[number]] ? unknown : never)
+const defineLanguageOrder = <T extends readonly TransitionalBundledLocale[]>(
+  languages: T & ([TransitionalBundledLocale] extends [T[number]] ? unknown : never)
 ) => languages;
-
 // 缓存过期时间（毫秒）
 export const CACHE_EXPIRY_MS = 30 * 1000; // 与基线保持一致，减少管理端压力
 
@@ -38,9 +37,9 @@ export const STORAGE_KEY_LANGUAGE = 'cli-proxy-language';
 export const STORAGE_KEY_SIDEBAR = 'cli-proxy-sidebar-collapsed';
 export const STORAGE_KEY_QUOTA_CACHE = 'cli-proxy-quota-cache';
 
-// 语言配置
+// 语言配置（过渡期内置四语列表；开放 LocaleId 见 src/i18n/locale.ts）
 export const LANGUAGE_ORDER = defineLanguageOrder(['zh-CN', 'zh-TW', 'en', 'ru'] as const);
-export const LANGUAGE_LABEL_KEYS: Record<Language, string> = {
+export const LANGUAGE_LABEL_KEYS: Record<TransitionalBundledLocale, string> = {
   'zh-CN': 'language.chinese',
   'zh-TW': 'language.chinese_tw',
   en: 'language.english',

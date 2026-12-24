@@ -1,7 +1,12 @@
 import { browserLanguage } from '../i18n/browserLanguage';
+import { hasRegisteredLocaleResource } from '../i18n/coordinator';
 import { setFullWebLanguage } from '../i18n/fullweb';
+import {
+  TRANSITIONAL_BUNDLED_LOCALES,
+  isTransitionalBundledLocale,
+  type TransitionalBundledLocale,
+} from '../i18n/locale';
 import type { Language } from '../types';
-
 // The Bootstrap entry renders before any Console chrome exists, so it cannot
 // import the Console language store: that graph also carries the legacy
 // endpoint table and session storage, which tests/frontendTransportIsolation
@@ -10,14 +15,18 @@ import type { Language } from '../types';
 // so a language chosen during setup is already selected in the Console. A first
 // visit derives the language from the browser through the same mapping the
 // Console uses, so the two entries never start on different languages.
-export const FRESH_LANGUAGES = ['zh-CN', 'zh-TW', 'en', 'ru'] as const;
+export const FRESH_LANGUAGES = TRANSITIONAL_BUNDLED_LOCALES;
 
 // Mirrors STORAGE_KEY_LANGUAGE. Pinned by freshLanguage.test.ts so the two
 // entries can never disagree about where the language lives.
 export const FRESH_LANGUAGE_STORAGE_KEY = 'cli-proxy-language';
 
+export function isBundledFreshLanguage(value: string): value is TransitionalBundledLocale {
+  return isTransitionalBundledLocale(value);
+}
+
 export function isFreshLanguage(value: string): value is Language {
-  return (FRESH_LANGUAGES as readonly string[]).includes(value);
+  return isTransitionalBundledLocale(value) || hasRegisteredLocaleResource(value);
 }
 
 // The Bootstrap entry's only storage touchpoint. Both entries share one key,

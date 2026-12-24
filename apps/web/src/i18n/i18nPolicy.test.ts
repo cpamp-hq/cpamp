@@ -6,6 +6,9 @@ import ts from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import en from './locales/en.json';
 import zhCN from './locales/zh-CN.json';
+import zhTW from './locales/zh-TW.json';
+import ru from './locales/ru.json';
+import frozenMessageContractV1 from './message-contract-v1.json';
 import { TRANSITIONAL_FALLBACK_LNG } from './fallback';
 import consoleI18n from './index';
 import { fullWebI18n, fullWebText, setFullWebLanguage } from './fullweb';
@@ -20,15 +23,51 @@ import { appFooterLicenseText, useAppFooterLicenseLanguage } from './appFooterLi
 import { configurationText } from './configurationWorkspace';
 import { adoptText } from './freshAdopt';
 import { externalWorkspaceText } from './freshExternal';
-import { keyWorkspaceText } from './freshKeyWorkspace';
+import {
+  formatKeyListFooterCount,
+  formatKeyModelsPopoverTitle,
+  formatKeyOtherModelsSummary,
+  formatKeyPaginationInfo,
+  formatKeySortFieldCalls,
+  formatKeyTableCount,
+  formatKeyUsageColumnHeader,
+  keyWorkspaceText,
+} from './freshKeyWorkspace';
+import {
+  canonicalizeLocale,
+  getPrimaryLanguageSubtag,
+  resolveContentLanguage,
+  resolveSafeIntlLocale,
+} from './locale';
+import {
+  formatLocaleDate,
+  formatLocaleDateTime,
+  formatLocaleNumber,
+  formatLocaleRelativeTime,
+  formatLocaleTime,
+} from './intlFormat';
+import {
+  ALLOWED_RICH_TAG_NAMES,
+  MESSAGE_CONTRACT_LIMITS,
+  MESSAGE_CONTRACT_VERSION,
+  RICH_MESSAGES_CONTRACT,
+  buildMessageContractV1,
+  extractEnglishPluralFamilies,
+  flattenTranslationStrings,
+  validateLanguagePackV1,
+  validateRichMessageValue,
+  validateTranslationsAgainstBaseline,
+} from './messageContract';
 import { upgradeWizardText } from './upgradeWizard';
 import { useFullWebLanguage } from '@/fullweb/useFullWebLanguage';
-
+import { isFreshLanguage } from '@/fullweb/freshLanguage';
+import { isSupportedLanguage } from '@/utils/language';
+import { useLanguageStore } from '@/stores/useLanguageStore';
 Reflect.set(globalThis, 'IS_REACT_ACT_ENVIRONMENT', true);
 
 const PLURAL_SUFFIXES = ['_zero', '_one', '_two', '_few', '_many', '_other'] as const;
 
-type LeafValue = string | string[];
+type LeafValue = string;
 
 function flattenLeaves(
   source: Record<string, unknown>,
@@ -39,12 +78,10 @@ function flattenLeaves(
     const next = prefix ? `${prefix}.${key}` : key;
     if (typeof value === 'string') {
       out.set(next, value);
-    } else if (Array.isArray(value)) {
-      out.set(next, value.map(String));
-    } else if (value && typeof value === 'object') {
+    } else if (value && typeof value === 'object' && !Array.isArray(value)) {
       flattenLeaves(value as Record<string, unknown>, next, out);
     } else {
-      throw new Error(`Unexpected translation value at ${next}: ${typeof value}`);
+      throw new Error(`Unexpected translation value at ${next}: ${Array.isArray(value) ? 'array' : typeof value}`);
     }
   }
   return out;
@@ -118,18 +155,8 @@ function findMaintainedLocaleMismatches(
     const zhValue = zhCNLeaves.get(key);
     if (zhValue === undefined) continue;
 
-    if (Array.isArray(enValue) !== Array.isArray(zhValue)) {
-      mismatches.push(`${key}: value shape mismatch`);
-      continue;
-    }
-    if (Array.isArray(enValue) && Array.isArray(zhValue)) {
-      if (enValue.length === 0 || zhValue.length === 0) {
-        mismatches.push(`${key}: empty array`);
-      }
-      continue;
-    }
-    const enStr = enValue as string;
-    const zhStr = zhValue as string;
+    const enStr = enValue;
+    const zhStr = zhValue;
     const allowedEmpty = INTENTIONALLY_EMPTY_KEYS[key] ?? [];
     if (
       (!enStr.trim() && !allowedEmpty.includes('en')) ||
@@ -390,14 +417,9 @@ describe('I18N-0 maintained locale parity (en <-> zh-CN)', () => {
       'items.label_one vs items.label_other: placeholders en={{typo}}|{} zh-CN={{count}}|{}',
     ]);
 
-    const badPluralShapeEn = new Map<string, LeafValue>([
-      ['items.array_one', ['not', 'a', 'string']],
-      ['items.array_other', '{{count}} items'],
-    ]);
-    const badPluralShapeZh = new Map<string, LeafValue>([['items.array_other', '{{count}} 项']]);
-    expect(findMaintainedLocaleMismatches(badPluralShapeEn, badPluralShapeZh)).toEqual([
-      'items.array_one: plural variant must be a string',
-    ]);
+    expect(() =>
+      flattenLeaves({ items: { array_one: ['not', 'a', 'string'] } })
+    ).toThrow('Unexpected translation value at items.array_one: array');
   });
 });
 
@@ -1197,5 +1219,382 @@ describe('I18N-A1 dual-entry coordinator and external resource injection', () =>
         });
       }
     }
+  });
+});
+
+function inspectTransUsages(source: string, relativePath: string): string[] {
+  if (!source.includes('<Trans')) return [];
+  const violations: string[] = [];
+  const sf = ts.createSourceFile(
+    relativePath,
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    relativePath.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS
+  );
+
+  const visit = (node: ts.Node) => {
+    if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+      const tag = node.tagName.getText(sf);
+      if (tag === 'Trans') {
+        let i18nKey: string | null = null;
+        let componentsAttr: ts.JsxAttribute | undefined;
+
+        for (const prop of node.attributes.properties) {
+          if (!ts.isJsxAttribute(prop)) continue;
+          const name = prop.name.getText(sf);
+          if (name === 'i18nKey') {
+            if (prop.initializer && ts.isStringLiteral(prop.initializer)) {
+              i18nKey = prop.initializer.text;
+            } else if (
+              prop.initializer &&
+              ts.isJsxExpression(prop.initializer) &&
+              prop.initializer.expression
+            ) {
+              i18nKey = evaluateStringExpression(prop.initializer.expression);
+            }
+          } else if (name === 'components') {
+            componentsAttr = prop;
+          }
+        }
+
+        if (!i18nKey) {
+          violations.push(`${relativePath}: <Trans> must specify a static literal i18nKey`);
+        } else if (!(i18nKey in RICH_MESSAGES_CONTRACT)) {
+          violations.push(
+            `${relativePath}: <Trans i18nKey="${i18nKey}"> is not declared in RICH_MESSAGES_CONTRACT`
+          );
+        } else if (componentsAttr?.initializer && ts.isJsxExpression(componentsAttr.initializer)) {
+          const expr = componentsAttr.initializer.expression;
+          const allowed = new Set<string>(
+            RICH_MESSAGES_CONTRACT[i18nKey as keyof typeof RICH_MESSAGES_CONTRACT].components
+          );
+          if (expr && ts.isCallExpression(expr)) {
+            const callee = expr.expression.getText(sf);
+            const arg = expr.arguments[0] ? evaluateStringExpression(expr.arguments[0]) : null;
+            if (callee !== 'getRichMessageComponents' || arg !== i18nKey) {
+              violations.push(
+                `${relativePath}: <Trans i18nKey="${i18nKey}"> components call must be getRichMessageComponents("${i18nKey}")`
+              );
+            }
+          } else if (expr && ts.isObjectLiteralExpression(expr)) {
+            for (const p of expr.properties) {
+              if (!ts.isPropertyAssignment(p)) {
+                violations.push(
+                  `${relativePath}: <Trans i18nKey="${i18nKey}"> components must use explicit tag properties`
+                );
+                continue;
+              }
+              const compKey = propertyNameText(p.name);
+              if (
+                !compKey ||
+                !allowed.has(compKey) ||
+                !(ALLOWED_RICH_TAG_NAMES as readonly string[]).includes(compKey)
+              ) {
+                violations.push(
+                  `${relativePath}: <Trans i18nKey="${i18nKey}"> uses non-whitelisted component "${compKey}"`
+                );
+              }
+            }
+          } else {
+            violations.push(
+              `${relativePath}: <Trans i18nKey="${i18nKey}"> components must use getRichMessageComponents("${i18nKey}") or whitelisted object literal`
+            );
+          }
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+
+  visit(sf);
+  return violations;
+}
+
+describe('I18N-A2 Language Pack v1 contract & pure string leaves', () => {
+  const bundledCatalogs: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
+    ['en', en as Record<string, unknown>],
+    ['zh-CN', zhCN as Record<string, unknown>],
+    ['zh-TW', zhTW as Record<string, unknown>],
+    ['ru', ru as Record<string, unknown>],
+  ];
+
+  it('enforces pure string leaves, bounded depth/size, and zero dangerous prototype keys across all 4 JSON dictionaries', () => {
+    for (const [locale, catalog] of bundledCatalogs) {
+      const flattened = flattenTranslationStrings(catalog);
+      expect(flattened.errors, `${locale} flatten errors`).toEqual([]);
+      expect(flattened.maxDepth, `${locale} depth`).toBeLessThanOrEqual(
+        MESSAGE_CONTRACT_LIMITS.maxDepth
+      );
+      expect(flattened.messages.size, `${locale} count`).toBeGreaterThan(0);
+      expect(flattened.messages.size, `${locale} count`).toBeLessThanOrEqual(
+        MESSAGE_CONTRACT_LIMITS.maxMessages
+      );
+    }
+  });
+
+  it('rejects array leaves, non-string leaves, depth overflow, and dangerous prototype keys', () => {
+    const withArray = flattenTranslationStrings({ section: { items: ['a', 'b'] } });
+    expect(withArray.errors).toEqual(['array-valued message is forbidden: section.items']);
+
+    const withNonString = flattenTranslationStrings({ section: { count: 42, flag: true } });
+    expect(withNonString.errors).toEqual([
+      'Language Pack v1 allows only object/string values: section.count (number)',
+      'Language Pack v1 allows only object/string values: section.flag (boolean)',
+    ]);
+
+    const withDangerous = flattenTranslationStrings(
+      JSON.parse('{"__proto__":{"a":"1"},"prototype":{"b":"2"},"constructor":{"c":"3"}}')
+    );
+    expect(withDangerous.errors).toEqual([
+      'dangerous key is forbidden: __proto__',
+      'dangerous key is forbidden: prototype',
+      'dangerous key is forbidden: constructor',
+    ]);
+
+    const tooDeep = flattenTranslationStrings(
+      { a: { b: { c: { d: { e: { f: { g: { h: { i: 'deep' } } } } } } } } },
+      { maxDepth: 8 }
+    );
+    expect(tooDeep.errors).toEqual(['translation depth exceeds 8: a.b.c.d.e.f.g.h']);
+  });
+
+  it('freezes MESSAGE_CONTRACT_VERSION = 1 and matches message-contract-v1.json against en.json', () => {
+    expect(MESSAGE_CONTRACT_VERSION).toBe(1);
+    const computed = buildMessageContractV1(en);
+    expect(computed).toEqual(frozenMessageContractV1);
+
+    const enFlat = flattenTranslationStrings(en).messages;
+    for (const [locale, catalog] of bundledCatalogs) {
+      const errors = validateTranslationsAgainstBaseline(locale, enFlat, catalog, computed);
+      expect(errors, `${locale} against Message Contract v1`).toEqual([]);
+    }
+  });
+
+  it('enforces the <Trans> whitelist across source files and rejects disallowed or malformed rich tags', () => {
+    const sourceViolations: string[] = [];
+    for (const [filePath, source] of Object.entries(rawSources)) {
+      const relativePath = filePath.replace(/^\.\.\//, '');
+      sourceViolations.push(...inspectTransUsages(source, relativePath));
+    }
+    expect(sourceViolations).toEqual([]);
+
+    // Valid paired attribute-free <code> tag passes.
+    expect(
+      validateRichMessageValue(
+        'oauth_model_alias.delete_alias_confirm',
+        'Delete alias <code>{{alias}}</code>?',
+        ['code']
+      )
+    ).toEqual([]);
+
+    // Disallowed tags, attributes, self-closing, unbalanced, and unclosed tags fail.
+    expect(
+      validateRichMessageValue('k', 'Click <script>alert(1)</script>', ['code']).length
+    ).toBeGreaterThan(0);
+    expect(
+      validateRichMessageValue('k', 'Click <a href="https://x">here</a>', ['code']).length
+    ).toBeGreaterThan(0);
+    expect(
+      validateRichMessageValue('k', 'Alias <code class="x">{{alias}}</code>', ['code']).length
+    ).toBeGreaterThan(0);
+    expect(
+      validateRichMessageValue('k', 'Alias <code onclick="alert(1)">{{alias}}</code>', ['code'])
+        .length
+    ).toBeGreaterThan(0);
+    expect(validateRichMessageValue('k', 'Alias <code/>', ['code']).length).toBeGreaterThan(0);
+    expect(
+      validateRichMessageValue('k', 'Unclosed <code>{{alias}}', ['code']).length
+    ).toBeGreaterThan(0);
+    expect(
+      validateRichMessageValue('k', 'Extra </code> tag', ['code']).length
+    ).toBeGreaterThan(0);
+    expect(validateRichMessageValue('k', 'Dangling <code', ['code']).length).toBeGreaterThan(0);
+  });
+
+  it('validates language-pack-v1 external packs and rejects malformed or unsafe payloads', () => {
+    const enFlat = flattenTranslationStrings(en).messages;
+    const contract = buildMessageContractV1(en);
+
+    const validPack = {
+      schemaVersion: 1,
+      messageContractVersion: 1,
+      locale: 'ja-JP',
+      nativeName: '日本語',
+      direction: 'ltr',
+      translations: {
+        common: { save: '保存' },
+        oauth_model_alias: {
+          delete_alias_confirm: 'エイリアス <code>{{alias}}</code> を削除しますか？',
+        },
+        fresh_key_workspace: {
+          listFooterListed_other: '{{count}} 件を表示中',
+        },
+      },
+    };
+    expect(validateLanguagePackV1(validPack, enFlat, { contract })).toEqual([]);
+
+    // Built-in overwrite rejected.
+    expect(
+      validateLanguagePackV1({ ...validPack, locale: 'en' }, enFlat, { contract })
+    ).toContain('built-in locale "en" cannot be provided as an external pack');
+    expect(
+      validateLanguagePackV1({ ...validPack, locale: 'zh-CN' }, enFlat, { contract })
+    ).toContain('built-in locale "zh-CN" cannot be provided as an external pack');
+
+    // Non-canonical BCP-47 tag and underscore-separated invalid tag are both rejected.
+    expect(
+      validateLanguagePackV1({ ...validPack, locale: 'ja-jp' }, enFlat, { contract })
+    ).toContain('locale must be canonical (ja-JP)');
+    expect(
+      validateLanguagePackV1({ ...validPack, locale: 'ja_jp' }, enFlat, { contract })
+    ).toContain('invalid BCP-47 locale: ja_jp');
+
+    // Partial Russian plural family rejected (missing _few/_many/_other).
+    expect(
+      validateLanguagePackV1(
+        {
+          ...validPack,
+          locale: 'ru',
+          nativeName: 'Русский',
+          translations: {
+            fresh_key_workspace: { listFooterListed_one: 'Показан {{count}} ключ' },
+          },
+        },
+        enFlat,
+        { contract }
+      )
+    ).toContain('plural family fresh_key_workspace.listFooterListed is partial for ru; missing _few');
+
+    // Placeholder mismatch (both double and single braces) rejected.
+    expect(
+      validateLanguagePackV1(
+        {
+          ...validPack,
+          translations: {
+            oauth_model_alias: {
+              delete_alias_confirm: 'エイリアス <code>{{wrong}}</code> を削除しますか？',
+            },
+          },
+        },
+        enFlat,
+        { contract }
+      ).some((e) => e.includes('interpolation mismatch'))
+    ).toBe(true);
+
+    // Byte size limit enforced.
+    expect(
+      validateLanguagePackV1(validPack, enFlat, {
+        contract,
+        rawByteLength: MESSAGE_CONTRACT_LIMITS.maxPackBytes + 1,
+      })
+    ).toContain(`language pack exceeds ${MESSAGE_CONTRACT_LIMITS.maxPackBytes} bytes`);
+
+    // Plain labels ending in `_one` without sibling `_other` are not treated as plural families.
+    const syntheticSource = new Map<string, string>([
+      ['action.execute_one', 'Run step one'],
+      ['items.count_one', '{{count}} item'],
+      ['items.count_other', '{{count}} items'],
+    ]);
+    expect(extractEnglishPluralFamilies(syntheticSource)).toEqual(['items.count']);
+  });
+});
+
+describe('I18N-A2 open LocaleId, Intl.* helpers, resolveContentLanguage, and key workspace i18n', () => {
+  afterEach(async () => {
+    unregisterLocaleResources('ja-JP');
+    await consoleI18n.changeLanguage('zh-CN');
+    setFullWebLanguage('zh-CN');
+    useLanguageStore.setState({ language: 'zh-CN' });
+  });
+
+  it('canonicalizes BCP-47 tags, safely falls back invalid locales to en, and resolves bilingual content language', () => {
+    expect(canonicalizeLocale('zh-hant-tw')).toBe('zh-Hant-TW');
+    expect(canonicalizeLocale('JA-jp')).toBe('ja-JP');
+    expect(canonicalizeLocale('zh_hant_tw')).toBeNull();
+    expect(canonicalizeLocale('not_a_valid_locale!!!')).toBeNull();
+    expect(canonicalizeLocale('')).toBeNull();
+
+    expect(resolveSafeIntlLocale('ja-JP')).toBe('ja-JP');
+    expect(resolveSafeIntlLocale('invalid_locale!!!')).toBe('en');
+    expect(resolveSafeIntlLocale(undefined)).toBe('en');
+    expect(resolveSafeIntlLocale('', 'zh-CN')).toBe('zh-CN');
+
+    expect(resolveContentLanguage('zh-CN')).toBe('zh');
+    expect(resolveContentLanguage('zh-TW')).toBe('zh');
+    expect(resolveContentLanguage('zh-HK')).toBe('zh');
+    expect(resolveContentLanguage('zh-Hant-TW')).toBe('zh');
+    expect(resolveContentLanguage('en')).toBe('en');
+    expect(resolveContentLanguage('en-US')).toBe('en');
+    expect(resolveContentLanguage('ru')).toBe('en');
+    expect(resolveContentLanguage('ja-JP')).toBe('en');
+    expect(resolveContentLanguage('')).toBe('en');
+    expect(resolveContentLanguage(undefined)).toBe('en');
+    expect(getPrimaryLanguageSubtag('en-GB')).toBe('en');
+    expect(getPrimaryLanguageSubtag('zh-Hant-TW')).toBe('zh');
+  });
+
+  it('formats numbers, dates, times, and relative durations safely for arbitrary and invalid locales', () => {
+    const sampleDate = new Date('2026-06-15T10:30:45Z');
+    expect(formatLocaleNumber(12345.6, 'en-US')).toBe('12,345.6');
+    expect(formatLocaleNumber(12345.6, 'invalid_locale!!!')).toBe('12,345.6');
+    expect(formatLocaleDateTime(sampleDate, 'invalid_locale!!!', { timeZone: 'UTC' })).toBe(
+      formatLocaleDateTime(sampleDate, 'en', { timeZone: 'UTC' })
+    );
+    expect(formatLocaleDate(sampleDate, 'ja-JP', { timeZone: 'UTC' })).toBeTruthy();
+    expect(formatLocaleTime(sampleDate, 'ja-JP', { timeZone: 'UTC' })).toBeTruthy();
+    expect(formatLocaleRelativeTime(2, 'hour', 'en')).toBe('in 2 hours');
+    expect(formatLocaleRelativeTime(2, 'hour', 'invalid_locale!!!')).toBe('in 2 hours');
+    expect(formatLocaleRelativeTime(5, 'day', 'ja-JP')).toBe(
+      new Intl.RelativeTimeFormat('ja-JP', { numeric: 'always', style: 'long' }).format(5, 'day')
+    );
+  });
+
+  it('accepts registered external LocaleId in language store, Fresh language guard, and freshKeyWorkspace formatters', () => {
+    expect(isSupportedLanguage('ja-JP')).toBe(false);
+    expect(isFreshLanguage('ja-JP')).toBe(false);
+
+    registerLocaleResources('ja-JP', {
+      fresh_key_workspace: {
+        listFooterListed_other: '{{count}} 件を表示中',
+        tableCount_other: '合計 {{count}} 件',
+        paginationInfo: 'ページ {{page}}/{{totalPages}} · {{startItem}}-{{endItem}}/{{total}}',
+        usageWindowShort7d: '7日',
+        usageColumnHeader: '使用量 ({{window}})',
+        modelsPopoverTitle: 'モデル内訳 ({{window}})',
+        sortFieldCalls7d: '呼び出し (7日)',
+        cardOtherModelsCalls_other: 'その他 {{count}} モデル · {{callsText}}',
+      },
+    });
+
+    expect(isSupportedLanguage('ja-JP')).toBe(true);
+    expect(isFreshLanguage('ja-JP')).toBe(true);
+
+    useLanguageStore.getState().setLanguage('ja-JP');
+    expect(useLanguageStore.getState().language).toBe('ja-JP');
+    expect(consoleI18n.resolvedLanguage).toBe('ja-JP');
+
+    expect(formatKeyListFooterCount('listed', 3, 'ja-JP')).toBe('3 件を表示中');
+    expect(formatKeyTableCount(12, 'ja-JP')).toBe('合計 12 件');
+    expect(formatKeyPaginationInfo(1, 2, 1, 10, 12, 'ja-JP')).toBe('ページ 1/2 · 1-10/12');
+    expect(formatKeyUsageColumnHeader('7d', 'ja-JP')).toBe('使用量 (7日)');
+    expect(formatKeyModelsPopoverTitle('7d', 'ja-JP')).toBe('モデル内訳 (7日)');
+    expect(formatKeySortFieldCalls('7d', 'ja-JP')).toBe('呼び出し (7日)');
+    expect(formatKeyOtherModelsSummary({ count: 2, callsText: '10 calls' }, 'ja-JP')).toBe(
+      'その他 2 モデル · 10 calls'
+    );
+
+    // Bundled locales preserve exact historical phrasing across plural forms.
+    expect(formatKeyListFooterCount('listed', 1, 'ru')).toBe('Показан 1 ключ');
+    expect(formatKeyListFooterCount('listed', 2, 'ru')).toBe('Показано 2 ключа');
+    expect(formatKeyListFooterCount('listed', 5, 'ru')).toBe('Показано 5 ключей');
+    expect(formatKeyListFooterCount('total', 1, 'en')).toBe('Total 1 key');
+    expect(formatKeyListFooterCount('total', 2, 'en')).toBe('Total 2 keys');
+    expect(formatKeyOtherModelsSummary({ count: 1, amount: '$1.00', pct: 10 }, 'en')).toBe(
+      '1 other model · $1.00 (10%)'
+    );
+    expect(formatKeyOtherModelsSummary({ count: 2, amount: '$1.00', pct: 10 }, 'en')).toBe(
+      '2 other models · $1.00 (10%)'
+    );
   });
 });

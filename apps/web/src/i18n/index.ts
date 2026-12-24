@@ -25,25 +25,17 @@ i18n.use(initReactI18next).init({
     escapeValue: false // React 已经转义
   },
   react: {
-    useSuspense: false
+    useSuspense: false,
+    bindI18n: 'languageChanged loaded',
+    bindI18nStore: 'added removed'
   }
 });
 
+// Single authority for `<html lang>`, external pack replay, and cross-entry
+// language synchronization lives in `coordinator.ts`.
 registerI18nInstance({
   id: 'console',
   instance: i18n,
 });
 
 export default i18n;
-
-// index.html ships a static `lang`, and the language menu never touched it, so
-// the document kept claiming Chinese for every locale. Keep the attribute on
-// the language the UI actually renders in.
-function applyDocumentLanguage() {
-  if (typeof document !== 'undefined' && document.documentElement) {
-    document.documentElement.lang = i18n.resolvedLanguage || 'zh-CN';
-  }
-}
-
-applyDocumentLanguage();
-i18n.on('languageChanged', applyDocumentLanguage);

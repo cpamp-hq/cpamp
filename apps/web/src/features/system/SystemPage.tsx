@@ -52,6 +52,11 @@ import iconGrokDark from '@/assets/icons/grok-dark.svg';
 import iconDeepseek from '@/assets/icons/deepseek.svg';
 import iconMinimax from '@/assets/icons/minimax.svg';
 import { DatabaseStatusCard } from './components/DatabaseStatusCard';
+import {
+  backgroundServiceApi,
+  type BackgroundServiceStatus,
+} from './backgroundServiceApi';
+import { BackgroundServiceCard } from './components/BackgroundServiceCard';
 import { formatModelStatus, type ModelStatus } from './modelStatus';
 import { useManagerUpdates } from './ManagerUpdates';
 import styles from './SystemPage.module.scss';
@@ -70,6 +75,7 @@ const MODEL_CATEGORY_ICONS: Record<string, string | { light: string; dark: strin
 
 const DATABASE_STATUS_REFRESH_INTERVAL_MS = 60_000;
 const DATABASE_STATUS_SWR_QUERY_KEY = ['runtime-usage-status'] as const;
+const BACKGROUND_SERVICE_SWR_QUERY_KEY = ['runtime-background-service-status'] as const;
 
 interface SystemPageProps {
   logoutDisabled?: boolean;
@@ -140,12 +146,28 @@ function SystemPageContent({
   const [databaseError, setDatabaseError] = useState('');
   const databaseStatusRef = useRef(databaseStatus);
   databaseStatusRef.current = databaseStatus;
+  const canReadBackgroundService = Boolean(!__PANEL_LITE__ && canReadDatabaseStatus);
+  const initialBackgroundServiceSnapshot = canReadBackgroundService
+    ? readSwrSnapshot<BackgroundServiceStatus>(databaseScopeKey, BACKGROUND_SERVICE_SWR_QUERY_KEY)
+    : null;
+  const [backgroundServiceStatus, setBackgroundServiceStatus] =
+    useState<BackgroundServiceStatus | null>(() => initialBackgroundServiceSnapshot?.data ?? null);
+  const [backgroundServiceLoading, setBackgroundServiceLoading] = useState(false);
+  const [backgroundServiceRefreshing, setBackgroundServiceRefreshing] = useState(false);
+  const [backgroundServiceError, setBackgroundServiceError] = useState('');
+  const backgroundServiceStatusRef = useRef(backgroundServiceStatus);
+  backgroundServiceStatusRef.current = backgroundServiceStatus;
+  const backgroundServiceRequestId = useRef(0);
+  const backgroundServiceAbortRef = useRef<AbortController | null>(null);
   const databaseRequestId = useRef(0);
   const modelRequestId = useRef(0);
   useEffect(
     () => () => {
       databaseRequestId.current += 1;
       modelRequestId.current += 1;
+      backgroundServiceRequestId.current += 1;
+      backgroundServiceAbortRef.current?.abort();
+      backgroundServiceAbortRef.current = null;
     },
     []
   );
@@ -365,11 +387,87 @@ function SystemPageContent({
     featureAvailability.managerServiceBase,
   ]);
 
+  const refreshBackgroundServiceStatus = useCallback(async () => {
+    const requestId = backgroundServiceRequestId.current + 1;
+    backgroundServiceRequestId.current = requestId;
+    backgroundServiceAbortRef.current?.abort();
+    const controller = new AbortController();
+    backgroundServiceAbortRef.current = controller;
+
+    if (
+      __PANEL_LITE__ ||
+      !featureAvailability.managerServiceAvailable ||
+      !featureAvailability.managerServiceBase ||
+      !auth.managementKey
+    ) {
+      setBackgroundServiceStatus(null);
+      setBackgroundServiceError('');
+      setBackgroundServiceLoading(false);
+      setBackgroundServiceRefreshing(false);
+      return;
+    }
+
+    const cached = readSwrSnapshot<BackgroundServiceStatus>(
+      databaseScopeKey,
+      BACKGROUND_SERVICE_SWR_QUERY_KEY
+    );
+    if (!cached && !backgroundServiceStatusRef.current) {
+      setBackgroundServiceLoading(true);
+    }
+    setBackgroundServiceRefreshing(true);
+    setBackgroundServiceError('');
+    const swrWriteToken = captureSwrWriteToken(
+      databaseScopeKey,
+      BACKGROUND_SERVICE_SWR_QUERY_KEY
+    );
+    try {
+      const status = await trackSwrActivity(
+        backgroundServiceApi.getStatus(
+          featureAvailability.managerServiceBase,
+          auth.managementKey,
+          controller.signal
+        )
+      );
+      if (backgroundServiceRequestId.current !== requestId) return;
+      writeSwrSnapshot(
+        databaseScopeKey,
+        BACKGROUND_SERVICE_SWR_QUERY_KEY,
+        status,
+        swrWriteToken
+      );
+      setBackgroundServiceStatus(status);
+    } catch (err: unknown) {
+      if (controller.signal.aborted || backgroundServiceRequestId.current !== requestId) return;
+      setBackgroundServiceError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (backgroundServiceRequestId.current === requestId) {
+        setBackgroundServiceLoading(false);
+        setBackgroundServiceRefreshing(false);
+      }
+    }
+  }, [
+    auth.managementKey,
+    databaseScopeKey,
+    featureAvailability.managerServiceAvailable,
+    featureAvailability.managerServiceBase,
+  ]);
+
   const handleHeaderRefreshDatabaseStatus = useCallback(async () => {
     invalidateSwr('runtime-usage-status', databaseScopeKey);
-    const [, scopedStatus] = await Promise.all([refreshDatabaseStatus(), refreshMaintenance()]);
+    invalidateSwr('runtime-background-service-status', databaseScopeKey);
+    const [, scopedStatus] = await Promise.all([
+      refreshDatabaseStatus(),
+      refreshMaintenance(),
+      refreshBackgroundServiceStatus(),
+    ]);
     if (scopedStatus === null) throw new Error(t('usage_service_errors.request_failed'));
-  }, [databaseScopeKey, refreshDatabaseStatus, refreshMaintenance, t]);
+  }, [
+    databaseScopeKey,
+    refreshBackgroundServiceStatus,
+    refreshDatabaseStatus,
+    refreshMaintenance,
+    t,
+  ]);
 
   const handleClearLoginStorage = () => {
     if (logoutDisabled) return;
@@ -413,7 +511,13 @@ function SystemPageContent({
   useEffect(() => {
     if (workspace || featureAvailability.checking) return;
     void refreshDatabaseStatus();
-  }, [featureAvailability.checking, refreshDatabaseStatus, workspace]);
+    void refreshBackgroundServiceStatus();
+  }, [
+    featureAvailability.checking,
+    refreshBackgroundServiceStatus,
+    refreshDatabaseStatus,
+    workspace,
+  ]);
 
   useEffect(() => {
     if (workspace || !featureAvailability.managerServiceAvailable) return;
@@ -509,6 +613,20 @@ function SystemPageContent({
               status={databaseStatus}
               loading={databaseLoading}
               error={databaseError}
+            />
+          )}
+
+          {!workspace && !__PANEL_LITE__ && featureAvailability.managerServiceAvailable && (
+            <BackgroundServiceCard
+              variant="card"
+              status={backgroundServiceStatus}
+              loading={backgroundServiceLoading}
+              refreshing={backgroundServiceRefreshing}
+              error={backgroundServiceError}
+              onRefresh={() => {
+                invalidateSwr('runtime-background-service-status', databaseScopeKey);
+                void refreshBackgroundServiceStatus();
+              }}
             />
           )}
 

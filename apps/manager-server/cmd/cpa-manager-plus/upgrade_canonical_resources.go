@@ -191,6 +191,8 @@ func (u *upgradeCanonicalServer) initCanonicalResources(
 			u.runtimeModeFor(u.targetMode),
 		).WithModeResolver(func() model.RuntimeMode {
 			return u.effectiveRuntimeMode(context.Background())
+		}).WithModeResolverContext(func(ctx context.Context) model.RuntimeMode {
+			return u.effectiveRuntimeMode(ctx)
 		}).WithProductCompleteProbe(func(ctx context.Context) (bool, error) {
 			op, err := u.loadCurrentOp(ctx)
 			return op.Stage == model.UpgradeStageComplete, err

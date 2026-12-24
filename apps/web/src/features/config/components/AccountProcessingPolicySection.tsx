@@ -240,10 +240,6 @@ function AccountProcessingPolicyContent({ headerExtra }: { headerExtra?: ReactNo
   }, [persistCapability]);
 
   const renderCapabilityCard = (item: AccountPolicyViewItem) => {
-    const behavior = t(item.behaviorKey, {
-      returnObjects: true,
-      defaultValue: [],
-    }) as string[];
     const cardClassName = [
       styles.card,
       item.nested ? styles.nestedCard : '',
@@ -291,8 +287,8 @@ function AccountProcessingPolicyContent({ headerExtra }: { headerExtra?: ReactNo
           </summary>
           <div className={styles.advancedBody}>
             <ul className={styles.behaviorList}>
-              {behavior.map((line: string, idx: number) => (
-                <li key={`${item.key}-behavior-${idx}`}>{line}</li>
+              {item.behaviorKeys.map((behaviorKey) => (
+                <li key={behaviorKey}>{t(behaviorKey)}</li>
               ))}
             </ul>
             <div className={styles.metaRow}>

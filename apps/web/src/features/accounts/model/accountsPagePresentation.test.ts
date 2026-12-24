@@ -150,27 +150,36 @@ describe('accountsPagePresentation', () => {
 
   it('formats relative quota resets with day, hour, and minute resolutions', () => {
     const nowMs = new Date(2026, 8, 9, 10, 0, 0, 0).getTime();
+    const fmtZh = (value: number, unit: Intl.RelativeTimeFormatUnit) =>
+      new Intl.RelativeTimeFormat('zh-CN', { numeric: 'always', style: 'long' }).format(value, unit);
+    const fmtZhTW = (value: number, unit: Intl.RelativeTimeFormatUnit) =>
+      new Intl.RelativeTimeFormat('zh-TW', { numeric: 'always', style: 'long' }).format(value, unit);
+    const fmtJa = (value: number, unit: Intl.RelativeTimeFormatUnit) =>
+      new Intl.RelativeTimeFormat('ja-JP', { numeric: 'always', style: 'long' }).format(value, unit);
 
-    // Default long format (zh-CN)
-    // 5 days later -> 5 天后
-    expect(formatQuotaResetRelative(nowMs + 5 * 24 * 60 * 60 * 1000, null, nowMs)).toBe('5 天后');
-    // 23 hours later -> 23 小时后
-    expect(formatQuotaResetRelative(nowMs + 23 * 60 * 60 * 1000 + 10 * 60 * 1000, null, nowMs)).toBe('23 小时后');
-    // 59 minutes later -> 59 分钟后
-    expect(formatQuotaResetRelative(nowMs + 59 * 60 * 1000 + 30 * 1000, null, nowMs)).toBe('59 分钟后');
+    // Explicit zh-CN long format (Intl.RelativeTimeFormat)
+    expect(formatQuotaResetRelative(nowMs + 5 * 24 * 60 * 60 * 1000, null, nowMs, 'zh-CN')).toBe(
+      fmtZh(5, 'day')
+    );
+    expect(
+      formatQuotaResetRelative(nowMs + 23 * 60 * 60 * 1000 + 10 * 60 * 1000, null, nowMs, 'zh-CN')
+    ).toBe(fmtZh(23, 'hour'));
+    expect(
+      formatQuotaResetRelative(nowMs + 59 * 60 * 1000 + 30 * 1000, null, nowMs, 'zh-CN')
+    ).toBe(fmtZh(59, 'minute'));
     // 30 seconds later -> <1 分钟后
-    expect(formatQuotaResetRelative(nowMs + 30 * 1000, null, nowMs)).toBe('<1 分钟后');
+    expect(formatQuotaResetRelative(nowMs + 30 * 1000, null, nowMs, 'zh-CN')).toBe('<1 分钟后');
     // Expired or exact zero -> empty string
-    expect(formatQuotaResetRelative(nowMs, null, nowMs)).toBe('');
-    expect(formatQuotaResetRelative(nowMs - 5000, null, nowMs)).toBe('');
+    expect(formatQuotaResetRelative(nowMs, null, nowMs, 'zh-CN')).toBe('');
+    expect(formatQuotaResetRelative(nowMs - 5000, null, nowMs, 'zh-CN')).toBe('');
 
     // From string label fallback
-    expect(formatQuotaResetRelative(null, '5d', nowMs)).toBe('5 天后');
-    expect(formatQuotaResetRelative(null, '2h 18m', nowMs)).toBe('2 小时后');
-    expect(formatQuotaResetRelative(null, '2d 20h', nowMs)).toBe('2 天后');
-    expect(formatQuotaResetRelative(null, 'resets in 2d', nowMs)).toBe('2 天后');
-    expect(formatQuotaResetRelative(null, null, nowMs)).toBe('');
-    expect(formatQuotaResetRelative(null, '-', nowMs)).toBe('');
+    expect(formatQuotaResetRelative(null, '5d', nowMs, 'zh-CN')).toBe(fmtZh(5, 'day'));
+    expect(formatQuotaResetRelative(null, '2h 18m', nowMs, 'zh-CN')).toBe(fmtZh(2, 'hour'));
+    expect(formatQuotaResetRelative(null, '2d 20h', nowMs, 'zh-CN')).toBe(fmtZh(2, 'day'));
+    expect(formatQuotaResetRelative(null, 'resets in 2d', nowMs, 'zh-CN')).toBe(fmtZh(2, 'day'));
+    expect(formatQuotaResetRelative(null, null, nowMs, 'zh-CN')).toBe('');
+    expect(formatQuotaResetRelative(null, '-', nowMs, 'zh-CN')).toBe('');
 
     // Short style mode
     expect(formatQuotaResetRelative(nowMs + 5 * 24 * 60 * 60 * 1000, null, nowMs, { style: 'short' })).toBe('5d');
@@ -184,12 +193,22 @@ describe('accountsPagePresentation', () => {
     expect(formatQuotaResetRelative(nowMs, null, nowMs, 'en')).toBe('');
     expect(formatQuotaResetRelative(nowMs - 5000, null, nowMs, 'en')).toBe('');
 
-    // Localization support
+    // Localization support across built-in, transitional, arbitrary BCP-47, and invalid locales
     expect(formatQuotaResetRelative(nowMs + 5 * 24 * 60 * 60 * 1000, null, nowMs, 'en')).toBe('in 5 days');
     expect(formatQuotaResetRelative(nowMs + 1 * 60 * 60 * 1000, null, nowMs, 'en')).toBe('in 1 hour');
     expect(formatQuotaResetRelative(nowMs + 30 * 1000, null, nowMs, 'en')).toBe('in <1 min');
-    expect(formatQuotaResetRelative(nowMs + 5 * 24 * 60 * 60 * 1000, null, nowMs, 'zh-TW')).toBe('5 天後');
-    expect(formatQuotaResetRelative(nowMs + 2 * 60 * 60 * 1000, null, nowMs, 'zh-TW')).toBe('2 小時後');
+    expect(formatQuotaResetRelative(nowMs + 5 * 24 * 60 * 60 * 1000, null, nowMs, 'zh-TW')).toBe(
+      fmtZhTW(5, 'day')
+    );
+    expect(formatQuotaResetRelative(nowMs + 2 * 60 * 60 * 1000, null, nowMs, 'zh-TW')).toBe(
+      fmtZhTW(2, 'hour')
+    );
+    expect(formatQuotaResetRelative(nowMs + 5 * 24 * 60 * 60 * 1000, null, nowMs, 'ja-JP')).toBe(
+      fmtJa(5, 'day')
+    );
+    expect(formatQuotaResetRelative(nowMs + 5 * 24 * 60 * 60 * 1000, null, nowMs, 'invalid_locale!!!')).toBe(
+      'in 5 days'
+    );
   });
 
   it('keeps standard quota windows as the only list selection when available', () => {
@@ -860,7 +879,9 @@ describe('accountsPagePresentation', () => {
     it('handles fallback and invalid/dash percent values', () => {
       expect(formatQuotaRemainingPercentDisplay('-', 'zh-CN')).toBe('-');
       expect(formatQuotaRemainingPercentDisplay('', 'zh-CN')).toBe('-');
-      expect(formatQuotaRemainingPercentDisplay('80%')).toBe('剩余 80%');
+      // Unknown non-Chinese locales fall back to English, never Chinese.
+      expect(formatQuotaRemainingPercentDisplay('80%', 'ja-JP')).toBe('Rem 80%');
+      expect(formatQuotaRemainingPercentDisplay('80%')).toMatch(/^(剩余|剩餘|Rem|Ост\.) 80%$/);
     });
   });
 

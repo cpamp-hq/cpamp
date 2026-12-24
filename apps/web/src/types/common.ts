@@ -3,13 +3,20 @@
  */
 
 import type { TFunction } from 'i18next';
+import type {
+  BuiltInLocale,
+  ContentLanguage,
+  LocaleId,
+  TransitionalBundledLocale,
+} from '@/i18n/locale';
+
+export type { BuiltInLocale, ContentLanguage, LocaleId, TransitionalBundledLocale };
 
 export type Theme = 'white' | 'dark' | 'auto';
 
 export type VisualEffectsMode = 'full' | 'reduced';
 
-export type Language = 'zh-CN' | 'zh-TW' | 'en' | 'ru';
-
+export type Language = LocaleId;
 export type NotificationType = 'info' | 'success' | 'warning' | 'error';
 
 export interface Notification {

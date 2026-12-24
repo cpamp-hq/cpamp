@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEven
 import { useHref, useInRouterContext, useLocation, useNavigate } from 'react-router-dom';
 import type { EChartsCoreOption } from 'echarts/core';
 import { fullWebLanguage, fullWebText as t } from '../i18n/fullweb';
+import { formatLocaleDateTime } from '../i18n/intlFormat';
 import { formatKeyModelsSummaryLine, keyWorkspaceText as k } from '../i18n/freshKeyWorkspace';
 import { externalWorkspaceText as x } from '../i18n/freshExternal';
 import { prefixRouteBase } from '../router/routeBase';
@@ -249,7 +250,7 @@ function buildKeyUsageTrendOption({
         const bucketDate = new Date(pt.bucketMs);
         const timeText = escapeTooltipHtml(
           Number.isFinite(bucketDate.getTime())
-            ? bucketDate.toLocaleString(language, {
+            ? formatLocaleDateTime(bucketDate, language, {
                 year: 'numeric',
                 month: '2-digit',
                 day: '2-digit',
@@ -416,7 +417,7 @@ function detailTime(value: number) {
   if (!Number.isFinite(date.getTime())) return { iso: undefined, label: '--' };
   return {
     iso: date.toISOString(),
-    label: date.toLocaleString(fullWebLanguage(), {
+    label: formatLocaleDateTime(date, fullWebLanguage(), {
       year: 'numeric',
       month: '2-digit',
       day: '2-digit',

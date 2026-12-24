@@ -3,6 +3,7 @@
  */
 
 import type { TFunction } from 'i18next';
+import { formatLocaleDateTime } from '@/i18n/intlFormat';
 import type { CodexUsageWindow, QuotaResetAccuracy } from '@/types';
 import { parseTimestampMs } from '@/utils/timestamp';
 import { normalizeNumberValue } from './parsers';
@@ -182,14 +183,14 @@ export function formatQuotaResetTime(
   const resetAtMs = parseAbsoluteQuotaResetMs(value);
   if (resetAtMs === null) return '-';
   const date = new Date(resetAtMs);
-  return new Intl.DateTimeFormat(options.locale, {
+  return formatLocaleDateTime(date, options.locale, {
     month: '2-digit',
     day: '2-digit',
     hour: '2-digit',
     minute: '2-digit',
     hour12: false,
     ...(options.timeZone ? { timeZone: options.timeZone } : {}),
-  }).format(date);
+  });
 }
 
 export function formatUnixSeconds(value: number | null): string {

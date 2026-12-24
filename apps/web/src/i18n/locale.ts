@@ -1,0 +1,107 @@
+/**
+ * Core locale types, BCP-47 canonicalization, and content-language helpers.
+ *
+ * Intentionally carries no store, storage, i18next, or transport imports so
+ * both the Console/Panel Lite entry and the Full Web Bootstrap entry can share
+ * it without crossing runtime isolation boundaries.
+ */
+
+export type BuiltInLocale = 'zh-CN' | 'en';
+
+/**
+ * Bundled locales currently shipped during the I18N-0..I18N-D transition
+ * before external Language Pack cutover (I18N-E).
+ */
+export type TransitionalBundledLocale = 'zh-CN' | 'zh-TW' | 'en' | 'ru';
+
+/**
+ * Open BCP-47 locale identifier used across runtime state, formatters, and
+ * external Language Packs.
+ */
+export type LocaleId = string;
+
+/**
+ * Official bilingual content language (release notes, hosted docs links).
+ */
+export type ContentLanguage = 'zh' | 'en';
+
+export const BUILTIN_LOCALES = ['zh-CN', 'en'] as const satisfies readonly BuiltInLocale[];
+
+export const TRANSITIONAL_BUNDLED_LOCALES = [
+  'zh-CN',
+  'zh-TW',
+  'en',
+  'ru',
+] as const satisfies readonly TransitionalBundledLocale[];
+
+export const MIN_LOCALE_LENGTH = 2;
+export const MAX_LOCALE_LENGTH = 64;
+
+export function isBuiltInLocale(value: string): value is BuiltInLocale {
+  return (BUILTIN_LOCALES as readonly string[]).includes(value);
+}
+
+export function isTransitionalBundledLocale(value: string): value is TransitionalBundledLocale {
+  return (TRANSITIONAL_BUNDLED_LOCALES as readonly string[]).includes(value);
+}
+
+/**
+ * Canonicalizes a BCP-47 locale identifier via `Intl.getCanonicalLocales`.
+ * Returns `null` for empty, malformed, or out-of-range tags.
+ */
+export function canonicalizeLocale(locale: string | null | undefined): LocaleId | null {
+  if (typeof locale !== 'string') return null;
+  const trimmed = locale.trim();
+  if (trimmed.length < MIN_LOCALE_LENGTH || trimmed.length > MAX_LOCALE_LENGTH) {
+    return null;
+  }
+  try {
+    const canonical = Intl.getCanonicalLocales(trimmed);
+    if (canonical.length !== 1) return null;
+    const tag = canonical[0];
+    if (tag.length < MIN_LOCALE_LENGTH || tag.length > MAX_LOCALE_LENGTH) {
+      return null;
+    }
+    return tag;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves a locale tag that is guaranteed safe to pass to `Intl.*` constructors.
+ * Unknown or malformed BCP-47 inputs safely fall back to `fallback` (default `'en'`).
+ */
+export function resolveSafeIntlLocale(
+  locale?: string | null,
+  fallback: LocaleId = 'en'
+): LocaleId {
+  const direct = canonicalizeLocale(locale);
+  if (direct) return direct;
+  const fallbackCanonical = canonicalizeLocale(fallback);
+  return fallbackCanonical ?? 'en';
+}
+
+/**
+ * Resolves the official bilingual content language (`'zh'` or `'en'`) for
+ * release notes and bilingual documentation links.
+ */
+export function resolveContentLanguage(locale?: string | null): ContentLanguage {
+  if (typeof locale !== 'string') return 'en';
+  const trimmed = locale.trim();
+  if (!trimmed) return 'en';
+  const normalized = canonicalizeLocale(trimmed) ?? trimmed.replace(/_/g, '-');
+  const primary = normalized.split('-')[0]?.toLowerCase() ?? '';
+  return primary === 'zh' ? 'zh' : 'en';
+}
+
+/**
+ * Extracts the lowercase primary BCP-47 language subtag (e.g. `'en'` from `'en-US'`).
+ */
+export function getPrimaryLanguageSubtag(locale?: string | null): string {
+  if (typeof locale !== 'string') return '';
+  const trimmed = locale.trim();
+  if (!trimmed) return '';
+  const normalized = canonicalizeLocale(trimmed) ?? trimmed.replace(/_/g, '-');
+  return normalized.split('-')[0]?.toLowerCase() ?? '';
+}

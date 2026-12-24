@@ -2,6 +2,8 @@
  * Generic CPA v8 plugin quota response parsing and formatting utilities.
  */
 
+import { formatLocaleNumber } from '@/i18n/intlFormat';
+import { resolveSafeIntlLocale } from '@/i18n/locale';
 import type {
   GenericQuotaBucket,
   GenericQuotaGroup,
@@ -316,7 +318,7 @@ export const formatGenericQuotaMetricValue = (
 
   if ((format === 'currency' || !format) && ISO_CURRENCY_PATTERN.test(currency)) {
     try {
-      return new Intl.NumberFormat(resolvedLocale, {
+      return new Intl.NumberFormat(resolveSafeIntlLocale(resolvedLocale, 'en'), {
         style: 'currency',
         currency,
         maximumFractionDigits: 2,
@@ -326,15 +328,9 @@ export const formatGenericQuotaMetricValue = (
     }
   }
 
-  let formattedNumber: string;
-  try {
-    formattedNumber = new Intl.NumberFormat(resolvedLocale, {
-      maximumFractionDigits: 2,
-    }).format(metric.value);
-  } catch {
-    formattedNumber = String(metric.value);
-  }
-
+  const formattedNumber = formatLocaleNumber(metric.value, resolvedLocale, {
+    maximumFractionDigits: 2,
+  });
   const unit = readTrimmedString(metric.unit);
   return unit ? `${formattedNumber} ${unit}` : formattedNumber;
 };

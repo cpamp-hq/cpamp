@@ -9,6 +9,7 @@ import {
   type DragEvent,
 } from 'react';
 import { useTranslation } from 'react-i18next';
+import { resolveContentLanguage } from '@/i18n/locale';
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { Modal } from '@/components/ui/Modal';
@@ -3740,7 +3741,7 @@ export function ManagerUpdatePage({
         : t('manager_updates.' + c),
   }));
   const canShowOfflineAction = Boolean(selfUpdateSupported && available);
-  const language = i18n.language.startsWith('zh') ? 'zh' : 'en';
+  const language = resolveContentLanguage(i18n.language);
   const rawInfoNotes = info ? (info.content.notes[language] || info.content.notes.en || '').trim() : '';
   const infoSummary = info
     ? (info.content.summary[language] || info.content.summary.en || '').trim() ||

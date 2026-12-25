@@ -4988,4 +4988,79 @@ describe('ProviderWorkspaceDrawer', () => {
       multiRenderer.root.findAllByProps({ 'data-testid': 'drawer-missing-models-panel' })
     ).toHaveLength(0);
   });
+
+  it('hides credential-bearing proxy URLs in overview/connectivity and redacts Claude 401 error body and auth diagnostics', async () => {
+    const sentinel = 'STUB_SENTINEL_DRAWER_PROXY';
+    const credProxy = `http://user:${sentinel}@proxy.example:8080`;
+    mocks.apiCallRequest.mockResolvedValueOnce({
+      statusCode: 401,
+      body: {
+        type: 'error',
+        error: { type: 'authentication_error', message: `proxyconnect ${sentinel}` },
+      },
+      bodyText: `{"error":{"message":"proxyconnect ${sentinel}"}}`,
+    });
+
+    const rows = buildProviderRows({
+      gemini: [],
+      codex: [],
+      claude: [
+        {
+          name: 'Claude Cred Proxy',
+          apiKey: 'sk-ant-demo-key',
+          baseUrl: 'https://api.anthropic.com',
+          proxyUrl: credProxy,
+          models: [{ name: 'claude-sonnet-4-5', alias: 'sonnet' }],
+        },
+      ],
+      xai: [],
+      vertex: [],
+      openai: [],
+      usageByProvider: emptyUsageByProvider,
+    });
+
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(
+        <ProviderWorkspaceDrawer
+          open
+          mode="view-edit"
+          row={rows[0]}
+          initialTab="overview"
+          usageByProvider={emptyUsageByProvider}
+          onClose={vi.fn()}
+          onSaved={vi.fn()}
+          onToggleEnabled={vi.fn()}
+          onDelete={vi.fn()}
+        />
+      );
+    });
+    renderers.push(renderer);
+    await flush();
+    expect(extractText(renderer.root)).not.toContain(sentinel);
+    expect(JSON.stringify(renderer.toJSON())).not.toContain(sentinel);
+
+    const connectivityTabBtn = findButtonByText(
+      renderer.root,
+      i18n.t('ai_providers.drawer_tab_connectivity', { defaultValue: '连通测试' })
+    );
+    await act(async () => {
+      connectivityTabBtn!.props.onClick();
+    });
+    await flush();
+    expect(extractText(renderer.root)).not.toContain(sentinel);
+
+    const sendBtn = findButtonByText(
+      renderer.root,
+      i18n.t('ai_providers.send_test_request_btn', { defaultValue: '立即发送测试请求' })
+    );
+    await act(async () => {
+      sendBtn!.props.onClick();
+    });
+    await flush();
+    const renderedJson = JSON.stringify(renderer.toJSON());
+    expect(extractText(renderer.root)).toContain('HTTP 401');
+    expect(renderedJson).not.toContain(sentinel);
+    expect(renderer.root.findAllByProps({ 'data-testid': 'auth-diagnostic-chips' })).toHaveLength(0);
+  });
 });

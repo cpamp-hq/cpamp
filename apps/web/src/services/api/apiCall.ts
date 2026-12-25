@@ -4,6 +4,17 @@
 
 import type { AxiosRequestConfig } from 'axios';
 import { v8FirstPost } from './v8Fallback';
+import {
+  createSafeProxyError,
+  formatSafeProxyFailure,
+  hasProxyUrlCredentials,
+  readSafeErrorCode,
+  readSafeErrorStatus,
+} from '@/utils/proxyDiagnostics';
+
+export interface ApiCallErrorOptions {
+  redactDiagnostics?: boolean;
+}
 
 export interface ApiCallRequest {
   authIndex?: string;
@@ -47,7 +58,16 @@ const normalizeBody = (input: unknown): { bodyText: string; body: unknown | null
   }
 };
 
-export const getApiCallErrorMessage = (result: ApiCallResult): string => {
+export const getApiCallErrorMessage = (
+  result: ApiCallResult,
+  options?: ApiCallErrorOptions
+): string => {
+  if (options?.redactDiagnostics) {
+    return formatSafeProxyFailure({
+      statusCode: result.statusCode,
+      fallback: 'Request failed',
+    });
+  }
   const isRecord = (value: unknown): value is Record<string, unknown> =>
     value !== null && typeof value === 'object';
 
@@ -102,8 +122,12 @@ const formatApiCallBody = (result: ApiCallResult): string => {
   return typeof body === 'string' ? body.trim() : '';
 };
 
-export const getApiCallErrorDetails = (result: ApiCallResult): string => {
-  const summary = getApiCallErrorMessage(result);
+export const getApiCallErrorDetails = (
+  result: ApiCallResult,
+  options?: ApiCallErrorOptions
+): string => {
+  const summary = getApiCallErrorMessage(result, options);
+  if (options?.redactDiagnostics) return summary;
   const body = formatApiCallBody(result);
 
   return body ? `${summary}\n\nBody:\n${body}` : summary;
@@ -116,12 +140,24 @@ export const apiCallApi = {
   ): Promise<ApiCallResult> => {
     const { proxyUrl, ...requestPayload } = payload;
     const trimmedProxyUrl = proxyUrl?.trim();
-    const response = await v8FirstPost<Record<string, unknown>>(
-      '/requests/api-call',
-      '/api-call',
-      trimmedProxyUrl ? { ...requestPayload, proxy_url: trimmedProxyUrl } : requestPayload,
-      config
-    );
+    const hasCredentialProxy = hasProxyUrlCredentials(trimmedProxyUrl);
+    let response: Record<string, unknown>;
+    try {
+      response = await v8FirstPost<Record<string, unknown>>(
+        '/requests/api-call',
+        '/api-call',
+        trimmedProxyUrl ? { ...requestPayload, proxy_url: trimmedProxyUrl } : requestPayload,
+        config
+      );
+    } catch (err: unknown) {
+      if (hasCredentialProxy) {
+        throw createSafeProxyError({
+          status: readSafeErrorStatus(err),
+          code: readSafeErrorCode(err),
+        });
+      }
+      throw err;
+    }
     const rawStatusCode = response?.status_code ?? response?.statusCode;
     const hasStatusCode = rawStatusCode !== undefined && rawStatusCode !== null && String(rawStatusCode).trim() !== '';
     const statusCode = Number(rawStatusCode ?? 0);

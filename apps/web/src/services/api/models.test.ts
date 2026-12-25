@@ -245,6 +245,43 @@ describe('modelsApi request-level proxy', () => {
       await expect(Promise.all([first, sameProxy, differentProxy])).resolves.toHaveLength(3);
     }
   );
+
+  it.each([
+    ['v1', modelsApi.fetchV1ModelsViaApiCall],
+    ['openai', modelsApi.fetchModelsViaApiCall],
+    ['claude', modelsApi.fetchClaudeModelsViaApiCall],
+    ['gemini', modelsApi.fetchGeminiModelsViaApiCall],
+  ] as const)(
+    'redacts downstream diagnostics on %s model discovery when proxy carries userinfo',
+    async (_, fetchModels) => {
+      const sentinel = 'STUB_SENTINEL_PROXY_SECRET';
+      const credProxy = `http://user:${sentinel}@proxy.example:8080`;
+      mocks.request.mockResolvedValueOnce({
+        statusCode: 407,
+        hasStatusCode: true,
+        header: {},
+        bodyText: `proxyconnect ${sentinel}`,
+        body: { error: { message: `proxyconnect ${sentinel}` } },
+      });
+
+      await expect(
+        fetchModels('https://api.example.com', 'api-key', {}, undefined, credProxy)
+      ).rejects.toThrow('HTTP 407');
+
+      const rawError = Object.assign(new Error(`dial failed via ${credProxy}`), {
+        code: 'ECONNREFUSED',
+        cause: new Error(sentinel),
+      });
+      mocks.request.mockRejectedValueOnce(rawError);
+      await expect(
+        fetchModels('https://api.example.com', 'api-key', {}, undefined, credProxy)
+      ).rejects.toMatchObject({
+        isSafeProxyError: true,
+        code: 'ECONNREFUSED',
+        message: 'Request failed (ECONNREFUSED)',
+      });
+    }
+  );
 });
 
 describe('Claude model discovery authentication', () => {

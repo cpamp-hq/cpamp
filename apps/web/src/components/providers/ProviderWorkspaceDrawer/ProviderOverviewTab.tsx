@@ -28,6 +28,7 @@ import { coolingPolicyFromOverride } from '@/types';
 import { copyToClipboard } from '@/utils/clipboard';
 import { normalizeCredentialWeight } from '@/utils/credentialWeight';
 import { maskApiKey } from '@/utils/format';
+import { hasProxyUrlCredentials } from '@/utils/proxyDiagnostics';
 import {
   formatCompactHistoryUsd,
   formatCompactTimestamp,
@@ -599,13 +600,21 @@ export function ProviderOverviewTab({
                 {t('ai_providers.proxy_url_label', { defaultValue: '代理地址' })}
               </dt>
               <dd className={styles.overviewDd}>
-                <span className={`${styles.fieldValue} ${styles.fieldValueMono}`}>
+                <span
+                  className={`${styles.fieldValue} ${
+                    row.kind !== 'openai' && !hasProxyUrlCredentials(singleProxyUrl)
+                      ? styles.fieldValueMono
+                      : ''
+                  }`}
+                >
                   {row.kind === 'openai'
                     ? t('ai_providers.overview_per_key_proxy_count', {
                         defaultValue: '{{count}} 个密钥已配置代理',
                         count: openAIProxyCount,
                       })
-                    : singleProxyUrl}
+                    : hasProxyUrlCredentials(singleProxyUrl)
+                      ? t('ai_providers.proxy_configured', { defaultValue: '已配代理' })
+                      : singleProxyUrl}
                 </span>
               </dd>
             </div>
@@ -724,7 +733,14 @@ export function ProviderOverviewTab({
                         })}
                       </span>
                       {entry.proxyUrl?.trim() && (
-                        <span className={styles.infoPill} title={entry.proxyUrl}>
+                        <span
+                          className={styles.infoPill}
+                          title={
+                            hasProxyUrlCredentials(entry.proxyUrl)
+                              ? undefined
+                              : entry.proxyUrl
+                          }
+                        >
                           {t('ai_providers.proxy_configured', { defaultValue: '已配代理' })}
                         </span>
                       )}

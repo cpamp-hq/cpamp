@@ -13,6 +13,7 @@ import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 import { SecondaryScreenShell } from '@/components/common/SecondaryScreenShell';
 import { usePageTransitionLayer } from '@/components/common/PageTransitionLayer';
 import { providersApi } from '@/services/api';
+import { formatSafeProxyError, hasProxyUrlCredentials } from '@/utils/proxyDiagnostics';
 import { ProxyUrlLabInput } from '@/features/labs/proxyDirectorySlot';
 import { useAuthStore, useConfigStore, useNotificationStore } from '@/stores';
 import {
@@ -340,7 +341,9 @@ export function AiProvidersVertexEditPage() {
       setBaseline(buildVertexBaseline(form));
       handleBack();
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : '';
+      const message = hasProxyUrlCredentials(form.proxyUrl)
+        ? formatSafeProxyError(err, t('common.unknown_error'))
+        : err instanceof Error ? err.message : '';
       setError(message);
       showNotification(`${t('notification.update_failed')}: ${message}`, 'error');
     } finally {

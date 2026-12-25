@@ -68,7 +68,11 @@ const flush = async () => {
     await Promise.resolve();
   });
 };
-const renderPage = async (overrides: Partial<ProviderFormState> = {}, Harness?: (props: { children: ReactNode }) => ReactNode) => {
+const renderPage = async (
+  overrides: Partial<ProviderFormState> = {},
+  Harness?: (props: { children: ReactNode }) => ReactNode,
+  extraContext: Partial<ClaudeEditOutletContext> = {}
+) => {
   function Wrapper() {
     const [form, setForm] = useState({ ...emptyForm(), ...overrides });
     const [testModel, setTestModel] = useState('claude-test');
@@ -94,6 +98,7 @@ const renderPage = async (overrides: Partial<ProviderFormState> = {}, Harness?: 
       handleBack: mocks.navigate,
       handleSave: async () => undefined,
       mergeDiscoveredModels: () => undefined,
+      ...extraContext,
     };
     useEffect(() => {
       mocks.context = context;
@@ -266,5 +271,45 @@ describe('Claude edit page connectivity authentication', () => {
     await testConnection(renderer);
     expect(mocks.context?.testStatus).toBe('error');
     expect(mocks.context?.testMessage).toBe(message);
+  });
+
+  it('sanitizes downstream error body for credential-bearing proxyUrl', async () => {
+    const sentinel = 'STUB_SENTINEL_CLAUDE_PROXY';
+    const credProxy = `http://user:${sentinel}@proxy.example:8080`;
+    mocks.request.mockResolvedValueOnce({
+      statusCode: 407,
+      hasStatusCode: true,
+      header: {},
+      body: { error: { message: `proxyconnect ${sentinel}` } },
+      bodyText: `proxyconnect ${sentinel}`,
+    });
+    const renderer = await renderPage({ apiKey: 'plain-key', proxyUrl: credProxy });
+    await testConnection(renderer);
+    expect(mocks.context?.testStatus).toBe('error');
+    expect(mocks.context?.testMessage).toBe('ai_providers.claude_test_failed: HTTP 407');
+    expect(mocks.context?.testMessage).not.toContain(sentinel);
+    expect(mocks.notify).toHaveBeenLastCalledWith(
+      'ai_providers.claude_test_failed: HTTP 407',
+      'error'
+    );
+  });
+
+  it('sanitizes inherited credential-bearing global proxy timeout errors without leaking message text', async () => {
+    const sentinel = 'STUB_SENTINEL_CLAUDE_GLOBAL';
+    mocks.request.mockRejectedValueOnce(
+      Object.assign(new Error(`timeout via ${sentinel}`), {
+        code: 'ECONNABORTED',
+        cause: new Error(sentinel),
+      })
+    );
+    const renderer = await renderPage(
+      { apiKey: 'plain-key' },
+      undefined,
+      { globalProxyUrl: `socks5://user:${sentinel}@global.example:1080` }
+    );
+    await testConnection(renderer);
+    expect(mocks.context?.testStatus).toBe('error');
+    expect(mocks.context?.testMessage).toBe('ai_providers.claude_test_timeout');
+    expect(mocks.context?.testMessage).not.toContain(sentinel);
   });
 });

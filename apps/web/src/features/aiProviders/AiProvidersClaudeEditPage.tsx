@@ -14,6 +14,13 @@ import { useEdgeSwipeBack } from '@/hooks/useEdgeSwipeBack';
 import { SecondaryScreenShell } from '@/components/common/SecondaryScreenShell';
 import { usePageTransitionLayer } from '@/components/common/PageTransitionLayer';
 import { apiCallApi, getApiCallErrorMessage } from '@/services/api';
+import {
+  createSafeProxyError,
+  formatSafeProxyError,
+  isCredentialBearingProxyContext,
+  isSafeProxyFailureError,
+  isTimeoutErrorCode,
+} from '@/utils/proxyDiagnostics';
 import { ProxyUrlLabInput } from '@/features/labs/proxyDirectorySlot';
 import { useNotificationStore } from '@/stores';
 import { normalizeAuthIndex } from '@/utils/authIndex';
@@ -62,6 +69,8 @@ export function AiProvidersClaudeEditPage() {
     availableModels,
     handleBack,
     handleSave,
+    globalProxyUrl,
+    savedProxyUrl,
   } = useOutletContext<ClaudeEditOutletContext>();
 
   const title = hasIndexParam
@@ -246,6 +255,11 @@ export function AiProvidersClaudeEditPage() {
     setTestStatus('loading');
     setTestMessage(t('ai_providers.claude_test_running'));
 
+    const usesCredentialProxy = isCredentialBearingProxyContext(
+      form.proxyUrl,
+      keyAuthIndex ? savedProxyUrl : undefined,
+      globalProxyUrl
+    );
     try {
       const result = await apiCallApi.request(
         {
@@ -264,6 +278,9 @@ export function AiProvidersClaudeEditPage() {
       );
 
       if (result.statusCode < 200 || result.statusCode >= 300) {
+        if (usesCredentialProxy) {
+          throw createSafeProxyError({ status: result.statusCode });
+        }
         throw new Error(getApiCallErrorMessage(result));
       }
 
@@ -272,15 +289,25 @@ export function AiProvidersClaudeEditPage() {
       setTestMessage(message);
       showNotification(message, 'success');
     } catch (err: unknown) {
-      const message = getErrorMessage(err);
-      const errorCode =
-        typeof err === 'object' && err !== null && 'code' in err
-          ? String((err as { code?: string }).code)
-          : '';
-      const isTimeout = errorCode === 'ECONNABORTED' || message.toLowerCase().includes('timeout');
-      const resolvedMessage = isTimeout
-        ? t('ai_providers.claude_test_timeout', { seconds: CLAUDE_TEST_TIMEOUT_MS / 1000 })
-        : `${t('ai_providers.claude_test_failed')}: ${message || t('common.unknown_error')}`;
+      let resolvedMessage: string;
+      if (usesCredentialProxy || isSafeProxyFailureError(err)) {
+        resolvedMessage = isTimeoutErrorCode(err)
+          ? t('ai_providers.claude_test_timeout', { seconds: CLAUDE_TEST_TIMEOUT_MS / 1000 })
+          : `${t('ai_providers.claude_test_failed')}: ${formatSafeProxyError(
+              err,
+              t('common.unknown_error')
+            )}`;
+      } else {
+        const message = getErrorMessage(err);
+        const errorCode =
+          typeof err === 'object' && err !== null && 'code' in err
+            ? String((err as { code?: string }).code)
+            : '';
+        const isTimeout = errorCode === 'ECONNABORTED' || message.toLowerCase().includes('timeout');
+        resolvedMessage = isTimeout
+          ? t('ai_providers.claude_test_timeout', { seconds: CLAUDE_TEST_TIMEOUT_MS / 1000 })
+          : `${t('ai_providers.claude_test_failed')}: ${message || t('common.unknown_error')}`;
+      }
       setTestStatus('error');
       setTestMessage(resolvedMessage);
       showNotification(resolvedMessage, 'error');
@@ -294,6 +321,8 @@ export function AiProvidersClaudeEditPage() {
     form.baseUrl,
     form.headers,
     form.proxyUrl,
+    globalProxyUrl,
+    savedProxyUrl,
     isTesting,
     setTestMessage,
     setTestStatus,

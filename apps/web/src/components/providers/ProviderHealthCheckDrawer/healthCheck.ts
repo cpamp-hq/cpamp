@@ -3,6 +3,13 @@ import type { GeminiKeyConfig, OpenAIProviderConfig, ProviderKeyConfig } from '@
 import { normalizeAuthIndex } from '@/utils/authIndex';
 import { hasHeader } from '@/utils/headers';
 import { maskApiKey } from '@/utils/format';
+import {
+  formatSafeProxyError,
+  isCredentialBearingProxyContext,
+  isSafeProxyFailureError,
+  readSafeErrorCode,
+  readSafeErrorStatus,
+} from '@/utils/proxyDiagnostics';
 import type { ProviderKind, ProviderRow } from '../ProviderTable/rowData';
 import { PROVIDER_KIND_LABELS } from '../ProviderTable/kindMeta';
 
@@ -347,8 +354,26 @@ const ensureNonEmptyModels = (models: Array<{ name: string }>) => {
   return models.length;
 };
 
-const testVertexByStandardModelsEndpoints = async (config: ProviderKeyConfig): Promise<number> => {
-  const errors: string[] = [];
+const testVertexByStandardModelsEndpoints = async (
+  config: ProviderKeyConfig,
+  usesCredentialProxy: boolean
+): Promise<number> => {
+  const errors: Array<{ error: unknown; message: string }> = [];
+  let sawSafeProxyError = false;
+  const recordError = (err: unknown) => {
+    if (isSafeProxyFailureError(err)) {
+      sawSafeProxyError = true;
+    }
+    errors.push({
+      error: err,
+      message:
+        err instanceof HealthCheckError
+          ? err.message
+          : usesCredentialProxy || isSafeProxyFailureError(err)
+            ? formatSafeProxyError(err, '')
+            : getErrorMessage(err),
+    });
+  };
   try {
     const models = await modelsApi.fetchV1ModelsViaApiCall(
       config.baseUrl ?? '',
@@ -359,7 +384,7 @@ const testVertexByStandardModelsEndpoints = async (config: ProviderKeyConfig): P
     );
     return ensureNonEmptyModels(models);
   } catch (err) {
-    errors.push(getErrorMessage(err));
+    recordError(err);
   }
 
   try {
@@ -372,10 +397,22 @@ const testVertexByStandardModelsEndpoints = async (config: ProviderKeyConfig): P
     );
     return ensureNonEmptyModels(models);
   } catch (err) {
-    errors.push(getErrorMessage(err));
+    recordError(err);
   }
 
-  const reason = errors.filter(Boolean).join(' / ');
+  const redactAll = usesCredentialProxy || sawSafeProxyError;
+  const reason = Array.from(
+    new Set(
+      errors
+        .map((entry) => {
+          if (!redactAll || entry.error instanceof HealthCheckError) {
+            return entry.message;
+          }
+          return formatSafeProxyError(entry.error, '');
+        })
+        .filter(Boolean)
+    )
+  ).join(' / ');
   throw new HealthCheckError(
     `${VERTEX_STANDARD_MODELS_ERROR}${reason ? `: ${reason}` : ''}`,
     'ai_providers.health_check_error_vertex_standard_models',
@@ -385,7 +422,8 @@ const testVertexByStandardModelsEndpoints = async (config: ProviderKeyConfig): P
 
 export const runProviderHealthCheckItem = async (
   rows: ProviderRow[],
-  item: ProviderHealthCheckItem
+  item: ProviderHealthCheckItem,
+  options?: { globalProxyUrl?: string }
 ): Promise<ProviderHealthCheckItem> => {
   const startedAt = Date.now();
   const target = getTargetForItem(rows, item);
@@ -398,6 +436,14 @@ export const runProviderHealthCheckItem = async (
       durationMs: Date.now() - startedAt,
     };
   }
+
+  const usesCredentialProxy =
+    target.kind === 'openai'
+      ? isCredentialBearingProxyContext(
+          target.config.apiKeyEntries?.[target.keyIndex]?.proxyUrl,
+          options?.globalProxyUrl
+        )
+      : isCredentialBearingProxyContext(target.config.proxyUrl, options?.globalProxyUrl);
 
   try {
     let modelCount = 0;
@@ -443,7 +489,7 @@ export const runProviderHealthCheckItem = async (
       modelCount = ensureNonEmptyModels(models);
     } else if (target.kind === 'vertex') {
       requireCredential(target.config.apiKey, target.config.authIndex, target.config.headers);
-      modelCount = await testVertexByStandardModelsEndpoints(target.config);
+      modelCount = await testVertexByStandardModelsEndpoints(target.config, usesCredentialProxy);
     } else if (target.kind === 'openai') {
       const entry = target.config.apiKeyEntries?.[target.keyIndex];
       // CPA may assign an auth-index to keyless providers with no key
@@ -473,7 +519,16 @@ export const runProviderHealthCheckItem = async (
     };
   } catch (err) {
     const configuredModelCount = getConfiguredModelNames(target.config.models).length;
-    const errorPayload = getHealthCheckErrorPayload(err);
+    const errorPayload =
+      !(err instanceof HealthCheckError) && (usesCredentialProxy || isSafeProxyFailureError(err))
+        ? (() => {
+            const status = readSafeErrorStatus(err);
+            if (status !== undefined) return { message: `HTTP ${status}` };
+            const code = readSafeErrorCode(err);
+            if (code) return { message: code };
+            return { message: 'Unknown error', messageKey: 'common.unknown_error' };
+          })()
+        : getHealthCheckErrorPayload(err);
     return {
       ...item,
       status: 'error',

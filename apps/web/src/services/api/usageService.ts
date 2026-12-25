@@ -296,25 +296,36 @@ export interface QuotaCooldownsResponse {
   items: QuotaCooldownInfo[];
 }
 
-export type QuotaCooldownRecoveryRequest = {
-  cooldownId: number;
-  updatedAtMs: number;
-  authFileName: string;
-  authIndex: string;
-  provider: 'codex';
-} & (
+export type QuotaCooldownRecoveryRequest =
+  | ({
+      cooldownId: number;
+      updatedAtMs: number;
+      authFileName: string;
+      authIndex: string;
+      provider: 'codex';
+    } & (
+      | {
+          mode?: never;
+        }
+      | {
+          mode: 'conditional';
+          expectedAccountId?: string;
+          expectedAccountSnapshot?: string;
+        }
+    ))
   | {
-      mode?: never;
-    }
-  | {
+      cooldownId: number;
+      updatedAtMs: number;
+      authFileName: string;
+      authIndex: string;
+      provider: 'claude';
       mode: 'conditional';
-      expectedAccountId?: string;
       expectedAccountSnapshot?: string;
-    }
-);
+    };
 
 export interface QuotaCooldownRecoveryResponse {
   recovered: boolean;
+  reason?: string;
 }
 
 export interface UsageServiceSetupRequest {
@@ -1793,6 +1804,7 @@ export interface ResponseHeaderErrorMetadata {
 export interface ResponseHeaderTraceMetadata {
   primary_trace_id?: string;
   openai_request_id?: string;
+  anthropic_request_id?: string;
   request_id?: string;
   oneapi_request_id?: string;
   cf_ray?: string;
@@ -1864,8 +1876,28 @@ export interface ProviderUsageMetadata {
   source?: string;
 }
 
+export interface ClaudeResponseHeaderQuotaWindow {
+  used_percent?: number;
+  reset_at_ms?: number;
+  status?: string;
+}
+
+export interface ClaudeResponseHeaderQuotaMetadata {
+  five_hour?: ClaudeResponseHeaderQuotaWindow;
+  seven_day?: ClaudeResponseHeaderQuotaWindow;
+  unified_status?: string;
+  unified_reset_at_ms?: number;
+  representative_claim?: string;
+  overage_status?: string;
+  overage_disabled_reason?: string;
+  overage_reset_at_ms?: number;
+  seven_day_oi_status?: string;
+  seven_day_oi_reset_at_ms?: number;
+}
+
 export interface ResponseHeaderMetadata {
   quota?: ResponseHeaderQuotaMetadata;
+  claude_quota?: ClaudeResponseHeaderQuotaMetadata;
   errors?: ResponseHeaderErrorMetadata;
   trace?: ResponseHeaderTraceMetadata;
   routing?: ResponseHeaderRoutingMetadata;

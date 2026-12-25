@@ -15,12 +15,12 @@ import (
 )
 
 const (
-	quotaBoundaryJitterMS             = int64(60 * 1000)
-	quotaProvisionalStartJitterMS     = int64(60 * 1000)
-	quotaPreviousCycleOverlapJitterMS = int64(60 * 1000)
-	quotaResetNearZeroPercent         = 1.0
-	quotaResetMinimumPriorPercent     = 5.0
-	quotaResetLargeDropPercent        = 20.0
+	quotaBoundaryJitterMS                 = int64(60 * 1000)
+	quotaProvisionalStartJitterMS         = int64(60 * 1000)
+	quotaPreviousCycleOverlapJitterMS     = int64(60 * 1000)
+	quotaResetNearZeroPercent             = 1.0
+	quotaResetMinimumPriorPercent         = 5.0
+	quotaResetLargeDropPercent            = 20.0
 	quotaForecastDiscontinuityDropPercent = 5.0
 	quotaForecastDiscontinuityMinPeak     = 3.0
 )
@@ -152,6 +152,7 @@ func persistObservationSnapshots(ctx context.Context, tx *sql.Tx, write *model.A
 		if err := reclassifyLegacyCodexAllScope(ctx, tx, write.Observation, snapshot); err != nil {
 			return err
 		}
+		evidence := *snapshot
 		window, activationID, lifecycleOwned, err := reconcileReportedWindow(ctx, tx, write.Observation, snapshot)
 		if err != nil {
 			return err
@@ -161,10 +162,31 @@ func persistObservationSnapshots(ctx context.Context, tx *sql.Tx, write *model.A
 			snapshot.ActivationID = 0
 			snapshot.CycleID = 0
 			markUnattachedProvisionalBoundary(snapshot)
+			// A delayed Claude sample cannot change lifecycle state, but its
+			// independent boundary is usable if it identifies the active cycle.
+			if isClaudeSharedSnapshot(evidence) && window.availability == "active" &&
+				window.inventoryScopeKey == write.Observation.InventoryScopeKey && evidence.CycleEndMS != nil {
+				activeID, err := activeActivationID(ctx, tx, window.id)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+				if activeID != 0 {
+					cycle, err := activeCycle(ctx, tx, activeID)
+					if err != nil && !errors.Is(err, sql.ErrNoRows) {
+						return err
+					}
+					if err == nil && evidence.ObservedAtMS >= cycle.ActualStartMS && cycleMatchesSnapshot(cycle, evidence) {
+						snapshot.LogicalWindowID, snapshot.ActivationID, snapshot.CycleID = window.id, activeID, cycle.ID
+					}
+				}
+			}
 			if err := persistSnapshot(ctx, tx, *snapshot); err != nil {
 				return err
 			}
 			write.InsertedSnapshotCount++
+			if window.id != 0 && window.inventoryScopeKey == write.Observation.InventoryScopeKey {
+				reported[windowIdentity(snapshot.ProviderWindowID, snapshot.ScopeFingerprint)] = struct{}{}
+			}
 			continue
 		}
 		snapshot.LogicalWindowID = window.id
@@ -174,6 +196,13 @@ func persistObservationSnapshots(ctx context.Context, tx *sql.Tx, write *model.A
 			return err
 		}
 		snapshot.CycleID = cycleID
+		if isClaudeSharedSnapshot(evidence) {
+			// Do not stamp inherited cycle timing onto evidence from a
+			// different source. Lifecycle keeps its canonical boundary separately.
+			snapshot.WindowMode = evidence.WindowMode
+			snapshot.CycleStartMS, snapshot.CycleEndMS = evidence.CycleStartMS, evidence.CycleEndMS
+			snapshot.DurationSeconds, snapshot.BoundaryAccuracy = evidence.DurationSeconds, evidence.BoundaryAccuracy
+		}
 		if closedEarly && closedCycleID > 0 {
 			earlyClosedCycleIDs = append(earlyClosedCycleIDs, closedCycleID)
 		}
@@ -282,14 +311,17 @@ func observationAdvancesLifecycle(
 	tx *sql.Tx,
 	observation model.AccountQuotaObservation,
 ) (bool, error) {
+	// Partial headers must not hide scoped windows from a delayed API poll.
+	ignoreHeaders := observation.Provider == "claude" && observation.Source == "api_query"
 	var watermark sql.NullInt64
 	if err := tx.QueryRowContext(ctx, `select max(observed_at_ms)
 		from account_quota_observations
 		where account_key = ? and provider = ? and inventory_scope_key = ?
-			and lifecycle_applied = 1`,
+			and lifecycle_applied = 1 and (not ? or source <> 'response_header')`,
 		observation.AccountKey,
 		observation.Provider,
 		observation.InventoryScopeKey,
+		ignoreHeaders,
 	).Scan(&watermark); err != nil {
 		return false, err
 	}
@@ -304,11 +336,12 @@ func observationAdvancesLifecycle(
 		inventory_mode, source, coalesce(source_observation_id, ''), observation_hash
 		from account_quota_observations
 		where account_key = ? and provider = ? and inventory_scope_key = ?
-			and lifecycle_applied = 1 and observed_at_ms = ?`,
+			and lifecycle_applied = 1 and observed_at_ms = ? and (not ? or source <> 'response_header')`,
 		observation.AccountKey,
 		observation.Provider,
 		observation.InventoryScopeKey,
 		watermark.Int64,
+		ignoreHeaders,
 	)
 	if err != nil {
 		return false, err
@@ -450,6 +483,9 @@ func reconcileReportedWindow(
 		}
 		if snapshot.WindowMode == "unknown" && window.windowMode != "" && window.windowMode != "unknown" {
 			snapshot.WindowMode = window.windowMode
+		}
+		if observation.Provider == "claude" && window.lastSeenAtMS > observation.ObservedAtMS {
+			return window, 0, false, nil
 		}
 		restoredSameTimestampRemoval, restoreErr := restoreSameTimestampRemoval(
 			ctx,
@@ -1456,7 +1492,10 @@ func reconcileCycle(
 				}
 			}
 		}
-		if cycleBoundaryCanReplaceActive(active, *snapshot) || refreshExpiredBoundary {
+		preferClaudeAPI := isClaudeSharedSnapshot(*snapshot) && snapshot.Source == "api_query" &&
+			isConfirmedLifecycleBoundary(*snapshot) && !temporallyInvalidBoundary &&
+			boundaryAccuracyValue(snapshot.BoundaryAccuracy) >= boundaryAccuracyValue(active.BoundaryAccuracy)
+		if cycleBoundaryCanReplaceActive(active, *snapshot) || refreshExpiredBoundary || preferClaudeAPI {
 			if _, err := tx.ExecContext(ctx, `update account_quota_cycles set
 				scheduled_start_ms = ?, scheduled_end_ms = ?, actual_start_ms = ?,
 				provider_cycle_key = ?, duration_seconds = ?, boundary_accuracy = ?, last_observation_id = ?, updated_at_ms = ?
@@ -1715,6 +1754,11 @@ func repairProvisionalCodexCycle(ctx context.Context, tx *sql.Tx, active model.A
 		where parent_cycle_id = ? and (actual_start_ms < ? or actual_start_ms >= ?)`,
 		active.ID, startMS, *snapshot.CycleEndMS)
 	return err == nil, err
+}
+
+func isClaudeSharedSnapshot(snapshot model.AccountQuotaSnapshot) bool {
+	return snapshot.Provider == "claude" && snapshot.ModelScopeKind == "all" &&
+		(snapshot.ProviderWindowID == "five-hour" || snapshot.ProviderWindowID == "seven-day")
 }
 
 func isConfirmedLifecycleBoundary(snapshot model.AccountQuotaSnapshot) bool {
@@ -2303,6 +2347,9 @@ func reconcileAbsentWindows(
 		return err
 	}
 	for _, window := range windows {
+		if observation.Provider == "claude" && window.lastSeenAtMS > observation.ObservedAtMS {
+			continue
+		}
 		if _, ok := reported[windowIdentity(window.providerWindowID, window.scopeFingerprint)]; ok {
 			continue
 		}

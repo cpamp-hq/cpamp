@@ -186,6 +186,18 @@ import {
   type CodexCooldownTarget,
 } from '@/features/accounts/model/codexCooldownSync';
 import {
+  CLAUDE_COOLDOWN_OWNER,
+  classifyClaudeCooldownIdentity,
+  getClaudeCooldownTarget,
+  hasBlockingClaudeCooldownDiagnostics,
+  hasBlockingClaudeCredentialStatus,
+  hasSameClaudeCredentialIdentity,
+  isKnownHealthyClaudeQuota,
+  reconcileClaudeCooldown,
+  type ClaudeCooldownOutcome,
+  type ClaudeCooldownTarget,
+} from '@/features/accounts/model/claudeCooldownSync';
+import {
   getProxyCooldownClearAvailability,
   readProxyCooldownState,
 } from '@/features/accounts/model/proxyCooldown';
@@ -630,7 +642,12 @@ const getCardQuotaWindowGroups = (
 };
 
 type AccountQuotaRefreshOutcome =
-  | { status: 'success'; rateLimited?: boolean; cooldownSyncFailed?: boolean }
+  | {
+      status: 'success';
+      rateLimited?: boolean;
+      cooldownSyncFailed?: boolean;
+      cooldownSyncProvider?: 'codex' | 'claude';
+    }
   | { status: 'error'; error: string; errorStatus?: number }
   | { status: 'skipped'; reason: 'provider_rate_limit' }
   | { status: 'ignored' };
@@ -1912,6 +1929,9 @@ export function AccountsPage() {
   const [clearingCodexCooldownKeys, setClearingCodexCooldownKeys] = useState<ReadonlySet<string>>(
     () => new Set()
   );
+  const [clearingClaudeCooldownKeys, setClearingClaudeCooldownKeys] = useState<ReadonlySet<string>>(
+    () => new Set()
+  );
   const [clearingProxyCooldownKeys, setClearingProxyCooldownKeys] = useState<ReadonlySet<string>>(
     () => new Set()
   );
@@ -2198,6 +2218,7 @@ export function AccountsPage() {
   const activeCodexResetLocksRef = useRef<Map<string, CodexResetCreditLockHandle>>(new Map());
   const activeCodexResetTxRef = useRef<ActiveCodexResetTransaction | null>(null);
   const clearingCodexCooldownKeysRef = useRef<Set<string>>(new Set());
+  const clearingClaudeCooldownKeysRef = useRef<Set<string>>(new Set());
   const clearingProxyCooldownKeysRef = useRef<Set<string>>(new Set());
   const connectionEpochRef = useRef(0);
   const cooldownScopeGenerationRef = useRef(0);
@@ -2246,6 +2267,7 @@ export function AccountsPage() {
     const activeLocks = activeCodexResetLocksRef.current;
     const resettingKeys = resettingQuotaKeysRef.current;
     const clearingKeys = clearingCodexCooldownKeysRef.current;
+    const clearingClaudeKeys = clearingClaudeCooldownKeysRef.current;
     const clearingProxyKeys = clearingProxyCooldownKeysRef.current;
     return () => {
       isMountedRef.current = false;
@@ -2257,6 +2279,7 @@ export function AccountsPage() {
       activeCodexResetTxRef.current = null;
       resettingKeys.clear();
       clearingKeys.clear();
+      clearingClaudeKeys.clear();
       clearingProxyKeys.clear();
     };
   }, []);
@@ -2305,6 +2328,8 @@ export function AccountsPage() {
     setResettingQuotaKeys(new Set());
     clearingCodexCooldownKeysRef.current.clear();
     setClearingCodexCooldownKeys(new Set());
+    clearingClaudeCooldownKeysRef.current.clear();
+    setClearingClaudeCooldownKeys(new Set());
     clearingProxyCooldownKeysRef.current.clear();
     setClearingProxyCooldownKeys(new Set());
     hideConfirmation();
@@ -4696,8 +4721,12 @@ export function AccountsPage() {
         codexQuotaBySelectionKey.set(selectionKey, quota);
       }
     });
-    return { codexQuotaBySelectionKey, codexHeaderSnapshotBySelectionKey };
-  }, [files, getDisplayCodexHeaderSnapshot, getDisplayCodexQuota]);
+    return {
+      codexQuotaBySelectionKey,
+      codexHeaderSnapshotBySelectionKey,
+      claudeQuotaSnapshotsBySelectionKey: quotaSnapshotWindowsByRowKey,
+    };
+  }, [files, getDisplayCodexHeaderSnapshot, getDisplayCodexQuota, quotaSnapshotWindowsByRowKey]);
 
   const rows = useMemo(
     () =>
@@ -4871,7 +4900,12 @@ export function AccountsPage() {
   ]);
   const quotaCooldownsByRowKey = useMemo(() => {
     const itemsByRowKey = buildAccountOperationalItemsByRowKey(
-      rows.filter((row) => row.provider === CODEX_CONFIG.type || row.provider === XAI_CONFIG.type),
+      rows.filter(
+        (row) =>
+          row.provider === CODEX_CONFIG.type ||
+          row.provider === CLAUDE_CONFIG.type ||
+          row.provider === XAI_CONFIG.type
+      ),
       Array.from(quotaCooldowns.values())
     );
     rows.forEach((row) => {
@@ -4898,6 +4932,14 @@ export function AccountsPage() {
           ) {
             return false;
           }
+          if (
+            row.provider === CLAUDE_CONFIG.type &&
+            (cooldown.owner !== CLAUDE_COOLDOWN_OWNER ||
+              cooldown.provider !== CLAUDE_CONFIG.type ||
+              classifyClaudeCooldownIdentity(row.raw, cooldown) !== 'matching')
+          ) {
+            return false;
+          }
           const cooldownUsesFileNameFallback =
             getAccountOperationalItemIdentityKey(cooldown) ===
             getAuthFileCodexInspectionKeyForIdentity({ fileName: cooldown.authFileName });
@@ -4913,7 +4955,8 @@ export function AccountsPage() {
           return !isEvidenceOlderThan(
             Math.max(cooldown.disabledAtMs ?? 0, cooldown.createdAtMs ?? 0),
             Math.max(
-              row.provider === CODEX_CONFIG.type && cooldown.owner === CODEX_COOLDOWN_OWNER
+              (row.provider === CODEX_CONFIG.type && cooldown.owner === CODEX_COOLDOWN_OWNER) ||
+              (row.provider === CLAUDE_CONFIG.type && cooldown.owner === CLAUDE_COOLDOWN_OWNER)
                 ? 0
                 : cutoffs.healthyQuotaAtMs,
               evidenceBoundary.cooldownAtMs,
@@ -5775,8 +5818,22 @@ export function AccountsPage() {
         locale: i18n.language,
         snapshotUnavailable,
         getLabel: (snapshot) => {
-          if (provider === 'claude' && snapshot.provider_window_id === 'extra-usage') {
-            return t('claude_quota.extra_usage_label');
+          if (provider === 'claude') {
+            if (snapshot.provider_window_id === 'extra-usage') {
+              return t('claude_quota.extra_usage_label');
+            }
+            if (
+              snapshot.provider_window_id === 'five-hour' &&
+              (snapshot.model_scope_kind?.trim().toLowerCase() || 'all') === 'all'
+            ) {
+              return t('claude_quota.five_hour');
+            }
+            if (
+              snapshot.provider_window_id === 'seven-day' &&
+              (snapshot.model_scope_kind?.trim().toLowerCase() || 'all') === 'all'
+            ) {
+              return t('claude_quota.seven_day');
+            }
           }
           if (
             snapshot.provider_window_id.startsWith('generic:') ||
@@ -7479,11 +7536,17 @@ export function AccountsPage() {
 
             if (windowsToCommit.size > 0) {
               setQuotaSnapshotWindowsByRowKey((current) => {
+                let changed = false;
                 const next = new Map(current);
                 windowsToCommit.forEach((windows, rowKey) => {
+                  const existing = current.get(rowKey);
+                  if (existing && JSON.stringify(existing) === JSON.stringify(windows)) {
+                    return;
+                  }
+                  changed = true;
                   next.set(rowKey, windows);
                 });
-                return next;
+                return changed ? next : current;
               });
             }
             if (degradedDelta.size > 0) {
@@ -8651,6 +8714,416 @@ export function AccountsPage() {
     ]
   );
 
+  const readClaudeCooldownBaseline = useCallback(
+    async (row: AccountRow): Promise<ClaudeCooldownTarget | null> => {
+      const authIndex = normalizeAuthIndex(row.authIndex);
+      if (
+        row.provider !== CLAUDE_CONFIG.type ||
+        row.runtimeOnly ||
+        !authIndex ||
+        hasBlockingClaudeCredentialStatus(row.raw)
+      ) {
+        return null;
+      }
+      const { managerServiceBase, managementKey: currentManagementKey } =
+        cooldownContextRef.current;
+      const hasCachedCooldown =
+        row.raw.disabled === true ||
+        Array.from(quotaCooldownsRef.current.values()).some(
+          (cooldown) =>
+            cooldown.owner === CLAUDE_COOLDOWN_OWNER &&
+            cooldown.provider === CLAUDE_CONFIG.type &&
+            cooldown.authFileName === row.fileName &&
+            normalizeAuthIndex(cooldown.authIndex) === authIndex
+        );
+      if (!hasCachedCooldown && (quotaCooldownsLoadedRef.current || !managerServiceBase)) {
+        return null;
+      }
+      if (!managerServiceBase) return null;
+      const [liveFiles, liveCooldowns] = await Promise.all([
+        authFilesApi.list(authFilesRequestScope).then((res) => (Array.isArray(res?.files) ? res.files : [])),
+        readCodexCooldowns(managerServiceBase, currentManagementKey),
+      ]);
+      const matches = liveFiles.filter(
+        (file) => resolveCredentialIdentity(file).authIndex === authIndex
+      );
+      if (matches.length !== 1 || !hasSameClaudeCredentialIdentity(row.raw, matches[0])) {
+        return null;
+      }
+      return getClaudeCooldownTarget(matches[0], liveCooldowns);
+    },
+    [authFilesRequestScope, readCodexCooldowns]
+  );
+
+  const syncClaudeCooldown = useCallback(
+    async (params: {
+      target: ClaudeCooldownTarget;
+      capturedConnectionFingerprint: string;
+      capturedConnectionEpoch: number;
+      capturedScopeGeneration: number;
+      skipReload?: boolean;
+      extraIsCurrent?: () => boolean;
+    }): Promise<{ outcome: ClaudeCooldownOutcome; reloadSucceeded: boolean }> => {
+      const {
+        target,
+        capturedConnectionFingerprint,
+        capturedConnectionEpoch,
+        capturedScopeGeneration,
+        skipReload = false,
+        extraIsCurrent,
+      } = params;
+      const { managerServiceBase: capturedManagerServiceBase, managementKey: capturedManagementKey } =
+        cooldownContextRef.current;
+      const capturedRequestScope = authFilesRequestScope;
+      const isScopeCurrent = () => {
+        const current = cooldownContextRef.current;
+        return (
+          isMountedRef.current &&
+          connectionEpochRef.current === capturedConnectionEpoch &&
+          cooldownScopeGenerationRef.current === capturedScopeGeneration &&
+          current.connectionFingerprint === capturedConnectionFingerprint &&
+          current.managerServiceBase === capturedManagerServiceBase &&
+          current.managementKey === capturedManagementKey &&
+          (extraIsCurrent ? extraIsCurrent() : true)
+        );
+      };
+
+      const outcome = await reconcileClaudeCooldown({
+        target,
+        isCurrent: isScopeCurrent,
+        readInventory: () =>
+          authFilesApi.list(capturedRequestScope).then((res) => (Array.isArray(res?.files) ? res.files : [])),
+        readCooldowns: () => readCodexCooldowns(capturedManagerServiceBase, capturedManagementKey),
+        recoverManager: async (record) => {
+          if (
+            !capturedManagerServiceBase ||
+            typeof record.cooldownId !== 'number' ||
+            typeof record.updatedAtMs !== 'number'
+          ) {
+            return { recovered: false, reason: 'stale_generation' };
+          }
+          const response = await usageServiceApi.recoverQuotaCooldown(
+            capturedManagerServiceBase,
+            capturedManagementKey,
+            {
+              authFileName: record.authFileName,
+              authIndex: target.authIndex,
+              provider: 'claude',
+              mode: 'conditional',
+              cooldownId: record.cooldownId,
+              updatedAtMs: record.updatedAtMs,
+              ...(target.accountSnapshot
+                ? { expectedAccountSnapshot: target.accountSnapshot }
+                : {}),
+            }
+          );
+          return {
+            recovered: response?.recovered === true,
+            ...(response?.reason ? { reason: response.reason } : {}),
+          };
+        },
+      });
+
+      let reloadSucceeded = true;
+      if (!skipReload && outcome.manager !== 'not_attempted' && isScopeCurrent()) {
+        reloadSucceeded = await reloadCooldownState({
+          files: outcome.status === 'complete_success',
+          cooldowns: Boolean(capturedManagerServiceBase),
+          silent: true,
+        });
+      }
+      return { outcome, reloadSucceeded };
+    },
+    [authFilesRequestScope, readCodexCooldowns, reloadCooldownState]
+  );
+
+  const clearClaudeCooldown = useCallback(
+    (row: AccountRow) => {
+      if (row.provider !== CLAUDE_CONFIG.type || row.runtimeOnly) return;
+      const authIndex = normalizeAuthIndex(row.authIndex);
+      const storeKey = CLAUDE_CONFIG.getStoreKey?.(row.raw) ?? row.fileName;
+      const requestKey = `${CLAUDE_CONFIG.type}:${storeKey}`;
+      if (
+        clearingClaudeCooldownKeysRef.current.has(requestKey) ||
+        disableControls ||
+        configurationSaving ||
+        statusUpdating ||
+        batchFieldsUpdating
+      ) {
+        return;
+      }
+      const rawName = row.accountLabel || row.fileName;
+      const displayName = accountDisplayMode === 'full' ? rawName : maskQuotaAccountText(rawName);
+
+      showConfirmation({
+        title: t('claude_quota.cooldown_clear_confirm_title'),
+        message: t('claude_quota.cooldown_clear_confirm_message', { name: displayName }),
+        confirmText: t('claude_quota.cooldown_clear_button'),
+        cancelText: t('common.cancel'),
+        onConfirm: () => {
+          if (clearingClaudeCooldownKeysRef.current.has(requestKey)) return;
+          const {
+            managerServiceBase: capturedManagerServiceBase,
+            managementKey: capturedManagementKey,
+            connectionFingerprint: capturedConnectionFingerprint,
+          } = cooldownContextRef.current;
+          const capturedConnectionEpoch = connectionEpochRef.current;
+          const capturedScopeGeneration = cooldownScopeGenerationRef.current;
+          const capturedRequestScope = authFilesRequestScope;
+          const isClearContextCurrent = () => {
+            const current = cooldownContextRef.current;
+            return (
+              isMountedRef.current &&
+              connectionEpochRef.current === capturedConnectionEpoch &&
+              cooldownScopeGenerationRef.current === capturedScopeGeneration &&
+              current.connectionFingerprint === capturedConnectionFingerprint &&
+              current.managerServiceBase === capturedManagerServiceBase &&
+              current.managementKey === capturedManagementKey
+            );
+          };
+
+          clearingClaudeCooldownKeysRef.current.add(requestKey);
+          setClearingClaudeCooldownKeys((prev) => new Set(prev).add(requestKey));
+          void (async () => {
+            try {
+              if (!authIndex || !capturedManagerServiceBase) {
+                showNotification(
+                  t('claude_quota.cooldown_clear_blocked_identity', { name: displayName }),
+                  'warning'
+                );
+                return;
+              }
+              const [liveFiles, liveCooldowns] = await Promise.all([
+                authFilesApi
+                  .list(capturedRequestScope)
+                  .then((res) => (Array.isArray(res?.files) ? res.files : [])),
+                readCodexCooldowns(capturedManagerServiceBase, capturedManagementKey),
+              ]);
+              if (!isClearContextCurrent()) return;
+
+              const matchedFiles = liveFiles.filter(
+                (file) => resolveCredentialIdentity(file).authIndex === authIndex
+              );
+              if (
+                matchedFiles.length !== 1 ||
+                !hasSameClaudeCredentialIdentity(row.raw, matchedFiles[0])
+              ) {
+                showNotification(
+                  t('claude_quota.cooldown_clear_blocked_identity', { name: displayName }),
+                  'warning'
+                );
+                return;
+              }
+              const liveFile = matchedFiles[0];
+              const matchingManagerCooldowns = liveCooldowns.filter(
+                (cooldown) =>
+                  cooldown.owner === CLAUDE_COOLDOWN_OWNER &&
+                  cooldown.provider === CLAUDE_CONFIG.type &&
+                  cooldown.authFileName === liveFile.name &&
+                  normalizeAuthIndex(cooldown.authIndex) === authIndex
+              );
+              if (matchingManagerCooldowns.some((cooldown) => cooldown.earlyRecoveryBlocked)) {
+                showNotification(
+                  t('claude_quota.cooldown_clear_blocked_pre_disabled', { name: displayName }),
+                  'warning'
+                );
+                return;
+              }
+              if (
+                matchingManagerCooldowns.length > 1 ||
+                (matchingManagerCooldowns.length === 1 &&
+                  classifyClaudeCooldownIdentity(liveFile, matchingManagerCooldowns[0]) !==
+                    'matching')
+              ) {
+                showNotification(
+                  t('claude_quota.cooldown_clear_blocked_identity', { name: displayName }),
+                  'warning'
+                );
+                return;
+              }
+              if (hasBlockingClaudeCredentialStatus(liveFile)) {
+                showNotification(
+                  t('claude_quota.cooldown_clear_blocked_status', { name: displayName }),
+                  'warning'
+                );
+                return;
+              }
+              const baselineTarget = getClaudeCooldownTarget(liveFile, liveCooldowns);
+              if (!baselineTarget) {
+                await reloadCooldownState({
+                  files: true,
+                  cooldowns: true,
+                  silent: true,
+                });
+                if (isClearContextCurrent()) {
+                  showNotification(
+                    t('claude_quota.cooldown_clear_no_longer_active', { name: displayName }),
+                    'warning'
+                  );
+                }
+                return;
+              }
+
+              const refreshStartedAtMs = Date.now();
+              const isClaudeQuotaRequestCurrent = beginAccountQuotaRequest(
+                quotaRequestVersionsRef.current,
+                `${CLAUDE_CONFIG.type}:${storeKey}`
+              );
+              const quotaResult = await refreshQuotaWithConfig({
+                config: CLAUDE_CONFIG,
+                file: liveFile,
+                setQuota: setClaudeQuota,
+                t,
+                isCurrent: isClaudeQuotaRequestCurrent,
+                requestScope: capturedRequestScope,
+                currentState: getScopedQuotaState(CLAUDE_CONFIG, baseQuotaStores.claudeQuota, liveFile),
+              });
+              if (!isClearContextCurrent() || !isClaudeQuotaRequestCurrent()) return;
+              if (!quotaResult || quotaResult.status !== 'success') {
+                showNotification(
+                  t('claude_quota.cooldown_clear_failed', {
+                    name: displayName,
+                    message:
+                      quotaResult?.status === 'error'
+                        ? quotaResult.error
+                        : t('common.unknown_error'),
+                  }),
+                  'error'
+                );
+                return;
+              }
+
+              const rowWithLiveQuota: AccountRow = {
+                ...row,
+                raw: liveFile,
+                quota: {
+                  ...row.quota,
+                  status: 'ok',
+                  fetchedAtMs: quotaResult.state.fetchedAtMs ?? row.quota.fetchedAtMs,
+                  failedAtMs: undefined,
+                  errorStatus: undefined,
+                  error: undefined,
+                },
+              };
+              if (
+                hasBlockingClaudeCooldownDiagnostics(
+                  rowWithLiveQuota,
+                  requestEvidenceBySelectionKey.get(row.selectionKey),
+                  refreshStartedAtMs
+                )
+              ) {
+                showNotification(
+                  t('claude_quota.cooldown_clear_blocked_status', { name: displayName }),
+                  'warning'
+                );
+                return;
+              }
+              if (!isKnownHealthyClaudeQuota(quotaResult.state)) {
+                showNotification(
+                  t('claude_quota.cooldown_clear_still_exhausted', { name: displayName }),
+                  'warning'
+                );
+                return;
+              }
+
+              const { outcome, reloadSucceeded } = await syncClaudeCooldown({
+                target: baselineTarget,
+                capturedConnectionFingerprint,
+                capturedConnectionEpoch,
+                capturedScopeGeneration,
+              });
+              if (!isClearContextCurrent()) return;
+
+              if (outcome.status === 'complete_success') {
+                setListWindowUsageRefreshRevision((current) => current + 1);
+                if (selectedRowKeyRef.current === row.selectionKey) {
+                  setAccountQuotaRefreshRevision((current) => current + 1);
+                }
+                showNotification(
+                  reloadSucceeded
+                    ? t('claude_quota.cooldown_clear_success', { name: displayName })
+                    : t('claude_quota.quota_refreshed_still_paused', { name: displayName }),
+                  reloadSucceeded ? 'success' : 'warning'
+                );
+                return;
+              }
+
+              if (outcome.status === 'stale_cancelled') {
+                await reloadCooldownState({
+                  files: true,
+                  cooldowns: true,
+                  silent: true,
+                });
+                if (isClearContextCurrent()) {
+                  const reason = outcome.reason ?? '';
+                  const messageKey =
+                    reason === 'early_recovery_blocked' || reason === 'pre_disabled'
+                      ? 'claude_quota.cooldown_clear_blocked_pre_disabled'
+                      : reason === 'identity_mismatch' ||
+                          reason === 'identity_conflict' ||
+                          reason === 'missing_identity'
+                        ? 'claude_quota.cooldown_clear_blocked_identity'
+                        : reason === 'still_exhausted' || reason === 'quota_exhausted'
+                          ? 'claude_quota.cooldown_clear_still_exhausted'
+                          : reason === 'status_blocked' || reason === 'credential_failure'
+                            ? 'claude_quota.cooldown_clear_blocked_status'
+                            : 'claude_quota.cooldown_clear_no_longer_active';
+                  showNotification(t(messageKey, { name: displayName }), 'warning');
+                }
+                return;
+              }
+
+              showNotification(
+                t('claude_quota.cooldown_clear_failed', {
+                  name: displayName,
+                  message: t('common.unknown_error'),
+                }),
+                'error'
+              );
+            } catch (err: unknown) {
+              if (!isClearContextCurrent()) return;
+              const message = err instanceof Error ? err.message : t('common.unknown_error');
+              showNotification(
+                t('claude_quota.cooldown_clear_failed', { name: displayName, message }),
+                'error'
+              );
+            } finally {
+              if (
+                isMountedRef.current &&
+                connectionEpochRef.current === capturedConnectionEpoch
+              ) {
+                clearingClaudeCooldownKeysRef.current.delete(requestKey);
+                setClearingClaudeCooldownKeys((prev) => {
+                  if (!prev.has(requestKey)) return prev;
+                  const next = new Set(prev);
+                  next.delete(requestKey);
+                  return next;
+                });
+              }
+            }
+          })();
+        },
+      });
+    },
+    [
+      accountDisplayMode,
+      authFilesRequestScope,
+      baseQuotaStores.claudeQuota,
+      batchFieldsUpdating,
+      configurationSaving,
+      disableControls,
+      readCodexCooldowns,
+      reloadCooldownState,
+      requestEvidenceBySelectionKey,
+      setClaudeQuota,
+      showConfirmation,
+      showNotification,
+      statusUpdating,
+      syncClaudeCooldown,
+      t,
+    ]
+  );
+
   const clearProxyCooldown = useCallback(
     (row: AccountRow) => {
       if (row.runtimeOnly) return;
@@ -9013,6 +9486,7 @@ export function AccountsPage() {
       mode: AccountQuotaRefreshMode = 'summary',
       options: {
         batchCooldown?: { reloadFiles: boolean; reloadCooldowns: boolean };
+        reconcileClaudeCooldown?: boolean;
       } = {}
     ): Promise<AccountQuotaRefreshOutcome> => {
       const capability = resolveCredentialQuotaCapability(row);
@@ -9206,14 +9680,80 @@ export function AccountsPage() {
             ? { ...outcome, cooldownSyncFailed: true }
             : outcome;
         }
-        case CLAUDE_CONFIG.type:
-          return toAccountQuotaRefreshOutcome(
-            await refreshWithConfig(
-              CLAUDE_CONFIG,
-              setClaudeQuota,
-              getScopedQuotaState(CLAUDE_CONFIG, baseQuotaStores.claudeQuota, row.raw)
-            )
+        case CLAUDE_CONFIG.type: {
+          const shouldReconcileClaudeCooldown = options.reconcileClaudeCooldown !== false;
+          const refreshStartedAtMs = Date.now();
+          const capturedConnectionFingerprint = connectionFingerprint;
+          const capturedConnectionEpoch = connectionEpochRef.current;
+          const capturedScopeGeneration = cooldownScopeGenerationRef.current;
+          const cooldownBaseline = shouldReconcileClaudeCooldown
+            ? await readClaudeCooldownBaseline(row).catch(() => null)
+            : null;
+          const claudeStoreKey = CLAUDE_CONFIG.getStoreKey?.(row.raw) ?? row.fileName;
+          const isClaudeQuotaRequestCurrent = beginAccountQuotaRequest(
+            quotaRequestVersionsRef.current,
+            `${CLAUDE_CONFIG.type}:${claudeStoreKey}`
           );
+          const result = await refreshQuotaWithConfig({
+            config: CLAUDE_CONFIG,
+            file: row.raw,
+            setQuota: setClaudeQuota,
+            t,
+            isCurrent: isClaudeQuotaRequestCurrent,
+            requestScope: authFilesRequestScope,
+            currentState: getScopedQuotaState(CLAUDE_CONFIG, baseQuotaStores.claudeQuota, row.raw),
+          });
+          const outcome = toAccountQuotaRefreshOutcome(result);
+          if (
+            !result ||
+            result.status !== 'success' ||
+            !shouldReconcileClaudeCooldown ||
+            !isClaudeQuotaRequestCurrent()
+          ) {
+            return outcome;
+          }
+          const rowWithRefreshedQuota: AccountRow = {
+            ...row,
+            quota: {
+              ...row.quota,
+              status: 'ok',
+              fetchedAtMs: result.state.fetchedAtMs ?? row.quota.fetchedAtMs,
+              failedAtMs: undefined,
+              errorStatus: undefined,
+              error: undefined,
+            },
+          };
+          if (
+            cooldownBaseline &&
+            isKnownHealthyClaudeQuota(result.state) &&
+            !hasBlockingClaudeCooldownDiagnostics(
+              rowWithRefreshedQuota,
+              requestEvidenceBySelectionKey.get(row.selectionKey),
+              refreshStartedAtMs
+            )
+          ) {
+            const cooldownSyncResult = await syncClaudeCooldown({
+              target: cooldownBaseline,
+              capturedConnectionFingerprint,
+              capturedConnectionEpoch,
+              capturedScopeGeneration,
+              skipReload: options.batchCooldown !== undefined,
+            });
+            if (options.batchCooldown && cooldownSyncResult.outcome.manager !== 'not_attempted') {
+              options.batchCooldown.reloadFiles = true;
+              if (featureAvailability.managerServiceBase) {
+                options.batchCooldown.reloadCooldowns = true;
+              }
+            }
+            const cooldownSyncFailed =
+              cooldownSyncResult.outcome.status !== 'complete_success' ||
+              !cooldownSyncResult.reloadSucceeded;
+            return cooldownSyncFailed && outcome.status === 'success'
+              ? { ...outcome, cooldownSyncFailed: true, cooldownSyncProvider: 'claude' }
+              : outcome;
+          }
+          return outcome;
+        }
         case ANTIGRAVITY_CONFIG.type:
           return toAccountQuotaRefreshOutcome(
             await refreshWithConfig(
@@ -9309,6 +9849,7 @@ export function AccountsPage() {
       managementKey,
       managerStorageAvailable,
       readCodexCooldownBaseline,
+      readClaudeCooldownBaseline,
       requestEvidenceBySelectionKey,
       setAntigravityQuota,
       setClaudeQuota,
@@ -9317,6 +9858,7 @@ export function AccountsPage() {
       setKimiQuota,
       setXaiQuota,
       syncCodexCooldown,
+      syncClaudeCooldown,
       t,
     ]
   );
@@ -9425,11 +9967,18 @@ export function AccountsPage() {
                 'error'
               );
             } else if (cooldownSyncFailedCount > 0 || batchCooldownReloadFailed) {
+              const singleResult = currentResults[0];
+              const isClaudeSyncWarning =
+                account.provider === CLAUDE_CONFIG.type ||
+                (singleResult?.status === 'success' &&
+                  singleResult.cooldownSyncProvider === 'claude');
               showNotification(
-                t('codex_quota.cooldown_clear_failed', {
-                  name,
-                  message: t('notification.refresh_failed'),
-                }),
+                isClaudeSyncWarning
+                  ? t('claude_quota.quota_refreshed_still_paused', { name })
+                  : t('codex_quota.cooldown_clear_failed', {
+                      name,
+                      message: t('notification.refresh_failed'),
+                    }),
                 'warning'
               );
             } else {
@@ -9540,10 +10089,12 @@ export function AccountsPage() {
           const isRateLimited = result.rateLimited === true;
           if (result.cooldownSyncFailed === true) {
             showNotification(
-              t('codex_quota.cooldown_clear_failed', {
-                name,
-                message: t('notification.refresh_failed'),
-              }),
+              result.cooldownSyncProvider === 'claude'
+                ? t('claude_quota.quota_refreshed_still_paused', { name })
+                : t('codex_quota.cooldown_clear_failed', {
+                    name,
+                    message: t('notification.refresh_failed'),
+                  }),
               'warning'
             );
           } else {
@@ -13689,8 +14240,24 @@ export function AccountsPage() {
     row: AccountRow,
     resetCount: number | null,
     hasPendingRecovery: boolean
-  ) =>
-    row.provider === CLAUDE_CONFIG.type ? (
+  ) => {
+    if (row.provider !== CLAUDE_CONFIG.type) return null;
+    const claudeCooldownTarget = getClaudeCooldownTarget(
+      row.raw,
+      Array.from(quotaCooldowns.values())
+    );
+    const allowResetOnOwnedCooldown = Boolean(
+      claudeCooldownTarget &&
+        (quotaCooldownsByRowKey
+          .get(row.selectionKey)
+          ?.some(
+            (item) =>
+              item.owner === CLAUDE_COOLDOWN_OWNER && !item.earlyRecoveryBlocked
+          ) ??
+          false)
+    );
+    const allowNewReset = !row.disabled || allowResetOnOwnedCooldown;
+    return (
       <ClaudeQuotaReset
         key={`${connectionFingerprint}:${row.selectionKey}`}
         file={row.raw}
@@ -13699,33 +14266,52 @@ export function AccountsPage() {
         requestScope={authFilesRequestScope}
         actionClassName={styles.quotaResetAction}
         // A stored recovery stays actionable on a disabled or exhausted credential so that its
-        // verification or gateway sync can finish; nothing new can be started there.
-        allowNewReset={!row.disabled}
+        // verification or gateway sync can finish. New resets are also allowed when disabled only
+        // due to a verified, non-pre-disabled CPAMP-owned Claude cooldown.
+        allowNewReset={allowNewReset}
         disabled={
           disableControls ||
           configurationSaving ||
           row.runtimeOnly ||
-          (!hasPendingRecovery && (row.disabled || resetCount === null || resetCount <= 0))
+          (!hasPendingRecovery && (!allowNewReset || resetCount === null || resetCount <= 0))
         }
-        onQuotaChanged={async () => {
-          // Reload credentials too, so the list and detail show the synced cooldown state.
-          const [quota, files] = await Promise.allSettled([
-            refreshQuotaForRow(row, 'detail'),
+        onQuotaChanged={async (context) => {
+          const resetCompleted =
+            context?.result === 'reset' || context?.result === 'already_used';
+          // Reload credentials and cooldowns too, so the list and detail show synced state.
+          // Only attempt conditional early recovery after a completed reset + healthy refresh.
+          const [quota, files, cooldowns] = await Promise.allSettled([
+            refreshQuotaForRow(row, 'detail', {
+              reconcileClaudeCooldown: resetCompleted,
+            }),
             loadFiles({ silent: true, throwOnError: true }),
+            managerStorageAvailable
+              ? loadQuotaCooldowns({ throwOnError: true })
+              : Promise.resolve(),
           ]);
-          const quotaRefreshed = quota.status === 'fulfilled' && quota.value.status === 'success';
+          const quotaValue = quota.status === 'fulfilled' ? quota.value : null;
+          const quotaRefreshed = quotaValue?.status === 'success';
           if (quotaRefreshed) {
+            if (quotaValue.cooldownSyncFailed === true) {
+              showNotification(
+                t('claude_quota.quota_refreshed_still_paused', {
+                  name: getDisplayAccount(row),
+                }),
+                'warning'
+              );
+            }
             setListWindowUsageRefreshRevision((current) => current + 1);
             if (selectedRowKeyRef.current === row.selectionKey) {
               setAccountQuotaRefreshRevision((current) => current + 1);
             }
           }
-          if (!quotaRefreshed || files.status !== 'fulfilled') {
+          if (!quotaRefreshed || files.status !== 'fulfilled' || cooldowns.status !== 'fulfilled') {
             throw new Error('refresh_failed');
           }
         }}
       />
-    ) : null;
+    );
+  };
 
   const renderRowActions = (
     row: AccountRow,
@@ -15663,6 +16249,12 @@ export function AccountsPage() {
       hasClaudeResetPending(connectionFingerprint, getQuotaCredentialStoreKey(selectedRow.raw));
     const clearingSelectedCooldown =
       Boolean(selectedCodexStoreKey) && clearingCodexCooldownKeys.has(selectedCodexStoreKey);
+    const selectedClaudeStoreKey =
+      selectedRow.provider === CLAUDE_CONFIG.type
+        ? `${CLAUDE_CONFIG.type}:${CLAUDE_CONFIG.getStoreKey?.(selectedRow.raw) ?? selectedRow.fileName}`
+        : '';
+    const clearingSelectedClaudeCooldown =
+      Boolean(selectedClaudeStoreKey) && clearingClaudeCooldownKeys.has(selectedClaudeStoreKey);
     const selectedGatewayInfo =
       selectedRow.provider === CODEX_CONFIG.type
         ? readCodexGatewayCooldown(selectedRow.raw)
@@ -15732,6 +16324,55 @@ export function AccountsPage() {
         }
       : undefined;
     const selectedClearCooldown = (() => {
+      if (selectedRow.provider === CLAUDE_CONFIG.type) {
+        if (selectedRow.runtimeOnly) return undefined;
+        const authIndex = normalizeAuthIndex(selectedRow.authIndex);
+        const matchingManagerCooldowns = authIndex
+          ? Array.from(quotaCooldowns.values()).filter(
+              (cooldown) =>
+                cooldown.owner === CLAUDE_COOLDOWN_OWNER &&
+                cooldown.provider === CLAUDE_CONFIG.type &&
+                cooldown.authFileName === selectedRow.fileName &&
+                normalizeAuthIndex(cooldown.authIndex) === authIndex
+            )
+          : [];
+        if (matchingManagerCooldowns.length === 0) return undefined;
+        const rawName = selectedRow.accountLabel || selectedRow.fileName;
+        const displayName = accountDisplayMode === 'full' ? rawName : maskQuotaAccountText(rawName);
+        let disabledReason: string | undefined;
+        if (matchingManagerCooldowns.some((cooldown) => cooldown.earlyRecoveryBlocked)) {
+          disabledReason = t('claude_quota.cooldown_clear_blocked_pre_disabled', {
+            name: displayName,
+          });
+        } else if (
+          matchingManagerCooldowns.length > 1 ||
+          classifyClaudeCooldownIdentity(selectedRow.raw, matchingManagerCooldowns[0] ?? null) !==
+            'matching'
+        ) {
+          disabledReason = t('claude_quota.cooldown_clear_blocked_identity', { name: displayName });
+        } else if (
+          hasBlockingClaudeCredentialStatus(selectedRow.raw) ||
+          hasBlockingClaudeCooldownDiagnostics(
+            selectedRow,
+            requestEvidenceBySelectionKey.get(selectedRow.selectionKey)
+          )
+        ) {
+          disabledReason = t('claude_quota.cooldown_clear_blocked_status', { name: displayName });
+        }
+        const disabled =
+          Boolean(disabledReason) ||
+          clearingSelectedClaudeCooldown ||
+          disableControls ||
+          configurationSaving ||
+          statusUpdating ||
+          batchFieldsUpdating;
+        return {
+          onClick: () => clearClaudeCooldown(selectedRow),
+          loading: clearingSelectedClaudeCooldown,
+          disabled,
+          disabledReason,
+        };
+      }
       if (selectedRow.provider !== CODEX_CONFIG.type || selectedRow.runtimeOnly) return undefined;
       const authIndex = normalizeAuthIndex(selectedRow.authIndex);
       const matchingManagerCooldowns = authIndex

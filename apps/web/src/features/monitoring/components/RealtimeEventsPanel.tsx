@@ -26,6 +26,10 @@ import { extractAntigravityActionLinkFromText } from '@/utils/antigravityErrorLi
 import { maskSensitiveText, truncateText } from '@/utils/format';
 import { getPlanLabel, getPlanPresentation, type PlanDisplayMode } from '@/utils/plans';
 import {
+  formatClaudeHeaderQuotaParts,
+  getClaudeHeaderQuotaMetadata,
+} from '@/utils/usageHeaderSnapshots';
+import {
   calculateCacheHitRateFromTotals,
   formatCompactNumber,
   formatUsd,
@@ -370,6 +374,23 @@ const formatHeaderRecoverAt = (value: number | null | undefined, locale: string)
   });
 };
 
+const buildClaudeHeaderQuotaParts = (
+  row: MonitoringEventRow,
+  t: TFunction,
+  locale: string
+): string[] => {
+  if (row.provider && row.provider.toLowerCase() !== 'claude') return [];
+  return formatClaudeHeaderQuotaParts(getClaudeHeaderQuotaMetadata(row.responseMetadata), {
+    formatResetAt: (resetAtMs) => formatHeaderRecoverAt(resetAtMs, locale),
+    resetLabel: t('monitoring.header_recover_at'),
+    fiveHourLabel: t('monitoring.header_claude_quota_5h', { defaultValue: '5h' }),
+    sevenDayLabel: t('monitoring.header_claude_quota_7d', { defaultValue: '7d' }),
+    statusLabel: t('monitoring.header_claude_quota_status', { defaultValue: 'Status' }),
+    claimLabel: t('monitoring.header_claude_quota_claim', { defaultValue: 'Claim' }),
+    overageLabel: t('monitoring.header_claude_quota_overage', { defaultValue: 'Overage' }),
+  });
+};
+
 const buildHeaderDiagnosticParts = (
   row: MonitoringEventRow,
   t: TFunction,
@@ -473,6 +494,10 @@ const buildHeaderDiagnosticParts = (
   }
   if (quotaParts.length > 0) {
     parts.push(`${t('monitoring.header_quota')}: ${quotaParts.join(' · ')}`);
+  }
+  const claudeQuotaParts = buildClaudeHeaderQuotaParts(row, t, locale);
+  if (claudeQuotaParts.length > 0) {
+    parts.push(`${t('monitoring.header_quota')}: ${claudeQuotaParts.join(' · ')}`);
   }
   const rateLimit = row.responseMetadata?.rate_limit;
   const rateLimitParts = [
@@ -1507,6 +1532,20 @@ export function RealtimeEventsPanel({
                             : t('monitoring.result_success')}
                         </span>
                       )}
+                      {(() => {
+                        const claudeParts = buildClaudeHeaderQuotaParts(row, t, locale);
+                        if (claudeParts.length === 0) return null;
+                        const text = claudeParts.join(' · ');
+                        return (
+                          <small
+                            className={styles.realtimeSettingLine}
+                            data-claude-quota-diagnostics="true"
+                            title={text}
+                          >
+                            {text}
+                          </small>
+                        );
+                      })()}
                     </div>
                   </td>
                   <td className={styles.realtimeTpsColumn}>

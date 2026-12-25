@@ -92,23 +92,26 @@ const formatRange = (
 const isReliableBoundary = (accuracy: AccountQuotaBoundaryAccuracy | null | undefined) =>
   accuracy === 'exact' || accuracy === 'derived';
 
+const hasLifecycleEvidence = (window: AccountDetailQuotaWindow): boolean =>
+  (window.logicalWindowId !== undefined && window.logicalWindowId > 0) ||
+  window.currentCycle != null ||
+  window.previousCycle != null ||
+  (window.availability !== undefined &&
+    window.availability !== 'unknown' &&
+    !isReliableBoundary(window.boundaryAccuracy));
+
 const formatCurrentWindowRange = (
   window: AccountDetailQuotaWindow,
   usage: AccountDetailWindowUsageSummary | null | undefined,
   locale: string,
   unconfirmedLabel: string
 ): string => {
-  const hasLifecycleEvidence =
-    (window.logicalWindowId !== undefined && window.logicalWindowId > 0) ||
-    (window.availability !== undefined && window.availability !== 'unknown') ||
-    window.currentCycle != null ||
-    window.previousCycle != null;
   if (window.snapshotUnavailable === true) {
     return unconfirmedLabel;
   }
   if (
     (window.windowMode === 'fixed' || window.windowMode === 'calendar') &&
-    hasLifecycleEvidence &&
+    hasLifecycleEvidence(window) &&
     (!window.currentCycle ||
       window.currentCycle.state === 'provisional' ||
       !isReliableBoundary(window.currentCycle.boundaryAccuracy))
@@ -394,15 +397,10 @@ export const QuotaWindowCard = ({
   const resolvedMode = mode ?? inferCardMode(q);
   const usage = q.currentUsage ?? q.usage;
   const previousUsage = q.previousUsage;
-  const hasLifecycleEvidence =
-    (q.logicalWindowId !== undefined && q.logicalWindowId > 0) ||
-    (q.availability !== undefined && q.availability !== 'unknown') ||
-    q.currentCycle != null ||
-    q.previousCycle != null;
   const unconfirmedLifecycle =
     q.snapshotUnavailable !== true &&
     (q.windowMode === 'fixed' || q.windowMode === 'calendar') &&
-    hasLifecycleEvidence &&
+    hasLifecycleEvidence(q) &&
     (!q.currentCycle ||
       q.currentCycle.state !== 'active' ||
       !isReliableBoundary(q.currentCycle.boundaryAccuracy));

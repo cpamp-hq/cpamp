@@ -3688,4 +3688,230 @@ describe('account quota snapshots', () => {
     expect(byId.get('gemini-models:gemini-models-weekly')?.display.groupLabel).toBe('Gemini');
     expect(byId.get('claude-and-gpt-models:claude-and-gpt-models-5h')?.display.groupLabel).toBe('Claude');
   });
+
+  it('prefers api_query over response_header at equal timestamp for Claude, preserves fieldSources, keeps scoped/extra-usage windows, and skips inactive unmatched windows', () => {
+    const sharedCycleStart = 1_794_524_400_000;
+    const sharedCycleEnd = 1_794_542_400_000;
+    const liveFiveHour = makeDefinition({
+      key: 'five-hour',
+      providerWindowId: 'five-hour',
+      provider: 'claude',
+      label: '5-hour limit',
+      kind: 'five_hour',
+      windowMode: 'fixed',
+      observationSource: 'api_query',
+      observedAtMs: 2_000,
+      quotaProgressObservedAtMs: 2_000,
+      cycleStartMs: sharedCycleStart,
+      cycleEndMs: sharedCycleEnd,
+      durationSeconds: 18_000,
+      usedPercent: 40,
+      remainingPercent: 60,
+      display: {
+        ...makeDefinition().display,
+        key: 'five-hour',
+        label: '5-hour limit',
+        kind: 'five_hour',
+        source: 'claude',
+        observationSource: 'api_query',
+        observedAtMs: 2_000,
+        quotaProgressObservedAtMs: 2_000,
+        usedPercent: 40,
+        remainingPercent: 60,
+      },
+    });
+    const liveScoped = makeDefinition({
+      key: 'weekly-scoped-sonnet',
+      providerWindowId: 'weekly-scoped-sonnet',
+      provider: 'claude',
+      label: '7-day Sonnet',
+      kind: 'weekly',
+      windowMode: 'fixed',
+      modelScope: { kind: 'models', models: ['claude-sonnet'], complete: true },
+      observationSource: 'api_query',
+      observedAtMs: 1_500,
+      quotaProgressObservedAtMs: 1_500,
+      durationSeconds: 604_800,
+      usedPercent: 12,
+      remainingPercent: 88,
+    });
+    const snapshots: AccountQuotaSnapshotWindow[] = [
+      makeSnapshot({
+        provider_window_id: 'five-hour',
+        window_kind: 'unknown',
+        window_mode: 'fixed',
+        model_scope_kind: 'all',
+        source: 'response_header',
+        observed_at_ms: 2_000,
+        used_percent: 99,
+        remaining_percent: 1,
+        cycle_start_ms: sharedCycleStart,
+        cycle_end_ms: sharedCycleEnd,
+        duration_seconds: 18_000,
+        availability: 'active',
+        field_sources: {
+          quota: { source: 'response_header', observed_at_ms: 2_000 },
+        },
+      }),
+      makeSnapshot({
+        provider_window_id: 'seven-day',
+        window_kind: 'unknown',
+        window_mode: 'fixed',
+        model_scope_kind: 'all',
+        source: 'response_header',
+        observed_at_ms: 2_500,
+        used_percent: 0,
+        remaining_percent: 100,
+        cycle_start_ms: sharedCycleEnd - 604_800_000,
+        cycle_end_ms: sharedCycleEnd,
+        duration_seconds: undefined,
+        availability: 'active',
+        field_sources: {
+          quota: { source: 'response_header', observed_at_ms: 2_500 },
+        },
+      }),
+      makeSnapshot({
+        provider_window_id: 'extra-usage',
+        window_kind: 'billing',
+        window_mode: 'non_window',
+        model_scope_kind: 'all',
+        source: 'api_query',
+        observed_at_ms: 1_500,
+        used_percent: 5,
+        remaining_percent: 95,
+        availability: 'active',
+      }),
+      makeSnapshot({
+        provider_window_id: 'weekly-scoped-opus',
+        window_kind: 'weekly',
+        window_mode: 'fixed',
+        model_scope_kind: 'models',
+        model_ids: ['claude-opus'],
+        source: 'api_query',
+        observed_at_ms: 1_500,
+        used_percent: 10,
+        remaining_percent: 90,
+        availability: 'inactive',
+      }),
+    ];
+
+    const merged = mergeAccountQuotaSnapshotWindows([liveFiveHour, liveScoped], snapshots, {
+      provider: 'claude',
+    });
+    const byId = new Map(merged.map((item) => [item.providerWindowId, item]));
+    expect(byId.get('five-hour')).toMatchObject({
+      observationSource: 'api_query',
+      usedPercent: 40,
+      remainingPercent: 60,
+    });
+    expect(byId.get('seven-day')).toMatchObject({
+      kind: 'weekly',
+      label: '7-day limit',
+      durationSeconds: 604_800,
+      observationSource: 'response_header',
+      usedPercent: 0,
+      remainingPercent: 100,
+      fieldSources: {
+        quota: { source: 'response_header', observed_at_ms: 2_500 },
+      },
+    });
+    expect(byId.get('weekly-scoped-sonnet')).toMatchObject({
+      usedPercent: 12,
+    });
+    expect(byId.get('extra-usage')).toMatchObject({
+      kind: 'billing',
+      windowMode: 'non_window',
+    });
+    expect(byId.has('weekly-scoped-opus')).toBe(false);
+  });
+
+  it('clears cached Claude percentage on a newer boundary-only rollover and accepts subsequent fresh progress', () => {
+    const oldCycleStart = 1_794_524_400_000;
+    const oldCycleEnd = 1_794_542_400_000;
+    const newCycleStart = oldCycleEnd;
+    const newCycleEnd = oldCycleEnd + 18_000_000;
+    const liveExhaustedFiveHour = makeDefinition({
+      key: 'five-hour',
+      providerWindowId: 'five-hour',
+      provider: 'claude',
+      label: '5-hour limit',
+      kind: 'five_hour',
+      windowMode: 'fixed',
+      observationSource: 'api_query',
+      observedAtMs: oldCycleEnd - 60_000,
+      quotaProgressObservedAtMs: oldCycleEnd - 60_000,
+      cycleStartMs: oldCycleStart,
+      cycleEndMs: oldCycleEnd,
+      durationSeconds: 18_000,
+      usedPercent: 100,
+      remainingPercent: 0,
+      display: {
+        ...makeDefinition().display,
+        key: 'five-hour',
+        label: '5-hour limit',
+        kind: 'five_hour',
+        source: 'claude',
+        observationSource: 'api_query',
+        observedAtMs: oldCycleEnd - 60_000,
+        quotaProgressObservedAtMs: oldCycleEnd - 60_000,
+        usedPercent: 100,
+        remainingPercent: 0,
+      },
+    });
+
+    const rolloverBoundaryOnly = makeSnapshot({
+      provider_window_id: 'five-hour',
+      window_kind: 'five_hour',
+      window_mode: 'fixed',
+      model_scope_kind: 'all',
+      source: 'response_header',
+      observed_at_ms: newCycleStart + 30_000,
+      cycle_start_ms: newCycleStart,
+      cycle_end_ms: newCycleEnd,
+      duration_seconds: 18_000,
+      used_percent: undefined,
+      remaining_percent: undefined,
+      availability: 'active',
+      field_sources: {
+        boundary: { source: 'response_header', observed_at_ms: newCycleStart + 30_000 },
+      },
+    });
+
+    const afterRollover = mergeAccountQuotaSnapshotWindows(
+      [liveExhaustedFiveHour],
+      [rolloverBoundaryOnly],
+      { provider: 'claude' }
+    );
+    expect(afterRollover).toHaveLength(1);
+    expect(afterRollover[0]).toMatchObject({
+      providerWindowId: 'five-hour',
+      cycleEndMs: newCycleEnd,
+      usedPercent: null,
+      remainingPercent: null,
+    });
+    expect(afterRollover[0].display.usedPercent).toBeNull();
+    expect(afterRollover[0].display.remainingPercent).toBeNull();
+
+    const freshProgress = makeSnapshot({
+      ...rolloverBoundaryOnly,
+      observed_at_ms: newCycleStart + 60_000,
+      used_percent: 14,
+      remaining_percent: 86,
+      field_sources: {
+        quota: { source: 'response_header', observed_at_ms: newCycleStart + 60_000 },
+        boundary: { source: 'response_header', observed_at_ms: newCycleStart + 30_000 },
+      },
+    });
+    const afterFresh = mergeAccountQuotaSnapshotWindows(
+      [liveExhaustedFiveHour],
+      [freshProgress],
+      { provider: 'claude' }
+    );
+    expect(afterFresh[0]).toMatchObject({
+      providerWindowId: 'five-hour',
+      cycleEndMs: newCycleEnd,
+      usedPercent: 14,
+      remainingPercent: 86,
+    });
+  });
 });

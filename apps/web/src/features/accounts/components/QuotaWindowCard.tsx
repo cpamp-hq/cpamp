@@ -99,9 +99,10 @@ const formatCurrentWindowRange = (
   unconfirmedLabel: string
 ): string => {
   const hasLifecycleEvidence =
-    window.availability !== undefined ||
-    window.currentCycle !== undefined ||
-    window.previousCycle !== undefined;
+    (window.logicalWindowId !== undefined && window.logicalWindowId > 0) ||
+    (window.availability !== undefined && window.availability !== 'unknown') ||
+    window.currentCycle != null ||
+    window.previousCycle != null;
   if (window.snapshotUnavailable === true) {
     return unconfirmedLabel;
   }
@@ -393,9 +394,27 @@ export const QuotaWindowCard = ({
   const resolvedMode = mode ?? inferCardMode(q);
   const usage = q.currentUsage ?? q.usage;
   const previousUsage = q.previousUsage;
+  const hasLifecycleEvidence =
+    (q.logicalWindowId !== undefined && q.logicalWindowId > 0) ||
+    (q.availability !== undefined && q.availability !== 'unknown') ||
+    q.currentCycle != null ||
+    q.previousCycle != null;
+  const unconfirmedLifecycle =
+    q.snapshotUnavailable !== true &&
+    (q.windowMode === 'fixed' || q.windowMode === 'calendar') &&
+    hasLifecycleEvidence &&
+    (!q.currentCycle ||
+      q.currentCycle.state !== 'active' ||
+      !isReliableBoundary(q.currentCycle.boundaryAccuracy));
   const resetTimestamp =
-    typeof q.resetAtMs === 'number' && Number.isFinite(q.resetAtMs) ? q.resetAtMs : null;
-  const resetDisplay = formatQuotaResetDisplay(resetTimestamp, q.resetLabel, resolvedLocale);
+    !unconfirmedLifecycle && typeof q.resetAtMs === 'number' && Number.isFinite(q.resetAtMs)
+      ? q.resetAtMs
+      : null;
+  const resetDisplay = formatQuotaResetDisplay(
+    resetTimestamp,
+    unconfirmedLifecycle ? '-' : q.resetLabel,
+    resolvedLocale
+  );
   const boundaryDisplay =
     q.windowMode === 'rolling' && resetTimestamp !== null
       ? t('accounts.detail_rolling_estimated_recovery', {

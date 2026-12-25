@@ -724,6 +724,7 @@ export const mergeAccountQuotaSnapshotWindows = (
   options: {
     provider?: string;
     locale?: string;
+    snapshotUnavailable?: boolean;
     getLabel?: (snapshot: AccountQuotaSnapshotWindow) => string;
   } = {}
 ): AccountQuotaWindowDefinition[] => {
@@ -939,6 +940,18 @@ export const mergeAccountQuotaSnapshotWindows = (
     }
 
     const useSnapshotMetadata = snapshotMetadataIsNewer || snapshotCanSupersedeDifferentCycle;
+    const snapshotUnavailable =
+      definition.snapshotUnavailable === true || options.snapshotUnavailable === true;
+    const snapshotHasUnconfirmedCycle = hasUnconfirmedSnapshotCycle(snapshot, currentCycle);
+    const unconfirmedLifecycle =
+      useSnapshotMetadata && !snapshotUnavailable && snapshotHasUnconfirmedCycle;
+    const preserveLiveBoundsOnDegradedIdle =
+      useSnapshotMetadata && snapshotUnavailable && snapshotHasUnconfirmedCycle;
+    const confirmedLifecycle =
+      useSnapshotMetadata &&
+      currentCycle?.state === 'active' &&
+      currentCycle.scheduledEndMs !== null &&
+      (currentCycle.boundaryAccuracy === 'exact' || currentCycle.boundaryAccuracy === 'derived');
     if (!useSnapshotMetadata && !quotaChanged) return definition;
     const mergedModelScope = useSnapshotMetadata
       ? snapshotModelScope(snapshot)
@@ -957,8 +970,16 @@ export const mergeAccountQuotaSnapshotWindows = (
             observationSource: snapshot.source,
             observedAtMs: snapshot.observed_at_ms,
             boundaryAccuracy: snapshot.boundary_accuracy,
-            cycleStartMs: currentCycle?.actualStartMs ?? snapshot.cycle_start_ms ?? null,
-            cycleEndMs: currentCycle?.scheduledEndMs ?? snapshot.cycle_end_ms ?? null,
+            cycleStartMs: unconfirmedLifecycle
+              ? null
+              : preserveLiveBoundsOnDegradedIdle
+                ? definition.cycleStartMs
+                : currentCycle?.actualStartMs ?? snapshot.cycle_start_ms ?? null,
+            cycleEndMs: unconfirmedLifecycle
+              ? null
+              : preserveLiveBoundsOnDegradedIdle
+                ? definition.cycleEndMs
+                : currentCycle?.scheduledEndMs ?? snapshot.cycle_end_ms ?? null,
             durationSeconds: currentCycle?.durationSeconds ?? snapshot.duration_seconds ?? null,
             modelScope: mergedModelScope,
             stale: snapshot.stale,
@@ -970,6 +991,18 @@ export const mergeAccountQuotaSnapshotWindows = (
       quotaProgressObservedAtMs,
       display: {
         ...definition.display,
+        ...(unconfirmedLifecycle
+          ? {
+              resetAtMs: null,
+              resetLabel: '-',
+              fromMs: null,
+              toMs: null,
+              cycleStartMs: null,
+              cycleEndMs: null,
+            }
+          : confirmedLifecycle
+            ? { resetAtMs: currentCycle.scheduledEndMs, resetLabel: '-' }
+            : {}),
         ...(useSnapshotMetadata
           ? {
               observationSource: snapshot.source,
@@ -1070,11 +1103,30 @@ const snapshotCycleDefinition = (
       }
     : null;
 
+const hasUnconfirmedSnapshotCycle = (
+  snapshot: AccountQuotaSnapshotWindow,
+  currentCycle: AccountQuotaCycleDefinition | null
+): boolean => {
+  const hasLifecycle =
+    (snapshot.logical_window_id !== undefined && snapshot.logical_window_id > 0) ||
+    (snapshot.availability !== undefined && snapshot.availability !== 'unknown') ||
+    snapshot.current_cycle !== undefined ||
+    snapshot.previous_cycle !== undefined;
+  const confirmed =
+    currentCycle?.state === 'active' &&
+    (currentCycle.boundaryAccuracy === 'exact' || currentCycle.boundaryAccuracy === 'derived');
+  return (
+    (snapshot.window_mode === 'fixed' || snapshot.window_mode === 'calendar') &&
+    hasLifecycle &&
+    !confirmed
+  );
+};
+
 const snapshotLifecycleDefinition = (snapshot: AccountQuotaSnapshotWindow) => {
   const hasLifecycle =
-    snapshot.logical_window_id !== undefined ||
-    snapshot.activation_generation !== undefined ||
-    snapshot.availability !== undefined ||
+    (snapshot.logical_window_id !== undefined && snapshot.logical_window_id > 0) ||
+    (snapshot.activation_generation !== undefined && snapshot.activation_generation > 0) ||
+    (snapshot.availability !== undefined && snapshot.availability !== 'unknown') ||
     snapshot.current_cycle !== undefined ||
     snapshot.previous_cycle !== undefined;
   if (!hasLifecycle) return {};
@@ -1209,6 +1261,7 @@ const snapshotDefinition = (
   options: {
     provider?: string;
     locale?: string;
+    snapshotUnavailable?: boolean;
     getLabel?: (snapshot: AccountQuotaSnapshotWindow) => string;
   },
   key: string
@@ -1221,10 +1274,16 @@ const snapshotDefinition = (
     : isGenericSnapshot
       ? 'generic'
       : 'summary';
-  const resetAtMs = snapshot.cycle_end_ms ?? null;
   const lifecycle = snapshotLifecycleDefinition(snapshot);
-  const currentStartMs = lifecycle.currentCycle?.actualStartMs ?? snapshot.cycle_start_ms ?? null;
-  const currentEndMs = lifecycle.currentCycle?.scheduledEndMs ?? resetAtMs;
+  const unconfirmedLifecycle =
+    options.snapshotUnavailable !== true &&
+    hasUnconfirmedSnapshotCycle(snapshot, lifecycle.currentCycle ?? null);
+  const currentStartMs = unconfirmedLifecycle
+    ? null
+    : lifecycle.currentCycle?.actualStartMs ?? snapshot.cycle_start_ms ?? null;
+  const currentEndMs = unconfirmedLifecycle
+    ? null
+    : lifecycle.currentCycle?.scheduledEndMs ?? snapshot.cycle_end_ms ?? null;
   const durationSeconds =
     lifecycle.currentCycle?.durationSeconds ?? snapshot.duration_seconds ?? null;
   const modelScope = snapshotModelScope(snapshot);

@@ -25,7 +25,10 @@ import {
   getAccountQuotaSemanticGroup,
   type AccountQuotaDisplayWindow,
 } from './accountQuotaDisplayWindows';
-import { buildAccountQuotaWindowDefinitions } from './accountQuotaWindowDefinitions';
+import {
+  buildAccountQuotaUsageRanges,
+  buildAccountQuotaWindowDefinitions,
+} from './accountQuotaWindowDefinitions';
 import { buildAccountSubscriptionPresentation } from './accountSubscriptionPresentation';
 
 const makeDefinition = (
@@ -136,6 +139,154 @@ const makeSnapshotRow = (provider: 'codex' | 'antigravity' = 'codex'): AccountRo
   }) as unknown as AccountRow;
 
 describe('account quota snapshots', () => {
+  it.each([null, 'scheduled', 'provider_reset'] as const)(
+    'clears idle sliding boundaries and retains previous cycle %s',
+    (endReason) => {
+      const liveReset = Date.parse('2026-12-25T14:05:00Z');
+      const previousStart = Date.parse('2026-12-25T04:00:00Z');
+      const previousEnd = Date.parse('2026-12-25T09:00:00Z');
+      const live = makeDefinition({
+        cycleEndMs: liveReset,
+        display: { ...makeDefinition().display, resetAtMs: liveReset, resetLabel: 'sliding' },
+      });
+      const snapshot = makeSnapshot({
+        logical_window_id: 1,
+        availability: 'active',
+        current_cycle: null as unknown as AccountQuotaSnapshotCycle,
+        previous_cycle: endReason
+          ? makeSnapshotCycle({
+              state: 'closed',
+              actual_start_ms: previousStart,
+              actual_end_ms: previousEnd,
+              end_reason: endReason,
+            })
+          : undefined,
+        boundary_accuracy: 'unknown',
+        cycle_end_ms: liveReset,
+        used_percent: 0,
+      });
+      for (const definitions of [[live], []]) {
+        const [merged] = mergeAccountQuotaSnapshotWindows(definitions, [snapshot], {
+          provider: 'codex',
+        });
+        expect(merged).toMatchObject({
+          cycleStartMs: null,
+          cycleEndMs: null,
+          currentCycle: null,
+          display: { resetAtMs: null, resetLabel: '-', fromMs: null, toMs: null },
+        });
+        const ranges = buildAccountQuotaUsageRanges(merged, liveReset);
+        expect(ranges.some((range) => range.period === 'current')).toBe(false);
+        if (endReason) {
+          expect(merged.previousCycle).toMatchObject({
+            endReason,
+            actualStartMs: previousStart,
+            actualEndMs: previousEnd,
+          });
+          expect(ranges).toEqual([{ period: 'previous', fromMs: previousStart, toMs: previousEnd }]);
+        } else {
+          expect(merged.previousCycle).toBeNull();
+          expect(ranges).toEqual([]);
+        }
+      }
+    }
+  );
+
+  it('restores a confirmed current cycle after an idle snapshot', () => {
+    const start = Date.parse('2026-12-25T10:00:00Z');
+    const end = Date.parse('2026-12-25T15:00:00Z');
+    const [idle] = mergeAccountQuotaSnapshotWindows(
+      [makeDefinition()],
+      [makeSnapshot({
+        availability: 'active',
+        current_cycle: null as unknown as AccountQuotaSnapshotCycle,
+        boundary_accuracy: 'unknown',
+      })]
+    );
+    const [confirmed] = mergeAccountQuotaSnapshotWindows(
+      [idle],
+      [makeSnapshot({
+        observed_at_ms: 30_000,
+        availability: 'active',
+        current_cycle: makeSnapshotCycle({ actual_start_ms: start, scheduled_end_ms: end }),
+      })]
+    );
+    expect(confirmed).toMatchObject({
+      cycleStartMs: start,
+      cycleEndMs: end,
+      display: { resetAtMs: end },
+    });
+    expect(buildAccountQuotaUsageRanges(confirmed, start + 60_000)).toContainEqual({
+      period: 'current',
+      fromMs: start,
+      toMs: start + 60_000,
+    });
+  });
+
+  it('keeps live reset times without lifecycle evidence, for unknown availability, degraded sync, or rolling windows', () => {
+    const live = makeDefinition({ display: { ...makeDefinition().display, resetAtMs: 50_000 } });
+    const [standalone] = mergeAccountQuotaSnapshotWindows(
+      [live],
+      [makeSnapshot({ boundary_accuracy: 'unknown' })]
+    );
+    expect(standalone.display.resetAtMs).toBe(50_000);
+    const [unknownAvailability] = mergeAccountQuotaSnapshotWindows(
+      [live],
+      [makeSnapshot({ availability: 'unknown', boundary_accuracy: 'unknown' })]
+    );
+    expect(unknownAvailability.display.resetAtMs).toBe(50_000);
+    expect(unknownAvailability.currentCycle).toBeUndefined();
+    expect(unknownAvailability.previousCycle).toBeUndefined();
+    const [rolling] = mergeAccountQuotaSnapshotWindows([live], [makeSnapshot({
+      window_mode: 'rolling',
+      availability: 'active',
+      boundary_accuracy: 'unknown',
+      cycle_end_ms: 60_000,
+    })]);
+    expect(rolling.cycleEndMs).toBe(60_000);
+    expect(rolling.display.resetAtMs).toBe(50_000);
+    const liveWithBounds = makeDefinition({
+      cycleStartMs: 20_000,
+      cycleEndMs: 50_000,
+      display: { ...makeDefinition().display, resetAtMs: 50_000 },
+    });
+    const [unavailable] = mergeAccountQuotaSnapshotWindows(
+      [{ ...liveWithBounds, snapshotUnavailable: true }],
+      [makeSnapshot({ availability: 'active', boundary_accuracy: 'unknown', cycle_end_ms: 99_000 })]
+    );
+    expect(unavailable.cycleEndMs).toBe(50_000);
+    expect(unavailable.display.resetAtMs).toBe(50_000);
+    const [degradedOption] = mergeAccountQuotaSnapshotWindows(
+      [liveWithBounds],
+      [makeSnapshot({
+        observed_at_ms: liveWithBounds.observedAtMs ?? 10_000,
+        availability: 'active',
+        current_cycle: null as unknown as AccountQuotaSnapshotCycle,
+        boundary_accuracy: 'unknown',
+        cycle_start_ms: 81_000,
+        cycle_end_ms: 99_000,
+      })],
+      { snapshotUnavailable: true }
+    );
+    expect(degradedOption.cycleEndMs).toBe(50_000);
+    expect(degradedOption.display.resetAtMs).toBe(50_000);
+    expect(degradedOption.cycleEndMs ?? degradedOption.display.resetAtMs).toBe(50_000);
+  });
+
+  it('clears provisional calendar cycle boundaries', () => {
+    const [merged] = mergeAccountQuotaSnapshotWindows([makeDefinition()], [makeSnapshot({
+      window_mode: 'calendar',
+      availability: 'active',
+      current_cycle: makeSnapshotCycle({ state: 'provisional', boundary_accuracy: 'unknown' }),
+    })]);
+    expect(merged).toMatchObject({
+      cycleStartMs: null,
+      cycleEndMs: null,
+      display: { resetAtMs: null, resetLabel: '-' },
+    });
+    expect(buildAccountQuotaUsageRanges(merged, 20_000)).toEqual([]);
+  });
+
   it('overlays server provenance, boundaries, scope, and stale state', () => {
     const merged = mergeAccountQuotaSnapshotWindows(
       [makeDefinition()],

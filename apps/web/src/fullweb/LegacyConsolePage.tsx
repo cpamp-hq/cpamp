@@ -1,7 +1,5 @@
 import {
   createContext,
-  lazy,
-  Suspense,
   useContext,
   useEffect,
   useMemo,
@@ -30,7 +28,7 @@ import { RuntimeStatusPage } from '@/features/system/RuntimeStatusPage';
 import { LogsAuthorityClientContext } from '@/features/logs/LogsAuthorityContext';
 import { LoadingSpinner } from '../components/ui/LoadingSpinner';
 import { LabsAuthorityProvider } from '../features/labs/LabsAuthorityProvider';
-import { LabsChunkErrorBoundary } from '../features/labs/LabsChunkErrorBoundary';
+import { LabsLazyChunk } from '../features/labs/LabsChunkErrorBoundary';
 import { DEFAULT_LABS_REGISTRY } from '../features/labs/registry';
 import type { LabRegistry } from '../features/labs/types';
 import { FreshSystemWorkspace } from './FreshSystemWorkspace';
@@ -54,11 +52,8 @@ function LegacyConsoleRoute() {
   return useContext(legacyConsoleContentContext);
 }
 
-const LazyLabsRouteView = lazy(() =>
-  import('../features/labs/LabsRouteView').then((module) => ({
-    default: module.LabsRouteView,
-  }))
-);
+const loadLabsRouteView = () =>
+  import('../features/labs/LabsRouteView').then((module) => module.LabsRouteView);
 
 // The legacy Console is deliberately a post-installation seam.  This module
 // is loaded only after Fresh has authenticated the administrator and observed
@@ -236,11 +231,12 @@ export function LegacyConsolePage({
               }
               if (route === '/labs' || route.startsWith('/labs/')) {
                 return (
-                  <LabsChunkErrorBoundary resetKey={route}>
-                    <Suspense fallback={<LoadingSpinner />}>
-                      <LazyLabsRouteView routePath={route} />
-                    </Suspense>
-                  </LabsChunkErrorBoundary>
+                  <LabsLazyChunk
+                    resetKey={route}
+                    load={loadLabsRouteView}
+                    componentProps={{ routePath: route }}
+                    fallback={<LoadingSpinner />}
+                  />
                 );
               }
               return undefined;

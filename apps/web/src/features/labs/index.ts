@@ -75,7 +75,7 @@ export {
 } from './feedback';
 
 export { LabSlot, type LabSlotProps } from './LabSlot';
-export { LabsChunkErrorBoundary } from './LabsChunkErrorBoundary';
+export { LabsChunkErrorBoundary, LabsLazyChunk } from './LabsChunkErrorBoundary';
 export { LabsRouteGate, type LabsRouteGateProps } from './LabsRouteGate';
 export { LabsSettingsPage } from './LabsSettingsPage';
 export { LabsRouteView, type LabsRouteViewProps } from './LabsRouteView';

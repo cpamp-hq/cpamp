@@ -645,6 +645,85 @@ describe('useLabsStore authoritative state & CAS conflict recovery', () => {
     await olderDetailPromise;
     expect(useLabsStore.getState().featuresById['demo-page']?.runtime_state).toBe('degraded');
   });
+
+  it('accepts a higher-revision snapshot from an earlier-issued list GET and preserves list loadError on detail GET', async () => {
+    const rev4Enabled = makeState({
+      id: 'demo-page',
+      enabled: true,
+      effective: true,
+      revision: 4,
+      runtime_state: 'running',
+    });
+    const rev5Disabled = makeState({
+      id: 'demo-page',
+      enabled: false,
+      effective: false,
+      revision: 5,
+      runtime_state: 'stopped',
+    });
+
+    let resolveSlowFirstList!: (value: { features: LabFeatureState[] }) => void;
+    const slowFirstListInner = new Promise<{ features: LabFeatureState[] }>((resolve) => {
+      resolveSlowFirstList = resolve;
+    });
+    let resolveOldDetail!: (value: LabFeatureState) => void;
+    const oldDetailInner = new Promise<LabFeatureState>((resolve) => {
+      resolveOldDetail = resolve;
+    });
+    let listCall = 0;
+
+    const get = vi.fn((resource: string) => {
+      if (resource === 'labs') {
+        listCall += 1;
+        if (listCall === 1) return slowFirstListInner;
+        if (listCall === 2) return Promise.resolve({ features: [rev4Enabled] });
+        return Promise.reject(new PublicApiError('http', 503));
+      }
+      if (resource === 'labs/demo-page') {
+        return oldDetailInner;
+      }
+      return Promise.reject(new PublicApiError('http', 404));
+    });
+
+    const token = useLabsStore.getState().activateScope('/console|1|list-race-test');
+    const ctx: LabsRequestContext = {
+      scopeKey: '/console|1|list-race-test',
+      sessionToken: token,
+      client: {
+        get: get as unknown as PublicApiClient['get'],
+        post: vi.fn(),
+        put: vi.fn(),
+      },
+      credential: ADMIN_CREDENTIAL,
+    };
+
+    // Start two forced list GETs; #2 resolves first with rev 4, then #1 resolves later with rev 5
+    const slowList1 = useLabsStore.getState().loadFeatures(ctx, { force: true });
+    const fastList2 = useLabsStore.getState().loadFeatures(ctx, { force: true });
+
+    await fastList2;
+    expect(useLabsStore.getState().featuresById['demo-page']?.revision).toBe(4);
+    expect(useLabsStore.getState().featuresById['demo-page']?.enabled).toBe(true);
+
+    resolveSlowFirstList({ features: [rev5Disabled] });
+    await slowList1;
+    expect(useLabsStore.getState().featuresById['demo-page']?.revision).toBe(5);
+    expect(useLabsStore.getState().featuresById['demo-page']?.enabled).toBe(false);
+    expect(useLabsStore.getState().featuresById['demo-page']?.effective).toBe(false);
+
+    // Now start an older detail GET, then fail a forced list refresh (503) before the detail GET settles
+    const staleDetailPromise = useLabsStore.getState().refreshFeature(ctx, 'demo-page');
+    await useLabsStore.getState().loadFeatures(ctx, { force: true });
+    expect(useLabsStore.getState().status).toBe('error');
+    expect(useLabsStore.getState().loadError?.kind).toBe('unavailable');
+
+    // Older detail GET settles with stale rev 4: rejected AND must NOT clear status='error' / loadError
+    resolveOldDetail(rev4Enabled);
+    await staleDetailPromise;
+    expect(useLabsStore.getState().featuresById['demo-page']?.revision).toBe(5);
+    expect(useLabsStore.getState().status).toBe('error');
+    expect(useLabsStore.getState().loadError?.kind).toBe('unavailable');
+  });
 });
 
 describe('Labs manual feedback template sanitization', () => {

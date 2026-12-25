@@ -187,12 +187,14 @@ function upsertAcceptedFeature(
   incoming: LabFeatureState,
   reqSeq: number
 ): {
+  accepted: boolean;
   next: Pick<LabsStoreState, 'featuresById' | 'featureOrder'>;
   resolved: LabFeatureState;
 } {
   const existing = current.featuresById[incoming.id];
   if (!shouldAcceptFeatureSnapshot(existing, incoming, reqSeq) && existing) {
     return {
+      accepted: false,
       next: {
         featuresById: current.featuresById,
         featureOrder: current.featureOrder,
@@ -203,6 +205,7 @@ function upsertAcceptedFeature(
   latestAcceptedSeqById[incoming.id] = reqSeq;
   const exists = current.featureOrder.includes(incoming.id);
   return {
+    accepted: true,
     next: {
       featuresById: { ...current.featuresById, [incoming.id]: incoming },
       featureOrder: exists ? current.featureOrder : [...current.featureOrder, incoming.id],
@@ -267,26 +270,45 @@ export const useLabsStore = create<LabsStoreState>((set, get) => ({
         if (!isRequestActive(get(), params)) {
           return null;
         }
-        if (reqSeq < lastAppliedListSeq) {
-          const latest = get();
-          return latest.featureOrder
-            .map((id) => latest.featuresById[id])
-            .filter((item): item is LabFeatureState => Boolean(item));
+        const isLatestList = reqSeq >= lastAppliedListSeq;
+        if (isLatestList) {
+          lastAppliedListSeq = reqSeq;
         }
-        lastAppliedListSeq = reqSeq;
         let mergedFeatures: LabFeatureState[] = [];
         set((state) => {
-          const merged = mergeListFeatures(state, features, reqSeq);
-          mergedFeatures = merged.featureOrder
-            .map((id) => merged.featuresById[id])
+          if (isLatestList) {
+            const merged = mergeListFeatures(state, features, reqSeq);
+            mergedFeatures = merged.featureOrder
+              .map((id) => merged.featuresById[id])
+              .filter((item): item is LabFeatureState => Boolean(item));
+            return {
+              status: 'loaded',
+              featuresById: merged.featuresById,
+              featureOrder: merged.featureOrder,
+              loadError: null,
+              lastLoadedAtMs: Date.now(),
+            };
+          }
+
+          // Earlier-issued list GET resolved after a newer list GET: still accept
+          // any per-feature snapshot carrying a higher authoritative revision,
+          // without clobbering the newer list's catalog order or load metadata.
+          let nextFeaturesById: Record<string, LabFeatureState> | null = null;
+          for (const incoming of features) {
+            const existing = state.featuresById[incoming.id];
+            if (existing && shouldAcceptFeatureSnapshot(existing, incoming, reqSeq)) {
+              if (!nextFeaturesById) {
+                nextFeaturesById = { ...state.featuresById };
+              }
+              nextFeaturesById[incoming.id] = incoming;
+              latestAcceptedSeqById[incoming.id] = reqSeq;
+            }
+          }
+          const effectiveFeaturesById = nextFeaturesById ?? state.featuresById;
+          mergedFeatures = state.featureOrder
+            .map((id) => effectiveFeaturesById[id])
             .filter((item): item is LabFeatureState => Boolean(item));
-          return {
-            status: 'loaded',
-            featuresById: merged.featuresById,
-            featureOrder: merged.featureOrder,
-            loadError: null,
-            lastLoadedAtMs: Date.now(),
-          };
+          return nextFeaturesById ? { featuresById: nextFeaturesById } : state;
         });
         return mergedFeatures;
       } catch (err) {
@@ -331,10 +353,14 @@ export const useLabsStore = create<LabsStoreState>((set, get) => ({
       set((state) => {
         const merged = upsertAcceptedFeature(state, latest, reqSeq);
         resolved = merged.resolved;
+        if (!merged.accepted) {
+          return state;
+        }
+        const hasListError = state.status === 'error' || state.loadError !== null;
         return {
-          status: 'loaded',
           ...merged.next,
-          loadError: null,
+          status: hasListError ? state.status : 'loaded',
+          loadError: hasListError ? state.loadError : null,
           lastLoadedAtMs: Date.now(),
         };
       });

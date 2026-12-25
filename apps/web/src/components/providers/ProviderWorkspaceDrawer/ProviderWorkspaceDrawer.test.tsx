@@ -11,6 +11,7 @@ import {
   markPersistedOpenAIKeyEntry,
 } from '@/utils/openAIKeyEntries';
 import { attachDiscoveryCompleteness } from '@/services/api/models';
+import { createHostProxySlotFixture, SELECTED_PROXY } from '@/features/labs/hostProxySlotFixture';
 
 const mocks = vi.hoisted(() => ({
   getGeminiKeys: vi.fn(),
@@ -5089,5 +5090,50 @@ describe('ProviderWorkspaceDrawer', () => {
     expect(extractText(renderer.root)).toContain('HTTP 400');
     expect(extractText(renderer.root)).not.toContain('fixture-password');
     expect(JSON.stringify(mocks.showNotification.mock.calls)).not.toContain('fixture-password');
+  });
+
+  it('wires ProxyUrlLabInput in ProviderConfigurationTab for Claude and retains drafts when Labs disables', async () => {
+    const { Harness, load } = createHostProxySlotFixture();
+    const claudeRows = buildProviderRows({
+      gemini: [], codex: [], vertex: [], openai: [],
+      claude: [{ name: 'Claude', apiKey: 'fixture-key', baseUrl: 'https://api.anthropic.com', proxyUrl: '' }],
+      usageByProvider: emptyUsageByProvider,
+    });
+    mocks.getClaudeConfigs.mockResolvedValue([claudeRows[0].raw]);
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(
+        <Harness>
+          <ProviderWorkspaceDrawer
+            open
+            mode="view-edit"
+            row={claudeRows[0]}
+            initialTab="config"
+            usageByProvider={emptyUsageByProvider}
+            onClose={vi.fn()}
+            onSaved={vi.fn()}
+          />
+        </Harness>
+      );
+    });
+    renderers.push(renderer);
+    await flush();
+    expect(load).not.toHaveBeenCalled();
+
+    const toggle = renderer.root.find((n) => n.props['data-testid'] === 'proxy-slot-toggle');
+    await act(async () => { toggle.props.onClick(); });
+    await flush();
+    const select = renderer.root.find((n) => n.props['data-testid'] === 'proxy-slot-select');
+    expect(select.props['data-credentials']).toBe('true');
+    expect(select.props['data-empty-fallback']).toBe('true');
+    await act(async () => { select.props.onClick(); });
+
+    await act(async () => { toggle.props.onClick(); });
+    await flush();
+    const proxyInput = findInputByLabel(
+      renderer.root,
+      i18n.t('ai_providers.proxy_url_label', { defaultValue: '代理地址' })
+    );
+    expect(proxyInput?.props.value).toBe(SELECTED_PROXY);
   });
 });

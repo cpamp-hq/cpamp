@@ -7184,7 +7184,7 @@
       "notice": {
         "value_fill": "Value-fill only: selecting a proxy copies its address (not a live binding). Editing, disabling, or deleting entries never alters saved gateway, provider, or credential configs.",
         "credentials_scope": "Authenticated entries are encrypted at rest and can only be filled into providers and credentials, never the global proxy setting.",
-        "probe_scope": "Manual checks only allow public destinations and only perform a proxy handshake without visiting target sites."
+        "probe_scope": "Manual checks only perform a proxy handshake without visiting target sites; link-local and cloud metadata addresses are blocked."
       },
       "control": {
         "status_summary": "{{enabled}} enabled / {{total}} total · Rev #{{revision}}",
@@ -7310,7 +7310,7 @@
         "resolve_failed": "Failed to resolve the selected proxy value."
       },
       "probe_errors": {
-        "destination_blocked": "Public destinations only; target sites are never visited.",
+        "destination_blocked": "Link-local, cloud metadata, or non-routable address is blocked.",
         "dns_failed": "DNS resolution failed",
         "connect_failed": "Connection failed",
         "tls_failed": "TLS handshake failed",

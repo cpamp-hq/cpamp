@@ -62,7 +62,7 @@ func assertProxyResponse(t *testing.T, rec *httptest.ResponseRecorder, status in
 
 func TestProxyDirectoryControllerGateCRUDAndRevocations(t *testing.T) {
 	h, _, _ := proxyControllerFixture(t, true)
-	const credentials = "http://fixture-user:fixture-secret@127.0.0.1:8080"
+	const credentials = "http://fixture-user:fixture-secret@169.254.169.254:8080"
 	request := func(method, resource, body string) *httptest.ResponseRecorder {
 		return proxyControllerReq(h, method, resource, body)
 	}
@@ -94,7 +94,7 @@ func TestProxyDirectoryControllerGateCRUDAndRevocations(t *testing.T) {
 	path := proxyDirectoryItemsResource + "/" + item.ID
 	for _, rec := range []*httptest.ResponseRecorder{created, request("GET", proxyDirectoryItemsResource, "")} {
 		if strings.Contains(rec.Body.String(), "fixture-user") || strings.Contains(rec.Body.String(), "fixture-secret") || strings.Contains(rec.Body.String(), "enc:v1:") ||
-			!item.HasCredentials || item.GlobalCompatible || item.DisplayURL != "http://127.0.0.1:8080" || item.Port != 8080 {
+			!item.HasCredentials || item.GlobalCompatible || item.DisplayURL != "http://169.254.169.254:8080" || item.Port != 8080 {
 			t.Fatal("CRUD projection leaked credentials")
 		}
 	}
@@ -118,7 +118,7 @@ func TestProxyDirectoryControllerGateCRUDAndRevocations(t *testing.T) {
 	if !strings.Contains(probe.Body.String(), `"error_code":"destination_blocked"`) || strings.Contains(probe.Body.String(), "fixture-secret") {
 		t.Fatal("local destination did not produce a bounded probe result")
 	}
-	assertProxyResponse(t, request("PUT", path, proxyRequestBody("http://127.0.0.1:8080", false, 1)), 200, "")
+	assertProxyResponse(t, request("PUT", path, proxyRequestBody("http://169.254.169.254:8080", false, 1)), 200, "")
 	assertProxyResponse(t, request("POST", path+"/resolve", ""), 409, "proxy_directory_item_disabled")
 	assertProxyResponse(t, request("POST", path+"/test", ""), 409, "proxy_directory_item_disabled")
 	assertProxyResponse(t, request("PUT", "labs/proxy_directory/enabled", `{"enabled":false,"expected_revision":1}`), 200, "")

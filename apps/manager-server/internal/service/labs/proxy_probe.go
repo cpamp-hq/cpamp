@@ -35,8 +35,7 @@ const (
 // All directory services in this process share the same non-waiting budget.
 var proxyTestSlots = make(chan struct{}, proxyTestLimit)
 
-// Dependencies are private so production cannot install a resolver or dialer
-// that admits loopback test fixtures. Destination validation is never injected.
+// Dependencies are private so callers cannot bypass destination validation.
 type proxyProbe struct {
 	lookup func(context.Context, string, string) ([]netip.Addr, error)
 	dial   func(context.Context, string, string) (net.Conn, error)
@@ -117,19 +116,17 @@ func (p proxyProbe) run(ctx context.Context, endpoint proxyEndpoint, user *url.U
 
 func (p proxyProbe) destination(ctx context.Context, endpoint proxyEndpoint) (string, string) {
 	if ip, err := netip.ParseAddr(endpoint.host); err == nil {
-		if !publicProbeIP(ip) {
+		if !allowedProbeIP(ip) {
 			return "", probeBlocked
 		}
-		return net.JoinHostPort(ip.String(), strconv.Itoa(int(endpoint.port))), ""
+		return net.JoinHostPort(ip.Unmap().String(), strconv.Itoa(int(endpoint.port))), ""
 	}
-	if !strings.Contains(endpoint.host, ".") || strings.HasSuffix(endpoint.host, ".localhost") ||
-		strings.HasSuffix(endpoint.host, ".local") || strings.HasSuffix(endpoint.host, ".internal") ||
-		endpoint.host == "home.arpa" || strings.HasSuffix(endpoint.host, ".home.arpa") {
+	if blockedProbeHost(endpoint.host) {
 		return "", probeBlocked
 	}
-	// A fully-qualified query avoids resolver search domains. Pin a numeric
-	// address only after validating every answer. No fallback/redial/redirect.
-	ips, err := p.lookup(ctx, "ip", endpoint.host+".")
+	// Pin a numeric address only after validating every resolved answer.
+	// No fallback, redial, or redirect is performed.
+	ips, err := p.lookup(ctx, "ip", endpoint.host)
 	if err != nil || len(ips) == 0 {
 		return "", probeFailure(err, probeDNS)
 	}
@@ -137,35 +134,37 @@ func (p proxyProbe) destination(ctx context.Context, endpoint proxyEndpoint) (st
 		return "", probeBlocked
 	}
 	for _, ip := range ips {
-		if !publicProbeIP(ip) {
+		if !allowedProbeIP(ip) {
 			return "", probeBlocked
 		}
 	}
 	return net.JoinHostPort(ips[0].Unmap().String(), strconv.Itoa(int(endpoint.port))), ""
 }
 
-var globalProbeIPv6 = netip.MustParsePrefix("2000::/3")
-
-// Non-public and special-use allocations that are not all excluded by
-// IsGlobalUnicast/IsPrivate. IPv6 also uses an allowlist for the global range
-// so ULA, translation, and local allocations outside it are ineligible.
-var excludedProbeNetworks = [...]netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"),
-	netip.MustParsePrefix("192.0.0.0/24"), netip.MustParsePrefix("192.0.2.0/24"),
-	netip.MustParsePrefix("192.31.196.0/24"), netip.MustParsePrefix("192.52.193.0/24"),
-	netip.MustParsePrefix("192.88.99.0/24"), netip.MustParsePrefix("192.175.48.0/24"),
-	netip.MustParsePrefix("198.18.0.0/15"), netip.MustParsePrefix("198.51.100.0/24"),
-	netip.MustParsePrefix("203.0.113.0/24"), netip.MustParsePrefix("240.0.0.0/4"),
-	netip.MustParsePrefix("2001::/23"), netip.MustParsePrefix("2001:db8::/32"),
-	netip.MustParsePrefix("2002::/16"), netip.MustParsePrefix("2620:4f:8000::/48"),
-	netip.MustParsePrefix("3fff::/20"),
-	// Azure's wire server is not in an otherwise non-public allocation.
-	netip.MustParsePrefix("168.63.129.16/32"),
+func blockedProbeHost(host string) bool {
+	switch host {
+	case "metadata.google.internal", "metadata.goog", "metadata.azure.com",
+		"metadata.tencentyun.com", "metadata.aliyun.com",
+		"instance-data", "instance-data.ec2.internal":
+		return true
+	}
+	return strings.HasSuffix(host, ".metadata.google.internal")
 }
 
-func publicProbeIP(ip netip.Addr) bool {
+// Special-use, cloud metadata, and non-routable allocations that must never be
+// dialed by the manual proxy handshake probe. Loopback and private LAN/Docker
+// addresses remain allowed because self-hosted proxies routinely run locally.
+var excludedProbeNetworks = [...]netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("168.63.129.16/32"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("fd00:ec2::254/128"),
+}
+
+func allowedProbeIP(ip netip.Addr) bool {
 	ip = ip.Unmap()
-	if ip.Zone() != "" || !ip.IsGlobalUnicast() || ip.IsPrivate() || (!ip.Is4() && !globalProbeIPv6.Contains(ip)) {
+	if ip.Zone() != "" || ip.IsUnspecified() || ip.IsMulticast() ||
+		ip.IsInterfaceLocalMulticast() || ip.IsLinkLocalMulticast() || ip.IsLinkLocalUnicast() {
 		return false
 	}
 	for _, excluded := range excludedProbeNetworks {

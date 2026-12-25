@@ -7183,7 +7183,7 @@
       "notice": {
         "value_fill": "仅值复制模式：选择代理只会复制其地址（不会绑定条目）。编辑、停用或删除条目都不会修改已保存的网关、提供商或凭据配置。",
         "credentials_scope": "带认证的条目会加密存储，且仅可用于提供商和凭据，不能用于全局代理设置。",
-        "probe_scope": "手动检测仅允许公网地址，仅执行代理握手，不会访问目标站点。"
+        "probe_scope": "手动检测仅执行代理握手，不会访问目标站点，并阻止链路本地及云元数据地址。"
       },
       "control": {
         "status_summary": "已启用 {{enabled}} / 共 {{total}} · 修订 #{{revision}}",
@@ -7309,7 +7309,7 @@
         "resolve_failed": "解析所选代理值失败。"
       },
       "probe_errors": {
-        "destination_blocked": "仅允许检测公网地址，不会访问目标站点。",
+        "destination_blocked": "链路本地、云元数据或不可路由地址已被阻止。",
         "dns_failed": "DNS 解析失败",
         "connect_failed": "连接失败",
         "tls_failed": "TLS 握手失败",

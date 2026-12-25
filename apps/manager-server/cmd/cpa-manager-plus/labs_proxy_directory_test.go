@@ -96,7 +96,7 @@ func exerciseCanonicalProxyDirectory(t *testing.T, h http.Handler, db *sql.DB, p
 	const (
 		user          = "outer-gate-user-sentinel"
 		password      = "outer-gate-password-sentinel"
-		credentialURL = "http://" + user + ":" + password + "@127.0.0.1:8080"
+		credentialURL = "http://" + user + ":" + password + "@169.254.169.254:8080"
 		create        = `{"name":"safe test fixture","proxy_url":"` + credentialURL + `","enabled":true,"tags":[],"note":"","fallback_group":"","expected_revision":0}`
 	)
 	items := prefix + proxyDirectoryTestItems
@@ -119,7 +119,7 @@ func exerciseCanonicalProxyDirectory(t *testing.T, h http.Handler, db *sql.DB, p
 	created := doCanonicalRequest(h, "POST", items, bearer, create, nil)
 	assert(created, 201, "", false)
 	var view labssvc.ProxyDirectoryView
-	if json.Unmarshal(created.Body.Bytes(), &view) != nil || view.Revision != 1 || len(view.Items) != 1 || !view.Items[0].HasCredentials || view.Items[0].DisplayURL != "http://127.0.0.1:8080" {
+	if json.Unmarshal(created.Body.Bytes(), &view) != nil || view.Revision != 1 || len(view.Items) != 1 || !view.Items[0].HasCredentials || view.Items[0].DisplayURL != "http://169.254.169.254:8080" {
 		t.Fatal("missing redacted proxy directory item after create")
 	}
 	var persisted string

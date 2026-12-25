@@ -7183,7 +7183,7 @@
       "notice": {
         "value_fill": "僅值複製模式：選取代理只會複製其位址（不會繫結項目）。編輯、停用或刪除項目都不會修改已儲存的閘道、供應商或憑證設定。",
         "credentials_scope": "含驗證資訊的項目會加密儲存，且僅可用於供應商與憑證，不可用於全域代理設定。",
-        "probe_scope": "手動檢測僅允許公網位址，僅執行代理交握，不會造訪目標站點。"
+        "probe_scope": "手動檢測僅執行代理交握，不會造訪目標站點，並封鎖連結本地及雲端中繼資料位址。"
       },
       "control": {
         "status_summary": "已啟用 {{enabled}} / 共 {{total}} · 修訂 #{{revision}}",
@@ -7309,7 +7309,7 @@
         "resolve_failed": "解析所選代理值失敗。"
       },
       "probe_errors": {
-        "destination_blocked": "僅允許檢測公網位址，不會造訪目標站點。",
+        "destination_blocked": "連結本地、雲端中繼資料或不可路由位址已被封鎖。",
         "dns_failed": "DNS 解析失敗",
         "connect_failed": "連線失敗",
         "tls_failed": "TLS 交握失敗",

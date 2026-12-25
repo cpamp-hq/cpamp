@@ -15,30 +15,41 @@ import (
 	"time"
 )
 
-func TestProxyProbePublicAddressPolicyAndDNSPinning(t *testing.T) {
+func TestProxyProbeAddressPolicyAndDNSPinning(t *testing.T) {
 	for _, raw := range []string{
-		"0.0.0.1", "127.0.0.1", "10.0.0.1", "100.64.0.1", "169.254.169.254", "168.63.129.16", "172.16.0.1",
-		"192.168.0.1", "192.0.2.1", "198.18.0.1", "203.0.113.1", "224.0.0.1", "240.0.0.1", "255.255.255.255",
-		"::", "::1", "::ffff:127.0.0.1", "64:ff9b::a00:1", "2001:db8::2", "2002:7f00:1::", "fc00::1", "fe80::1", "ff02::1",
+		"0.0.0.0", "0.0.0.1", "169.254.169.254", "168.63.129.16", "224.0.0.1", "240.0.0.1", "255.255.255.255",
+		"::", "::ffff:169.254.169.254", "fe80::1", "ff02::1", "fd00:ec2::254",
 	} {
-		if publicProbeIP(netip.MustParseAddr(raw)) {
-			t.Errorf("allowed special-use test IP %s", raw)
+		if allowedProbeIP(netip.MustParseAddr(raw)) {
+			t.Errorf("allowed blocked metadata/special-use IP %s", raw)
 		}
 	}
-	for _, raw := range []string{"1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"} {
-		if !publicProbeIP(netip.MustParseAddr(raw)) {
-			t.Errorf("blocked global test IP %s", raw)
+	for _, raw := range []string{
+		"1.1.1.1", "8.8.8.8", "2606:4700:4700::1111",
+		"127.0.0.1", "::1", "10.0.0.1", "172.16.0.1", "192.168.0.1", "100.64.0.1", "fc00::1",
+	} {
+		if !allowedProbeIP(netip.MustParseAddr(raw)) {
+			t.Errorf("blocked legitimate proxy IP %s", raw)
+		}
+	}
+	pNoDial := proxyProbe{dial: func(context.Context, string, string) (net.Conn, error) {
+		t.Fatal("probe dialed a blocked metadata hostname")
+		return nil, errors.New("unexpected dial")
+	}}
+	for _, host := range []string{"metadata.google.internal", "sub.metadata.google.internal", "metadata.goog"} {
+		if code := pNoDial.run(t.Context(), proxyEndpoint{"http", host, 80}, nil); code != probeBlocked {
+			t.Fatalf("metadata host %s produced %q, want %q", host, code, probeBlocked)
 		}
 	}
 	e := proxyEndpoint{"http", "proxy.example", 8080}
 	lookup := func(_ context.Context, network, host string) ([]netip.Addr, error) {
-		if network != "ip" || host != "proxy.example." {
-			t.Fatalf("lookup was not fully qualified: %q %q", network, host)
+		if network != "ip" || host != "proxy.example" {
+			t.Fatalf("unexpected lookup args: %q %q", network, host)
 		}
-		return []netip.Addr{netip.MustParseAddr("8.8.8.8"), netip.MustParseAddr("::ffff:10.0.0.1")}, nil
+		return []netip.Addr{netip.MustParseAddr("8.8.8.8"), netip.MustParseAddr("::ffff:169.254.169.254")}, nil
 	}
 	p := proxyProbe{lookup: lookup, dial: func(context.Context, string, string) (net.Conn, error) {
-		t.Fatal("probe dialed a mixed public/non-public DNS result")
+		t.Fatal("probe dialed a DNS result containing a link-local address")
 		return nil, errors.New("unexpected dial")
 	}}
 	if code := p.run(t.Context(), e, nil); code != probeBlocked {
@@ -252,5 +263,128 @@ func TestProxyTestBudgetSharedAndNonWaiting(t *testing.T) {
 		if err := <-results; err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestProxyProbeRealLocalHTTPAndSOCKS5Handshake(t *testing.T) {
+	httpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = httpLn.Close() })
+	go func() {
+		for {
+			conn, err := httpLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+				reader := bufio.NewReader(c)
+				line, err := reader.ReadString('\n')
+				if err != nil || !strings.HasPrefix(line, "OPTIONS * HTTP/1.1") {
+					return
+				}
+				for {
+					h, err := reader.ReadString('\n')
+					if err != nil || h == "\r\n" {
+						break
+					}
+				}
+				_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+			}(conn)
+		}
+	}()
+
+	socksLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = socksLn.Close() })
+	go func() {
+		for {
+			conn, err := socksLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+				var head [2]byte
+				if _, err := io.ReadFull(c, head[:]); err != nil || head[0] != 5 {
+					return
+				}
+				methods := make([]byte, head[1])
+				if _, err := io.ReadFull(c, methods); err != nil {
+					return
+				}
+				if !bytes.Contains(methods, []byte{2}) {
+					_, _ = c.Write([]byte{5, 0xff})
+					return
+				}
+				_, _ = c.Write([]byte{5, 2})
+				var verLen [2]byte
+				if _, err := io.ReadFull(c, verLen[:]); err != nil || verLen[0] != 1 {
+					return
+				}
+				u := make([]byte, verLen[1])
+				if _, err := io.ReadFull(c, u); err != nil {
+					return
+				}
+				var pLen [1]byte
+				if _, err := io.ReadFull(c, pLen[:]); err != nil {
+					return
+				}
+				p := make([]byte, pLen[0])
+				if _, err := io.ReadFull(c, p); err != nil {
+					return
+				}
+				if string(u) == "socks-user" && string(p) == "socks-pass" {
+					_, _ = c.Write([]byte{1, 0})
+				} else {
+					_, _ = c.Write([]byte{1, 1})
+				}
+			}(conn)
+		}
+	}()
+
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedAddr := closedLn.Addr().String()
+	_ = closedLn.Close()
+
+	svc, _, _ := proxyServiceFixture(t)
+	var rev uint64
+	addItem := func(name, raw string) string {
+		t.Helper()
+		view, err := svc.Create(t.Context(), rev, ProxyItemInput{Name: name, ProxyURL: raw, Enabled: true})
+		if err != nil {
+			t.Fatalf("create %s: %v", name, err)
+		}
+		rev = view.Revision
+		return view.Items[len(view.Items)-1].ID
+	}
+	httpID := addItem("local-http", "http://"+httpLn.Addr().String())
+	socksOKID := addItem("local-socks-ok", "socks5://socks-user:socks-pass@"+socksLn.Addr().String())
+	socksBadID := addItem("local-socks-bad", "socks5://socks-user:wrong-pass@"+socksLn.Addr().String())
+	closedID := addItem("local-closed", "http://"+closedAddr)
+	res, err := svc.Test(t.Context(), httpID)
+	if err != nil || !res.Reachable || res.ErrorCode != "" {
+		t.Fatalf("local HTTP proxy probe failed: %+v %v", res, err)
+	}
+	res, err = svc.Test(t.Context(), socksOKID)
+	if err != nil || !res.Reachable || res.ErrorCode != "" {
+		t.Fatalf("local SOCKS5 auth proxy probe failed: %+v %v", res, err)
+	}
+	res, err = svc.Test(t.Context(), socksBadID)
+	if err != nil || res.Reachable || res.ErrorCode != probeAuth {
+		t.Fatalf("local SOCKS5 bad auth expected %q, got: %+v %v", probeAuth, res, err)
+	}
+	res, err = svc.Test(t.Context(), closedID)
+	if err != nil || res.Reachable || res.ErrorCode != probeConnect {
+		t.Fatalf("closed port expected %q, got: %+v %v", probeConnect, res, err)
 	}
 }

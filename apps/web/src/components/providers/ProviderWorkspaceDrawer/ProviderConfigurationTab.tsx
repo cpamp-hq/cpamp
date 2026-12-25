@@ -16,6 +16,7 @@ import {
   IconSlidersHorizontal,
   IconTrash2,
 } from '@/components/ui/icons';
+import { ProxyUrlLabInput } from '@/features/labs/proxyDirectorySlot';
 import { parseSensitiveWordsText, type ProviderDrawerFormState } from './useProviderDrawerEditor';
 import type { CloakConfig } from '@/types';
 import {
@@ -39,6 +40,8 @@ export interface ProviderConfigurationTabProps {
   actionsDisabled: boolean;
   v8AliasSupported?: boolean;
   onOpenAIKeyCountChange?: (action: 'add' | 'remove', index?: number) => void;
+  proxySlotInstanceKey?: string;
+  proxySlotActive?: boolean;
 }
 
 const cleanLabelText = (text: string): string =>
@@ -52,10 +55,13 @@ export function ProviderConfigurationTab({
   actionsDisabled,
   v8AliasSupported,
   onOpenAIKeyCountChange,
+  proxySlotInstanceKey,
+  proxySlotActive = true,
 }: ProviderConfigurationTabProps) {
   const { t } = useTranslation();
   const [singleKeyRevealed, setSingleKeyRevealed] = useState(false);
   const [revealedOpenAIKeys, setRevealedOpenAIKeys] = useState<Set<number>>(() => new Set());
+  const [openAIProxySlotGeneration, setOpenAIProxySlotGeneration] = useState(0);
 
   const controlsDisabled = actionsDisabled || saving;
   const isOpenAI = activeKind === 'openai';
@@ -182,13 +188,17 @@ export function ProviderConfigurationTab({
 
           {!isOpenAI && (
             <div className={styles.formFullRow}>
-              <Input
+              <ProxyUrlLabInput
+                allowCredentials
+                allowEmptyGlobalFallback
+                instanceKey={proxySlotInstanceKey}
+                active={proxySlotActive}
                 label={cleanLabelText(t('ai_providers.proxy_url_label', { defaultValue: '代理地址' }))}
                 placeholder={t('ai_providers.proxy_url_placeholder', {
                   defaultValue: 'socks5://... 或 http://...',
                 })}
                 value={form.proxyUrl}
-                onChange={(e) => setForm((prev) => ({ ...prev, proxyUrl: e.target.value }))}
+                onChange={(value) => setForm((prev) => ({ ...prev, proxyUrl: value }))}
                 disabled={controlsDisabled}
               />
             </div>
@@ -241,6 +251,7 @@ export function ProviderConfigurationTab({
                             ...prev,
                             apiKeyEntries: prev.apiKeyEntries.filter((_, i) => i !== idx),
                           }));
+                          setOpenAIProxySlotGeneration((value) => value + 1);
                           onOpenAIKeyCountChange?.('remove', idx);
                           void prevCount;
                         }}
@@ -320,18 +331,22 @@ export function ProviderConfigurationTab({
                           : undefined
                       }
                     />
-                    <Input
+                    <ProxyUrlLabInput
+                      allowCredentials
+                      allowEmptyGlobalFallback
+                      instanceKey={`${proxySlotInstanceKey ?? 'drawer'}:${openAIProxySlotGeneration}:${idx}`}
+                      active={proxySlotActive}
                       label={t('ai_providers.proxy_url_label', { defaultValue: '代理' })}
                       placeholder={t('ai_providers.openai_proxy_placeholder')}
                       value={entry.proxyUrl ?? ''}
-                      onChange={(e) =>
+                      onChange={(value) =>
                         setForm((prev) => ({
                           ...prev,
                           apiKeyEntries: prev.apiKeyEntries.map((item, i) =>
                             i === idx
                               ? preservePersistedOpenAIKeyEntry(item, {
                                   ...item,
-                                  proxyUrl: e.target.value,
+                                  proxyUrl: value,
                                 })
                               : item
                           ),

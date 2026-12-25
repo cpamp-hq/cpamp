@@ -27,6 +27,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/application/identitymutation"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	identitystoreports "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/identitystore"
+	quotacooldownrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/quotacooldown"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaauthfiles"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/managerconfig"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/pluginstore"
@@ -71,6 +72,7 @@ type authFileStatusMutation struct {
 	accountID        string
 	accountSnapshot  string
 	hasIdentity      bool
+	resolvedTarget   *cpaauthfiles.StatusMutationTarget
 }
 
 type authFileSourceIdentityPayload struct {
@@ -688,17 +690,28 @@ func (s *Service) proxyWithResponseHook(w http.ResponseWriter, r *http.Request, 
 		writeError(w, status, err)
 		return
 	}
-	revokedOwnership, err := s.revokeInspectionOwnershipDetached(r.Context(), ownershipMutation)
+	revokedClaudeCooldowns, err := s.revokeClaudeCooldownOwnership(r.Context(), ownershipMutation)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	revokedOwnership, err := s.revokeInspectionOwnershipDetached(r.Context(), ownershipMutation)
+	if err != nil {
+		if restoreErr := s.restoreClaudeCooldownOwnershipDetached(r.Context(), revokedClaudeCooldowns); restoreErr != nil {
+			err = errors.Join(err, restoreErr)
+		}
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
 	if ownershipMutation.clearAll {
-		ownershipMutation.fileNames = ownershipFileNames(revokedOwnership)
+		ownershipMutation.fileNames = normalizeFileNames(append(ownershipFileNames(revokedOwnership), claudeCooldownFileNames(revokedClaudeCooldowns)...))
 	}
 	credentialDeleteIntentID, err := s.prepareCredentialDelete(r.Context(), activeDeletes, setup, r, ownershipMutation, revokedOwnership)
 	if err != nil {
 		if restoreErr := s.restoreInspectionOwnershipDetached(r.Context(), revokedOwnership); restoreErr != nil {
+			err = errors.Join(err, restoreErr)
+		}
+		if restoreErr := s.restoreClaudeCooldownOwnershipDetached(r.Context(), revokedClaudeCooldowns); restoreErr != nil {
 			err = errors.Join(err, restoreErr)
 		}
 		status := http.StatusConflict
@@ -714,6 +727,12 @@ func (s *Service) proxyWithResponseHook(w http.ResponseWriter, r *http.Request, 
 	}
 	apiKeyIntentID, err := s.prepareAPIKeyMutation(r.Context(), activeAPIKeyMutations, setup, r)
 	if err != nil {
+		if restoreErr := s.restoreInspectionOwnershipDetached(r.Context(), revokedOwnership); restoreErr != nil {
+			err = errors.Join(err, restoreErr)
+		}
+		if restoreErr := s.restoreClaudeCooldownOwnershipDetached(r.Context(), revokedClaudeCooldowns); restoreErr != nil {
+			err = errors.Join(err, restoreErr)
+		}
 		status := http.StatusConflict
 		switch {
 		case errors.Is(err, identitymutation.ErrRuntimeFence):
@@ -732,6 +751,8 @@ func (s *Service) proxyWithResponseHook(w http.ResponseWriter, r *http.Request, 
 			s.callerAuthGuard.inFlightMu.Lock()
 			defer s.callerAuthGuard.inFlightMu.Unlock()
 			if s.callerAuthGuard.isBlocked(s.callerAuthGuard.currentTime()) {
+				_ = s.restoreInspectionOwnershipDetached(r.Context(), revokedOwnership)
+				_ = s.restoreClaudeCooldownOwnershipDetached(r.Context(), revokedClaudeCooldowns)
 				closeUnreadBodyOnReject(w, r)
 				writeError(w, http.StatusTooManyRequests, errCallerAuthThrottled)
 				return
@@ -810,9 +831,15 @@ func (s *Service) proxyWithResponseHook(w http.ResponseWriter, r *http.Request, 
 	}
 	responseProcessed := false
 	proxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, proxyErr error) {
-		if !responseProcessed && credentialDeleteIntentID == "" {
-			if restoreErr := s.restoreInspectionOwnershipDetached(r.Context(), revokedOwnership); restoreErr != nil {
-				proxyErr = fmt.Errorf("%w; restore inspection ownership: %v", proxyErr, restoreErr)
+		if !responseProcessed {
+			if credentialDeleteIntentID == "" {
+				if restoreErr := s.restoreInspectionOwnershipDetached(r.Context(), revokedOwnership); restoreErr != nil {
+					proxyErr = fmt.Errorf("%w; restore inspection ownership: %v", proxyErr, restoreErr)
+				}
+			} else if deleteOutcome == identitystoreports.CredentialDeleteNotApplied {
+				if restoreErr := s.restoreClaudeCooldownOwnershipDetached(r.Context(), revokedClaudeCooldowns); restoreErr != nil {
+					proxyErr = fmt.Errorf("%w; restore claude cooldown ownership: %v", proxyErr, restoreErr)
+				}
 			}
 		}
 		writeError(w, http.StatusBadGateway, proxyErr)
@@ -853,7 +880,7 @@ func (s *Service) proxyWithResponseHook(w http.ResponseWriter, r *http.Request, 
 			case identitystoreports.CredentialDeleteSuccess:
 				return nil
 			case identitystoreports.CredentialDeleteNotApplied:
-				return nil
+				return s.restoreClaudeCooldownOwnershipDetached(r.Context(), revokedClaudeCooldowns)
 			default:
 				if response.StatusCode >= http.StatusOK && response.StatusCode < http.StatusMultipleChoices {
 					return credentialdeletemutation.ErrOutcomeUnknown
@@ -862,7 +889,13 @@ func (s *Service) proxyWithResponseHook(w http.ResponseWriter, r *http.Request, 
 			}
 		}
 		if response.StatusCode >= http.StatusMultipleChoices {
-			return s.restoreInspectionOwnershipDetached(r.Context(), revokedOwnership)
+			restoreErr := s.restoreInspectionOwnershipDetached(r.Context(), revokedOwnership)
+			// Restore Claude cooldown ownership only on definite non-5xx upstream rejections;
+			// 5xx and transport failures remain fail-closed because CPA may have persisted the mutation.
+			if response.StatusCode < http.StatusInternalServerError {
+				restoreErr = errors.Join(restoreErr, s.restoreClaudeCooldownOwnershipDetached(r.Context(), revokedClaudeCooldowns))
+			}
+			return restoreErr
 		}
 		mutation, err := successfulAuthFileOwnershipMutation(response, ownershipMutation)
 		if err != nil {
@@ -871,7 +904,14 @@ func (s *Service) proxyWithResponseHook(w http.ResponseWriter, r *http.Request, 
 			// recovery could overwrite the user's manual auth-file mutation.
 			return err
 		}
-		return s.restoreInspectionOwnershipDetached(r.Context(), ownershipItemsNotMutated(revokedOwnership, mutation))
+		restoreErr := s.restoreInspectionOwnershipDetached(r.Context(), ownershipItemsNotMutated(revokedOwnership, mutation))
+		// For POST uploads/replacements, CPA may write and register a credential before a
+		// post-persist hook fails and reports it in a 2xx/207 "failed" list. Keep Claude claims
+		// revoked on upload 2xx/207 responses; only restore unmutated non-upload items (e.g. DELETE).
+		if r.Method != http.MethodPost && ownershipMutation.writeMutation == nil {
+			restoreErr = errors.Join(restoreErr, s.restoreClaudeCooldownOwnershipDetached(r.Context(), claudeCooldownsNotMutated(revokedClaudeCooldowns, mutation)))
+		}
+		return restoreErr
 	}
 	proxy.ServeHTTP(newNoInformationalResponseWriter(w), stripInboundTeForReverseProxy(r))
 	if isPluginRouteMutationRequest(r.Method, originalRequestPath) {
@@ -1082,6 +1122,156 @@ func (s *Service) revokeInspectionOwnershipDetached(
 	return s.revokeInspectionOwnership(persistCtx, mutation)
 }
 
+type revokedClaudeCooldown struct {
+	id                 int64
+	fileName           string
+	authIndex          string
+	claimedUpdatedAtMS int64
+}
+
+// Retire ownership before forwarding an operator status change, deletion or
+// replacement. The same mutation lock protects this check and the CPA write.
+func (s *Service) revokeClaudeCooldownOwnership(ctx context.Context, mutation authFileOwnershipMutation) ([]revokedClaudeCooldown, error) {
+	if s.store == nil || s.store.QuotaCooldowns == nil {
+		return nil, nil
+	}
+	var fileNames []string
+	var targets []model.CodexInspectionDisableOwnershipTarget
+	switch {
+	case mutation.statusMutation != nil:
+		target := mutation.statusMutation.resolvedTarget
+		if target == nil {
+			return nil, nil
+		}
+		if target.Scope == cpaauthfiles.StatusMutationScopeSourceFile {
+			fileNames = []string{target.File.Name}
+		} else if target.File.Provider == "claude" {
+			targets = append(targets, model.CodexInspectionDisableOwnershipTarget{FileName: target.File.Name, AuthIndex: &target.File.AuthIndex})
+		}
+	case mutation.fieldsMutation != nil:
+		if mutation.fieldsMutation.touchesDisabled {
+			targets = mutation.ownershipTargets
+		}
+	case mutation.writeMutation != nil:
+		fileNames = []string{mutation.writeMutation.physicalName}
+	default:
+		fileNames, targets = mutation.fileNames, mutation.ownershipTargets
+	}
+	if len(fileNames) == 0 && len(targets) == 0 && !mutation.clearAll {
+		return nil, nil
+	}
+	persistCtx, cancel := detachedAuthFileOwnershipContext(ctx)
+	defer cancel()
+	active, err := s.store.QuotaCooldowns.ListActive(persistCtx)
+	if err != nil {
+		return nil, err
+	}
+	var revoked []revokedClaudeCooldown
+	for _, item := range active {
+		if item.Owner != model.QuotaCooldownOwnerClaudeUsage429 || item.Provider != "claude" {
+			continue
+		}
+		matched := mutation.clearAll
+		for _, name := range fileNames {
+			matched = matched || strings.EqualFold(strings.TrimSpace(item.AuthFileName), strings.TrimSpace(name))
+		}
+		for _, target := range targets {
+			matched = matched || (strings.EqualFold(strings.TrimSpace(target.FileName), strings.TrimSpace(item.AuthFileName)) &&
+				target.AuthIndex != nil && *target.AuthIndex == item.AuthIndex &&
+				(target.Provider == nil || *target.Provider == "claude"))
+		}
+		if !matched {
+			continue
+		}
+		claimedUpdatedAtMS, err := s.store.ClaimQuotaCooldownRecovery(persistCtx, item.ID, item.UpdatedAtMS, "operator changed credential status or source")
+		if err != nil {
+			if restoreErr := s.restoreClaudeCooldownOwnershipDetached(ctx, revoked); restoreErr != nil {
+				err = errors.Join(err, restoreErr)
+			}
+			return nil, err
+		}
+		revoked = append(revoked, revokedClaudeCooldown{
+			id:                 item.ID,
+			fileName:           item.AuthFileName,
+			authIndex:          item.AuthIndex,
+			claimedUpdatedAtMS: claimedUpdatedAtMS,
+		})
+	}
+	return revoked, nil
+}
+
+func (s *Service) restoreClaudeCooldownOwnershipDetached(ctx context.Context, items []revokedClaudeCooldown) error {
+	if s.store == nil || s.store.QuotaCooldowns == nil || len(items) == 0 {
+		return nil
+	}
+	persistCtx, cancel := detachedAuthFileOwnershipContext(ctx)
+	defer cancel()
+	var firstErr error
+	for _, item := range items {
+		if err := s.store.ReopenQuotaCooldownClaim(persistCtx, item.id, item.claimedUpdatedAtMS, ""); err != nil {
+			if errors.Is(err, quotacooldownrepo.ErrConflict) || errors.Is(err, quotacooldownrepo.ErrSuperseded) {
+				continue
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
+func claudeCooldownFileNames(items []revokedClaudeCooldown) []string {
+	fileNames := make([]string, 0, len(items))
+	for _, item := range items {
+		fileNames = append(fileNames, item.fileName)
+	}
+	return normalizeFileNames(fileNames)
+}
+
+func claudeCooldownsNotMutated(items []revokedClaudeCooldown, mutation authFileOwnershipMutation) []revokedClaudeCooldown {
+	if mutation.clearAll || len(items) == 0 {
+		return nil
+	}
+	result := make([]revokedClaudeCooldown, 0, len(items))
+	for _, item := range items {
+		matched := false
+		if mutation.writeMutation != nil && strings.EqualFold(strings.TrimSpace(item.fileName), strings.TrimSpace(mutation.writeMutation.physicalName)) {
+			matched = true
+		}
+		if !matched && mutation.statusMutation != nil && mutation.statusMutation.resolvedTarget != nil {
+			target := mutation.statusMutation.resolvedTarget
+			if target.Scope == cpaauthfiles.StatusMutationScopeSourceFile {
+				matched = strings.EqualFold(strings.TrimSpace(item.fileName), strings.TrimSpace(target.File.Name))
+			} else if target.File.Provider == "claude" {
+				matched = strings.EqualFold(strings.TrimSpace(item.fileName), strings.TrimSpace(target.File.Name)) &&
+					target.File.AuthIndex == item.authIndex
+			}
+		}
+		if !matched {
+			for _, fileName := range mutation.fileNames {
+				if strings.EqualFold(strings.TrimSpace(item.fileName), strings.TrimSpace(fileName)) {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			for _, target := range mutation.ownershipTargets {
+				if strings.EqualFold(strings.TrimSpace(target.FileName), strings.TrimSpace(item.fileName)) &&
+					(target.Provider == nil || normalizeOwnershipProvider(*target.Provider) == "claude") &&
+					(target.AuthIndex == nil || strings.TrimSpace(*target.AuthIndex) == "" || strings.TrimSpace(*target.AuthIndex) == item.authIndex) {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			result = append(result, item)
+		}
+	}
+	return result
+}
+
 func (s *Service) prepareAuthFileStatusMutation(
 	ctx context.Context,
 	setup store.Setup,
@@ -1148,6 +1338,7 @@ func (s *Service) prepareAuthFileStatusMutation(
 	if err := rewriteAuthFileStatusMutationRequest(r, target, forwardSelector); err != nil {
 		return authFileOwnershipMutation{}, err
 	}
+	statusMutation.resolvedTarget = &target
 	if target.Scope == cpaauthfiles.StatusMutationScopeSourceFile {
 		mutation.fileNames = []string{target.File.Name}
 		mutation.ownershipTargets = nil

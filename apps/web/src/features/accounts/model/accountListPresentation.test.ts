@@ -1815,4 +1815,51 @@ describe('accountListPresentation', () => {
     expect(item.health.labelKey).toBe('accounts.health_available');
     expect(item.health.reasonKey).toBe('accounts.health_reason_available');
   });
+
+  it('uses quotaCooldown.windowKind fallback for Claude cooldowns and keeps disabled credentials disabled at 0%', () => {
+    const claudeCooldownItem = buildAccountListItem(
+      makeRow({
+        provider: 'claude',
+        disabled: true,
+        quota: {
+          status: 'disabled',
+          remainingPercent: 0,
+          usedPercent: 100,
+          resetLabel: '-',
+          resetAtMs: null,
+          resetAccuracy: 'unknown',
+          planType: null,
+          source: 'observed-header',
+        },
+      }),
+      {
+        quotaCooldown: {
+          authFileName: 'claude-a.json',
+          provider: 'claude',
+          owner: 'cpamp_claude_quota_429',
+          windowKind: 'five_hour',
+          recoverAtMs: 1_700_000_000_000,
+        },
+      }
+    );
+    expect(claudeCooldownItem.health.status).toBe('five_hour_cooldown');
+
+    const manuallyDisabledExhausted = buildAccountListItem(
+      makeRow({
+        provider: 'claude',
+        disabled: true,
+        quota: {
+          status: 'disabled',
+          remainingPercent: 0,
+          usedPercent: 100,
+          resetLabel: '-',
+          resetAtMs: null,
+          resetAccuracy: 'unknown',
+          planType: null,
+          source: 'observed-header',
+        },
+      })
+    );
+    expect(manuallyDisabledExhausted.health.status).toBe('disabled');
+  });
 });

@@ -1379,9 +1379,15 @@ describe('MonitoringCenterPage hot route URL re-sync', () => {
     vi.doMock('@/components/common/PageTransitionLayer', () => ({
       usePageTransitionLayer: () => null,
     }));
-    vi.doMock('@/components/common/useDatabaseMaintenance', () => ({
-      useDatabaseMaintenance: () => ({ status: null }),
-    }));
+    vi.doMock('@/components/common/useDatabaseMaintenance', async () => {
+      const actual = await vi.importActual<Record<string, unknown>>(
+        '@/components/common/useDatabaseMaintenance'
+      );
+      return {
+        ...actual,
+        useDatabaseMaintenance: () => ({ status: null }),
+      };
+    });
     vi.doMock('@/features/monitoring/components/MonitoringDataPanel', () => ({
       MonitoringDataPanel: () => null,
     }));

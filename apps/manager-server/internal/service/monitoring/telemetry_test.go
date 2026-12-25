@@ -985,7 +985,7 @@ func TestQueryTelemetryDimensionBucketsFallbacksAndParity(t *testing.T) {
 		Dimension: TelemetryDimensionModel,
 		Filters:   Filters{ClientCategory: "codex-cli"},
 	}
-	if !hasCubeEventOnlyFilters(AnalyticsCubeRequest{Filters: filteredReq.Filters}) {
+	if !hasCubeEventOnlyFilters(buildFilter(Request{Filters: filteredReq.Filters})) {
 		t.Fatalf("expected ClientCategory to be treated as an event-only filter")
 	}
 	filteredResp, err := New(db, false).AnalyticsTelemetry(ctx, filteredReq)

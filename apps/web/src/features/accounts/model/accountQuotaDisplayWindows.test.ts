@@ -7,6 +7,7 @@ import type {
   XaiBillingSummary,
 } from '@/types';
 import type { MonitoringAccountWindowUsageItem } from '@/services/api';
+import type { AccountQuotaSnapshotWindow } from '@/services/api/usageService';
 import { buildAccountRows, type AccountQuotaStores } from './accountRows';
 import {
   buildAccountQuotaDisplayWindow,
@@ -47,6 +48,8 @@ const t = ((key: string, options?: Record<string, string | number>) => {
     'antigravity_quota.group_gemini_models': 'Gemini models',
     'antigravity_quota.daily_limit': 'Daily limit',
     'claude_quota.extra_usage_label': 'Extra Usage',
+    'claude_quota.five_hour': '5-hour limit',
+    'claude_quota.seven_day': '7-day limit',
     'kimi_quota.reset_hint': `resets in ${options?.hint ?? ''}`,
     'kimi_quota.weekly_limit': 'Weekly limit',
     'xai_quota.weekly_credits': 'Weekly credits',
@@ -554,8 +557,8 @@ describe('accountQuotaDisplayWindows', () => {
   });
 
   it('carries non-Codex fetchedAt through the production forecast chain', () => {
-    const fetchedAtMs = Date.parse('2026-07-01T00:00:00Z');
-    const resetAtMs = fetchedAtMs + 5 * 60 * 60 * 1000;
+    const fetchedAtMs = Date.parse('2026-07-01T01:00:00Z');
+    const resetAtMs = fetchedAtMs + 4 * 60 * 60 * 1000;
     const nowMs = fetchedAtMs + 60 * 60 * 1000;
     const stores = {
       ...emptyStores(),
@@ -606,19 +609,44 @@ describe('accountQuotaDisplayWindows', () => {
       sync_status: 'ready',
       scope_match_status: 'complete',
     };
-    const detail = buildAccountDetailViewModel(row, {
+    const usageByKey = new Map([
+      [
+        accountWindowUsageRequestKey(
+          row.selectionKey,
+          definition.providerWindowId,
+          'current',
+          definition.modelScope
+        ),
+        currentUsage,
+      ],
+    ]);
+    const unconfirmedDetail = buildAccountDetailViewModel(row, {
       quotaWindows: [{ ...definition, resetLabel: definition.display.resetLabel }],
-      windowUsageByKey: new Map([
-        [
-          accountWindowUsageRequestKey(
-            row.selectionKey,
-            definition.providerWindowId,
-            'current',
-            definition.modelScope
-          ),
-          currentUsage,
-        ],
-      ]),
+      windowUsageByKey: usageByKey,
+    });
+    const detail = buildAccountDetailViewModel(row, {
+      quotaWindows: [
+        {
+          ...definition,
+          availability: 'active',
+          currentCycle: {
+            id: 1,
+            activationId: 1,
+            state: 'active',
+            scheduledStartMs: definition.cycleStartMs ?? fetchedAtMs,
+            scheduledEndMs: definition.cycleEndMs ?? resetAtMs,
+            actualStartMs: definition.cycleStartMs ?? fetchedAtMs,
+            actualEndMs: null,
+            durationSeconds: definition.durationSeconds ?? 5 * 60 * 60,
+            boundaryAccuracy: 'exact',
+            endReason: '',
+            parentCycleId: null,
+            forecastEligible: true,
+          },
+          resetLabel: definition.display.resetLabel,
+        },
+      ],
+      windowUsageByKey: usageByKey,
     });
 
     expect(displayWindows[0]).toMatchObject({
@@ -630,6 +658,7 @@ describe('accountQuotaDisplayWindows', () => {
       observedAtMs: fetchedAtMs,
       quotaProgressObservedAtMs: fetchedAtMs,
     });
+    expect(unconfirmedDetail.quota.windows[0].forecast).toBeNull();
     expect(detail.quota.windows[0].forecast).toMatchObject({ basis: 'quota' });
   });
 
@@ -1709,5 +1738,127 @@ describe('accountQuotaDisplayWindows', () => {
     expect(forwardByDesc.get('$10.00')).toBe(reversedByDesc.get('$10.00'));
     expect(forwardByDesc.get('€25.00')).toBe(reversedByDesc.get('€25.00'));
     expect(forwardByDesc.get('$10.00')).not.toBe(forwardByDesc.get('€25.00'));
+  });
+
+  it('renders passive Claude snapshot windows when manual claudeQuota store is absent or idle, preserving 0% and billing separation', () => {
+    const file = {
+      name: 'claude-passive.json',
+      type: 'claude',
+      provider: 'claude',
+      auth_index: 'auth-c1',
+    } as AuthFileItem;
+    const [row] = buildAccountRows([file], emptyStores(), []);
+    const nowMs = 1_794_550_000_000;
+    const snapshots: AccountQuotaSnapshotWindow[] = [
+      {
+        provider_window_id: 'five-hour',
+        window_kind: 'five_hour',
+        window_mode: 'fixed',
+        model_scope_kind: 'all',
+        source: 'response_header',
+        observed_at_ms: nowMs - 1_000,
+        boundary_accuracy: 'derived',
+        duration_seconds: 18_000,
+        cycle_start_ms: nowMs - 20_000_000,
+        cycle_end_ms: nowMs - 2_000_000,
+        used_percent: 0,
+        remaining_percent: 100,
+        stale: false,
+        availability: 'active',
+      },
+      {
+        provider_window_id: 'seven-day',
+        window_kind: 'weekly',
+        window_mode: 'unknown',
+        model_scope_kind: 'all',
+        source: 'response_header',
+        observed_at_ms: nowMs - 1_000,
+        boundary_accuracy: 'unknown',
+        duration_seconds: 604_800,
+        cycle_start_ms: undefined,
+        cycle_end_ms: undefined,
+        used_percent: 32,
+        remaining_percent: 68,
+        stale: false,
+        availability: 'active',
+      },
+      {
+        provider_window_id: 'extra-usage',
+        window_kind: 'billing',
+        window_mode: 'non_window',
+        model_scope_kind: 'all',
+        source: 'api_query',
+        observed_at_ms: nowMs - 5_000,
+        boundary_accuracy: 'unknown',
+        duration_seconds: undefined,
+        cycle_start_ms: undefined,
+        cycle_end_ms: undefined,
+        used_percent: 15,
+        remaining_percent: 85,
+        stale: false,
+        availability: 'active',
+      },
+    ];
+
+    const windows = buildAccountQuotaDisplayWindows(row, {
+      stores: emptyStores(),
+      translateQuotaWindowLabel: (label, key) => (key ? t(key) : (label ?? '')),
+      t,
+      nowMs,
+      quotaSnapshotWindows: snapshots,
+    });
+
+    expect(windows).toHaveLength(3);
+    expect(windows[0]).toMatchObject({
+      key: 'five-hour',
+      label: '5-hour limit',
+      kind: 'five_hour',
+      windowMode: 'fixed',
+      usedPercent: 0,
+      remainingPercent: 100,
+      observationSource: 'response_header',
+    });
+    expect(windows[1]).toMatchObject({
+      key: 'seven-day',
+      label: '7-day limit',
+      kind: 'weekly',
+      windowMode: 'unknown',
+      resetAtMs: null,
+      usedPercent: 32,
+      remainingPercent: 68,
+    });
+    expect(windows[2]).toMatchObject({
+      key: 'extra-usage',
+      label: 'Extra Usage',
+      kind: 'billing',
+      windowMode: 'non_window',
+    });
+    const definitions = buildAccountQuotaWindowDefinitions(windows, nowMs);
+    const byKey = new Map(definitions.map((item) => [item.key, item]));
+    expect(byKey.get('five-hour')?.stale).toBe(true);
+    expect(byKey.get('seven-day')?.stale).toBe(false);
+  });
+
+  it('does not synthesize a summary window for Claude rows when manual store and snapshot windows are omitted', () => {
+    const baseRow = buildRow({
+      name: 'claude-summary-only.json',
+      type: 'claude',
+      provider: 'claude',
+    });
+    const row = {
+      ...baseRow,
+      quota: {
+        ...baseRow.quota,
+        status: 'ok' as const,
+        remainingPercent: 80,
+        usedPercent: 20,
+      },
+    };
+    const windows = buildAccountQuotaDisplayWindows(row, {
+      stores: emptyStores(),
+      translateQuotaWindowLabel: (label, key) => (key ? t(key) : (label ?? '')),
+      t,
+    });
+    expect(windows).toEqual([]);
   });
 });

@@ -54,6 +54,11 @@ type Event struct {
 	AuthAccountIDSnapshot string `json:"auth_account_id_snapshot,omitempty"`
 	AuthProjectIDSnapshot string `json:"auth_project_id_snapshot,omitempty"`
 	AuthSnapshotAtMS      int64  `json:"auth_snapshot_at_ms,omitempty"`
+	// ClaudeCredentialMismatch is transient collector evidence, never exported.
+	ClaudeCredentialMismatch bool `json:"-"`
+	// ClaudeSourceAccount preserves the unmasked normalized source identity
+	// captured at ingest for Claude OAuth attribution; it is never exported or persisted.
+	ClaudeSourceAccount string `json:"-"`
 	// ReasoningEffort is the request-side effort setting added by CPA v7.1.18+.
 	// It is not the same as response-side tokens.reasoning_tokens usage.
 	ReasoningEffort     string `json:"reasoning_effort,omitempty"`
@@ -890,6 +895,7 @@ func NormalizeRaw(raw []byte) (Event, error) {
 	if !ok {
 		return Event{}, fmt.Errorf("usage payload is not a JSON object")
 	}
+	clearConflictingClaudeRawHeaders(raw, record)
 
 	timestampMS, timestamp := readTimestamp(record)
 	method := strings.ToUpper(readString(record, "method", "http_method", "httpMethod"))
@@ -942,6 +948,12 @@ func NormalizeRaw(raw []byte) (Event, error) {
 	}
 	provider := readString(record, "provider", "type", "auth_type", "authType")
 	executorType := readString(record, "executor_type", "executorType")
+	claudeSourceAccount := ""
+	if strings.EqualFold(strings.TrimSpace(provider), "claude") && sourceRaw != "" && !strings.Contains(sourceRaw, "***") {
+		if normalized, ok := usageidentity.NormalizeClaudeAccountSnapshot(sourceRaw); ok {
+			claudeSourceAccount = normalized
+		}
+	}
 	authType := readString(record, "auth_type", "authType")
 	clientIP := readString(record, "client_ip", "clientIp")
 	xForwardedFor := readString(record, "x_forwarded_for", "xForwardedFor")
@@ -1018,6 +1030,7 @@ func NormalizeRaw(raw []byte) (Event, error) {
 		SourceHash:                    hashString(sourceRaw),
 		APIKeyHash:                    hashString(apiKey),
 		AccountSnapshot:               readString(record, "account_snapshot", "accountSnapshot"),
+		ClaudeSourceAccount:           claudeSourceAccount,
 		AuthLabelSnapshot:             readString(record, "auth_label_snapshot", "authLabelSnapshot"),
 		AuthFileSnapshot:              readString(record, "auth_file_snapshot", "authFileSnapshot"),
 		AuthProviderSnapshot:          authProviderSnapshot,

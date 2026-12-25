@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { MonitoringAnalyticsEventRow } from '@/services/api/usageService';
+import type { MonitoringAnalyticsEventRow, MonitoringAnalyticsResponse, MonitoringLineageScopeAliases } from '@/services/api/usageService';
 import type { AuthFileItem } from '@/types/authFile';
 import type { CredentialInfo } from '@/types/sourceInfo';
 import { buildSourceInfoMap } from '@/utils/sourceResolver';
@@ -127,6 +127,8 @@ interface MonitoringEventsPageState {
   hasMore: boolean;
   loadingMore: boolean;
   lastPageKey: string;
+  lineageSignature: string | null;
+  discardedResponse: MonitoringAnalyticsResponse | null;
 }
 
 interface MonitoringMetaState {
@@ -187,7 +189,16 @@ const createEventsPageState = (scopeKey = ''): MonitoringEventsPageState => ({
   hasMore: false,
   loadingMore: false,
   lastPageKey: '',
+  lineageSignature: null,
+  discardedResponse: null,
 });
+
+const lineageScopeSignature = (aliases: MonitoringLineageScopeAliases | undefined) =>
+  JSON.stringify([
+    [...new Set((aliases?.auth_files ?? []).map((value) => value.trim().toLowerCase()).filter(Boolean))].sort(),
+    [...new Set((aliases?.auth_indices ?? []).map((value) => value.trim().toLowerCase()).filter(Boolean))].sort(),
+    aliases?.revision ?? '',
+  ]);
 
 const buildEventsPageKey = (
   scopeKey: string,
@@ -743,36 +754,48 @@ export function useMonitoringData({
   const currentFilterSelectorsData = filterSelectorsAnalytics.dataStale
     ? null
     : filterSelectorsAnalytics.data;
+  const currentLineageSignature = currentAnalyticsData?.events
+    ? lineageScopeSignature(currentAnalyticsData.lineage_scope_aliases)
+    : null;
+  const lineageChanged = currentLineageSignature !== null &&
+    activeEventsPageState.lineageSignature !== null &&
+    currentLineageSignature !== activeEventsPageState.lineageSignature;
+  const awaitingFirstPage = activeEventsPageState.discardedResponse !== null &&
+    analyticsData === activeEventsPageState.discardedResponse;
   const displayEventItems = useMemo(
     () =>
       resolveMonitoringDisplayEventItems({
         analyticsData,
-        currentPageItems: currentAnalyticsData?.events?.items ?? null,
-        eventsPageItems: eventItems,
+        currentPageItems: awaitingFirstPage || (lineageChanged && requestedEventsBeforeMs !== null)
+          ? null
+          : (currentAnalyticsData?.events?.items ?? null),
+        eventsPageItems: lineageChanged ? EMPTY_MONITORING_ANALYTICS_EVENT_ROWS : eventItems,
         eventsBeforeMs: requestedEventsBeforeMs,
-        dataStale: analytics.dataStale,
+        dataStale: awaitingFirstPage ? false : analytics.dataStale,
       }),
     [
       analytics.dataStale,
+      awaitingFirstPage,
       analyticsData,
       currentAnalyticsData?.events?.items,
       eventItems,
+      lineageChanged,
       requestedEventsBeforeMs,
     ]
   );
   const eventsLoadedCount = displayEventItems.length;
-  const displayEventsTotalCount = currentAnalyticsData?.events?.total_count ?? eventsLoadedCount;
+  const displayEventsTotalCount = awaitingFirstPage ? 0 : (currentAnalyticsData?.events?.total_count ?? eventsLoadedCount);
   const eventsRetentionLimited =
     eventsLoadedCount >= MONITORING_EVENTS_RETENTION_LIMIT &&
     (Boolean(currentAnalyticsData?.events?.has_more) ||
       eventsHasMore ||
       displayEventsTotalCount > MONITORING_EVENTS_RETENTION_LIMIT);
   const displayEventsHasMore =
-    !eventsRetentionLimited && (currentAnalyticsData?.events?.has_more ?? eventsHasMore);
+    !awaitingFirstPage && !eventsRetentionLimited && (currentAnalyticsData?.events?.has_more ?? eventsHasMore);
 
   useEffect(() => {
     const page = currentAnalyticsData?.events;
-    if (!page) return;
+    if (!page || awaitingFirstPage) return;
     const requestBeforeMs = requestedEventsBeforeMs;
     const requestBeforeId = requestedEventsBeforeId;
     const pageKey = buildEventsPageKey(
@@ -787,8 +810,12 @@ export function useMonitoringData({
       setEventsPageState((previous) => {
         const base =
           previous.scopeKey === eventsScopeKey ? previous : createEventsPageState(eventsScopeKey);
-        if (base.lastPageKey === pageKey) return base;
-        const items = mergeMonitoringEventsPageItems(base.items, page.items, requestBeforeMs);
+        if (lineageChanged && requestBeforeMs !== null) {
+          return { ...createEventsPageState(eventsScopeKey), discardedResponse: currentAnalyticsData };
+        }
+        const matchingBase = lineageChanged ? createEventsPageState(eventsScopeKey) : base;
+        if (matchingBase.lastPageKey === pageKey) return matchingBase;
+        const items = mergeMonitoringEventsPageItems(matchingBase.items, page.items, requestBeforeMs);
         return {
           scopeKey: eventsScopeKey,
           beforeMs: requestBeforeMs,
@@ -797,6 +824,8 @@ export function useMonitoringData({
           hasMore: page.has_more && items.length < MONITORING_EVENTS_RETENTION_LIMIT,
           loadingMore: false,
           lastPageKey: pageKey,
+          discardedResponse: null,
+          lineageSignature: currentLineageSignature,
         };
       });
     });
@@ -804,6 +833,9 @@ export function useMonitoringData({
       cancelled = true;
     };
   }, [
+    awaitingFirstPage,
+    currentLineageSignature,
+    lineageChanged,
     currentAnalyticsData?.events,
     eventsScopeKey,
     requestedEventsBeforeId,
@@ -885,8 +917,9 @@ export function useMonitoringData({
     [allRows, customTimeRange, searchApiKeyHash, searchQuery, timeRange]
   );
   const filteredRows = useMemo(
-    () => buildScopeFilteredRows(rangeFilteredRows, scopeFilters),
-    [rangeFilteredRows, scopeFilters]
+    () =>
+      buildScopeFilteredRows(rangeFilteredRows, scopeFilters, currentAnalyticsData?.lineage_scope_aliases),
+    [rangeFilteredRows, scopeFilters, currentAnalyticsData?.lineage_scope_aliases]
   );
   const statsRows = useMemo(() => filteredRows.filter(shouldIncludeInStats), [filteredRows]);
 

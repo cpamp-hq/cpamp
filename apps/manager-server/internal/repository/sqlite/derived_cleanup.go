@@ -228,6 +228,10 @@ var derivedIndexStatements = []struct {
 	{"idx_usage_monitoring_event_projection_timestamp", "usage_monitoring_event_projection_v1", `create index if not exists idx_usage_monitoring_event_projection_timestamp on usage_monitoring_event_projection_v1(timestamp_ms desc, event_id desc)`},
 	{"idx_usage_monitoring_event_projection_account_window", "usage_monitoring_event_projection_v1", `create index if not exists idx_usage_monitoring_event_projection_account_window on usage_monitoring_event_projection_v1(account_key, timestamp_ms, event_id)`},
 	{"idx_usage_monitoring_event_projection_model_timestamp", "usage_monitoring_event_projection_v1", `create index if not exists idx_usage_monitoring_event_projection_model_timestamp on usage_monitoring_event_projection_v1(analytics_model, timestamp_ms desc, event_id desc)`},
+	// The where clause must match codexAccountDailyExcludedSQL in usagemonitoring.
+	{"idx_usage_monitoring_event_projection_codex_marker", "usage_monitoring_event_projection_v1", `create index if not exists idx_usage_monitoring_event_projection_codex_marker on usage_monitoring_event_projection_v1(timestamp_ms, event_id)
+		where lower(replace(trim(coalesce(nullif(trim(auth_provider_snapshot), ''), provider, '')), '_', '-')) = 'codex'
+			and substr(trim(coalesce(auth_project_id_snapshot, '')), 1, length('codex-account-id:v1:')) = 'codex-account-id:v1:'`},
 	{"idx_usage_monitoring_header_latest_timestamp", usageMonitoringHeaderLatestTable, `create index if not exists idx_usage_monitoring_header_latest_timestamp on usage_monitoring_header_latest_v1(timestamp_ms desc, event_id desc)`},
 	{"idx_usage_event_identity_ledger_raw_event_id", usageEventIdentityLedger, `create index if not exists idx_usage_event_identity_ledger_raw_event_id on usage_event_identity_ledger(raw_event_id)`},
 	{"idx_usage_event_identity_ledger_bucket", usageEventIdentityLedger, `create index if not exists idx_usage_event_identity_ledger_bucket on usage_event_identity_ledger(bucket_ms)`},
@@ -238,10 +242,18 @@ var derivedIndexStatements = []struct {
 // grow with stored data is deferred to the offline cleanup command so collector
 // startup cannot be delayed by unbounded DDL.
 func RunDerivedStartupMaintenance(ctx context.Context, db *sql.DB) error {
-	if db == nil || middleware.IsProcessStartupWriteFreezeActive() || middleware.IsProcessTrialHoldActive() {
+	if db == nil {
 		return nil
 	}
-	if err := ensureDerivedCleanupJobSchema(db); err != nil {
+	done, blocked := middleware.BeginBackgroundMutation()
+	if blocked {
+		return nil
+	}
+	err := func() error {
+		defer done()
+		return ensureDerivedCleanupJobSchema(db)
+	}()
+	if err != nil {
 		return err
 	}
 	log.Printf("[derived-migration] post-listen index preparation started")
@@ -249,11 +261,11 @@ func RunDerivedStartupMaintenance(ctx context.Context, db *sql.DB) error {
 	if err != nil {
 		return err
 	}
-	actionIndexRemoved, actionIndexDeferred, err := ensureAccountActionCandidateIdentityIndex(ctx, db, false)
+	actionIndexRemoved, actionIndexDeferred, err := prepareLegacyIndexAtStartup(ctx, db, ensureAccountActionCandidateIdentityIndex)
 	if err != nil {
 		return fmt.Errorf("prepare account action candidate identity index: %w", err)
 	}
-	quotaIndexRemoved, quotaIndexDeferred, err := ensureQuotaCooldownIdentityIndex(ctx, db, false)
+	quotaIndexRemoved, quotaIndexDeferred, err := prepareLegacyIndexAtStartup(ctx, db, ensureQuotaCooldownIdentityIndex)
 	if err != nil {
 		return fmt.Errorf("prepare quota cooldown identity index: %w", err)
 	}
@@ -270,6 +282,15 @@ func RunDerivedStartupMaintenance(ctx context.Context, db *sql.DB) error {
 	}
 	log.Printf("[derived-migration] post-listen index preparation completed created=%d removedAccountActionLegacy=%t removedQuotaLegacy=%t", indexResult.Created, actionIndexRemoved, quotaIndexRemoved)
 	return nil
+}
+
+func prepareLegacyIndexAtStartup(ctx context.Context, db *sql.DB, prepare func(context.Context, *sql.DB, bool) (bool, bool, error)) (bool, bool, error) {
+	done, blocked := middleware.BeginBackgroundMutation()
+	if blocked {
+		return false, false, nil
+	}
+	defer done()
+	return prepare(ctx, db, false)
 }
 
 // StartDerivedMaintenance periodically removes revisions that become stale
@@ -396,6 +417,11 @@ func runDerivedMaintenance(ctx context.Context, db *sql.DB, initialDelay time.Du
 	}
 }
 
+// HistoricalBackfillPending reports whether the existing historical import can still write.
+func HistoricalBackfillPending(ctx context.Context, db *sql.DB) (bool, error) {
+	return isHistoricalBackfillPending(ctx, db)
+}
+
 func isHistoricalBackfillPending(ctx context.Context, db *sql.DB) (bool, error) {
 	var status string
 	err := db.QueryRowContext(ctx, `select status from upgrade_historical_backfill where id = 1`).Scan(&status)
@@ -460,7 +486,23 @@ func cleanupDerivedUntilIdleInternal(ctx context.Context, db *sql.DB, leasePerBa
 
 func prepareDerivedIndexes(ctx context.Context, db *sql.DB, allowNonEmpty bool) (derivedIndexPreparationResult, error) {
 	var result derivedIndexPreparationResult
+	var done func()
+	defer func() {
+		if done != nil {
+			done()
+		}
+	}()
 	for _, index := range derivedIndexStatements {
+		if !allowNonEmpty {
+			if done != nil {
+				done()
+			}
+			var blocked bool
+			done, blocked = middleware.BeginBackgroundMutation()
+			if blocked {
+				return result, nil
+			}
+		}
 		var indexedTable string
 		err := db.QueryRowContext(ctx, `select tbl_name from sqlite_master
 			where type = 'index' and name = ?`, index.name).Scan(&indexedTable)
@@ -528,6 +570,52 @@ func prepareDerivedIndexes(ctx context.Context, db *sql.DB, allowNonEmpty bool) 
 		result.Created++
 	}
 	return result, nil
+}
+
+func isOnlineQueryIndex(name, statement string) bool {
+	return name != "idx_quota_snapshots_legacy_migration" && strings.HasPrefix(statement, "create index if not exists ")
+}
+
+// PrepareSingleDerivedIndex creates one query index and removes its deferred
+// row in the same transaction. It does not touch any retained index or raw row.
+func PrepareSingleDerivedIndex(ctx context.Context, db *sql.DB, indexName string) error {
+	for _, index := range derivedIndexStatements {
+		if index.name != indexName || !isOnlineQueryIndex(index.name, index.sql) {
+			continue
+		}
+		// Returning the connection also waits for a rollback initiated by
+		// database/sql on context cancellation before the write hold can end.
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		tx, err := conn.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		tables, indexes, err := readDerivedMaintenanceSchema(ctx, tx)
+		if err != nil {
+			return err
+		}
+		indexedTable, exists := indexes[index.name]
+		if !tables[index.tableName] || (exists && indexedTable != index.tableName) {
+			return errors.New("derived index target changed")
+		}
+		if !exists {
+			if _, err := tx.ExecContext(ctx, index.sql); err != nil {
+				return err
+			}
+		}
+		if tables[derivedDeferredIndexesTable] {
+			if _, err := tx.ExecContext(ctx, `delete from usage_derived_deferred_indexes where index_name = ? and table_name = ?`, index.name, index.tableName); err != nil {
+				return err
+			}
+		}
+		return tx.Commit()
+	}
+	return errors.New("derived index is not available for online preparation")
 }
 
 func derivedIndexTableHasRows(ctx context.Context, db *sql.DB, tableName string) (bool, error) {
@@ -600,6 +688,12 @@ func ensureLegacyDerivedIndexReplaced(
 	}
 	if err != nil {
 		return false, false, err
+	}
+	if !allowNonEmpty {
+		if err := recordDeferredDerivedIndex(ctx, db, replacementIndexName, tableName, DerivedMaintenanceReasonLegacyIndexReplaced); err != nil {
+			return false, false, err
+		}
+		return false, true, nil
 	}
 	if _, err := db.ExecContext(ctx, `drop index `+legacyIndexName); err != nil {
 		return false, false, err

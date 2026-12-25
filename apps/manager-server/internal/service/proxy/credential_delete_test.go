@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/application/credentialdeletemutation"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
@@ -268,6 +269,16 @@ func TestCredentialDeleteNotAppliedRestoresOwnershipAndUnknownSuppresses(t *test
 			}); err != nil {
 				t.Fatal(err)
 			}
+			if _, err := st.UpsertQuotaCooldown(context.Background(), model.QuotaCooldownUpsert{
+				AuthFileName:    "shared.json",
+				AuthIndex:       "idx-A",
+				AccountSnapshot: "alice@example.test",
+				Provider:        "claude",
+				Owner:           model.QuotaCooldownOwnerClaudeUsage429,
+				RecoverAtMS:     time.Now().Add(time.Hour).UnixMilli(),
+			}); err != nil {
+				t.Fatal(err)
+			}
 			response := proxyAPIKeyRequest(svc, credentialDeleteRequest(t, "A", "B"))
 			if response.Code != tc.wantStatus {
 				t.Fatalf("status=%d body=%s want=%d", response.Code, response.Body.String(), tc.wantStatus)
@@ -281,6 +292,10 @@ func TestCredentialDeleteNotAppliedRestoresOwnershipAndUnknownSuppresses(t *test
 			owners, err := st.ListCodexInspectionDisableOwnership(context.Background())
 			if err != nil || len(owners) != tc.wantOwnership {
 				t.Fatalf("ownership=%v err=%v", owners, err)
+			}
+			claudeCooldowns, err := st.QuotaCooldowns.ListActive(context.Background())
+			if err != nil || len(claudeCooldowns) != tc.wantOwnership {
+				t.Fatalf("claude cooldowns=%+v want=%d err=%v", claudeCooldowns, tc.wantOwnership, err)
 			}
 			for _, source := range []string{"A", "B"} {
 				rev, lifecycle, retired := credentialDeleteRecord(t, db, source)

@@ -81,6 +81,20 @@ func TestDeferredTableClassificationsExhaustive(t *testing.T) {
 	}
 }
 
+func TestDeferredTableClassificationsExhaustiveRejectsRuntimeRebindAudit(t *testing.T) {
+	for _, table := range []string{"upgrade_credential_runtime_rebinds", "upgrade_credential_runtime_rebind_runs"} {
+		t.Run(table, func(t *testing.T) {
+			if class, ok := classifyDeferredSourceTable(table); !ok || class != deferredTableV2Only {
+				t.Fatalf("classifyDeferredSourceTable(%q) = (%q, %t), want v2-only", table, class, ok)
+			}
+			err := verifyDeferredSourceClassification(sourceSchema{tables: map[string]bool{"settings": true, table: true}})
+			if code, ok := UpgradeErrorCodeOf(err); !ok || code != UpgradeErrorCode(CodeSourceVersionUnsupported) || !strings.Contains(err.Error(), table) {
+				t.Fatalf("verifyDeferredSourceClassification(%q) = %v, want source version refusal", table, err)
+			}
+		})
+	}
+}
+
 func TestComputeDeferredHotCutoffTimestampMS(t *testing.T) {
 	day := func(y int, m time.Month, d, h, min int) int64 {
 		return time.Date(y, m, d, h, min, 0, 0, time.UTC).UnixMilli()

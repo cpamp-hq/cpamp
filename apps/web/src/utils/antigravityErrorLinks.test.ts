@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   AntigravityValidationError,
   extractAntigravityActionLinkFromText,
+  formatAntigravityErrorForDisplay,
   getAntigravityValidationError,
   googleAccountsUrl,
   parseTrustedAntigravityActionUrl,
@@ -474,5 +475,34 @@ describe('resolveAntigravityActionLink', () => {
       `Verify your account (${VALIDATION_URL}).`
     );
     expect(strippedParenthetical).toBe('Verify your account.');
+  });
+
+  it('extracts nested error.tos_appeal_url and formats readable error text cleanly', () => {
+    const jsonPayload = JSON.stringify({
+      error: {
+        code: 403,
+        message: 'TOS_VIOLATION: Account restricted',
+        tos_appeal_url: APPEAL_FORM_URL,
+      },
+    });
+    expect(extractAntigravityActionLinkFromText(jsonPayload, { provider: 'antigravity' })).toEqual({
+      url: APPEAL_FORM_URL,
+      kind: 'appeal',
+    });
+    expect(formatAntigravityErrorForDisplay(jsonPayload, true)).toBe(
+      'TOS_VIOLATION: Account restricted'
+    );
+    expect(
+      formatAntigravityErrorForDisplay(
+        `认证 · TOS_VIOLATION: Account restricted, submit appeal at ${APPEAL_FORM_URL}`,
+        true
+      )
+    ).toBe('认证 · TOS_VIOLATION: Account restricted');
+    expect(
+      formatAntigravityErrorForDisplay(
+        `TOS_VIOLATION: Account restricted, submit appeal at ${APPEAL_FORM_URL}`,
+        false
+      )
+    ).toContain(APPEAL_FORM_URL);
   });
 });

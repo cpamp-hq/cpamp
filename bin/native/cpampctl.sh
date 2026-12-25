@@ -9222,45 +9222,316 @@ _json_escape_fallback() {
   printf '%s' "${s}"
 }
 
+_shell_quote_posix() {
+  local s="$1"
+  printf "'%s'" "$(printf '%s' "${s}" | sed "s/'/'\\\\''/g")"
+}
+
+_parse_darwin_preflight_json() {
+  local json_file="$1"
+  if ! command -v python3 >/dev/null 2>&1; then
+    printf 'error:python3_missing\n'
+    return 0
+  fi
+  python3 - "$json_file" <<'PY'
+import json, sys
+def no_dups(pairs):
+    d = {}
+    for k, v in pairs:
+        if k in d:
+            raise ValueError("duplicate key")
+        d[k] = v
+    return d
+def reject_const(val):
+    raise ValueError(f"invalid constant: {val}")
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        obj = json.load(fh, object_pairs_hook=no_dups, parse_constant=reject_const)
+except Exception:
+    print("error:invalid_json")
+    sys.exit(0)
+if not isinstance(obj, dict):
+    print("error:invalid_json")
+elif isinstance(obj.get("ready"), bool) and obj["ready"] is True:
+    print("ok")
+elif isinstance(obj.get("ready"), bool) and obj["ready"] is False:
+    print("blocked")
+else:
+    print("error:missing_ready")
+PY
+}
+
+_parse_darwin_reconcile_json() {
+  local rc="$1"
+  local json_file="$2"
+  if ! command -v python3 >/dev/null 2>&1; then
+    printf 'error:python3_missing\n'
+    return 0
+  fi
+  python3 - "$rc" "$json_file" <<'PY'
+import json, sys
+def no_dups(pairs):
+    d = {}
+    for k, v in pairs:
+        if k in d:
+            raise ValueError("duplicate key")
+        d[k] = v
+    return d
+def reject_const(val):
+    raise ValueError(f"invalid constant: {val}")
+rc = int(sys.argv[1])
+try:
+    with open(sys.argv[2], "r", encoding="utf-8") as fh:
+        obj = json.load(fh, object_pairs_hook=no_dups, parse_constant=reject_const)
+except Exception:
+    print("error:invalid_json")
+    sys.exit(0)
+if not isinstance(obj, dict):
+    print("error:invalid_json")
+    sys.exit(0)
+err_code = obj.get("errorCode", "")
+if err_code is None:
+    err_code = ""
+if not isinstance(err_code, str):
+    print("error:invalid_error_code")
+    sys.exit(0)
+preflight = obj.get("preflight")
+report = obj.get("report")
+preflight_ready = isinstance(preflight, dict) and isinstance(preflight.get("ready"), bool) and preflight["ready"] is True
+report_recorded_true = isinstance(report, dict) and isinstance(report.get("recorded"), bool) and report["recorded"] is True
+report_recorded_false = isinstance(report, dict) and isinstance(report.get("recorded"), bool) and report["recorded"] is False
+if rc == 0:
+    if preflight_ready and report_recorded_true and err_code == "":
+        print("ok")
+    else:
+        print("error:unrecorded")
+elif rc == 1 and err_code == "upgrade_reconcile_mismatch" and preflight_ready and report_recorded_false:
+    print("mismatch")
+else:
+    print(f"error:{err_code or f'exit_{rc}'}")
+PY
+}
+
+
+_canonicalize_darwin_migrate_path() {
+  local label="$1"
+  local raw_path="$2"
+  case "${raw_path}" in
+    '')
+      echo "Refusing empty ${label}" >&2
+      exit 1
+      ;;
+    *[[:cntrl:]]*)
+      echo "Refusing unsafe ${label} with control characters" >&2
+      exit 1
+      ;;
+    /*) ;;
+    *) raw_path="${PWD%/}/${raw_path}" ;;
+  esac
+  while [ "${raw_path}" != "/" ] && [ "${raw_path%/}" != "${raw_path}" ]; do
+    raw_path="${raw_path%/}"
+  done
+  if [ "${raw_path}" = "/" ]; then
+    echo "Refusing ${label} set to /" >&2
+    exit 1
+  fi
+  case "${raw_path}/" in
+    *//* | */./* | */../*)
+      echo "Refusing unsafe ${label} path with unexpected components: ${raw_path}" >&2
+      exit 1
+      ;;
+  esac
+  if [ -L "${raw_path}" ]; then
+    echo "Refusing symlinked ${label}: ${raw_path}" >&2
+    exit 1
+  fi
+  _check_prefix_no_symlinks "${label}" "${raw_path}" "Darwin"
+
+  local anc="${raw_path}" tail="" canon_anc="" canon=""
+  while [ ! -e "${anc}" ]; do
+    if [ -L "${anc}" ]; then
+      echo "Refusing symlinked ${label}: ${anc}" >&2
+      exit 1
+    fi
+    tail="/${anc##*/}${tail}"
+    anc="${anc%/*}"
+    anc="${anc:-/}"
+    [ "${anc}" = "/" ] && break
+  done
+
+  if [ -L "${anc}" ]; then
+    if [ "${anc}" = "/tmp" ] || [ "${anc}" = "/var" ]; then
+      canon_anc="$(resolve_path "${anc}")"
+    else
+      echo "Refusing symlinked ${label} ancestor: ${anc}" >&2
+      exit 1
+    fi
+  else
+    canon_anc="$(resolve_path "${anc}")"
+  fi
+  while [ "${canon_anc}" != "/" ] && [ "${canon_anc%/}" != "${canon_anc}" ]; do
+    canon_anc="${canon_anc%/}"
+  done
+  if [ "${canon_anc}" = "/" ]; then
+    canon="${tail:-/}"
+  else
+    canon="${canon_anc}${tail}"
+  fi
+  if [ -L "${canon}" ]; then
+    echo "Refusing symlinked ${label}: ${canon}" >&2
+    exit 1
+  fi
+  _check_prefix_no_symlinks "${label}" "${canon}" "Darwin"
+  _reject_protected_system_path "${label}" "${canon}"
+  printf '%s\n' "${canon}"
+}
+
+_darwin_check_paths_overlap_physical() {
+  python3 - "$@" <<'PY'
+import os, stat, sys, unicodedata
+
+args = sys.argv[1:]
+if "--" not in args:
+    sys.exit(2)
+sep = args.index("--")
+left_paths = args[:sep]
+right_paths = args[sep + 1:]
+
+def ancestor_chain(p):
+    p = os.path.normpath(p)
+    parts = []
+    cur = p
+    out = []
+    while True:
+        try:
+            st = os.lstat(cur)
+            if not stat.S_ISDIR(st.st_mode):
+                raise NotADirectoryError(cur)
+            # Treat equivalent spellings of missing components conservatively:
+            # they may resolve to the same name on the destination volume.
+            tail = tuple(unicodedata.normalize("NFD", name.casefold()) for name in reversed(parts))
+            out.append(((st.st_dev, st.st_ino), tail))
+        except FileNotFoundError:
+            pass
+        parent, base = os.path.split(cur)
+        if parent == cur:
+            break
+        if base:
+            parts.append(base)
+        cur = parent
+    return out
+
+def same_or_desc(a, b):
+    ca = ancestor_chain(a)
+    cb = ancestor_chain(b)
+    if not ca or not cb:
+        return False
+    a_id, a_tail = ca[0]
+    for b_id, b_tail in cb:
+        if b_id == a_id and len(b_tail) >= len(a_tail) and b_tail[:len(a_tail)] == a_tail:
+            return True
+    return False
+
+try:
+    for a in left_paths:
+        for b in right_paths:
+            if same_or_desc(a, b) or same_or_desc(b, a):
+                sys.exit(f"Refusing overlapping physical paths ({a} and {b}).")
+except OSError as exc:
+    sys.exit(f"Refusing migration: unable to verify physical path separation: {exc}")
+PY
+}
+
+_darwin_check_target_data_dir_mode() {
+  local dir_path="$1"
+  local mode_out=""
+  mode_out="$(python3 - "$dir_path" <<'PY'
+import os, stat, sys
+st = os.lstat(sys.argv[1])
+mode = stat.S_IMODE(st.st_mode)
+print(f"{'ok' if (mode & 0o077) == 0 else 'bad'}:{mode:04o}")
+PY
+)"
+  case "${mode_out}" in
+    ok:*) return 0 ;;
+    bad:*)
+      echo "Refusing target data directory with group/world permissions (${mode_out#bad:}): ${dir_path}. Run chmod 700 first." >&2
+      exit 1
+      ;;
+    *)
+      echo "Refusing target data directory with unreadable permissions: ${dir_path}" >&2
+      exit 1
+      ;;
+  esac
+}
+
 _write_darwin_migrate_evidence() {
-  local bundle_dir="$1"
+  local state_dir="$1"
   local status="$2"
   local from_home="$3"
   local legacy_data_dir="$4"
   local target_data_dir="$5"
-  local err_msg="${6:-}"
-  mkdir -p "${bundle_dir}"
-  chmod 700 "${bundle_dir}"
+  local bundle_dir="$6"
+  local err_msg="${7:-}"
+  if [ -L "${state_dir}" ]; then
+    echo "Refusing symlinked migration state directory: ${state_dir}" >&2
+    exit 1
+  fi
+  if [ -e "${state_dir}" ] && [ ! -d "${state_dir}" ]; then
+    echo "Refusing non-directory migration state path: ${state_dir}" >&2
+    exit 1
+  fi
+  (umask 077 && mkdir -p "${state_dir}")
+  chmod 700 "${state_dir}"
   local ts
   ts="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-  local state_file="${bundle_dir}/migrate-from-v1-state.json"
+  local state_file="${state_dir}/migrate-from-v1-state.json"
+  if [ -L "${state_file}" ]; then
+    echo "Refusing symlinked migration state file: ${state_file}" >&2
+    exit 1
+  fi
+  if [ -e "${state_file}" ] && [ ! -f "${state_file}" ]; then
+    echo "Refusing non-regular migration state file: ${state_file}" >&2
+    exit 1
+  fi
+  local tmp_file
+  tmp_file="$(umask 077 && mktemp "${state_dir}/.migrate-from-v1-state.tmp.XXXXXX")"
+  if [ -L "${tmp_file}" ] || [ ! -f "${tmp_file}" ]; then
+    rm -f "${tmp_file}" 2>/dev/null || true
+    echo "Refusing unsafe temporary migration state file: ${tmp_file}" >&2
+    exit 1
+  fi
   if command -v python3 >/dev/null 2>&1; then
     python3 -c '
 import json, sys
-out_path, status, from_home, legacy_data_dir, target_data_dir, bundle_dir, ts, err_msg = sys.argv[1:9]
+out_path, status, from_home, legacy_data_dir, target_data_dir, bundle_dir, state_dir, ts, err_msg = sys.argv[1:10]
 payload = {
     "status": status,
     "fromHome": from_home,
     "legacyDataDir": legacy_data_dir,
     "targetDataDir": target_data_dir,
     "bundleDir": bundle_dir,
+    "stateDir": state_dir,
     "updatedAtUtc": ts,
     "error": err_msg,
 }
 with open(out_path, "w", encoding="utf-8") as fh:
     json.dump(payload, fh, indent=2)
     fh.write("\n")
-' "${state_file}" "${status}" "${from_home}" "${legacy_data_dir}" "${target_data_dir}" "${bundle_dir}" "${ts}" "${err_msg}"
+' "${tmp_file}" "${status}" "${from_home}" "${legacy_data_dir}" "${target_data_dir}" "${bundle_dir}" "${state_dir}" "${ts}" "${err_msg}"
   else
-    printf '{\n  "status": "%s",\n  "fromHome": "%s",\n  "legacyDataDir": "%s",\n  "targetDataDir": "%s",\n  "bundleDir": "%s",\n  "updatedAtUtc": "%s",\n  "error": "%s"\n}\n' \
+    printf '{\n  "status": "%s",\n  "fromHome": "%s",\n  "legacyDataDir": "%s",\n  "targetDataDir": "%s",\n  "bundleDir": "%s",\n  "stateDir": "%s",\n  "updatedAtUtc": "%s",\n  "error": "%s"\n}\n' \
       "$(_json_escape_fallback "${status}")" \
       "$(_json_escape_fallback "${from_home}")" \
       "$(_json_escape_fallback "${legacy_data_dir}")" \
       "$(_json_escape_fallback "${target_data_dir}")" \
       "$(_json_escape_fallback "${bundle_dir}")" \
+      "$(_json_escape_fallback "${state_dir}")" \
       "$(_json_escape_fallback "${ts}")" \
-      "$(_json_escape_fallback "${err_msg}")" >"${state_file}"
+      "$(_json_escape_fallback "${err_msg}")" >"${tmp_file}"
   fi
+  chmod 600 "${tmp_file}"
+  mv -f "${tmp_file}" "${state_file}"
   chmod 600 "${state_file}"
 }
 
@@ -9285,7 +9556,7 @@ migrate_from_v1_darwin() {
   local from_cpa_version_flag="--from-cpa-version"
   local from_cpa_service_set=0
   local http_addr_set=0
-  local target_home="${home_dir}"
+  local target_home="${CPAMP_HOME:-${CPA_MANAGER_PLUS_HOME:-${home_dir}}}"
   local scratch_dir=""
   local dry_run=0
   local confirm=0
@@ -9294,12 +9565,12 @@ migrate_from_v1_darwin() {
     case "$1" in
       --from-home | --from-dir)
         [ "$#" -ge 2 ] || { echo "Missing value for $1" >&2; exit 1; }
-        from_home="$(resolve_path "$2")"
+        from_home="$2"
         shift 2
         ;;
       --from-cpa-dir)
         [ "$#" -ge 2 ] || { echo "Missing value for --from-cpa-dir" >&2; exit 1; }
-        from_cpa_dir="$(resolve_path "$2")"
+        from_cpa_dir="$2"
         shift 2
         ;;
       --from-cpa-version | --cpa-version)
@@ -9325,12 +9596,12 @@ migrate_from_v1_darwin() {
         ;;
       --home)
         [ "$#" -ge 2 ] || { echo "Missing value for --home" >&2; exit 1; }
-        target_home="$(resolve_path "$2")"
+        target_home="$2"
         shift 2
         ;;
       --scratch-dir)
         [ "$#" -ge 2 ] || { echo "Missing value for --scratch-dir" >&2; exit 1; }
-        scratch_dir="$(resolve_path "$2")"
+        scratch_dir="$2"
         shift 2
         ;;
       --dry-run)
@@ -9380,44 +9651,91 @@ migrate_from_v1_darwin() {
     exit 1
   fi
 
+  if ! command -v python3 >/dev/null 2>&1 || ! python3 -c 'import json, os, stat' >/dev/null 2>&1; then
+    echo "migrate-from-v1 on macOS requires a working python3 in PATH." >&2
+    exit 1
+  fi
+
   if [ -z "${from_home}" ]; then
     echo "migrate-from-v1 on macOS requires --from-home <dir> (or --from-dir <dir>)" >&2
     exit 1
   fi
-  if [ ! -d "${from_home}" ]; then
-    echo "1.x source directory does not exist: ${from_home}" >&2
+
+  local canon_from_home canon_target_home legacy_data_dir raw_target_data_dir target_data_dir bundle_parent bundle_dir state_dir canon_scratch_dir=""
+  local data_dir_overridden=0
+  canon_from_home="$(_canonicalize_darwin_migrate_path "source home (--from-home)" "${from_home}")"
+  if [ ! -d "${canon_from_home}" ]; then
+    echo "1.x source directory does not exist: ${canon_from_home}" >&2
     exit 1
   fi
-
-  local target_manager_bin="${CPAMP_MANAGER_BIN:-${target_home}/bin/cpamp}"
+  canon_target_home="$(_canonicalize_darwin_migrate_path "target home (--home)" "${target_home}")"
+  local target_manager_bin="${CPAMP_MANAGER_BIN:-${canon_target_home}/bin/cpamp}"
   if [ ! -x "${target_manager_bin}" ]; then
     echo "v2 manager binary is missing or not executable: ${target_manager_bin}" >&2
     exit 1
   fi
-
-  local canon_from_home canon_target_home legacy_data_dir target_data_dir bundle_dir
-  canon_from_home="$(resolve_path "${from_home}")"
-  canon_target_home="$(resolve_path "${target_home}")"
-  legacy_data_dir="${canon_from_home}/data"
-  if [ ! -d "${legacy_data_dir}" ]; then
-    legacy_data_dir="${canon_from_home}"
+  if [ -d "${canon_from_home}/data" ] || [ -L "${canon_from_home}/data" ]; then
+    legacy_data_dir="$(_canonicalize_darwin_migrate_path "1.x data directory" "${canon_from_home}/data")"
   else
-    legacy_data_dir="$(resolve_path "${legacy_data_dir}")"
+    legacy_data_dir="${canon_from_home}"
   fi
-  target_data_dir="$(resolve_path "${canon_target_home}/data")"
-  bundle_dir="${canon_target_home}/upgrade-bundle"
+  if [ -n "${USAGE_DATA_DIR:-}" ] || [ -n "${CPAMP_DATA_DIR:-}" ] || [ -n "${CPA_MANAGER_PLUS_DATA_DIR:-}" ]; then
+    raw_target_data_dir="${USAGE_DATA_DIR:-"${CPAMP_DATA_DIR:-"${CPA_MANAGER_PLUS_DATA_DIR}"}"}"
+    data_dir_overridden=1
+  else
+    raw_target_data_dir="${canon_target_home}/data"
+  fi
+  target_data_dir="$(_canonicalize_darwin_migrate_path "target data directory" "${raw_target_data_dir}")"
+  bundle_parent="$(_canonicalize_darwin_migrate_path "backup parent directory" "${canon_target_home}/upgrade-backups")"
+  bundle_dir="$(_canonicalize_darwin_migrate_path "backup bundle directory" "${bundle_parent}/upgrade-bundle")"
+  state_dir="$(_canonicalize_darwin_migrate_path "migration state directory" "${canon_target_home}/upgrade-state")"
+  if [ -n "${scratch_dir}" ]; then
+    canon_scratch_dir="$(_canonicalize_darwin_migrate_path "scratch directory (--scratch-dir)" "${scratch_dir}")"
+  fi
 
-  if _paths_overlap "${canon_from_home}" "${canon_target_home}" || \
-     _paths_overlap "${legacy_data_dir}" "${target_data_dir}" || \
-     _paths_overlap "${canon_from_home}" "${target_data_dir}" || \
-     _paths_overlap "${legacy_data_dir}" "${canon_target_home}"; then
-    echo "Refusing overlapping source (${canon_from_home}) and target (${canon_target_home} / ${target_data_dir}) paths." >&2
+  if [ -e "${target_data_dir}" ]; then
+    if [ ! -d "${target_data_dir}" ] || [ -L "${target_data_dir}" ]; then
+      echo "Refusing non-directory or symlinked target data path: ${target_data_dir}" >&2
+      exit 1
+    fi
+    _darwin_check_target_data_dir_mode "${target_data_dir}"
+  fi
+
+  local src_p dst_p
+  for src_p in "${canon_from_home}" "${legacy_data_dir}"; do
+    for dst_p in "${canon_target_home}" "${target_data_dir}" "${bundle_parent}" "${bundle_dir}" "${state_dir}" ${canon_scratch_dir:+"${canon_scratch_dir}"}; do
+      if _paths_overlap "${src_p}" "${dst_p}"; then
+        echo "Refusing overlapping source (${src_p}) and target (${dst_p}) paths." >&2
+        exit 1
+      fi
+    done
+  done
+  _darwin_check_paths_overlap_physical "${canon_from_home}" "${legacy_data_dir}" -- \
+    "${canon_target_home}" "${target_data_dir}" "${bundle_parent}" "${bundle_dir}" "${state_dir}" ${canon_scratch_dir:+"${canon_scratch_dir}"}
+  if _paths_overlap "${state_dir}" "${bundle_parent}" || \
+     _paths_overlap "${state_dir}" "${bundle_dir}" || \
+     _paths_overlap "${state_dir}" "${target_data_dir}" || \
+     _paths_overlap "${bundle_parent}" "${target_data_dir}" || \
+     _paths_overlap "${bundle_dir}" "${target_data_dir}"; then
+    echo "Refusing overlapping target migration paths (data=${target_data_dir}, backup=${bundle_dir}, state=${state_dir})." >&2
     exit 1
+  fi
+  _darwin_check_paths_overlap_physical "${state_dir}" -- "${bundle_parent}" "${bundle_dir}" "${target_data_dir}"
+  _darwin_check_paths_overlap_physical "${bundle_parent}" "${bundle_dir}" -- "${target_data_dir}"
+  if [ -n "${canon_scratch_dir}" ]; then
+    if _paths_overlap "${canon_scratch_dir}" "${target_data_dir}" || \
+       _paths_overlap "${canon_scratch_dir}" "${bundle_parent}" || \
+       _paths_overlap "${canon_scratch_dir}" "${bundle_dir}" || \
+       _paths_overlap "${canon_scratch_dir}" "${state_dir}"; then
+      echo "Refusing overlapping scratch directory (${canon_scratch_dir}) and target migration paths." >&2
+      exit 1
+    fi
+    _darwin_check_paths_overlap_physical "${canon_scratch_dir}" -- "${target_data_dir}" "${bundle_parent}" "${bundle_dir}" "${state_dir}"
   fi
 
   local scratch_args=()
-  if [ -n "${scratch_dir}" ]; then
-    scratch_args+=(--scratch-dir "${scratch_dir}")
+  if [ -n "${canon_scratch_dir}" ]; then
+    scratch_args+=(--scratch-dir "${canon_scratch_dir}")
   fi
 
   if [ "${dry_run}" -eq 1 ]; then
@@ -9426,9 +9744,8 @@ migrate_from_v1_darwin() {
     return 0
   fi
 
-  _write_darwin_migrate_evidence "${bundle_dir}" "stopping_v1" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}"
-
-  local legacy_name legacy_pid_file current_bin orig_start now_start now_bin
+  _write_darwin_migrate_evidence "${state_dir}" "stopping_v1" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}" "${bundle_dir}"
+  local legacy_name legacy_pid_file current_bin orig_start now_start now_bin stopped_legacy_v1=0
   for legacy_name in cpa-manager-plus cpamp; do
     legacy_pid_file="${canon_from_home}/run/${legacy_name}.pid"
     if [ ! -e "${legacy_pid_file}" ] && [ ! -L "${legacy_pid_file}" ]; then
@@ -9477,6 +9794,7 @@ migrate_from_v1_darwin() {
             exit 1
           fi
         fi
+        stopped_legacy_v1=1
         ;;
       conflict)
         echo "Refusing to stop 1.x ${legacy_name}: PID file ${legacy_pid_file} points to a running process (PID ${record_pid:-unknown}) that could not be strongly verified." >&2
@@ -9491,25 +9809,126 @@ migrate_from_v1_darwin() {
     esac
   done
 
-  _write_darwin_migrate_evidence "${bundle_dir}" "running" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}"
-  if ! "${target_manager_bin}" upgrade preflight --legacy "${legacy_data_dir}" --target-dir "${target_data_dir}" --bundle "${bundle_dir}" ${scratch_args[@]+"${scratch_args[@]}"}; then
-    _write_darwin_migrate_evidence "${bundle_dir}" "failed" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}" "preflight failed"
+  local created_target_data_dir=0
+  if [ ! -e "${target_data_dir}" ]; then
+    (umask 077 && mkdir -p "${target_data_dir}")
+    chmod 0700 "${target_data_dir}"
+    created_target_data_dir=1
+  fi
+  local created_bundle_parent=0
+  if [ ! -e "${bundle_parent}" ]; then
+    (umask 077 && mkdir -p "${bundle_parent}")
+    chmod 0700 "${bundle_parent}"
+    created_bundle_parent=1
+  else
+    if [ ! -d "${bundle_parent}" ] || [ -L "${bundle_parent}" ]; then
+      echo "Refusing non-directory or symlinked backup parent directory: ${bundle_parent}" >&2
+      _write_darwin_migrate_evidence "${state_dir}" "failed" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}" "${bundle_dir}" "unsafe backup parent"
+      exit 1
+    fi
+    chmod 0700 "${bundle_parent}"
+  fi
+
+  local q_mgr q_legacy q_target q_bundle q_ctl q_scratch="" scratch_hint="" data_env_hint=""
+  q_mgr="$(_shell_quote_posix "${target_manager_bin}")"
+  q_legacy="$(_shell_quote_posix "${legacy_data_dir}")"
+  q_target="$(_shell_quote_posix "${target_data_dir}")"
+  q_bundle="$(_shell_quote_posix "${bundle_dir}")"
+  q_ctl="$(_shell_quote_posix "${canon_target_home}/cpampctl")"
+  if [ -n "${canon_scratch_dir}" ]; then
+    q_scratch="$(_shell_quote_posix "${canon_scratch_dir}")"
+    scratch_hint=" --scratch-dir ${q_scratch}"
+  fi
+  if [ "${data_dir_overridden}" -eq 1 ]; then
+    data_env_hint="USAGE_DATA_DIR=${q_target} "
+  fi
+
+  _write_darwin_migrate_evidence "${state_dir}" "running" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}" "${bundle_dir}"
+
+  local preflight_rc=0 preflight_stdout_file preflight_stderr_file preflight_verdict=""
+  preflight_stdout_file="$(umask 077 && mktemp "${state_dir}/.preflight-out.XXXXXX")"
+  preflight_stderr_file="$(umask 077 && mktemp "${state_dir}/.preflight-err.XXXXXX")"
+  set +e
+  "${target_manager_bin}" upgrade preflight --legacy "${legacy_data_dir}" --target-dir "${target_data_dir}" --bundle "${bundle_dir}" ${scratch_args[@]+"${scratch_args[@]}"} --json >"${preflight_stdout_file}" 2>"${preflight_stderr_file}"
+  preflight_rc=$?
+  set -e
+  preflight_verdict="$(_parse_darwin_preflight_json "${preflight_stdout_file}")"
+  if [ "${preflight_rc}" -ne 0 ] || [ "${preflight_verdict}" != "ok" ]; then
+    echo "Upgrade preflight failed or blocked migration (${preflight_verdict:-exit_${preflight_rc}}):" >&2
+    if [ -s "${preflight_stdout_file}" ]; then
+      _print_preflight_blocked_summary "$(cat "${preflight_stdout_file}")"
+      cat "${preflight_stdout_file}" >&2
+    fi
+    if [ -s "${preflight_stderr_file}" ]; then
+      cat "${preflight_stderr_file}" >&2
+    fi
+    rm -f "${preflight_stdout_file}" "${preflight_stderr_file}"
+    if [ "${created_target_data_dir}" -eq 1 ] && _is_dir_empty_posix "${target_data_dir}"; then
+      rmdir "${target_data_dir}" 2>/dev/null || true
+    fi
+    if [ "${created_bundle_parent}" -eq 1 ] && _is_dir_empty_posix "${bundle_parent}"; then
+      rmdir "${bundle_parent}" 2>/dev/null || true
+    fi
+    if [ "${stopped_legacy_v1}" -eq 1 ]; then
+      echo "Note: the 1.x Manager process was stopped before preflight failed, and 1.x data at ${legacy_data_dir} was left untouched. You may restart 1.x safely." >&2
+    fi
+    _write_darwin_migrate_evidence "${state_dir}" "failed" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}" "${bundle_dir}" "preflight failed (${preflight_verdict:-exit_${preflight_rc}})"
     exit 1
   fi
+  rm -f "${preflight_stdout_file}" "${preflight_stderr_file}"
+
   if ! "${target_manager_bin}" upgrade run --legacy "${legacy_data_dir}" --target "${target_data_dir}" --bundle "${bundle_dir}" ${scratch_args[@]+"${scratch_args[@]}"}; then
-    _write_darwin_migrate_evidence "${bundle_dir}" "failed" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}" "run failed"
+    if [ "${stopped_legacy_v1}" -eq 1 ]; then
+      echo "Note: the 1.x Manager process was stopped; 1.x data at ${legacy_data_dir} was not modified." >&2
+    fi
+    _write_darwin_migrate_evidence "${state_dir}" "failed" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}" "${bundle_dir}" "run failed"
     exit 1
   fi
-  if ! "${target_manager_bin}" upgrade reconcile --legacy "${legacy_data_dir}" --target "${target_data_dir}" --bundle "${bundle_dir}" --json ${scratch_args[@]+"${scratch_args[@]}"}; then
-    _write_darwin_migrate_evidence "${bundle_dir}" "failed" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}" "reconcile failed"
+
+  local reconcile_code=0 reconcile_stdout_file reconcile_stderr_file reconcile_verdict=""
+  reconcile_stdout_file="$(umask 077 && mktemp "${state_dir}/.reconcile-out.XXXXXX")"
+  reconcile_stderr_file="$(umask 077 && mktemp "${state_dir}/.reconcile-err.XXXXXX")"
+  set +e
+  "${target_manager_bin}" upgrade reconcile --legacy "${legacy_data_dir}" --target "${target_data_dir}" --bundle "${bundle_dir}" --json ${scratch_args[@]+"${scratch_args[@]}"} >"${reconcile_stdout_file}" 2>"${reconcile_stderr_file}"
+  reconcile_code=$?
+  set -e
+  reconcile_verdict="$(_parse_darwin_reconcile_json "${reconcile_code}" "${reconcile_stdout_file}")"
+  if [ "${reconcile_verdict}" = "ok" ]; then
+    rm -f "${reconcile_stdout_file}" "${reconcile_stderr_file}"
+  elif [ "${reconcile_verdict}" = "mismatch" ]; then
+    _write_darwin_migrate_evidence "${state_dir}" "reconcile-pending" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}" "${bundle_dir}" "upgrade_reconcile_mismatch"
+    [ -s "${reconcile_stdout_file}" ] && cat "${reconcile_stdout_file}" >&2
+    [ -s "${reconcile_stderr_file}" ] && cat "${reconcile_stderr_file}" >&2
+    rm -f "${reconcile_stdout_file}" "${reconcile_stderr_file}"
+    echo "Reconciliation requires an explicit operator decision (upgrade_reconcile_mismatch); no discrepancies were silently accepted." >&2
+    echo "Review the mismatch report above, then acknowledge each affected UTC day (replace YYYY-MM-DD and repeat --acknowledge per affected day) before connecting CPA and running verify:" >&2
+    echo "  ${q_mgr} upgrade reconcile --legacy ${q_legacy} --target ${q_target} --bundle ${q_bundle}${scratch_hint} --acknowledge 'YYYY-MM-DD'" >&2
+    exit 1
+  else
+    local err_detail="${reconcile_verdict#error:}"
+    echo "Reconcile refused (${err_detail:-exit_${reconcile_code}})." >&2
+    [ -s "${reconcile_stdout_file}" ] && cat "${reconcile_stdout_file}" >&2
+    [ -s "${reconcile_stderr_file}" ] && cat "${reconcile_stderr_file}" >&2
+    rm -f "${reconcile_stdout_file}" "${reconcile_stderr_file}"
+    if [ "${stopped_legacy_v1}" -eq 1 ]; then
+      echo "Note: the 1.x Manager process was stopped; 1.x data at ${legacy_data_dir} was left untouched." >&2
+    fi
+    _write_darwin_migrate_evidence "${state_dir}" "failed" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}" "${bundle_dir}" "reconcile failed (${err_detail:-exit_${reconcile_code}})"
     exit 1
   fi
-  if ! "${target_manager_bin}" upgrade verify --legacy "${legacy_data_dir}" --target "${target_data_dir}" --bundle "${bundle_dir}" ${scratch_args[@]+"${scratch_args[@]}"}; then
-    _write_darwin_migrate_evidence "${bundle_dir}" "failed" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}" "verify failed"
-    exit 1
-  fi
-  _write_darwin_migrate_evidence "${bundle_dir}" "completed" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}"
-  echo "Migration from 1.x to v2 completed and verified."
+
+  _write_darwin_migrate_evidence "${state_dir}" "reconciled" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}" "${bundle_dir}"
+  echo "Manager data copy-in and reconciliation from 1.x to v2 completed."
+  echo "Backup bundle: ${bundle_dir}"
+  echo "Migration state: ${state_dir}/migrate-from-v1-state.json"
+  echo "Next steps to finish v2 activation (External CPA; legacy Managed CPA import is Linux-only):"
+  echo "  1. Connect your External CPA v8 instance (replace the URL and management key file path with your values):"
+  echo "     ${q_mgr} upgrade external-connect --cpa-base-url 'http://127.0.0.1:8317' --management-key-file '/path/to/cpa-management.key' --legacy ${q_legacy} --target ${q_target} --bundle ${q_bundle}${scratch_hint}"
+  echo "  2. Verify and commit the v2 management route:"
+  echo "     ${q_mgr} upgrade verify --legacy ${q_legacy} --target ${q_target} --bundle ${q_bundle}${scratch_hint} --control-base-path /console"
+  echo "  3. Start v2 and inspect routes:"
+  echo "     ${data_env_hint}${q_ctl} start"
+  echo "     ${data_env_hint}${q_ctl} access show"
 }
 
 migrate_from_v1() {

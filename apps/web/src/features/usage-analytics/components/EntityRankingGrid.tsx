@@ -2,7 +2,7 @@ import { useMemo, useState, type CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/EmptyState';
-import { Select, type SelectOption } from '@/components/ui/Select';
+import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/SegmentedTabs';
 import { IconEye } from '@/components/ui/icons';
 import type {
   AnalyticsClientCategoryRow,
@@ -75,11 +75,11 @@ function DimensionRankCard({
   const [expanded, setExpanded] = useState(false);
   const [sortMode, setSortMode] = useState<RankSortMode>('metric');
 
-  const sortOptions = useMemo<SelectOption[]>(
+  const sortItems = useMemo<Array<SegmentedTabItem<RankSortMode>>>(
     () => [
-      { value: 'metric', label: t('usage_analytics.rank_sort_metric') },
-      { value: 'requests', label: t('usage_analytics.rank_sort_requests') },
-      { value: 'failures', label: t('usage_analytics.rank_sort_failures') },
+      { id: 'metric', label: t('usage_analytics.rank_sort_metric') },
+      { id: 'requests', label: t('usage_analytics.rank_sort_requests') },
+      { id: 'failures', label: t('usage_analytics.rank_sort_failures') },
     ],
     [t]
   );
@@ -138,13 +138,15 @@ function DimensionRankCard({
           <p className={styles.panelSubtitle}>{subtitle}</p>
         </div>
         <div className={styles.rankCardControls}>
-          <Select
-            size="sm"
-            value={sortMode}
-            options={sortOptions}
-            onChange={(value) => setSortMode(value as RankSortMode)}
+          <SegmentedTabs<RankSortMode>
             ariaLabel={title}
-            triggerClassName={styles.rankSortTrigger}
+            items={sortItems}
+            activeTab={sortMode}
+            onChange={setSortMode}
+            variant="joined"
+            roleMode="group"
+            size="sm"
+            responsiveFullWidth={false}
           />
           {canExpand ? (
             <Button

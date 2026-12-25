@@ -89,6 +89,40 @@ describe('managerUpdateApi async activation contract', () => {
         source: 'github',
       })
     ).rejects.toMatchObject({ code: 'slot_busy', httpStatus: 504 });
+
+    requestSpy.mockRejectedValueOnce(
+      axiosStatusError(503, {
+        code: 'database_maintenance_active',
+        message: 'Database index optimization is in progress.',
+      })
+    );
+    await expect(
+      prepareManagerSlot('https://manager.test', 'admin-secret', {
+        version: 'v2.0.0-beta.2',
+        source: 'github',
+      })
+    ).rejects.toMatchObject({
+      code: 'database_maintenance_active',
+      messageText: 'Database index optimization is in progress.',
+      httpStatus: 503,
+    });
+
+    requestSpy.mockRejectedValueOnce(
+      axiosStatusError(
+        503,
+        JSON.stringify({
+          code: 'database_maintenance_active',
+          error: 'Optimizing indexes',
+        })
+      )
+    );
+    await expect(
+      deleteManagerStagedSlot('https://manager.test', 'admin-secret', 'v2.0.0-beta.2')
+    ).rejects.toMatchObject({
+      code: 'database_maintenance_active',
+      messageText: 'Optimizing indexes',
+      httpStatus: 503,
+    });
   });
 
   it('appends encoded attempt_id when fetching status with an attempt filter', async () => {

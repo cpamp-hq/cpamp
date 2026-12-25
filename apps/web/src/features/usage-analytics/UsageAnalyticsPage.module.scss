@@ -2595,16 +2595,8 @@
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px;
-}
-
-.rankSortTrigger.rankSortTrigger {
-  height: var(--control-height-xs);
-  min-height: var(--control-height-xs);
-  padding: 0 24px 0 8px;
-  border-radius: var(--app-radius-sm);
-  font-size: 12px;
-  font-weight: 600;
 }
 
 .rankColumnHeader {
@@ -3001,8 +2993,56 @@
   margin-top: 10px;
 }
 
+.sankeyCard {
+  gap: 0;
+  padding: 0;
+  overflow: visible;
+}
+
+.sankeyHeader {
+  align-items: center;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border-secondary);
+}
+
+.sankeyMetricTag {
+  color: var(--text-tertiary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+
 .sankeySvgWrap {
+  --sankey-col0-0: color-mix(in srgb, var(--data-blue-base) 76%, var(--data-slate-base));
+  --sankey-col0-1: color-mix(in srgb, var(--data-teal-base) 74%, var(--data-slate-base));
+  --sankey-col0-2: color-mix(in srgb, var(--data-violet-base) 72%, var(--data-slate-base));
+  --sankey-col0-3: color-mix(in srgb, var(--data-red-base) 70%, var(--data-slate-base));
+  --sankey-col0-4: color-mix(in srgb, var(--data-amber-base) 72%, var(--data-slate-base));
+  --sankey-col0-5: color-mix(in srgb, var(--data-cyan-base) 74%, var(--data-slate-base));
+  --sankey-col0-6: color-mix(in srgb, var(--data-emerald-base) 72%, var(--data-slate-base));
+
+  --sankey-col1-0: color-mix(in srgb, var(--data-violet-base) 54%, var(--data-slate-base));
+  --sankey-col1-1: color-mix(in srgb, var(--data-blue-base) 56%, var(--data-slate-base));
+  --sankey-col1-2: color-mix(in srgb, var(--data-teal-base) 54%, var(--data-slate-base));
+  --sankey-col1-3: color-mix(in srgb, var(--data-amber-base) 56%, var(--data-slate-base));
+  --sankey-col1-4: color-mix(in srgb, var(--data-red-base) 52%, var(--data-slate-base));
+  --sankey-col1-5: color-mix(in srgb, var(--data-cyan-base) 54%, var(--data-slate-base));
+  --sankey-col1-6: color-mix(in srgb, var(--data-emerald-base) 54%, var(--data-slate-base));
+
+  --sankey-col2-0: color-mix(in srgb, var(--data-emerald-base) 60%, var(--data-slate-base));
+  --sankey-col2-1: color-mix(in srgb, var(--data-blue-base) 60%, var(--data-slate-base));
+  --sankey-col2-2: color-mix(in srgb, var(--data-violet-base) 58%, var(--data-slate-base));
+  --sankey-col2-3: color-mix(in srgb, var(--data-amber-base) 58%, var(--data-slate-base));
+  --sankey-col2-4: color-mix(in srgb, var(--data-cyan-base) 58%, var(--data-slate-base));
+  --sankey-col2-5: color-mix(in srgb, var(--data-teal-base) 58%, var(--data-slate-base));
+  --sankey-col2-6: color-mix(in srgb, var(--data-red-base) 56%, var(--data-slate-base));
+  --sankey-other-color: color-mix(in srgb, var(--data-slate-base) 42%, var(--bg-primary));
+
+  position: relative;
   width: 100%;
+  padding: 12px 16px 14px;
   overflow-x: auto;
 }
 
@@ -3010,50 +3050,122 @@
   display: block;
   width: 100%;
   height: auto;
-  min-height: 260px;
 }
 
 .sankeyColumnTitle {
-  fill: var(--text-secondary);
+  fill: var(--text-tertiary);
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 500;
+  letter-spacing: 0.02em;
 }
 
 .sankeyLink {
-  transition: fill-opacity 0.15s ease;
+  transition: fill-opacity 0.16s ease;
 }
 
 .sankeyNode {
-  transition: opacity 0.15s ease;
+  transition: opacity 0.16s ease;
 }
 
 .sankeyNodeClickable {
   cursor: pointer;
-  transition: opacity 0.15s ease;
+  transition: opacity 0.16s ease;
+
+  &:focus-visible {
+    outline: none;
+  }
 }
 
 .sankeyNodeLabel {
   fill: var(--text-primary);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
-  paint-order: stroke;
-  stroke: var(--bg-primary);
-  stroke-width: 3px;
-  stroke-linejoin: round;
   pointer-events: none;
 }
 
-.sankeyNodeMeta {
+.sankeyNodeLabelMuted {
   fill: var(--text-secondary);
-  font-size: 10px;
-  font-weight: 500;
+}
+
+.sankeyTooltip {
+  position: absolute;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 170px;
+  max-width: 320px;
+  padding: 9px 12px;
+  border: 1px solid var(--floating-border);
+  border-radius: var(--app-radius-sm);
+  background: var(--floating-surface);
+  backdrop-filter: var(--glass-backdrop-filter);
+  box-shadow: var(--floating-shadow-sm);
+  color: var(--text-primary);
+  pointer-events: none;
+  transform: translate(12px, calc(-100% - 12px));
+}
+
+.sankeyTooltipLeft {
+  transform: translate(calc(-100% - 12px), calc(-100% - 12px));
+}
+
+.sankeyTooltipBelow {
+  transform: translate(12px, 14px);
+}
+
+.sankeyTooltipLeft.sankeyTooltipBelow {
+  transform: translate(calc(-100% - 12px), 14px);
+}
+
+.sankeyTooltipHeader {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.sankeyTooltipDot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.sankeyTooltipTitle {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.sankeyTooltipStats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+
+  strong {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+}
+
+.sankeyTooltipHint {
+  padding-top: 2px;
+  font-size: 11px;
+  color: var(--text-tertiary);
 }
 
 .sankeyMobileNote {
   display: none;
   flex-direction: column;
   gap: 6px;
+  margin: 12px 16px 14px;
   padding: 12px;
   border: 1px dashed var(--border-color);
   border-radius: var(--app-radius-sm);

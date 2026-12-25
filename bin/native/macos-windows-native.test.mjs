@@ -7,7 +7,9 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
@@ -41,8 +43,36 @@ test('bin/native/cpampctl.ps1 contains v2 mode, DataDir initialization, strong P
   assert.match(content, /--from-cpa-dir is not supported/);
   assert.match(content, /--external-cpa-url is not supported/);
   assert.match(content, /migrate-from-v1-state\.json/);
+  assert.match(content, /'upgrade-state'/);
+  assert.match(content, /'upgrade-backups'/);
+  assert.match(content, /Assert-NoReparsePointAncestors/);
+  assert.match(content, /Invoke-CaptureNativeCommand/);
+  assert.match(content, /Format-PowerShellSingleQuoted/);
   assert.match(content, /'upgrade',\s*'preflight'/);
-  assert.match(content, /'upgrade',\s*'verify'/);
+  assert.match(content, /'upgrade',\s*'run'/);
+  assert.match(content, /'upgrade',\s*'reconcile'/);
+  assert.match(content, /\$reconcileObj\.preflight\.ready/);
+  assert.match(content, /\$reconcileObj\.report\.recorded/);
+  assert.match(content, /upgrade_reconcile_mismatch/);
+  assert.match(content, /reconcile-pending/);
+  const migrateBody = content.match(/function Invoke-MigrateFromV1 \{[\s\S]*?\nfunction Start-App/);
+  assert.ok(migrateBody, 'Invoke-MigrateFromV1 block not found');
+  assert.doesNotMatch(migrateBody[0], /Prepare-RuntimePaths/);
+  assert.doesNotMatch(migrateBody[0], /upgrade cpa-import/);
+  assert.doesNotMatch(migrateBody[0], /& \$invokeUpgrade \(@\('upgrade', 'verify'/);
+  assert.doesNotMatch(content, /-IsDirectory/);
+  assert.match(content, /\[System\.Management\.Automation\.Language\.NullString\]::Value/);
+  assert.doesNotMatch(content, /\[System\.IO\.File\]::Move\(\$tmpPath,\s*\$evidencePath,\s*\$true\)/);
+  assert.match(content, /StandardOutputEncoding\s*=\s*\$utf8NoBom/);
+  assert.match(content, /StandardErrorEncoding\s*=\s*\$utf8NoBom/);
+  assert.match(migrateBody[0], /Should-ManageExistingDirectory -Path \$targetDataDir/);
+  const safeCheckIdx = migrateBody[0].indexOf('Assert-SafeRuntimeDirectory -Path $targetDataDir');
+  const stoppingIdx = migrateBody[0].indexOf("-Status 'stopping_v1'");
+  assert.ok(safeCheckIdx > 0 && stoppingIdx > safeCheckIdx, 'existing targetDataDir must be validated before stopping_v1');
+  assert.match(migrateBody[0], /USAGE_DATA_DIR = \$qTarget; & \$qCtl start/);
+  assert.match(migrateBody[0], /& \$qMgr access show --db-path \$qTargetDb/);
+  assert.doesNotMatch(migrateBody[0], /& \$qCtl access show/);
+  assert.doesNotMatch(migrateBody[0], /<URL>|<KEY_FILE>|<YYYY-MM-DD>/);
   assert.match(content, /'--from-cpa-version'/);
   assert.match(content, /'--cpa-version'/);
   assert.match(content, /--from-cpa-version \/ --cpa-version is not supported/);
@@ -144,11 +174,11 @@ test('macOS cpampctl.sh resolves bin/cpamp-launcher, starts/stops non-root, and 
   }
 });
 
-test('macOS cpampctl.sh migrate-from-v1 invokes upgrade preflight/run/reconcile/verify without systemctl', { skip: process.platform !== 'darwin' }, () => {
+test('macOS cpampctl.sh migrate-from-v1 enforces path/JSON contracts and keeps upgrade-bundle private and unpolluted', { skip: process.platform !== 'darwin' }, () => {
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'cpamp-darwin-migrate-'));
   try {
-    const fromDir = path.join(tmpDir, 'v1');
-    const homeDir = path.join(tmpDir, 'v2');
+    const fromDir = path.join(tmpDir, 'v1 home');
+    const homeDir = path.join(tmpDir, 'v2 home');
     const binDir = path.join(homeDir, 'bin');
     mkdirSync(fromDir, { recursive: true });
     mkdirSync(binDir, { recursive: true });
@@ -158,6 +188,7 @@ test('macOS cpampctl.sh migrate-from-v1 invokes upgrade preflight/run/reconcile/
     chmodSync(ctlPath, 0o755);
 
     const logFile = path.join(tmpDir, 'upgrade-calls.log');
+    const argvLogFile = path.join(tmpDir, 'upgrade-argv.jsonl');
     const fakeManager = path.join(binDir, 'cpamp');
     writeFileSync(
       fakeManager,
@@ -165,12 +196,71 @@ test('macOS cpampctl.sh migrate-from-v1 invokes upgrade preflight/run/reconcile/
         '#!/usr/bin/env bash',
         'set -euo pipefail',
         `printf "%s\\n" "$*" >>"${logFile}"`,
+        `python3 -c 'import json, sys; open(sys.argv[1], "a").write(json.dumps(sys.argv[2:]) + "\\n")' "${argvLogFile}" "$@"`,
+        'sub="${2:-}"',
+        'bundle=""',
+        'args=("$@")',
+        'for ((i=0; i<${#args[@]}; i++)); do',
+        '  if [ "${args[$i]}" = "--bundle" ] && [ $((i+1)) -lt ${#args[@]} ]; then',
+        '    bundle="${args[$((i+1))]}"',
+        '  fi',
+        'done',
+        'case "${sub}" in',
+        '  preflight)',
+        '    if [ "${CPAMP_TEST_PREFLIGHT_STDERR:-0}" = "1" ]; then',
+        '      echo "diagnostic warning on stderr" >&2',
+        '    fi',
+        '    if [ "${CPAMP_TEST_PREFLIGHT_BLOCKED:-0}" = "1" ]; then',
+        '      printf "%s\\n" \'{"ready":false,"blocked":[{"check":"source_ownership","code":"source_missing","message":"missing source"}]}\'',
+        '      exit 1',
+        '    fi',
+        '    if [ "${CPAMP_TEST_PREFLIGHT_MALFORMED:-0}" = "1" ]; then',
+        '      printf "%s\\n" \'{"nested":{"ready":true}}\'',
+        '      exit 0',
+        '    fi',
+        '    if [ "${CPAMP_TEST_PREFLIGHT_DUPKEY:-0}" = "1" ]; then',
+        '      printf "%s\\n" \'{"ready":false,"ready":true}\'',
+        '      exit 0',
+        '    fi',
+        '    if [ "${CPAMP_TEST_PREFLIGHT_NAN:-0}" = "1" ]; then',
+        '      printf "%s\\n" \'{"ready":true,"score":NaN}\'',
+        '      exit 0',
+        '    fi',
+        '    printf "%s\\n" \'{"ready":true,"checks":[]}\'',
+        '    ;;',
+        '  run)',
+        '    if [ -n "${bundle}" ] && [ -e "${bundle}" ] && [ ! -f "${bundle}/manifest.json" ]; then',
+        '      echo "upgrade: the existing backup does not verify: lstat ${bundle}/manifest.json: no such file or directory" >&2',
+        '      exit 1',
+        '    fi',
+        '    if [ -n "${bundle}" ]; then',
+        '      mkdir -p "${bundle}"',
+        '      printf "{}\\n" >"${bundle}/manifest.json"',
+        '    fi',
+        '    ;;',
+        '  reconcile)',
+        '    if [ "${CPAMP_TEST_RECONCILE_MISMATCH:-0}" = "1" ]; then',
+        '      printf "%s\\n" \'{"preflight":{"ready":true,"checks":[]},"report":{"recorded":false},"error":"mismatch","errorCode":"upgrade_reconcile_mismatch"}\'',
+        '      exit 1',
+        '    fi',
+        '    if [ "${CPAMP_TEST_RECONCILE_FLAT_INVALID:-0}" = "1" ]; then',
+        '      printf "%s\\n" \'{"ready":true,"recorded":true}\'',
+        '      exit 0',
+        '    fi',
+        '    printf "%s\\n" \'{"preflight":{"ready":true,"checks":[]},"report":{"recorded":true}}\'',
+        '    ;;',
+        '  external-connect | verify)',
+        '    printf "%s\\n" \'{"ok":true}\'',
+        '    ;;',
+        '  *)',
+        '    echo "unexpected upgrade subcommand: ${sub}" >&2',
+        '    exit 2',
+        '    ;;',
+        'esac',
         '',
       ].join('\n'),
     );
     chmodSync(fakeManager, 0o755);
-
-    // 1. Refuses non-dry-run without --confirm
     const noConfirmRes = spawnSync(
       'bash',
       [ctlPath, 'migrate-from-v1', '--from-dir', fromDir, '--home', homeDir],
@@ -227,27 +317,253 @@ test('macOS cpampctl.sh migrate-from-v1 invokes upgrade preflight/run/reconcile/
     assert.notEqual(conflictRes.status, 0);
     assert.match(conflictRes.stderr, /could not be strongly verified/);
 
-    // 6. Clean --confirm migration succeeds and writes evidence under upgrade-bundle
+    // 6. Clean --confirm migration succeeds with paths containing spaces, pre-existing 0700 data dir, and preflight stderr noise
     rmSync(pidFile, { force: true });
+    mkdirSync(path.join(homeDir, 'data'), { recursive: true, mode: 0o700 });
+    chmodSync(path.join(homeDir, 'data'), 0o700);
     writeFileSync(logFile, '');
+    writeFileSync(argvLogFile, '');
+    const scratchDir = path.join(tmpDir, 'scratch space');
+    mkdirSync(scratchDir, { recursive: true, mode: 0o700 });
+    chmodSync(scratchDir, 0o700);
     const out = execFileSync(
       'bash',
-      [ctlPath, 'migrate-from-v1', '--from-dir', fromDir, '--home', homeDir, '--confirm'],
-      { encoding: 'utf8' },
+      [ctlPath, 'migrate-from-v1', '--from-dir', fromDir, '--home', homeDir, '--scratch-dir', scratchDir, '--confirm'],
+      { encoding: 'utf8', env: { ...process.env, CPAMP_TEST_PREFLIGHT_STDERR: '1' } },
     );
-    assert.match(out, /Migration from 1\.x to v2 completed and verified/);
+    assert.match(out, /Manager data copy-in and reconciliation from 1\.x to v2 completed/);
+    assert.match(out, /upgrade external-connect/);
+    assert.doesNotMatch(out, /upgrade cpa-import/);
+    assert.doesNotMatch(out, /<URL>|<KEY_FILE>|<YYYY-MM-DD>/);
+    assert.match(out, /--scratch-dir '/);
+    assert.match(out, /upgrade verify .*--control-base-path \/console/);
+    assert.match(out, /'[^']*v2 home\/bin\/cpamp' upgrade external-connect/);
+
+    // Execute the printed external-connect and verify continuation commands verbatim and assert exact argv
+    const extCmdLine = out.split('\n').find((line) => line.includes('upgrade external-connect'))?.trim();
+    const verifyCmdLine = out.split('\n').find((line) => line.includes('upgrade verify'))?.trim();
+    assert.ok(extCmdLine, 'printed external-connect command missing');
+    assert.ok(verifyCmdLine, 'printed verify command missing');
+    writeFileSync(argvLogFile, '');
+    execFileSync('bash', ['-c', extCmdLine], { encoding: 'utf8' });
+    execFileSync('bash', ['-c', verifyCmdLine], { encoding: 'utf8' });
+    const contArgvs = readFileSync(argvLogFile, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    assert.equal(contArgvs.length, 2);
+    assert.equal(contArgvs[0][0], 'upgrade');
+    assert.equal(contArgvs[0][1], 'external-connect');
+    assert.ok(contArgvs[0].includes('--scratch-dir'));
+    assert.ok(contArgvs[0].some((a) => a.endsWith('/v1 home')));
+    assert.ok(contArgvs[0].some((a) => a.endsWith('/v2 home/data')));
+    assert.ok(contArgvs[0].some((a) => a.endsWith('/v2 home/upgrade-backups/upgrade-bundle')));
+    assert.ok(contArgvs[0].some((a) => a.endsWith('/scratch space')));
+    assert.equal(contArgvs[1][0], 'upgrade');
+    assert.equal(contArgvs[1][1], 'verify');
+    assert.ok(contArgvs[1].includes('--control-base-path'));
+    assert.ok(contArgvs[1].includes('/console'));
+    assert.ok(contArgvs[1].some((a) => a.endsWith('/scratch space')));
 
     const calls = readFileSync(logFile, 'utf8').trim().split('\n');
-    assert.equal(calls.length, 4);
-    assert.match(calls[0], /^upgrade preflight --legacy .* --target-dir .* --bundle /);
-    assert.match(calls[1], /^upgrade run --legacy .* --target .* --bundle /);
-    assert.match(calls[2], /^upgrade reconcile --legacy .* --target .* --bundle .* --json$/);
-    assert.match(calls[3], /^upgrade verify --legacy .* --target .* --bundle /);
+    assert.equal(calls.length, 5);
+    assert.match(calls[0], /^upgrade preflight --legacy .* --target-dir .* --bundle .* --scratch-dir .* --json$/);
+    assert.match(calls[1], /^upgrade run --legacy .* --target .* --bundle .* --scratch-dir /);
+    assert.match(calls[2], /^upgrade reconcile --legacy .* --target .* --bundle .* --json --scratch-dir /);
 
-    const stateFile = path.join(homeDir, 'upgrade-bundle', 'migrate-from-v1-state.json');
+    const stateFile = path.join(homeDir, 'upgrade-state', 'migrate-from-v1-state.json');
+    const bundleParent = path.join(homeDir, 'upgrade-backups');
+    const bundleDir = path.join(bundleParent, 'upgrade-bundle');
     assert.equal(existsSync(stateFile), true);
+    assert.equal(existsSync(path.join(bundleDir, 'migrate-from-v1-state.json')), false);
+    assert.equal(existsSync(path.join(bundleDir, 'manifest.json')), true);
     const state = JSON.parse(readFileSync(stateFile, 'utf8'));
-    assert.equal(state.status, 'completed');
+    assert.equal(state.status, 'reconciled');
+    assert.match(state.bundleDir, /upgrade-backups\/upgrade-bundle$/);
+    assert.match(state.stateDir, /upgrade-state$/);
+
+    // 7. Reconcile mismatch records reconcile-pending and exits non-zero with shell-quoted acknowledge instructions
+    const mismatchHome = path.join(tmpDir, 'v2 mismatch');
+    mkdirSync(path.join(mismatchHome, 'bin'), { recursive: true });
+    copyFileSync(shScript, path.join(mismatchHome, 'cpampctl'));
+    chmodSync(path.join(mismatchHome, 'cpampctl'), 0o755);
+    copyFileSync(fakeManager, path.join(mismatchHome, 'bin', 'cpamp'));
+    chmodSync(path.join(mismatchHome, 'bin', 'cpamp'), 0o755);
+    const mismatchRes = spawnSync(
+      'bash',
+      [path.join(mismatchHome, 'cpampctl'), 'migrate-from-v1', '--from-dir', fromDir, '--home', mismatchHome, '--confirm'],
+      { encoding: 'utf8', env: { ...process.env, CPAMP_TEST_RECONCILE_MISMATCH: '1' } },
+    );
+    assert.equal(mismatchRes.status, 1);
+    assert.match(mismatchRes.stderr, /upgrade_reconcile_mismatch/);
+    assert.match(mismatchRes.stderr, /repeat --acknowledge per affected day/);
+    assert.match(mismatchRes.stderr, /'[^']*v2 mismatch\/bin\/cpamp' upgrade reconcile .* --acknowledge 'YYYY-MM-DD'/);
+    assert.doesNotMatch(mismatchRes.stderr, /<YYYY-MM-DD>/);
+    const mismatchState = JSON.parse(
+      readFileSync(path.join(mismatchHome, 'upgrade-state', 'migrate-from-v1-state.json'), 'utf8'),
+    );
+    assert.equal(mismatchState.status, 'reconcile-pending');
+    // 8. Non-contract flat reconcile JSON or malformed preflight JSON fails closed
+    const invalidJsonHome = path.join(tmpDir, 'v2-invalid-json');
+    mkdirSync(path.join(invalidJsonHome, 'bin'), { recursive: true });
+    copyFileSync(shScript, path.join(invalidJsonHome, 'cpampctl'));
+    chmodSync(path.join(invalidJsonHome, 'cpampctl'), 0o755);
+    copyFileSync(fakeManager, path.join(invalidJsonHome, 'bin', 'cpamp'));
+    chmodSync(path.join(invalidJsonHome, 'bin', 'cpamp'), 0o755);
+    const flatRes = spawnSync(
+      'bash',
+      [path.join(invalidJsonHome, 'cpampctl'), 'migrate-from-v1', '--from-dir', fromDir, '--home', invalidJsonHome, '--confirm'],
+      { encoding: 'utf8', env: { ...process.env, CPAMP_TEST_RECONCILE_FLAT_INVALID: '1' } },
+    );
+    assert.equal(flatRes.status, 1);
+    assert.equal(
+      JSON.parse(readFileSync(path.join(invalidJsonHome, 'upgrade-state', 'migrate-from-v1-state.json'), 'utf8')).status,
+      'failed',
+    );
+
+    // 9. Blocked preflight fails closed, records failed state, and does not leave empty data/backup dirs behind
+    const blockedHome = path.join(tmpDir, 'v2-blocked');
+    mkdirSync(path.join(blockedHome, 'bin'), { recursive: true });
+    copyFileSync(shScript, path.join(blockedHome, 'cpampctl'));
+    chmodSync(path.join(blockedHome, 'cpampctl'), 0o755);
+    copyFileSync(fakeManager, path.join(blockedHome, 'bin', 'cpamp'));
+    chmodSync(path.join(blockedHome, 'bin', 'cpamp'), 0o755);
+    const blockedRes = spawnSync(
+      'bash',
+      [path.join(blockedHome, 'cpampctl'), 'migrate-from-v1', '--from-dir', fromDir, '--home', blockedHome, '--confirm'],
+      { encoding: 'utf8', env: { ...process.env, CPAMP_TEST_PREFLIGHT_BLOCKED: '1' } },
+    );
+    assert.equal(blockedRes.status, 1);
+    assert.equal(existsSync(path.join(blockedHome, 'data')), false);
+    assert.equal(existsSync(path.join(blockedHome, 'upgrade-backups')), false);
+    const blockedState = JSON.parse(
+      readFileSync(path.join(blockedHome, 'upgrade-state', 'migrate-from-v1-state.json'), 'utf8'),
+    );
+    assert.equal(blockedState.status, 'failed');
+
+    // 10. Pre-existing polluted bundle without manifest fails closed without deleting existing directory
+    const pollutedHome = path.join(tmpDir, 'v2-polluted');
+    mkdirSync(path.join(pollutedHome, 'bin'), { recursive: true });
+    const pollutedBundle = path.join(pollutedHome, 'upgrade-backups', 'upgrade-bundle');
+    mkdirSync(pollutedBundle, { recursive: true });
+    writeFileSync(path.join(pollutedBundle, 'marker.txt'), 'keep');
+    copyFileSync(shScript, path.join(pollutedHome, 'cpampctl'));
+    chmodSync(path.join(pollutedHome, 'cpampctl'), 0o755);
+    copyFileSync(fakeManager, path.join(pollutedHome, 'bin', 'cpamp'));
+    chmodSync(path.join(pollutedHome, 'bin', 'cpamp'), 0o755);
+    const pollutedRes = spawnSync(
+      'bash',
+      [path.join(pollutedHome, 'cpampctl'), 'migrate-from-v1', '--from-dir', fromDir, '--home', pollutedHome, '--confirm'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(pollutedRes.status, 1);
+    assert.equal(existsSync(path.join(pollutedBundle, 'marker.txt')), true);
+
+    // 11. Raw symlink passed to --from-dir is refused before dereferencing
+    const symlinkFrom = path.join(tmpDir, 'v1-symlink');
+    symlinkSync(fromDir, symlinkFrom);
+    const symlinkRes = spawnSync(
+      'bash',
+      [ctlPath, 'migrate-from-v1', '--from-dir', symlinkFrom, '--home', homeDir, '--confirm'],
+      { encoding: 'utf8' },
+    );
+    assert.notEqual(symlinkRes.status, 0);
+    assert.match(symlinkRes.stderr, /Refusing symlinked/);
+
+    // 12. Existing target data dir with group/world permissions (0755) is refused
+    const looseHome = path.join(tmpDir, 'v2-loose-data');
+    mkdirSync(path.join(looseHome, 'bin'), { recursive: true });
+    mkdirSync(path.join(looseHome, 'data'), { recursive: true, mode: 0o755 });
+    chmodSync(path.join(looseHome, 'data'), 0o755);
+    copyFileSync(shScript, path.join(looseHome, 'cpampctl'));
+    chmodSync(path.join(looseHome, 'cpampctl'), 0o755);
+    copyFileSync(fakeManager, path.join(looseHome, 'bin', 'cpamp'));
+    chmodSync(path.join(looseHome, 'bin', 'cpamp'), 0o755);
+    const looseRes = spawnSync(
+      'bash',
+      [path.join(looseHome, 'cpampctl'), 'migrate-from-v1', '--from-dir', fromDir, '--home', looseHome, '--confirm'],
+      { encoding: 'utf8' },
+    );
+    assert.notEqual(looseRes.status, 0);
+    assert.match(looseRes.stderr, /group\/world permissions/);
+    assert.equal(existsSync(path.join(looseHome, 'upgrade-state')), false);
+
+    // 13. Strict JSON rejects malformed, duplicate-key, and NaN preflight output
+    for (const flag of ['CPAMP_TEST_PREFLIGHT_MALFORMED', 'CPAMP_TEST_PREFLIGHT_DUPKEY', 'CPAMP_TEST_PREFLIGHT_NAN']) {
+      const badJsonHome = path.join(tmpDir, `v2-${flag}`);
+      mkdirSync(path.join(badJsonHome, 'bin'), { recursive: true });
+      copyFileSync(shScript, path.join(badJsonHome, 'cpampctl'));
+      chmodSync(path.join(badJsonHome, 'cpampctl'), 0o755);
+      copyFileSync(fakeManager, path.join(badJsonHome, 'bin', 'cpamp'));
+      chmodSync(path.join(badJsonHome, 'bin', 'cpamp'), 0o755);
+      const badRes = spawnSync(
+        'bash',
+        [path.join(badJsonHome, 'cpampctl'), 'migrate-from-v1', '--from-dir', fromDir, '--home', badJsonHome, '--confirm'],
+        { encoding: 'utf8', env: { ...process.env, [flag]: '1' } },
+      );
+      assert.equal(badRes.status, 1, `${flag} should fail closed`);
+      assert.equal(
+        JSON.parse(readFileSync(path.join(badJsonHome, 'upgrade-state', 'migrate-from-v1-state.json'), 'utf8')).status,
+        'failed',
+      );
+    }
+
+    // 14. Missing/unusable python3 fails closed before stopping v1 or writing state
+    const noPyHome = path.join(tmpDir, 'v2-no-python');
+    const brokenPyBin = path.join(tmpDir, 'broken-py-bin');
+    mkdirSync(path.join(noPyHome, 'bin'), { recursive: true });
+    mkdirSync(brokenPyBin, { recursive: true });
+    writeFileSync(path.join(brokenPyBin, 'python3'), '#!/bin/sh\nexit 127\n');
+    chmodSync(path.join(brokenPyBin, 'python3'), 0o755);
+    copyFileSync(shScript, path.join(noPyHome, 'cpampctl'));
+    chmodSync(path.join(noPyHome, 'cpampctl'), 0o755);
+    copyFileSync(fakeManager, path.join(noPyHome, 'bin', 'cpamp'));
+    chmodSync(path.join(noPyHome, 'bin', 'cpamp'), 0o755);
+    const noPyRes = spawnSync(
+      'bash',
+      [path.join(noPyHome, 'cpampctl'), 'migrate-from-v1', '--from-dir', fromDir, '--home', noPyHome, '--confirm'],
+      { encoding: 'utf8', env: { ...process.env, PATH: `${brokenPyBin}:${process.env.PATH}` } },
+    );
+    assert.notEqual(noPyRes.status, 0);
+    assert.match(noPyRes.stderr, /requires a working python3/);
+    assert.equal(existsSync(path.join(noPyHome, 'upgrade-state')), false);
+
+    // Exercise a real APFS alias, including a destination that does not exist yet.
+    const physicalSource = realpathSync(fromDir);
+    const dataVolumeAlias = `/System/Volumes/Data${physicalSource}`;
+    if (existsSync(dataVolumeAlias)) {
+      const aliasTarget = path.join(dataVolumeAlias, 'nested-v2');
+      const firmRes = spawnSync(
+        'bash',
+        [ctlPath, 'migrate-from-v1', '--from-dir', physicalSource, '--home', aliasTarget, '--confirm'],
+        { encoding: 'utf8', env: { ...process.env, CPAMP_MANAGER_BIN: fakeManager } },
+      );
+      assert.equal(firmRes.status, 1);
+      assert.match(firmRes.stderr, /Refusing overlapping physical/);
+      assert.equal(existsSync(path.join(fromDir, 'nested-v2')), false);
+    }
+
+    const migrationArgs = ['migrate-from-v1', '--from-dir', fromDir, '--home', homeDir];
+    writeFileSync(logFile, '');
+    const newline = spawnSync('bash', [ctlPath, 'migrate-from-v1', '--from-dir', `${fromDir}\n`, '--home', homeDir, '--dry-run'], { encoding: 'utf8' });
+    assert.equal(newline.status, 1);
+    assert.match(newline.stderr, /control characters/);
+
+    const caseHome = path.join(tmpDir, 'v2-case-overlap');
+    const overlap = spawnSync(
+      'bash', [ctlPath, 'migrate-from-v1', '--from-dir', fromDir, '--home', caseHome, '--confirm'],
+      { encoding: 'utf8', env: { ...process.env, CPAMP_MANAGER_BIN: fakeManager, USAGE_DATA_DIR: path.join(caseHome, 'UPGRADE-STATE', 'data') } },
+    );
+    assert.equal(overlap.status, 1);
+    assert.match(overlap.stderr, /Refusing overlapping physical/);
+    assert.equal(existsSync(caseHome), false);
+
+    const filePath = path.join(tmpDir, 'not-a-directory');
+    writeFileSync(filePath, 'existing file');
+    const invalidScratch = spawnSync('bash', [ctlPath, ...migrationArgs, '--scratch-dir', path.join(filePath, 'child'), '--dry-run'], { encoding: 'utf8' });
+    assert.equal(invalidScratch.status, 1);
+    assert.match(invalidScratch.stderr, /unable to verify physical path separation/);
+    assert.equal(readFileSync(logFile, 'utf8'), '', 'unsafe paths must be rejected before invoking Manager');
   } finally {
     rmSync(tmpDir, { force: true, recursive: true });
   }

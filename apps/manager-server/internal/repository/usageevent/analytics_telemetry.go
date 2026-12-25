@@ -183,6 +183,7 @@ func QueryTelemetryDimensionBucketsWithBucketTx(
 		rawBucketMS = analyticsCubeHourMS
 	}
 	if useCubeIfReady &&
+		len(filter.CredentialScopes) == 0 &&
 		rawBucketMS == analyticsCubeHourMS &&
 		dimension != TelemetryDimCredential &&
 		filter.FromMS%analyticsCubeHourMS == 0 &&
@@ -267,7 +268,7 @@ func queryCubeDimensionBucketsTx(
 ) ([]TelemetryDimensionBucketRow, error) {
 	dimCol := "analytics_model"
 	if dimension == TelemetryDimProvider {
-		dimCol = "lower(trim(provider))"
+		dimCol = NormalizedProviderCaseSQL("provider")
 	}
 
 	conditions := []string{
@@ -285,7 +286,7 @@ func queryCubeDimensionBucketsTx(
 		args = append(args, encodeJSONFilterValues(values))
 	}
 	addIn("analytics_model", normalizeModelFilterValues(filter.Models))
-	addIn("lower(trim(provider))", normalizeLowerFilterValues(filter.Providers))
+	addIn(NormalizedProviderCaseSQL("provider"), NormalizeProviderFilterValues(filter.Providers))
 	addIn("api_key_hash", normalizeFilterValues(filter.APIKeyHashes))
 	addIn("auth_file_snapshot", normalizeFilterValues(filter.AuthFiles))
 	if !filter.IncludeFailed {
@@ -317,7 +318,7 @@ func queryRawDimensionBucketsTx(
 	var dimExpr string
 	switch dimension {
 	case TelemetryDimProvider:
-		dimExpr = "lower(trim(coalesce(nullif(trim(auth_provider_snapshot), ''), provider, '')))"
+		dimExpr = NormalizedEventProviderSQL("")
 	case TelemetryDimCredential:
 		dimExpr = credentialIDExpr
 	default:

@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"net"
 	"net/http"
@@ -17,6 +16,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -462,6 +462,40 @@ func tcpProbeReady(_ context.Context, addr string, timeout time.Duration) bool {
 	return true
 }
 
+// probeError carries only diagnostic metadata, never request headers, response
+// bodies, or the underlying transport error text.
+type probeError struct {
+	Category   string
+	Path       string
+	StatusCode int
+}
+
+func (e *probeError) Error() string { return e.Category }
+
+func isProbeTimeout(err error) bool {
+	var probe *probeError
+	if errors.As(err, &probe) {
+		return probe.Category == "tcp_timeout" || probe.Category == "http_timeout" || probe.Category == "proc_timeout"
+	}
+	var netErr net.Error
+	return errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout())
+}
+
+func tcpProbeReadyErr(ctx context.Context, addr string, timeout time.Duration) error {
+	conn, err := (&net.Dialer{Timeout: timeout}).DialContext(ctx, "tcp", addr)
+	switch {
+	case err == nil:
+		_ = conn.Close()
+		return nil
+	case isProbeTimeout(err):
+		return &probeError{Category: "tcp_timeout"}
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return &probeError{Category: "tcp_refused"}
+	default:
+		return &probeError{Category: "tcp_error"}
+	}
+}
+
 func readinessHTTPClient(interval time.Duration) *http.Client {
 	if interval <= 0 {
 		interval = DefaultReadinessPollInterval
@@ -484,40 +518,63 @@ func newLoopbackNoProxyHTTPClient(timeout time.Duration) *http.Client {
 	}
 }
 
-func probeRuntimeSupervisorHTTPReady(ctx context.Context, client *http.Client, runtimeAddr, runtimeToken string) bool {
-	if strings.TrimSpace(runtimeAddr) == "" || strings.TrimSpace(runtimeToken) == "" {
-		return false
-	}
-	statusReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+runtimeAddr+"/v1/runtime/status", nil)
-	if err != nil {
-		return false
-	}
-	statusReq.Header.Set("Authorization", "Bearer "+runtimeToken)
-	statusReq.Header.Set("X-CPAMP-Runtime-Features", "active-gateway-artifact-v1")
-	resp, err := client.Do(statusReq)
-	if err != nil {
-		return false
-	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
-	_ = resp.Body.Close()
-	if resp.StatusCode == http.StatusOK {
-		return true
-	}
-	if resp.StatusCode != http.StatusNotFound {
-		return false
-	}
+const (
+	runtimeHandshakeProbePath = "/v1/runtime/handshake"
+	runtimeStatusProbePath    = "/v1/runtime/status"
+	healthProbePath           = "/health"
+	trialReadinessProbePath   = "/internal/v1/trial/readiness"
+)
 
-	healthReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+runtimeAddr+"/health", nil)
-	if err != nil {
-		return false
+func httpProbeRequestError(path string, err error) *probeError {
+	category := "http_transport"
+	if isProbeTimeout(err) {
+		category = "http_timeout"
 	}
-	hResp, err := client.Do(healthReq)
-	if err != nil {
-		return false
+	return &probeError{Category: category, Path: path}
+}
+
+func httpProbeStatusError(path string, status int) *probeError {
+	category := "http_status"
+	if status == http.StatusUnauthorized || status == http.StatusForbidden {
+		category = "auth_rejected"
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(hResp.Body, 64*1024))
-	_ = hResp.Body.Close()
-	return hResp.StatusCode == http.StatusOK
+	return &probeError{Category: category, Path: path, StatusCode: status}
+}
+
+func probeRuntimeSupervisorHTTPReady(ctx context.Context, client *http.Client, runtimeAddr, runtimeToken string) bool {
+	return probeRuntimeSupervisorHTTPReadyErr(ctx, client, runtimeAddr, runtimeToken) == nil
+}
+
+func probeRuntimeSupervisorHTTPReadyErr(ctx context.Context, client *http.Client, runtimeAddr, runtimeToken string) error {
+	if strings.TrimSpace(runtimeAddr) == "" || strings.TrimSpace(runtimeToken) == "" {
+		return &probeError{Category: "http_transport", Path: runtimeHandshakeProbePath}
+	}
+	for _, path := range [...]string{runtimeHandshakeProbePath, runtimeStatusProbePath, healthProbePath} {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+runtimeAddr+path, nil)
+		if err != nil {
+			return httpProbeRequestError(path, err)
+		}
+		if path != healthProbePath {
+			req.Header.Set("Authorization", "Bearer "+runtimeToken)
+		}
+		if path == runtimeStatusProbePath {
+			req.Header.Set("X-CPAMP-Runtime-Features", "active-gateway-artifact-v1")
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return httpProbeRequestError(path, err)
+		}
+		// The status alone answers the liveness question. Never let a slow
+		// body consume time intended for the fallback or mask a hard status.
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			return nil
+		}
+		if resp.StatusCode != http.StatusNotFound || path == healthProbePath {
+			return httpProbeStatusError(path, resp.StatusCode)
+		}
+	}
+	return httpProbeStatusError(healthProbePath, http.StatusNotFound)
 }
 
 func managerBootstrapURL(healthURL string) string {

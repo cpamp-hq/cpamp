@@ -213,6 +213,10 @@ func (s *Service) AnalyticsCube(ctx context.Context, req AnalyticsCubeRequest) (
 	if req.IncludeComparison != nil {
 		includeComparison = *req.IncludeComparison
 	}
+	rawFilter, _, err := s.buildAnalyticsFilter(ctx, buildCubeRawFilter(req, req.FromMS, req.ToMS))
+	if err != nil {
+		return nil, err
+	}
 
 	// Read prices and their corresponding cube/raw pricing bands in the same
 	// SQLite snapshot, without waiting on the model-price mutex.
@@ -246,6 +250,7 @@ func (s *Service) AnalyticsCube(ctx context.Context, req AnalyticsCubeRequest) (
 		ctx,
 		tx,
 		req,
+		rawFilter,
 		req.FromMS,
 		req.ToMS,
 		tzName,
@@ -278,6 +283,7 @@ func (s *Service) AnalyticsCube(ctx context.Context, req AnalyticsCubeRequest) (
 			ctx,
 			tx,
 			req,
+			rawFilter,
 			current,
 			tzName,
 			loc,
@@ -367,6 +373,7 @@ func (s *Service) loadCubeWindow(
 	ctx context.Context,
 	tx *sql.Tx,
 	req AnalyticsCubeRequest,
+	filter store.AnalyticsFilter,
 	fromMS int64,
 	toMS int64,
 	tzName string,
@@ -392,7 +399,7 @@ func (s *Service) loadCubeWindow(
 		rawCoverage.RawEventCount = rawCount
 	}
 
-	eventOnlyFilters := hasCubeEventOnlyFilters(req)
+	eventOnlyFilters := hasCubeEventOnlyFilters(filter)
 	partialHourWindow := fromMS%cubeHourMS != 0 || toMS%cubeHourMS != 0
 	subHourOffset := locationHasSubHourOffset(loc, fromMS, toMS)
 	rawBucketMS := cubeHourMS
@@ -444,7 +451,8 @@ func (s *Service) loadCubeWindow(
 				}
 				historicalBandingPartial = cubeRes.Coverage.HistoricalBandingPartial
 				for _, edgeRange := range rawEdgeRanges {
-					rawFilter := buildCubeRawFilter(req, edgeRange.fromMS, edgeRange.toMS)
+					rawFilter := filter
+					rawFilter.FromMS, rawFilter.ToMS = edgeRange.fromMS, edgeRange.toMS
 					rawFilter.AggregateRowLimit = maxSourceRows - len(sourceRows) + 1
 					edgeRows, edgeErr := usageeventrepo.QueryCubeRowsWithBucketTx(ctx, tx, rawFilter, rawBucketMS)
 					if edgeErr != nil {
@@ -466,7 +474,8 @@ func (s *Service) loadCubeWindow(
 	if source == "" {
 		source = cubeSourceRaw
 		partialEdgeAggregated = false
-		rawFilter := buildCubeRawFilter(req, fromMS, toMS)
+		rawFilter := filter
+		rawFilter.FromMS, rawFilter.ToMS = fromMS, toMS
 		rawFilter.AggregateRowLimit = maxSourceRows + 1
 		rawRows, rawErr := usageeventrepo.QueryCubeRowsWithBucketTx(ctx, tx, rawFilter, rawBucketMS)
 		if rawErr != nil {
@@ -891,6 +900,7 @@ func (s *Service) buildCubeComparison(
 	ctx context.Context,
 	tx *sql.Tx,
 	req AnalyticsCubeRequest,
+	filter store.AnalyticsFilter,
 	current cubeWindowResult,
 	tzName string,
 	loc *time.Location,
@@ -940,6 +950,7 @@ func (s *Service) buildCubeComparison(
 		ctx,
 		tx,
 		req,
+		filter,
 		prevFromMS,
 		prevToMS,
 		tzName,
@@ -1194,25 +1205,24 @@ func cubeRegularOutputTokens(billingModel, analyticsModel, provider string, outp
 	return 0
 }
 
-func hasCubeEventOnlyFilters(req AnalyticsCubeRequest) bool {
-	return strings.TrimSpace(req.SearchQuery) != "" ||
-		strings.TrimSpace(req.SearchAPIKeyHash) != "" ||
-		req.Filters.MinLatencyMS > 0 ||
-		strings.TrimSpace(req.Filters.CacheStatus) != "" ||
-		strings.TrimSpace(req.Filters.ClientCategory) != "" ||
-		hasNonEmptyString(req.Filters.ClientCategories) ||
-		strings.TrimSpace(req.Filters.FailCode) != "" ||
-		hasNonEmptyString(req.Filters.FailCodes) ||
-		hasNonEmptyString(req.Filters.Accounts) ||
-		hasNonEmptyString(req.Filters.CredentialIDs) ||
-		hasNonEmptyString(req.Filters.AuthIndices) ||
-		hasNonEmptyString(req.Filters.SourceHashes) ||
-		hasNonEmptyString(req.Filters.ProjectIDs) ||
-		hasNonEmptyString(req.Filters.RequestTypes) ||
-		hasNonEmptyString(req.Filters.HeaderErrorKinds) ||
-		hasNonEmptyString(req.Filters.HeaderErrorCodes) ||
-		hasNonEmptyString(req.Filters.HeaderQuotaPlans) ||
-		hasNonEmptyString(req.Filters.HeaderTraceIDs)
+func hasCubeEventOnlyFilters(filter store.AnalyticsFilter) bool {
+	return len(filter.CredentialScopes) > 0 ||
+		strings.TrimSpace(filter.SearchQuery) != "" ||
+		strings.TrimSpace(filter.SearchAPIKeyHash) != "" ||
+		filter.MinLatencyMS > 0 ||
+		strings.TrimSpace(filter.CacheStatus) != "" ||
+		hasNonEmptyString(filter.ClientCategories) ||
+		hasNonEmptyString(filter.FailCodes) ||
+		hasNonEmptyString(filter.Accounts) ||
+		hasNonEmptyString(filter.CredentialIDs) ||
+		hasNonEmptyString(filter.AuthIndices) ||
+		hasNonEmptyString(filter.SourceHashes) ||
+		hasNonEmptyString(filter.ProjectIDs) ||
+		hasNonEmptyString(filter.RequestTypes) ||
+		hasNonEmptyString(filter.HeaderErrorKinds) ||
+		hasNonEmptyString(filter.HeaderErrorCodes) ||
+		hasNonEmptyString(filter.HeaderQuotaPlans) ||
+		hasNonEmptyString(filter.HeaderTraceIDs)
 }
 
 func hasNonEmptyString(values []string) bool {

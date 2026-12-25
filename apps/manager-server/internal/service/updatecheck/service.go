@@ -60,17 +60,17 @@ type Status struct {
 	SelfUpdate        *SelfUpdateStatus `json:"self_update,omitempty"`
 }
 type Service struct {
-	mu                sync.Mutex
-	store             Store
-	current, commit   string
-	automatic         bool
-	loaded            bool
-	persistenceFailed bool
-	state             State
-	client            *http.Client
-	indexURL          string
-	releaseBaseURL    string
-	releaseURL        func(string) string
+	mu                          sync.Mutex
+	store                       Store
+	current, commit             string
+	automatic                   bool
+	loaded                      bool
+	persistenceFailed           bool
+	state                       State
+	client                      *http.Client
+	indexURL                    string
+	releaseBaseURL              string
+	releaseURL                  func(string) string
 	detectDeployment            func() string
 	now                         func() time.Time
 	nowFn                       atomic.Pointer[func() time.Time]
@@ -95,6 +95,7 @@ type Service struct {
 	asyncRunningAttemptID    string
 	asyncFinalizingAttemptID string
 	asyncLocalHold           bool
+	rollbackHoldAttemptID    string
 	asyncClosing             bool
 	asyncLifecycleCtx        context.Context
 	asyncLifecycleCancel     context.CancelFunc
@@ -105,7 +106,11 @@ type Service struct {
 	asyncLogger              func(format string, args ...any)
 	postFreezeInitHook       atomic.Pointer[func(context.Context) error]
 	postFreezeAfterRelease   atomic.Pointer[func(context.Context)]
+	activationSettled        atomic.Pointer[func()]
+	trialSettleRetryActive   atomic.Bool
+	recoveryMu               sync.Mutex
 }
+
 func resolveIndexURL() string {
 	if value := strings.TrimSpace(os.Getenv("CPAMP_UPDATE_INDEX_URL")); value != "" {
 		return value
@@ -461,6 +466,7 @@ func (s *Service) persistChannelDirectLocked(ctx context.Context, p string) erro
 	}
 	return nil
 }
+
 type classifiedFetchError struct {
 	code string
 	msg  string

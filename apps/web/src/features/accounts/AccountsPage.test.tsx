@@ -1,5 +1,5 @@
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
-import { isValidElement, StrictMode } from 'react';
+import { isValidElement, StrictMode, type ComponentProps } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import enLocale from '@/i18n/locales/en.json';
 import ruLocale from '@/i18n/locales/ru.json';
@@ -113,6 +113,7 @@ type AnalyticsRequestForTest = {
   filters?: {
     auth_files?: string[];
     auth_indices?: string[];
+    providers?: string[];
   };
   include?: {
     events_page?: unknown;
@@ -5931,6 +5932,91 @@ describe('AccountsPage replacement flows', () => {
     );
   });
 
+  it('scopes overview and diagnostic analytics to the selected provider and links to monitoring', async () => {
+    mocks.panelFeatureAvailability = {
+      checking: false,
+      managerServiceBase: 'http://manager.local:18317',
+      requestMonitoringAvailable: true,
+      serverCodexInspectionAvailable: false,
+    };
+    const renderer = await renderAccountsPage();
+    await act(async () => {
+      findDetailButtonByName(renderer, 'codex.json').props.onClick();
+    });
+    await flushPromises();
+    const overview = mocks.getAnalytics.mock.calls.find(
+      ([, , request]) => (request as AnalyticsRequestForTest).include?.account_stats
+    );
+    expect(overview?.[2]).toEqual(expect.objectContaining({
+      filters: expect.objectContaining({ providers: ['codex'], auth_files: ['codex.json'] }),
+    }));
+
+    await act(async () => {
+      findHostButtonByText(renderer, 'accounts.detail_tab_diagnostics').props.onClick();
+    });
+    await flushPromises();
+    const diagnostics = mocks.getAnalytics.mock.calls.find(
+      ([, , request]) => (request as AnalyticsRequestForTest).include?.events_page
+    );
+    expect(diagnostics?.[2]).toEqual(expect.objectContaining({
+      filters: expect.objectContaining({ providers: ['codex'], auth_files: ['codex.json'] }),
+    }));
+    const tab = renderer.root.findByType(AccountDiagnosticsTab);
+    const link = tab.findAllByType('a').find((node) => node.props.href?.startsWith('#/monitoring?'));
+    expect(new URLSearchParams(link?.props.href.split('?')[1]).get('provider')).toBe('codex');
+
+    let unknownRenderer: ReactTestRenderer;
+    await act(async () => {
+      const props = tab.props as ComponentProps<typeof AccountDiagnosticsTab>;
+      unknownRenderer = create(
+        <AccountDiagnosticsTab {...props} row={{ ...props.row, provider: 'unknown' }} />
+      );
+    });
+    const unknownLink = unknownRenderer!.root.findAllByType('a').find(
+      (node) => node.props.href?.startsWith('#/monitoring?')
+    );
+    expect(new URLSearchParams(unknownLink?.props.href.split('?')[1]).has('provider')).toBe(false);
+    await act(async () => unknownRenderer!.unmount());
+  });
+
+  it('reloads overview and diagnostics when the selected credential provider changes', async () => {
+    mocks.panelFeatureAvailability = {
+      checking: false,
+      managerServiceBase: 'http://manager.local:18317',
+      requestMonitoringAvailable: true,
+      serverCodexInspectionAvailable: false,
+    };
+    const original = makeCodexFile('codex.json', 'auth-1', 'account@example.com');
+    mocks.files = [original];
+    const renderer = await renderAccountsPage();
+    await act(async () => { findDetailButtonByName(renderer, 'codex.json').props.onClick(); });
+    await flushPromises();
+    mocks.getAnalytics.mockClear();
+
+    await act(async () => {
+      mocks.files = [{ ...original, provider: 'grok', type: 'grok' }];
+      renderer.update(<AccountsPage />);
+    });
+    await flushPromises();
+    expect(mocks.getAnalytics.mock.calls.some(([, , request]) => {
+      const analytics = request as AnalyticsRequestForTest;
+      return !analytics.include?.events_page && analytics.filters?.providers?.includes('xai');
+    })).toBe(true);
+
+    await act(async () => { findHostButtonByText(renderer, 'accounts.detail_tab_diagnostics').props.onClick(); });
+    await flushPromises();
+    mocks.getAnalytics.mockClear();
+    await act(async () => {
+      mocks.files = [{ ...original, provider: 'gemini_cli', type: 'gemini_cli' }];
+      renderer.update(<AccountsPage />);
+    });
+    await flushPromises();
+    expect(mocks.getAnalytics.mock.calls.some(([, , request]) => {
+      const analytics = request as AnalyticsRequestForTest;
+      return Boolean(analytics.include?.events_page) && analytics.filters?.providers?.includes('gemini-cli');
+    })).toBe(true);
+  });
+
   it('uses a newer successful request instead of a stale local inspection conclusion', async () => {
     mocks.location = { pathname: '/accounts', search: '' };
     mocks.panelFeatureAvailability = {
@@ -11547,6 +11633,7 @@ describe('AccountsPage replacement flows', () => {
     expect(overviewRequest?.filters).toEqual({
       auth_files: ['codex.json'],
       auth_indices: ['auth-1'],
+      providers: ['codex'],
     });
   });
 
@@ -17179,6 +17266,7 @@ describe('AccountsPage replacement flows', () => {
     expect(eventRequest?.filters).toEqual({
       auth_files: ['codex.json'],
       auth_indices: ['auth-1'],
+      providers: ['codex'],
     });
     expect(eventRequest?.include).toMatchObject({
       summary: true,
@@ -17492,7 +17580,9 @@ describe('AccountsPage replacement flows', () => {
     const monitoringLink = renderer.root
       .findAll((node) => node.type === 'a')
       .find((node) => String(node.props.href).startsWith('#/monitoring?'));
-    expect(monitoringLink?.props.href).toBe('#/monitoring?auth_file=codex.json&auth_index=auth-1');
+    expect(monitoringLink?.props.href).toBe(
+      '#/monitoring?auth_file=codex.json&auth_index=auth-1&provider=codex'
+    );
     expect(treeText(renderer)).not.toContain('accounts.detail_diagnostic_candidate_evidence');
   });
 

@@ -253,9 +253,13 @@ vi.mock('@/hooks/useRequestMonitoringAvailability', () => ({
 vi.mock('@/components/common/PageTransitionLayer', () => ({
   usePageTransitionLayer: () => null,
 }));
-vi.mock('@/components/common/useDatabaseMaintenance', () => ({
-  useDatabaseMaintenance: () => ({ status: null }),
-}));
+vi.mock('@/components/common/useDatabaseMaintenance', async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return {
+    ...actual,
+    useDatabaseMaintenance: () => ({ status: null }),
+  };
+});
 
 vi.mock('@/components/quota', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/components/quota')>();

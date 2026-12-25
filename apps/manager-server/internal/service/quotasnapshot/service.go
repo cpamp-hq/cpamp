@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/codexquota"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/credentiallineage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	quotasnapshotrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/quotasnapshot"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
@@ -504,7 +505,15 @@ func (s *Service) Query(ctx context.Context, req QueryRequest) (QueryResponse, e
 	if nowMS <= 0 {
 		nowMS = s.now().UnixMilli()
 	}
-	items := make([]QueryItem, 0, len(req.Accounts))
+	type validatedQueryAccount struct {
+		account    QueryAccount
+		provider   string
+		accountKey string
+	}
+	validated := make([]validatedQueryAccount, 0, len(req.Accounts))
+	scopeTargets := make([]credentiallineage.ScopeTarget, 0, len(req.Accounts))
+	providers := make([]string, 0, len(req.Accounts))
+	seenProviders := make(map[string]struct{}, len(req.Accounts))
 	for _, account := range req.Accounts {
 		if strings.TrimSpace(account.RowKey) == "" {
 			return QueryResponse{}, errors.New("row_key is required")
@@ -517,6 +526,40 @@ func (s *Service) Query(ctx context.Context, req QueryRequest) (QueryResponse, e
 		if !ok {
 			return QueryResponse{}, errors.New("account identity is required")
 		}
+		validated = append(validated, validatedQueryAccount{
+			account:    account,
+			provider:   provider,
+			accountKey: accountKey,
+		})
+		scopeTargets = append(scopeTargets, credentiallineage.ScopeTarget{
+			Provider:          provider,
+			AuthIndex:         account.Account.AuthIndex,
+			FileName:          account.Account.AuthFileSnapshot,
+			AccountSnapshot:   account.Account.AccountSnapshot,
+			AccountIDSnapshot: account.Account.AuthAccountIDSnapshot,
+			ProjectIDSnapshot: account.Account.AuthProjectIDSnapshot,
+		})
+		if _, exists := seenProviders[provider]; !exists {
+			seenProviders[provider] = struct{}{}
+			providers = append(providers, provider)
+		}
+	}
+	var scopes []credentiallineage.CredentialHistoryScope
+	if s.store.CredentialLineage != nil {
+		graph, err := s.store.LoadActiveCredentialLineageGraph(ctx, providers...)
+		if err != nil {
+			return QueryResponse{}, err
+		}
+		if !graph.Empty() {
+			scopes = graph.ResolveScopesBatch(scopeTargets)
+		}
+	}
+
+	items := make([]QueryItem, 0, len(validated))
+	for index, target := range validated {
+		account := target.account
+		provider := target.provider
+		accountKey := target.accountKey
 		candidates, err := s.store.QuotaSnapshots.ListCandidates(ctx, accountKey, provider, maxSnapshotsPerQuery)
 		if err != nil {
 			return QueryResponse{}, err
@@ -535,75 +578,29 @@ func (s *Service) Query(ctx context.Context, req QueryRequest) (QueryResponse, e
 				return QueryResponse{}, legacyErr
 			}
 		}
-		stateByID := make(map[int64]model.AccountQuotaWindowState, len(states))
-		for _, state := range states {
-			stateByID[state.ID] = state
-		}
-		explicitScopedCandidates := make(map[string]struct{})
-		for _, candidate := range candidates {
-			state, hasState := stateByID[candidate.LogicalWindowID]
-			if hasState && state.Availability == "inactive" {
-				continue
-			}
-			scope := codexquota.ScopeFromFields(
-				candidate.ModelScopeKind,
-				candidate.ModelScopeKey,
-				unmarshalStringList(candidate.ModelIDsJSON),
+		candidates, states = normalizeCodexForQuery(provider, candidates, states)
+		selected := selectWindows(candidates, states, nowMS)
+		var windows []Window
+		if index < len(scopes) && len(scopes[index].Ancestors) > 0 {
+			windows, err = s.bridgeLineageQuotaHistory(
+				ctx,
+				accountKey,
+				provider,
+				scopes[index],
+				selected,
+				states,
+				nowMS,
+				req.IncludeInactive,
 			)
-			if provider == "codex" && scope.Kind != "all" {
-				explicitScopedCandidates[codexQueryScopeKey(candidate.ProviderWindowID, candidate.WindowKind, scope)] = struct{}{}
+			if err != nil {
+				return QueryResponse{}, err
 			}
+		} else {
+			windows = mergeLifecycleWindows(selected, states, nowMS, req.IncludeInactive)
 		}
-		normalizedCandidates := candidates[:0]
-		for index := range candidates {
-			state, hasState := stateByID[candidates[index].LogicalWindowID]
-			if hasState && state.Availability == "inactive" {
-				normalizedCandidates = append(normalizedCandidates, candidates[index])
-				continue
-			}
-			wasLegacyScoped := normalizeCodexSnapshotForQuery(&candidates[index])
-			if wasLegacyScoped {
-				scope := codexquota.ScopeFromFields(
-					candidates[index].ModelScopeKind,
-					candidates[index].ModelScopeKey,
-					unmarshalStringList(candidates[index].ModelIDsJSON),
-				)
-				if _, exists := explicitScopedCandidates[codexQueryScopeKey(candidates[index].ProviderWindowID, candidates[index].WindowKind, scope)]; exists {
-					continue
-				}
-			}
-			normalizedCandidates = append(normalizedCandidates, candidates[index])
-		}
-		candidates = normalizedCandidates
-		explicitScopedStates := make(map[string]struct{})
-		for _, state := range states {
-			if state.Availability == "inactive" {
-				continue
-			}
-			scope := codexquota.ScopeFromFields(state.ModelScopeKind, state.ModelScopeKey, unmarshalStringList(state.ModelIDsJSON))
-			if provider == "codex" && scope.Kind != "all" {
-				explicitScopedStates[codexQueryScopeKey(state.ProviderWindowID, state.WindowKind, scope)] = struct{}{}
-			}
-		}
-		normalizedStates := states[:0]
-		for index := range states {
-			if states[index].Availability == "inactive" {
-				normalizedStates = append(normalizedStates, states[index])
-				continue
-			}
-			wasLegacyScoped := normalizeCodexWindowStateForQuery(&states[index])
-			if wasLegacyScoped {
-				scope := codexquota.ScopeFromFields(states[index].ModelScopeKind, states[index].ModelScopeKey, unmarshalStringList(states[index].ModelIDsJSON))
-				if _, exists := explicitScopedStates[codexQueryScopeKey(states[index].ProviderWindowID, states[index].WindowKind, scope)]; exists {
-					continue
-				}
-			}
-			normalizedStates = append(normalizedStates, states[index])
-		}
-		states = normalizedStates
 		items = append(items, QueryItem{
 			RowKey: account.RowKey, AccountKey: accountKey, Provider: provider,
-			Windows: mergeLifecycleWindows(selectWindows(candidates, states, nowMS), states, nowMS, req.IncludeInactive),
+			Windows: windows,
 		})
 	}
 	return QueryResponse{GeneratedAtMS: nowMS, Items: items}, nil
@@ -1184,14 +1181,18 @@ func selectWindows(
 		}
 		result = append(result, window)
 	}
-	sort.SliceStable(result, func(i, j int) bool {
-		left, right := windowSortRank(result[i]), windowSortRank(result[j])
+	sortWindows(result)
+	return result
+}
+
+func sortWindows(windows []Window) {
+	sort.SliceStable(windows, func(i, j int) bool {
+		left, right := windowSortRank(windows[i]), windowSortRank(windows[j])
 		if left != right {
 			return left < right
 		}
-		return result[i].ProviderWindowID < result[j].ProviderWindowID
+		return windows[i].ProviderWindowID < windows[j].ProviderWindowID
 	})
-	return result
 }
 
 func mergeLifecycleWindows(

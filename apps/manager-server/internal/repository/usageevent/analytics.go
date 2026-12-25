@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,6 +46,7 @@ type AnalyticsFilter struct {
 	CredentialIDs    []string
 	AuthFiles        []string
 	AuthIndices      []string
+	CredentialScopes CredentialScopeFilter
 	APIKeyHashes     []string
 	SourceHashes     []string
 	ProjectIDs       []string
@@ -276,6 +278,12 @@ type AccountWindowUsageQuery struct {
 	AuthProjectIDSnapshot string
 	Source                string
 	AuthIndex             string
+	// Lineage marks a clipped ancestor branch. Its primary and legacy keys
+	// are coalesced with sibling branches after legacy ownership is checked.
+	Lineage bool
+	// IncludeRawFirstSeen is used by lifetime history, which reads exact event
+	// timestamps rather than daily rows that only retain the last timestamp.
+	IncludeRawFirstSeen bool
 	// LegacyAccountKey is populated only after the shared Codex identity
 	// compatibility check. LegacyAccountKeyChecked distinguishes an explicitly
 	// blocked check from a non-Codex/legacy target that needs no compatibility
@@ -301,6 +309,7 @@ type AccountWindowModelStat struct {
 	CacheReadTokens     int64
 	CacheCreationTokens int64
 	TotalTokens         int64
+	FirstSeenMS          int64
 	LastSeenMS          int64
 }
 
@@ -1768,12 +1777,24 @@ func (r *repository) AccountWindowModelStats(ctx context.Context, windows []Acco
 	if err != nil {
 		return nil, err
 	}
+	grouped := make(AccountWindowStatsAccumulator)
+	for batch := range slices.Chunk(CoalesceLineageAccountWindows(resolvedWindows), AccountWindowTargetBatchSize) {
+		if err := mergeRawAccountWindowStats(ctx, tx, batch, grouped); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return grouped.Rows(), nil
+}
 
-	values := make([]string, 0, len(resolvedWindows))
-	args := make([]any, 0, len(resolvedWindows)*5)
-	for _, window := range resolvedWindows {
+func mergeRawAccountWindowStats(ctx context.Context, tx *sql.Tx, windows []AccountWindowUsageQuery, grouped AccountWindowStatsAccumulator) error {
+	values := make([]string, 0, len(windows))
+	args := make([]any, 0, len(windows)*6)
+	for _, window := range windows {
 		accountKey, legacyAccountKey := accountWindowQueryKeys(window)
-		values = append(values, "(?, ?, ?, ?, ?)")
+		values = append(values, "(?, ?, ?, ?, ?, ?)")
 		args = append(
 			args,
 			window.RequestIndex,
@@ -1781,11 +1802,12 @@ func (r *repository) AccountWindowModelStats(ctx context.Context, windows []Acco
 			window.ToMS,
 			accountKey,
 			legacyAccountKey,
+			window.IncludeRawFirstSeen,
 		)
 	}
 
 	rows, err := tx.QueryContext(ctx, pricingBandedUsageEventsCTE+`, window_targets(
-	request_index, from_ms, to_ms, account_key, legacy_account_key
+	request_index, from_ms, to_ms, account_key, legacy_account_key, include_first_seen
 ) as (
 	values `+strings.Join(values, ",")+`
 )
@@ -1811,7 +1833,7 @@ select
 	coalesce(sum(`+longCacheReadExpr+`), 0),
 	coalesce(sum(`+longCacheCreationExpr+`), 0),
 	coalesce(sum(e.total_tokens), 0),
-	max(e.timestamp_ms)
+	min(case when w.include_first_seen then e.timestamp_ms else 0 end), max(e.timestamp_ms)
 from window_targets w
 	join banded_usage_events e
 		on e.timestamp_ms >= w.from_ms
@@ -1820,49 +1842,10 @@ from window_targets w
 	group by w.request_index, e.analytics_model_value, billing_model, e.pricing_model_value, e.context_threshold_tokens_value, coalesce(e.service_tier, '')
 order by w.request_index, max(e.timestamp_ms) desc`, args...)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	stats := make([]AccountWindowModelStat, 0)
-	for rows.Next() {
-		var stat AccountWindowModelStat
-		if err := rows.Scan(
-			&stat.RequestIndex,
-			&stat.Model,
-			&stat.BillingModel,
-			&stat.PricingModel,
-			&stat.ContextThresholdTokens,
-			&stat.ServiceTier,
-			&stat.Calls,
-			&stat.SuccessCalls,
-			&stat.FailureCalls,
-			&stat.InputTokens,
-			&stat.OutputTokens,
-			&stat.ReasoningTokens,
-			&stat.CachedTokens,
-			&stat.CacheReadTokens,
-			&stat.CacheCreationTokens,
-			&stat.LongInputTokens,
-			&stat.LongOutputTokens,
-			&stat.LongCachedTokens,
-			&stat.LongCacheReadTokens,
-			&stat.LongCacheCreationTokens,
-			&stat.TotalTokens,
-			&stat.LastSeenMS,
-		); err != nil {
-			return nil, err
-		}
-		stats = append(stats, stat)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return stats, nil
+	defer rows.Close()
+	return grouped.Scan(rows)
 }
 
 // ResolveAccountWindowLegacyKeys prepares account-window targets with the
@@ -1906,6 +1889,8 @@ func ResolveAccountWindowLegacyKeys(
 		if _, conflicted := legacyConflicts[result.key]; conflicted {
 			continue
 		}
+		// Ownership is the Workspace/member, not the file, auth index, or
+		// request index. Sibling credential eras are not separate owners.
 		ownerKey := codexLegacyOwnerKey(*window)
 		if owner, ok := legacyOwners[result.key]; ok && owner != ownerKey {
 			legacyConflicts[result.key] = struct{}{}
@@ -2090,7 +2075,7 @@ order by max(timestamp_ms) desc, count(*) desc`, args...)
 
 func (r *repository) CredentialTimelineWithFilter(ctx context.Context, filter AnalyticsFilter, granularity string, location *time.Location) ([]CredentialTimelinePoint, error) {
 	coreFromMS, coreToMS := usage.AnalyticsFullUTCHourRange(filter.FromMS, filter.ToMS)
-	if coreFromMS >= coreToMS || !usage.CanMapUTCWholeHours(coreFromMS, coreToMS, granularity, location) {
+	if len(filter.CredentialScopes) > 0 || coreFromMS >= coreToMS || !usage.CanMapUTCWholeHours(coreFromMS, coreToMS, granularity, location) {
 		return r.credentialTimelineRawWithFilter(ctx, filter, granularity, location)
 	}
 
@@ -2967,60 +2952,60 @@ func (r *repository) LatestHeaderSnapshots(ctx context.Context, sinceMS int64, l
 		return nil, nil
 	}
 	rows, err := r.db.QueryContext(ctx, `with candidates as (
-	select
-		id,
-		event_hash,
-		timestamp_ms,
-		coalesce(model, '') as model,
-		`+usageidentity.SQLRequestAnalyticsModelExpression("model", "requested_model")+` as analytics_model,
-		coalesce(requested_model, '') as requested_model,
-		coalesce(resolved_model, '') as resolved_model,
-		coalesce(auth_file_snapshot, '') as auth_file_snapshot,
-		coalesce(auth_index, '') as auth_index,
-		coalesce(account_snapshot, '') as account_snapshot,
-		coalesce(auth_label_snapshot, '') as auth_label_snapshot,
-		coalesce(nullif(auth_provider_snapshot, ''), provider, '') as auth_provider_snapshot,
-		coalesce(auth_account_id_snapshot, '') as auth_account_id_snapshot,
-		coalesce(auth_project_id_snapshot, '') as auth_project_id_snapshot,
-		coalesce(source, '') as source,
-		coalesce(source_hash, '') as source_hash,
-		coalesce(response_metadata_json, '') as response_metadata_json,
-		header_quota_recover_at_ms,
-		header_quota_used_percent,
-		coalesce(header_quota_plan_type, '') as header_quota_plan_type,
-		coalesce(header_error_kind, '') as header_error_kind,
-		coalesce(header_error_code, '') as header_error_code,
-		coalesce(header_trace_id, '') as header_trace_id,
-		case
-			when coalesce(auth_file_snapshot, '') <> '' and coalesce(auth_index, '') <> '' then coalesce(auth_file_snapshot, '') || '::' || coalesce(auth_index, '')
-			when coalesce(auth_file_snapshot, '') <> '' then 'file::' || coalesce(auth_file_snapshot, '')
-			when coalesce(auth_index, '') <> '' then 'auth::' || coalesce(auth_index, '')
-			when coalesce(account_snapshot, '') <> '' then 'account::' || lower(coalesce(account_snapshot, ''))
-			when coalesce(source_hash, '') <> '' then 'source::' || coalesce(source_hash, '')
-			else 'event::' || event_hash
-		end as snapshot_key
+	select `+headerSnapshotColumns+`, `+HeaderSnapshotKeySQL("", "provider")+` as snapshot_key
 	from usage_events
-	where timestamp_ms >= ?
-	and (
-		coalesce(response_metadata_json, '') <> ''
-		or header_quota_recover_at_ms is not null
-		or header_quota_used_percent is not null
-		or coalesce(header_quota_plan_type, '') <> ''
-		or coalesce(header_error_kind, '') <> ''
-		or coalesce(header_error_code, '') <> ''
-		or coalesce(header_trace_id, '') <> ''
-	)
-	and (
-		coalesce(auth_file_snapshot, '') <> ''
-		or coalesce(auth_index, '') <> ''
-		or coalesce(account_snapshot, '') <> ''
-		or coalesce(source_hash, '') <> ''
-	)
+	where timestamp_ms >= ? and `+headerBearingSQL+`
+	and (coalesce(auth_file_snapshot, '') <> '' or coalesce(auth_index, '') <> ''
+		or coalesce(account_snapshot, '') <> '' or coalesce(source_hash, '') <> '')
 ), ranked as (
 	select *, row_number() over (partition by snapshot_key order by timestamp_ms desc, id desc) as rn
 	from candidates
 )
-select
+select `+headerSnapshotResultColumns+` from ranked
+where rn = 1 order by timestamp_ms desc, id desc limit ?`, sinceMS, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanHeaderSnapshots(rows)
+}
+
+var headerSnapshotColumns = `
+	id,
+	event_hash,
+	timestamp_ms,
+	coalesce(model, '') as model,
+	`+usageidentity.SQLRequestAnalyticsModelExpression("model", "requested_model")+` as analytics_model,
+	coalesce(requested_model, '') as requested_model,
+	coalesce(resolved_model, '') as resolved_model,
+	coalesce(auth_file_snapshot, '') as auth_file_snapshot,
+	coalesce(auth_index, '') as auth_index,
+	coalesce(account_snapshot, '') as account_snapshot,
+	coalesce(auth_label_snapshot, '') as auth_label_snapshot,
+	coalesce(nullif(trim(auth_provider_snapshot), ''), provider, '') as auth_provider_snapshot,
+	coalesce(auth_account_id_snapshot, '') as auth_account_id_snapshot,
+	coalesce(auth_project_id_snapshot, '') as auth_project_id_snapshot,
+	coalesce(source, '') as source,
+	coalesce(source_hash, '') as source_hash,
+	coalesce(response_metadata_json, '') as response_metadata_json,
+	header_quota_recover_at_ms,
+	header_quota_used_percent,
+	coalesce(header_quota_plan_type, '') as header_quota_plan_type,
+	coalesce(header_error_kind, '') as header_error_kind,
+	coalesce(header_error_code, '') as header_error_code,
+	coalesce(header_trace_id, '') as header_trace_id`
+
+const headerBearingSQL = `(
+	coalesce(response_metadata_json, '') <> ''
+	or header_quota_recover_at_ms is not null
+	or header_quota_used_percent is not null
+	or coalesce(header_quota_plan_type, '') <> ''
+	or coalesce(header_error_kind, '') <> ''
+	or coalesce(header_error_code, '') <> ''
+	or coalesce(header_trace_id, '') <> ''
+)`
+
+const headerSnapshotResultColumns = `
 	id,
 	event_hash,
 	timestamp_ms,
@@ -3043,17 +3028,63 @@ select
 	header_quota_plan_type,
 	header_error_kind,
 	header_error_code,
-	header_trace_id
-from ranked
-where rn = 1
-order by timestamp_ms desc, id desc
-limit ?`, sinceMS, limit)
+	header_trace_id`
+
+// HeaderSnapshotKeySQL keeps exact filenames while coalescing equivalent index
+// and provider spellings. Rows without file evidence keep their existing key.
+func HeaderSnapshotKeySQL(prefix, fallbackProvider string) string {
+	file := "coalesce(nullif(" + prefix + "auth_file_snapshot, ''), " + prefix + "source, '')"
+	index := "lower(trim(coalesce(" + prefix + "auth_index, '')))"
+	provider := NormalizedProviderCaseSQL("coalesce(nullif(trim(" + prefix + "auth_provider_snapshot), ''), " + fallbackProvider + ", '')")
+	return "case when " + file + " <> '' and (" + index + " <> '' or coalesce(" + prefix + "auth_file_snapshot, '') <> '')" +
+		" then json_array(" + file + ", " + index + ", " + provider + ") else " + usageprojection.SnapshotKeyExpression(prefix) + " end"
+}
+
+// LatestHeaderSnapshotsForScopes applies inclusive era bounds before picking
+// a winner. This is intentionally independent of the latest-only projection.
+func (r *repository) LatestHeaderSnapshotsForScopes(ctx context.Context, fromMS int64, scopes CredentialScopeFilter) ([]HeaderSnapshot, error) {
+	if len(scopes) == 0 {
+		return nil, nil
+	}
+	encoded, err := json.Marshal(scopes)
+	if err != nil {
+		return nil, err
+	}
+	match := ` and e.auth_index collate nocase = t.auth_index
+		and e.timestamp_ms >= t.from_ms and e.timestamp_ms <= t.until_ms
+		and ` + NormalizedEventProviderSQL("e.") + ` = t.provider
+		and ` + headerBearingSQL + ` order by e.timestamp_ms desc, e.id desc limit 1)`
+	rows, err := r.db.QueryContext(ctx, `with scope_targets as (
+		select key as scope_id, value ->> '$.file' as file, value ->> '$.index' as auth_index,
+			`+NormalizedProviderCaseSQL("value ->> '$.provider'")+` as provider,
+			max(?, coalesce(value ->> '$.min_ms', 0)) as from_ms,
+			coalesce(value ->> '$.max_ms', 9223372036854775807) as until_ms
+		from json_each(?)
+	), candidates as (
+		select t.scope_id, (select e.id from usage_events e
+			where e.auth_file_snapshot collate nocase = t.file and e.auth_file_snapshot = t.file`+match+` as id
+		from scope_targets t
+		union all
+		select t.scope_id, (select e.id from usage_events e
+			where e.source collate nocase = t.file and e.source = t.file
+			and coalesce(e.auth_file_snapshot, '') = ''`+match+` as id
+		from scope_targets t
+	), ranked as (
+		select e.id, row_number() over (partition by c.scope_id order by e.timestamp_ms desc, e.id desc) as rn
+		from candidates c join usage_events e on e.id = c.id
+	)
+	select `+headerSnapshotColumns+` from usage_events
+	where id in (select id from ranked where rn = 1)
+	order by timestamp_ms desc, id desc`, fromMS, string(encoded))
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	return scanHeaderSnapshots(rows)
+}
 
-	items := make([]HeaderSnapshot, 0, limit)
+func scanHeaderSnapshots(rows *sql.Rows) ([]HeaderSnapshot, error) {
+	var items []HeaderSnapshot
 	for rows.Next() {
 		var item HeaderSnapshot
 		var responseMetadataJSON string
@@ -3229,8 +3260,12 @@ func analyticsWhere(filter AnalyticsFilter) (string, []any) {
 	addProviderCondition(filter.Providers, &conditions, &args)
 	addAccountCondition(filter.Accounts, &conditions, &args)
 	addInCondition(credentialIDExpr, filter.CredentialIDs)
-	addInCondition("auth_file_snapshot", filter.AuthFiles)
-	addInCondition("auth_index", filter.AuthIndices)
+	if len(filter.CredentialScopes) > 0 {
+		conditions, args = filter.CredentialScopes.AppendEventConditions("", conditions, args)
+	} else {
+		addInCondition("auth_file_snapshot", filter.AuthFiles)
+		addInCondition("auth_index", filter.AuthIndices)
+	}
 	addInCondition("api_key_hash", filter.APIKeyHashes)
 	addInCondition("source_hash", filter.SourceHashes)
 	addInCondition(usageidentity.SQLProjectIDSnapshotExpression(""), filter.ProjectIDs)
@@ -3278,12 +3313,12 @@ func analyticsWhere(filter AnalyticsFilter) (string, []any) {
 }
 
 func addProviderCondition(values []string, conditions *[]string, args *[]any) {
-	normalized := normalizeLowerFilterValues(values)
+	normalized := NormalizeProviderFilterValues(values)
 	if len(normalized) == 0 {
 		return
 	}
 	encoded := encodeJSONFilterValues(normalized)
-	*conditions = append(*conditions, "lower(trim(coalesce(nullif(trim(auth_provider_snapshot), ''), provider, ''))) in (select value from json_each(?))")
+	*conditions = append(*conditions, NormalizedEventProviderSQL("")+" in (select value from json_each(?))")
 	*args = append(*args, encoded)
 }
 

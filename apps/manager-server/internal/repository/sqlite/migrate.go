@@ -292,6 +292,92 @@ const (
 			verified_at_ms integer
 		)`
 
+	// Store capture-level metadata even when there are no observations.
+	createUpgradeSourceCredentialCapturesTable = `create table if not exists upgrade_source_credential_captures (
+			id integer primary key autoincrement,
+			capture_id text not null unique,
+			upgrade_operation_id integer not null,
+			source_base_url text not null,
+			captured_at_ms integer not null
+		)`
+
+	createUpgradeSourceCredentialCapturesLatestIndex = `create index if not exists idx_upgrade_source_cred_captures_latest
+			on upgrade_source_credential_captures(upgrade_operation_id, captured_at_ms desc, id desc)`
+
+	createUpgradeSourceCredentialInventoryTable = `create table if not exists upgrade_source_credential_inventory (
+			id integer primary key autoincrement,
+			capture_id text not null,
+			upgrade_operation_id integer not null default 1,
+			source_base_url text not null default '',
+			source_auth_id text not null,
+			auth_index text not null,
+			provider text not null,
+			physical_name text not null,
+			account_snapshot text not null default '',
+			account_id_snapshot text not null default '',
+			project_id_snapshot text not null default '',
+			member_discriminator text not null default '',
+			credential_kind text not null check (credential_kind in ('oauth_file', 'plugin_virtual')),
+			runtime_only integer not null default 0 check (runtime_only in (0, 1)),
+			captured_at_ms integer not null,
+			file_backed_proven integer not null default 0 check (file_backed_proven in (0, 1)),
+			file_mod_time_ms integer not null default 0,
+			file_size_bytes integer not null default 0,
+			backing_source_name text not null default '',
+			unique(capture_id, provider, auth_index, source_auth_id, physical_name, member_discriminator)
+		)`
+
+	createUpgradeSourceCredentialInventoryCaptureIndex = `create index if not exists idx_upgrade_source_cred_inv_capture
+			on upgrade_source_credential_inventory(capture_id, captured_at_ms desc)`
+
+	createUpgradeSourceCredentialInventoryLookupIndex = `create index if not exists idx_upgrade_source_cred_inv_lookup
+			on upgrade_source_credential_inventory(provider, physical_name, auth_index)`
+
+	createUpgradeSourceCredentialInventoryLatestIndex = `create index if not exists idx_upgrade_source_cred_inv_latest
+			on upgrade_source_credential_inventory(upgrade_operation_id, captured_at_ms desc, id desc)`
+
+	createUpgradeCredentialLineageLinksTable = `create table if not exists upgrade_credential_lineage_links (
+			id integer primary key autoincrement,
+			lineage_key text not null unique,
+			provider text not null,
+			credential_kind text not null check (credential_kind in ('oauth_file', 'plugin_virtual')),
+			old_auth_index text not null,
+			old_file_name text not null,
+			old_source_auth_id text not null default '',
+			new_auth_index text not null,
+			new_file_name text not null,
+			new_source_auth_id text not null default '',
+			member_discriminator text not null default '',
+			account_snapshot text not null default '',
+			account_id_snapshot text not null default '',
+			project_id_snapshot text not null default '',
+			provenance_kind text not null check (provenance_kind in ('upgrade_verified', 'operator_confirmed')),
+			upgrade_operation_id integer not null default 0,
+			upgrade_attempt text not null default '',
+			destination_runtime_generation text not null default '',
+			source_capture_id text not null default '',
+			source_digest text not null default '',
+			valid_from_ms integer not null default 0,
+			valid_until_ms integer not null default 0,
+			evidence_summary text not null default '',
+			status text not null default 'active' check (status in ('active', 'revoked')),
+			created_at_ms integer not null,
+			updated_at_ms integer not null,
+			revoked_at_ms integer,
+			revoke_reason text not null default ''
+		)`
+
+	createUpgradeCredentialLineageLinksActiveOldIndex = `create unique index if not exists idx_upgrade_cred_lineage_active_old
+			on upgrade_credential_lineage_links(provider, old_auth_index, old_file_name, member_discriminator)
+			where status = 'active'`
+
+	createUpgradeCredentialLineageLinksActiveNewIndex = `create index if not exists idx_upgrade_cred_lineage_active_new
+			on upgrade_credential_lineage_links(provider, new_auth_index, new_file_name, member_discriminator)
+			where status = 'active'`
+
+	createUpgradeCredentialLineageLinksStatusIndex = `create index if not exists idx_upgrade_cred_lineage_status
+			on upgrade_credential_lineage_links(status, provenance_kind, updated_at_ms desc)`
+
 	createUsageCoverageIncompleteDaysTable = `create table if not exists usage_coverage_incomplete_days (
 			day text primary key,
 			reason text not null,
@@ -1630,6 +1716,19 @@ func Migrate(db *sql.DB) error {
 		// upgrade runs with --history-mode=deferred. Lives in the upgrade_*
 		// namespace so legacy preflight always classifies it as v2-only.
 		createUpgradeHistoricalBackfillTable,
+		// Non-secret pre-stop source credential inventory captures and server-authoritative
+		// credential lineage evidence links across auth-dir migrations use the
+		// upgrade_* namespace.
+		createUpgradeSourceCredentialCapturesTable,
+		createUpgradeSourceCredentialCapturesLatestIndex,
+		createUpgradeSourceCredentialInventoryTable,
+		createUpgradeSourceCredentialInventoryCaptureIndex,
+		createUpgradeSourceCredentialInventoryLookupIndex,
+		createUpgradeSourceCredentialInventoryLatestIndex,
+		createUpgradeCredentialLineageLinksTable,
+		createUpgradeCredentialLineageLinksActiveOldIndex,
+		createUpgradeCredentialLineageLinksActiveNewIndex,
+		createUpgradeCredentialLineageLinksStatusIndex,
 		// A UTC day the v2 Upgrade reconciliation permanently marked incomplete:
 		// the source can never be read again for it, so its covered numbers stay
 		// a lower bound for the life of this store. The row is evidence, not a
@@ -1637,6 +1736,9 @@ func Migrate(db *sql.DB) error {
 		createUsageCoverageIncompleteDaysTable,
 	}
 	if err := execStatementsInImmediateTx(ctx, db, statements); err != nil {
+		return err
+	}
+	if err := ensureUpgradeSourceCredentialVersionColumns(db); err != nil {
 		return err
 	}
 	if err := ensureGatewaySourceBindingRevision(db); err != nil {
@@ -1757,6 +1859,16 @@ func MigrateUpgradeOperations(db *sql.DB) error {
 		createUpgradeOperationsTable,
 		createUpgradeExternalConnectTable,
 		createUpgradeHistoricalBackfillTable,
+		createUpgradeSourceCredentialCapturesTable,
+		createUpgradeSourceCredentialCapturesLatestIndex,
+		createUpgradeSourceCredentialInventoryTable,
+		createUpgradeSourceCredentialInventoryCaptureIndex,
+		createUpgradeSourceCredentialInventoryLookupIndex,
+		createUpgradeSourceCredentialInventoryLatestIndex,
+		createUpgradeCredentialLineageLinksTable,
+		createUpgradeCredentialLineageLinksActiveOldIndex,
+		createUpgradeCredentialLineageLinksActiveNewIndex,
+		createUpgradeCredentialLineageLinksStatusIndex,
 		createUsageCoverageIncompleteDaysTable,
 	}
 	if err := execStatementsInImmediateTx(context.Background(), db, statements); err != nil {
@@ -1774,7 +1886,34 @@ func MigrateUpgradeOperations(db *sql.DB) error {
 	if err := ensureUpgradeExternalConnectColumns(db); err != nil {
 		return err
 	}
+	if err := ensureUpgradeSourceCredentialVersionColumns(db); err != nil {
+		return err
+	}
 	return ensureUpgradeOperationColumns(db)
+}
+
+// Older captures have no proof for the newly recorded fields.
+func ensureUpgradeSourceCredentialVersionColumns(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, column := range []struct{ name, ddl string }{
+		{"file_size_bytes", "file_size_bytes integer not null default 0"},
+		{"backing_source_name", "backing_source_name text not null default ''"},
+	} {
+		found, err := tableHasColumn(tx, "upgrade_source_credential_inventory", column.name)
+		if err != nil {
+			return err
+		}
+		if !found {
+			if _, err := tx.Exec("alter table upgrade_source_credential_inventory add column " + column.ddl); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
 }
 
 func execStatementsInImmediateTx(ctx context.Context, db *sql.DB, statements []string) error {

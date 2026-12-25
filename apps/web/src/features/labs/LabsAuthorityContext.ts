@@ -28,7 +28,8 @@ export interface LabsAuthorityContextValue {
   readonly setFeatureEnabled: (featureId: string, enabled: boolean) => Promise<LabsMutationResult>;
   readonly setFeatureConfig: (
     featureId: string,
-    config: Record<string, unknown>
+    config: Record<string, unknown>,
+    expectedRevision: number
   ) => Promise<LabsMutationResult>;
   readonly clearMutationError: (featureId: string) => void;
 }

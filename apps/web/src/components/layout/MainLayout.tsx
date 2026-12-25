@@ -9,7 +9,7 @@ import {
   useState,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { useLocation, useNavigate, type Location } from 'react-router-dom';
+import { useHref, useLocation, useNavigate, type Location } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { configurationText } from '@/i18n/configurationWorkspace';
 import { Button } from '@/components/ui/Button';
@@ -351,8 +351,15 @@ function MainLayoutContent({
   useEffect(() => { logoutBlockedRef.current = logoutDisabled; }, [logoutDisabled]);
   const location = useLocation();
   const navigate = useNavigate();
-  const routePathname = stripRouteBase(location.pathname, routeBase);
-
+  const routerRootHref = useHref('/');
+  const normalizedRouteBase = routeBase ? prefixRouteBase('/', routeBase) : '';
+  const normalizedRouterRoot = routerRootHref.replace(/\/+$/, '') || '/';
+  const routerAlreadyStripsRouteBase =
+    Boolean(normalizedRouteBase) &&
+    normalizedRouteBase !== '/' &&
+    normalizedRouterRoot === normalizedRouteBase;
+  const effectiveStripBase = routerAlreadyStripsRouteBase ? '' : routeBase;
+  const routePathname = stripRouteBase(location.pathname, effectiveStripBase);
   const logout = useAuthStore((state) => state.logout);
   const isAuthenticated = useAuthStore((state) => state.isAuthenticated);
   const connectionStatus = useAuthStore((state) => state.connectionStatus);
@@ -438,13 +445,13 @@ function MainLayoutContent({
     routeBase,
   ]);
   const renderRouteElement = (targetLocation: Location) => {
-    const routePath = stripRouteBase(targetLocation.pathname, routeBase);
+    const routePath = stripRouteBase(targetLocation.pathname, effectiveStripBase);
     const override = renderRoute?.(routePath);
     if (override !== undefined) return override;
     return (
       <MainRoutes
         location={
-          routeBase && navigationBase
+          effectiveStripBase && navigationBase
             ? { ...targetLocation, pathname: routePath }
             : targetLocation
         }
@@ -854,7 +861,9 @@ function MainLayoutContent({
       connectionStatus === 'connected' && supportsPlugin
         ? ensurePluginCatalogLoaded({ force: true })
         : Promise.resolve(),
-      labsAuthority?.available ? labsAuthority.refreshAll({ force: true }) : Promise.resolve(),
+      labsAuthority?.available && currentPath !== '/labs/settings'
+        ? labsAuthority.refreshAll({ force: true })
+        : Promise.resolve(),
       triggerHeaderRefresh(),
     ]);
     const rejected = results.find((result) => result.status === 'rejected');
@@ -1819,17 +1828,19 @@ function MainLayoutContent({
               key={routeBase || 'main'}
               suppressScroll={isHotRouteActive}
               render={(targetLocation) => {
-                const routePath = stripRouteBase(targetLocation.pathname, routeBase);
+                const routePath = stripRouteBase(targetLocation.pathname, effectiveStripBase);
                 if (desktopHotRoutesEnabled && isHotKeepAliveRoute(routePath)) {
                   return null;
                 }
                 return renderRouteElement(targetLocation);
               }}
-              getRouteOrder={(pathname) => getRouteOrder(stripRouteBase(pathname, routeBase))}
+              getRouteOrder={(pathname) =>
+                getRouteOrder(stripRouteBase(pathname, effectiveStripBase))
+              }
               getTransitionVariant={(fromPathname, toPathname) =>
                 getTransitionVariant(
-                  stripRouteBase(fromPathname, routeBase),
-                  stripRouteBase(toPathname, routeBase)
+                  stripRouteBase(fromPathname, effectiveStripBase),
+                  stripRouteBase(toPathname, effectiveStripBase)
                 )
               }
               scrollContainerRef={contentRef}

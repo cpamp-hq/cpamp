@@ -7109,6 +7109,7 @@
     "orthogonal": {
       "supported": "支持",
       "enabled": "开关",
+      "configured": "配置",
       "effective": "生效",
       "runtime": "运行态",
       "revision": "修订 #{{revision}}"
@@ -7131,6 +7132,7 @@
       "load_failed": "无法从 Manager Server 获取实验室功能状态。",
       "toggle_failed": "更新实验状态失败，请重试。",
       "revision_conflict_refreshed": "该实验在其他会话中被并发修改，已自动刷新最新服务端状态，请核对后再操作。",
+      "revision_conflict_refresh_failed": "该实验在其他会话中被并发修改，且自动刷新最新状态失败，请手动刷新后重试。",
       "precondition_required": "请先完成控制台初始化或升级后再修改实验室设置。"
     },
     "feedback": {
@@ -7163,6 +7165,10 @@
       "badge_unconfigured": "未配置",
       "badge_unavailable": "不可用",
       "go_to_settings": "前往实验室设置"
+    },
+    "chunk_error": {
+      "title": "无法加载实验室视图",
+      "description": "实验室页面资源加载失败。其他控制台工作区与草稿均已保留，请重试或刷新页面。"
     }
   }
 }

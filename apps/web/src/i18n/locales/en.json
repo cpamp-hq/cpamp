@@ -7110,6 +7110,7 @@
     "orthogonal": {
       "supported": "Supported",
       "enabled": "Enabled",
+      "configured": "Configured",
       "effective": "Effective",
       "runtime": "Runtime",
       "revision": "Rev #{{revision}}"
@@ -7132,6 +7133,7 @@
       "load_failed": "Could not load Labs feature states from the Manager Server.",
       "toggle_failed": "Could not update the experiment state. Please retry.",
       "revision_conflict_refreshed": "This experiment was modified concurrently in another session. Latest server state has been loaded; review it before trying again.",
+      "revision_conflict_refresh_failed": "This experiment was modified concurrently in another session, and reloading the latest state failed. Refresh before retrying.",
       "precondition_required": "Complete Console setup before changing Labs settings."
     },
     "feedback": {
@@ -7164,6 +7166,10 @@
       "badge_unconfigured": "Unconfigured",
       "badge_unavailable": "Unavailable",
       "go_to_settings": "Go to Labs Settings"
+    },
+    "chunk_error": {
+      "title": "Unable to load Labs view",
+      "description": "The Labs route bundle failed to load. Your other Console workspaces remain intact; retry or reload the page."
     }
   }
 }

@@ -4,6 +4,7 @@ import { clearSwrCache } from '../services/cache/swrCache';
 import { useAuthStore } from '../stores/useAuthStore';
 import { useConfigStore } from '../stores/useConfigStore';
 import { useModelsStore } from '../stores/useModelsStore';
+import { useNotificationStore } from '../stores/useNotificationStore';
 import { usePluginCatalogStore } from '../stores/usePluginCatalogStore';
 import { useQuotaStore } from '../stores/useQuotaStore';
 import { useUsageServiceStore } from '../stores/useUsageServiceStore';
@@ -102,6 +103,9 @@ export function clearFreshSession() {
   try {
     useLabsStore.getState().reset();
   } catch { /* Labs store reset must not block session revocation. */ }
+  try {
+    useNotificationStore.getState().hideConfirmation();
+  } catch { /* Confirmation dismissal must not block session revocation. */ }
   try {
     refreshPanelFeatureAvailability();
   } catch { /* Availability cache reset must not block session revocation. */ }

@@ -3,7 +3,7 @@ import {
   type FullWebCredential,
   type PublicApiClient,
 } from '@/fullweb/publicApi';
-import { isValidLabFeatureId, LABS_SETTINGS_FEATURE_RESERVED_ID } from './registry';
+import { isValidLabFeatureId } from './registry';
 import type {
   LabFeatureListResponse,
   LabFeatureState,
@@ -38,7 +38,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 function assertValidFeatureId(featureId: string): void {
-  if (!isValidLabFeatureId(featureId) || featureId === LABS_SETTINGS_FEATURE_RESERVED_ID) {
+  if (!isValidLabFeatureId(featureId)) {
     throw new PublicApiError('routing_unavailable');
   }
 }

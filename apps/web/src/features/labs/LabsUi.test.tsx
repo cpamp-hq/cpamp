@@ -1,10 +1,11 @@
-import { useState, type ComponentType, type ReactNode } from 'react';
+import { lazy, Suspense, useState, type ComponentType, type ReactNode } from 'react';
 import type * as ReactDomModule from 'react-dom';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PublicApiError, type PublicApiClient } from '@/fullweb/publicApi';
 import { LabsAuthorityProvider } from './LabsAuthorityProvider';
+import { LabsChunkErrorBoundary } from './LabsChunkErrorBoundary';
 import { LabsRouteGate } from './LabsRouteGate';
 import { LabsRouteView } from './LabsRouteView';
 import { LabsSettingsPage } from './LabsSettingsPage';
@@ -400,6 +401,7 @@ describe('LabsSettingsPage, LabsRouteGate, LabsRouteView, and LabSlot', () => {
       await useLabsStore.getState().setFeatureEnabled(
         {
           scopeKey: '/console|1|cmp_admin_secret',
+          sessionToken: useLabsStore.getState().sessionToken,
           client: fake.client,
           credential: { kind: 'admin', value: 'cmp_admin_secret' },
         },
@@ -524,6 +526,7 @@ describe('LabsSettingsPage, LabsRouteGate, LabsRouteView, and LabSlot', () => {
       await useLabsStore.getState().setFeatureEnabled(
         {
           scopeKey: '/console|1|cmp_admin_secret',
+          sessionToken: useLabsStore.getState().sessionToken,
           client: fake.client,
           credential: { kind: 'admin', value: 'cmp_admin_secret' },
         },
@@ -546,6 +549,7 @@ describe('LabsSettingsPage, LabsRouteGate, LabsRouteView, and LabSlot', () => {
       await useLabsStore.getState().setFeatureEnabled(
         {
           scopeKey: '/console|1|cmp_admin_secret',
+          sessionToken: useLabsStore.getState().sessionToken,
           client: fake.client,
           credential: { kind: 'admin', value: 'cmp_admin_secret' },
         },
@@ -600,5 +604,123 @@ describe('LabsSettingsPage, LabsRouteGate, LabsRouteView, and LabSlot', () => {
     expect(renderer!.root.findByProps({ 'data-testid': 'panel-lite-fallback' })).toBeTruthy();
     expect(fake.get).not.toHaveBeenCalled();
     expect(slotLoader).not.toHaveBeenCalled();
+  });
+
+  it('isolates outer Labs chunk rejection via LabsChunkErrorBoundary without unmounting retained sibling editors', async () => {
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      let siblingMounts = 0;
+      const FailingChunk = lazy(() => Promise.reject(new Error('chunk fetch failed')));
+
+      function RetainedSiblingEditor() {
+        const [secretDraft, setSecretDraft] = useState('sk-one-time-draft');
+        useState(() => {
+          siblingMounts += 1;
+          return siblingMounts;
+        });
+        return (
+          <input
+            data-testid="retained-sibling-draft"
+            value={secretDraft}
+            onChange={(e) => setSecretDraft(e.target.value)}
+          />
+        );
+      }
+
+      await act(async () => {
+        renderer = create(
+          <div>
+            <LabsChunkErrorBoundary resetKey="/labs/settings">
+              <Suspense fallback={<span>loading</span>}>
+                <FailingChunk />
+              </Suspense>
+            </LabsChunkErrorBoundary>
+            <RetainedSiblingEditor />
+          </div>
+        );
+      });
+      await flushMicrotasks();
+
+      expect(renderer!.root.findByProps({ 'data-testid': 'labs-chunk-error' })).toBeTruthy();
+      expect(
+        renderer!.root.findByProps({ 'data-testid': 'retained-sibling-draft' }).props.value
+      ).toBe('sk-one-time-draft');
+      expect(siblingMounts).toBe(1);
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
+  });
+
+  it('supports 7-slot composite feature bindings and isolates a single failing slot back to its fallback', async () => {
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const slotIds = [
+        'form.slot.1',
+        'form.slot.2',
+        'form.slot.3',
+        'form.slot.4',
+        'form.slot.5',
+        'form.slot.6',
+        'form.slot.7',
+      ];
+      const sharedSlotLoader = vi.fn(async () => ({
+        default: ({ slotId }: LabSlotRenderProps) => {
+          if (slotId === 'form.slot.4') {
+            throw new Error('slot 4 crashed');
+          }
+          return <span data-testid={`active-${slotId}`}>{slotId}</span>;
+        },
+      }));
+
+      const registry = createLabRegistry([
+        {
+          id: 'seven-slot-composite',
+          lifecycle: 'experimental',
+          kind: 'composite',
+          nameKey: 'fixture.composite.name',
+          descriptionKey: 'fixture.composite.desc',
+          loadComponent: async () => ({ default: () => <div /> }),
+          slots: slotIds.map((slotId) => ({ slotId, loadComponent: sharedSlotLoader })),
+        },
+      ]);
+
+      const fake = createFakeLabsClient([
+        makeState({
+          id: 'seven-slot-composite',
+          kind: 'composite',
+          enabled: true,
+          effective: true,
+        }),
+      ]);
+
+      await act(async () => {
+        renderer = create(
+          <LabsAuthorityProvider
+            client={fake.client}
+            credential="cmp_admin_secret"
+            scopeKey="/console|1|cmp_admin_secret"
+            registry={registry}
+          >
+            {slotIds.map((slotId) => (
+              <LabSlot
+                key={slotId}
+                slotId={slotId}
+                featureId="seven-slot-composite"
+                fallback={<span data-testid={`fallback-${slotId}`}>fallback</span>}
+              />
+            ))}
+          </LabsAuthorityProvider>
+        );
+      });
+      await flushMicrotasks();
+
+      expect(sharedSlotLoader).toHaveBeenCalledTimes(1);
+      expect(renderer!.root.findByProps({ 'data-testid': 'fallback-form.slot.4' })).toBeTruthy();
+      for (const slotId of slotIds.filter((id) => id !== 'form.slot.4')) {
+        expect(renderer!.root.findByProps({ 'data-testid': `active-${slotId}` })).toBeTruthy();
+      }
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
   });
 });

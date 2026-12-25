@@ -109,7 +109,14 @@ export function LabsSettingsPage() {
         return;
       }
       if (result.error.kind === 'conflict') {
-        showNotification(t('labs.errors.revision_conflict_refreshed'), 'warning');
+        showNotification(
+          t(
+            result.error.refreshed
+              ? 'labs.errors.revision_conflict_refreshed'
+              : 'labs.errors.revision_conflict_refresh_failed'
+          ),
+          'warning'
+        );
       } else if (result.error.kind === 'precondition') {
         showNotification(t('labs.errors.precondition_required'), 'error');
       } else if (result.error.kind !== 'auth') {
@@ -154,7 +161,6 @@ export function LabsSettingsPage() {
         enabled: state?.enabled ?? false,
         configured: state?.configured ?? false,
         effective: state?.effective ?? false,
-        reason: state?.reason,
         runtimeState: state?.runtime_state,
         appVersion: typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : 'dev',
         language: i18n.resolvedLanguage || i18n.language,
@@ -308,7 +314,7 @@ export function LabsSettingsPage() {
               const kind = state?.kind ?? manifest.kind;
               const isPending = Boolean(authority.pendingById[manifest.id]);
               const mutationError = authority.mutationErrorById[manifest.id] ?? null;
-              const toggleDisabled = isPending || !state || !state.supported;
+              const toggleDisabled = isPending || !state || (!state.supported && !state.enabled);
               const canOpenPage = Boolean(
                 manifest.routePath && manifest.loadComponent && state?.effective
               );
@@ -373,6 +379,14 @@ export function LabsSettingsPage() {
                     </span>
                     <span
                       className={`${styles.metaChip} ${
+                        state?.configured ? styles.metaChipPositive : styles.metaChipWarning
+                      }`}
+                    >
+                      {t('labs.orthogonal.configured')}:{' '}
+                      {state?.configured ? t('common.yes') : t('common.no')}
+                    </span>
+                    <span
+                      className={`${styles.metaChip} ${
                         state?.effective
                           ? styles.metaChipPositive
                           : state?.enabled
@@ -416,7 +430,11 @@ export function LabsSettingsPage() {
                         <IconTriangleAlert size={15} aria-hidden="true" />
                         <span>
                           {mutationError.kind === 'conflict'
-                            ? t('labs.errors.revision_conflict_refreshed')
+                            ? t(
+                                mutationError.refreshed
+                                  ? 'labs.errors.revision_conflict_refreshed'
+                                  : 'labs.errors.revision_conflict_refresh_failed'
+                              )
                             : mutationError.kind === 'precondition'
                               ? t('labs.errors.precondition_required')
                               : t('labs.errors.toggle_failed')}

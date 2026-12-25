@@ -7109,6 +7109,7 @@
     "orthogonal": {
       "supported": "支援",
       "enabled": "開關",
+      "configured": "設定",
       "effective": "生效",
       "runtime": "執行態",
       "revision": "修訂 #{{revision}}"
@@ -7131,6 +7132,7 @@
       "load_failed": "無法從 Manager Server 取得實驗室功能狀態。",
       "toggle_failed": "更新實驗狀態失敗，請重試。",
       "revision_conflict_refreshed": "此實驗在其他工作階段中被並行修改，已自動重新載入最新伺服器狀態，請核對後再操作。",
+      "revision_conflict_refresh_failed": "此實驗在其他工作階段中被並行修改，且自動重新載入最新狀態失敗，請手動重新整理後重試。",
       "precondition_required": "請先完成控制台初始化或升級後再修改實驗室設定。"
     },
     "feedback": {
@@ -7163,6 +7165,10 @@
       "badge_unconfigured": "未設定",
       "badge_unavailable": "不可用",
       "go_to_settings": "前往實驗室設定"
+    },
+    "chunk_error": {
+      "title": "無法載入實驗室檢視",
+      "description": "實驗室頁面資源載入失敗。其他控制台工作區與草稿皆已保留，請重試或重新整理頁面。"
     }
   }
 }

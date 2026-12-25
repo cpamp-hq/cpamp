@@ -1,7 +1,7 @@
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import type { ReactNode } from 'react';
 import type * as ReactDomModule from 'react-dom';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useLocation, type Location } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MainLayout } from '@/components/layout/MainLayout';
 import type { PublicApiClient } from '@/fullweb/publicApi';
@@ -72,7 +72,10 @@ vi.mock('@/hooks/usePanelFeatureAvailability', () => ({
 
 vi.mock('@/router/MainRoutes', () => ({ MainRoutes: () => null }));
 vi.mock('@/components/common/PageTransition', () => ({
-  PageTransition: () => null,
+  PageTransition: ({ render }: { render: (location: Location) => ReactNode }) => {
+    const location = useLocation();
+    return render(location);
+  },
 }));
 vi.mock('@/components/common/DatabaseMaintenanceBanner', () => ({
   DatabaseMaintenanceBanner: () => null,
@@ -220,6 +223,7 @@ describe('MainLayout Labs sidebar projection, mobile drawer, breadcrumbs, and Pa
       await useLabsStore.getState().setFeatureEnabled(
         {
           scopeKey: '/custom-admin|1|cmp_admin_secret',
+          sessionToken: useLabsStore.getState().sessionToken,
           client,
           credential: { kind: 'admin', value: 'cmp_admin_secret' },
         },
@@ -237,6 +241,7 @@ describe('MainLayout Labs sidebar projection, mobile drawer, breadcrumbs, and Pa
       await useLabsStore.getState().setFeatureEnabled(
         {
           scopeKey: '/custom-admin|1|cmp_admin_secret',
+          sessionToken: useLabsStore.getState().sessionToken,
           client,
           credential: { kind: 'admin', value: 'cmp_admin_secret' },
         },
@@ -345,5 +350,48 @@ describe('MainLayout Labs sidebar projection, mobile drawer, breadcrumbs, and Pa
         .some((node) => String(node.props.href ?? '').includes('/labs'))
     ).toBe(false);
     expect(get).not.toHaveBeenCalled();
+  });
+
+  it('does not double-strip controlBasePath=/labs when Router already owns basename=/labs', async () => {
+    const observedRoutes: string[] = [];
+    const client: PublicApiClient = {
+      get: vi.fn().mockResolvedValue({ features: [] }),
+      post: vi.fn(),
+      put: vi.fn(),
+    };
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter basename="/labs" initialEntries={['/labs/labs/settings']}>
+          <LabsAuthorityProvider
+            client={client}
+            credential="cmp_admin_secret"
+            scopeKey="/labs|1|cmp_admin_secret"
+          >
+            <MainLayout
+              routeBase="/labs"
+              navigationBase="/labs"
+              enablePinnedNav
+              renderRoute={(pathname) => {
+                observedRoutes.push(pathname);
+                return <div data-testid="resolved-route">{pathname}</div>;
+              }}
+            />
+          </LabsAuthorityProvider>
+        </MemoryRouter>
+      );
+    });
+    await flushMicrotasks();
+
+    const hrefs = renderer!.root.findAllByType('a').map((node) => node.props.href as string);
+    expect(hrefs).toContain('/labs/labs/settings');
+    const breadcrumbItems = renderer!.root
+      .findAllByProps({ className: 'breadcrumb-item' })
+      .map((node) => node.children.join(''));
+    expect(breadcrumbItems).toEqual(['Labs', 'Labs Settings']);
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'resolved-route' }).children.join('')
+    ).toBe('/labs/settings');
+    expect(observedRoutes).not.toContain('/settings');
   });
 });

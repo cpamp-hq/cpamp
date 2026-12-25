@@ -61,13 +61,16 @@ export {
 
 export {
   buildLabFeedbackTemplate,
+  deriveFeedbackStatusSummary,
   LABS_GITHUB_ISSUES_NEW_URL,
   sanitizeFeedbackText,
+  type LabFeedbackStatusSummary,
   type LabFeedbackTemplate,
   type LabFeedbackTemplateInput,
 } from './feedback';
 
 export { LabSlot, type LabSlotProps } from './LabSlot';
+export { LabsChunkErrorBoundary } from './LabsChunkErrorBoundary';
 export { LabsRouteGate, type LabsRouteGateProps } from './LabsRouteGate';
 export { LabsSettingsPage } from './LabsSettingsPage';
 export { LabsRouteView, type LabsRouteViewProps } from './LabsRouteView';

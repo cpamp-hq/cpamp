@@ -5207,7 +5207,7 @@ describe('ProviderWorkspaceDrawer', () => {
             post: async () => deferredResolve,
             put: async () => ({}),
           } as unknown as Parameters<typeof op>[0],
-          'fixture-token'
+          { kind: 'admin', value: 'fixture-token' }
         ),
     };
 

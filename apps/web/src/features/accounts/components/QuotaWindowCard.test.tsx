@@ -263,6 +263,31 @@ describe('QuotaWindowCard', () => {
     }
   });
 
+  it('suppresses the sliding reset in an unconfirmed lifecycle card', () => {
+    const sliding = makeWindow({
+      resetAtMs: Date.now() + 60 * 60 * 1000,
+      resetLabel: 'sliding reset',
+      boundaryAccuracy: 'unknown',
+      availability: 'active',
+      currentCycle: null,
+      usage: null,
+      currentUsage: null,
+      forecast: null,
+    });
+    const idleText = readText(renderCard(sliding).root);
+    const liveText = readText(
+      renderCard({ ...sliding, availability: undefined, currentCycle: undefined }).root
+    );
+    const unknownAvailabilityText = readText(
+      renderCard({ ...sliding, availability: 'unknown', currentCycle: null, previousCycle: null }).root
+    );
+    expect(idleText).toContain('accounts.detail_current_window_boundary_unconfirmed');
+    expect(idleText).not.toContain('accounts.detail_quota_reset_at');
+    expect(liveText).toContain('accounts.detail_quota_reset_at');
+    expect(unknownAvailabilityText).toContain('accounts.detail_quota_reset_at');
+    expect(unknownAvailabilityText).not.toContain('accounts.detail_current_window_boundary_unconfirmed');
+  });
+
   it('does not present a provisional current candidate as a confirmed range', () => {
     const currentStartMs = Date.parse('2026-08-28T17:42:00Z');
     const currentEndMs = Date.parse('2026-08-28T22:42:00Z');

@@ -5810,11 +5810,13 @@ export function AccountsPage() {
     (
       provider: string | undefined,
       definitions: AccountQuotaWindowDefinition[],
-      snapshots: AccountQuotaSnapshotWindow[]
+      snapshots: AccountQuotaSnapshotWindow[],
+      snapshotUnavailable = false
     ): AccountQuotaWindowDefinition[] =>
       mergeAccountQuotaSnapshotWindows(definitions, snapshots, {
         provider,
         locale: i18n.language,
+        snapshotUnavailable,
         getLabel: (snapshot) => {
           if (provider === 'claude') {
             if (snapshot.provider_window_id === 'extra-usage') {
@@ -5862,14 +5864,16 @@ export function AccountsPage() {
     }
     const result = new Map<string, AccountQuotaWindowDefinition[]>();
     quotaWindowDefinitionsByRowKey.forEach((definitions, rowKey) => {
+      const isDegraded = quotaSnapshotDegradedRowKeys.has(rowKey);
       const merged = mergeQuotaSnapshotWindowsForRow(
         providerByRowKey.get(rowKey),
         definitions,
-        quotaSnapshotWindowsByRowKey.get(rowKey) ?? []
+        quotaSnapshotWindowsByRowKey.get(rowKey) ?? [],
+        isDegraded
       );
       result.set(
         rowKey,
-        quotaSnapshotDegradedRowKeys.has(rowKey)
+        isDegraded
           ? merged.map((definition) => ({ ...definition, snapshotUnavailable: true }))
           : merged
       );
@@ -7662,7 +7666,8 @@ export function AccountsPage() {
         const mergedDefinitions = mergeQuotaSnapshotWindowsForRow(
           selectedRow.provider,
           localDefinitions,
-          snapshotWindows
+          snapshotWindows,
+          snapshotSync?.degradedRowKeys.has(selectedRow.selectionKey) ?? false
         );
         entries = buildAccountWindowUsageTargetEntries(
           [selectedRow],
@@ -10285,12 +10290,14 @@ export function AccountsPage() {
               snapshotSync.windowsByRowKey.get(row.selectionKey) ??
               quotaSnapshotWindowsByRowKey.get(row.selectionKey) ??
               [];
+            const isDegraded = snapshotSync.degradedRowKeys.has(row.selectionKey);
             const merged = mergeQuotaSnapshotWindowsForRow(
               row.provider,
               localDefinitions,
-              snapshotWindows
+              snapshotWindows,
+              isDegraded
             );
-            const effectiveDefinitions = snapshotSync.degradedRowKeys.has(row.selectionKey)
+            const effectiveDefinitions = isDegraded
               ? merged.map((definition) => ({ ...definition, snapshotUnavailable: true }))
               : merged;
             effectiveListDefinitionsByRowKey.set(

@@ -3731,7 +3731,8 @@ func TestQuotaLifecycleUsesFirstObservedRequestForEarlyResetBoundary(t *testing.
 	writeQuotaLifecycleObservation(t, service, "complete", firstRequestAtMS-quotaLifecycleHourMS, []WindowInput{oldCycle})
 
 	reset := quotaLifecycleFixedWindow("weekly", "weekly", providerStartMS, durationSeconds, 0)
-	writeQuotaLifecycleObservation(t, service, "complete", firstRequestAtMS, []WindowInput{reset})
+	reset.Source = "response_header"
+	writeQuotaLifecycleObservation(t, service, "partial", firstRequestAtMS, []WindowInput{reset})
 
 	window := queryQuotaLifecycleWindows(t, service, false)["weekly"]
 	if window.CurrentCycle == nil || window.CurrentCycle.ActualStartMS != firstRequestAtMS ||
@@ -4027,9 +4028,10 @@ func TestQuotaLifecycleActivatesCodexCycleFromConfirmedCallAfterProvisionalAPI(t
 	}
 
 	beforeCall := queryQuotaLifecycleWindows(t, service, false)["weekly"]
-	if beforeCall.CurrentCycle == nil || beforeCall.CurrentCycle.ActualStartMS != oldStartMS ||
-		beforeCall.PreviousCycle != nil {
-		t.Fatalf("provisional API boundary changed lifecycle = %#v", beforeCall)
+	if beforeCall.CurrentCycle != nil || beforeCall.PreviousCycle == nil ||
+		beforeCall.PreviousCycle.ActualStartMS != oldStartMS || beforeCall.PreviousCycle.EndReason != "early_reset" ||
+		beforeCall.PreviousCycle.ActualEndMS == nil || *beforeCall.PreviousCycle.ActualEndMS != provisionalAtMS {
+		t.Fatalf("provisional API boundary should close the old cycle without opening a successor: %#v", beforeCall)
 	}
 
 	confirmed := quotaLifecycleFixedWindow("weekly", "weekly", confirmedStartMS, durationSeconds, 0)
@@ -4687,11 +4689,25 @@ func TestQuotaLifecycleAcceptsZeroUseAPIBoundaryAtScheduledRollover(t *testing.T
 	}
 
 	window := queryQuotaLifecycleWindows(t, service, false)["weekly"]
-	if window.CurrentCycle == nil || window.CurrentCycle.ActualStartMS != rolloverAtMS ||
-		window.CurrentCycle.State != "active" || window.PreviousCycle == nil ||
+	if window.CurrentCycle != nil || window.PreviousCycle == nil ||
 		window.PreviousCycle.ActualEndMS == nil || *window.PreviousCycle.ActualEndMS != rolloverAtMS ||
 		window.PreviousCycle.EndReason != "scheduled" {
 		t.Fatalf("zero-use API scheduled rollover lifecycle = %#v", window)
+	}
+
+	confirmed := quotaLifecycleFixedWindow("weekly", "weekly", rolloverAtMS, durationSeconds, 0)
+	if _, err := service.Write(context.Background(), WriteRequest{Entries: []WriteEntry{
+		quotaLifecycleWriteEntryWithObservation(
+			"partial", "response_header", "header-after-scheduled-rollover", "codex:quota-windows",
+			rolloverAtMS+2_000, []WindowInput{confirmed},
+		),
+	}}); err != nil {
+		t.Fatalf("write confirmed successor: %v", err)
+	}
+	window = queryQuotaLifecycleWindows(t, service, false)["weekly"]
+	if window.CurrentCycle == nil || window.CurrentCycle.State != "active" || window.CurrentCycle.ActualStartMS != rolloverAtMS ||
+		window.PreviousCycle == nil || window.PreviousCycle.EndReason != "scheduled" {
+		t.Fatalf("confirmed successor after idle rollover = %#v", window)
 	}
 }
 
@@ -7967,6 +7983,1003 @@ func TestAntigravityLowerAuthoritySameTimestampShiftedLowUsageTieSuppressesForec
 			if win.CurrentCycle == nil || win.CurrentCycle.ForecastEligible {
 				t.Fatalf("lower-authority same-ms shifted tie CurrentCycle = %#v, want ForecastEligible=false", win.CurrentCycle)
 			}
+		})
+	}
+}
+
+func codexInspectionWindow(id string, startMS, seconds int64, used float64, resetAfter *float64) model.CodexInspectionQuotaWindow {
+	return model.CodexInspectionQuotaWindow{
+		ID: id, UsedPercent: &used, ResetAtMS: startMS + seconds*1000, ResetAccuracy: "exact",
+		LimitWindowSeconds: new(float64(seconds)), ResetAfterSeconds: resetAfter,
+	}
+}
+
+func writeCodexInspectionWindows(t *testing.T, service *Service, atMS int64, windows ...model.CodexInspectionQuotaWindow) {
+	t.Helper()
+	account := quotaSnapshotTestAccount()
+	if err := service.WriteCodexInspectionResult(context.Background(), model.CodexInspectionResult{
+		ID: atMS, Provider: "codex", PlanType: "plus", CreatedAtMS: atMS,
+		FileName: account.AuthFileSnapshot, AuthIndex: account.AuthIndex, AccountSnapshot: account.AccountSnapshot,
+		StatusCode: new(http.StatusOK), QuotaInventoryObserved: true, QuotaWindows: windows,
+	}); err != nil {
+		t.Fatalf("write Codex inspection: %v", err)
+	}
+}
+
+func writeCodexFiveHourHeader(t *testing.T, service *Service, atMS, startMS int64, used float64, resetAfter *float64) {
+	t.Helper()
+	account := quotaSnapshotTestAccount()
+	if err := service.WriteUsageEvents(context.Background(), []usage.Event{{
+		TimestampMS: atMS, Provider: "codex", Model: "gpt-5.6-sol", AnalyticsModel: "gpt-5.6-sol",
+		AuthFileSnapshot: account.AuthFileSnapshot, AuthProviderSnapshot: "codex", AuthIndex: account.AuthIndex,
+		AccountSnapshot: account.AccountSnapshot, RequestID: fmt.Sprintf("codex-call-%d", atMS),
+		ResponseMetadata: &usage.ResponseHeaderMetadata{Quota: &usage.HeaderQuotaMetadata{
+			PlanType: "plus", Primary: &usage.HeaderQuotaWindow{
+				UsedPercent: &used, ResetAtMS: startMS + codexFiveHourSeconds*1000,
+				WindowMinutes: new(300.0), ResetAfterSeconds: resetAfter,
+			},
+		}},
+	}}); err != nil {
+		t.Fatalf("write Codex response header: %v", err)
+	}
+}
+
+func requireCodexIdle(t *testing.T, window Window, previousReason string, previousEndMS int64) {
+	t.Helper()
+	if window.Availability != "active" || window.CurrentCycle != nil || window.BoundaryAccuracy != "unknown" {
+		t.Fatalf("expected idle window without a confirmed boundary: %#v current=%+v", window, window.CurrentCycle)
+	}
+	if previousReason == "" {
+		if window.PreviousCycle != nil {
+			t.Fatalf("unexpected previous cycle: %+v", window.PreviousCycle)
+		}
+	} else if prev := window.PreviousCycle; prev == nil || prev.EndReason != previousReason ||
+		prev.ActualEndMS == nil || *prev.ActualEndMS != previousEndMS {
+		t.Fatalf("previous cycle = %+v, want %s ending at %d", prev, previousReason, previousEndMS)
+	}
+}
+
+func requireCodexActive(t *testing.T, window Window, startMS, endMS int64, accuracy string) *Cycle {
+	t.Helper()
+	cycle := window.CurrentCycle
+	if cycle == nil || cycle.State != "active" || cycle.BoundaryAccuracy != accuracy || cycle.ActualStartMS != startMS ||
+		cycle.ScheduledEndMS == nil || *cycle.ScheduledEndMS != endMS || window.CycleEndMS == nil || *window.CycleEndMS != endMS {
+		t.Fatalf("active cycle = %+v, want %s [%d,%d); window = %#v", cycle, accuracy, startMS, endMS, window)
+	}
+	return cycle
+}
+
+func requireCodexCycleCounts(t *testing.T, service *Service, cycles, idleSnapshots int) {
+	t.Helper()
+	var actualCycles, actualIdle int
+	if err := service.store.SQLDB().QueryRow(`select (select count(*) from account_quota_cycles),
+		(select count(*) from account_quota_snapshots where cycle_id is null and used_percent = 0 and boundary_accuracy = 'unknown')`,
+	).Scan(&actualCycles, &actualIdle); err != nil || actualCycles != cycles || actualIdle != idleSnapshots {
+		t.Fatalf("cycle count=%d idle snapshot count=%d err=%v; want %d and %d", actualCycles, actualIdle, err, cycles, idleSnapshots)
+	}
+}
+
+func TestCodexIdleInspectionDefersFirstCycleUntilCall(t *testing.T) {
+	const base = quotaLifecycleBaseMS
+	const end = base + 6*quotaLifecycleHourMS
+	for _, accuracy := range []string{"exact", "derived"} {
+		t.Run(accuracy, func(t *testing.T) {
+			service := newQuotaSnapshotTestService(t, base+2*quotaLifecycleHourMS)
+			for _, at := range []int64{base, base + 5*60_000} {
+				writeCodexInspectionWindows(t, service, at,
+					codexInspectionWindow("five-hour", at, codexFiveHourSeconds, 0, nil))
+				requireCodexIdle(t, queryQuotaLifecycleWindows(t, service, false)["five-hour"], "", 0)
+			}
+			requireCodexCycleCounts(t, service, 0, 2)
+			start := base + quotaLifecycleHourMS
+			var resetAfter *float64
+			if accuracy == "derived" {
+				resetAfter = new(float64(codexFiveHourSeconds))
+			}
+			writeCodexFiveHourHeader(t, service, start, start, 0, resetAfter)
+			window := queryQuotaLifecycleWindows(t, service, false)["five-hour"]
+			first := requireCodexActive(t, window, start, end, accuracy)
+			if window.Source != "response_header" || window.UsedPercent == nil || *window.UsedPercent != 0 {
+				t.Fatalf("first real 0%% call was not retained: %#v", window)
+			}
+			writeCodexFiveHourHeader(t, service, start+60_000, start, 5, resetAfter)
+			lastAt := start + 5*60_000
+			writeCodexInspectionWindows(t, service, lastAt,
+				codexInspectionWindow("five-hour", start, codexFiveHourSeconds, 10, new(float64(codexFiveHourSeconds-300))))
+			window = queryQuotaLifecycleWindows(t, service, false)["five-hour"]
+			if current := requireCodexActive(t, window, start, end, "exact"); current.ID != first.ID ||
+				window.UsedPercent == nil || *window.UsedPercent != 10 || window.PreviousCycle != nil {
+				t.Fatalf("inspection did not confirm the same cycle: %#v", window)
+			}
+			var snapshotEnd int64
+			if err := service.store.SQLDB().QueryRow(`select cycle_end_ms from account_quota_snapshots where observed_at_ms = ?`, lastAt).Scan(&snapshotEnd); err != nil || snapshotEnd != end {
+				t.Fatalf("latest persisted reset = %d, want %d (err=%v)", snapshotEnd, end, err)
+			}
+			requireCodexCycleCounts(t, service, 1, 2)
+		})
+	}
+}
+
+func TestCodexIdleInspectionClosesScheduledCycleBeforeFirstCall(t *testing.T) {
+	const base = quotaLifecycleBaseMS
+	const scheduledEnd = base + codexFiveHourSeconds*1000
+	service := newQuotaSnapshotTestService(t, scheduledEnd+quotaLifecycleHourMS)
+	writeCodexFiveHourHeader(t, service, base+60_000, base, 80, nil)
+	writeCodexInspectionWindows(t, service, scheduledEnd+60_000,
+		codexInspectionWindow("five-hour", scheduledEnd+60_000, codexFiveHourSeconds, 0, nil))
+	requireCodexIdle(t, queryQuotaLifecycleWindows(t, service, false)["five-hour"], "scheduled", scheduledEnd)
+	requireCodexCycleCounts(t, service, 1, 1)
+
+	requestAt := scheduledEnd + 120_000
+	providerStart := requestAt + 5_000
+	writeCodexFiveHourHeader(t, service, requestAt, providerStart, 0, nil)
+	window := queryQuotaLifecycleWindows(t, service, false)["five-hour"]
+	cycle := requireCodexActive(t, window, requestAt, providerStart+codexFiveHourSeconds*1000, "exact")
+	if cycle.ScheduledStartMS == nil || *cycle.ScheduledStartMS != providerStart ||
+		window.PreviousCycle == nil || window.PreviousCycle.EndReason != "scheduled" ||
+		window.PreviousCycle.ActualEndMS == nil || *window.PreviousCycle.ActualEndMS != scheduledEnd {
+		t.Fatalf("post-idle first call did not retain request start (#730): current=%+v prev=%+v", cycle, window.PreviousCycle)
+	}
+}
+
+func TestCodexProviderResetWaitsForStableInspection(t *testing.T) {
+	const base = quotaLifecycleBaseMS
+	for _, pair := range []struct{ fiveHour, weekly float64 }{{55, 35}, {0, 0}} {
+		t.Run(fmt.Sprintf("%g-%g", pair.fiveHour, pair.weekly), func(t *testing.T) {
+			resetAt := base + 2*quotaLifecycleHourMS
+			resumeStart := resetAt + 6*quotaLifecycleHourMS
+			service := newQuotaSnapshotTestService(t, resumeStart+quotaLifecycleHourMS)
+			inspect := func(at, fiveStart, weekStart int64, fiveUsed, weekUsed float64, elapsedSeconds float64) {
+				writeCodexInspectionWindows(t, service, at,
+					codexInspectionWindow("five-hour", fiveStart, codexFiveHourSeconds, fiveUsed, new(float64(codexFiveHourSeconds)-elapsedSeconds)),
+					codexInspectionWindow("weekly", weekStart, codexWeekSeconds, weekUsed, new(float64(codexWeekSeconds)-elapsedSeconds)))
+			}
+			inspect(base+quotaLifecycleHourMS, base, base, 60, 40, 3600)
+			for i, at := range []int64{resetAt, resetAt + 5*60_000, resumeStart} {
+				inspect(at, at, at, 0, 0, 0)
+				windows := queryQuotaLifecycleWindows(t, service, false)
+				for _, id := range []string{"five-hour", "weekly"} {
+					requireCodexIdle(t, windows[id], "provider_reset", resetAt)
+				}
+				requireCodexCycleCounts(t, service, 2, 2*(i+1))
+			}
+			inspect(resumeStart+2*60_000, resumeStart, resumeStart, pair.fiveHour, pair.weekly, 120)
+			windows := queryQuotaLifecycleWindows(t, service, false)
+			five := requireCodexActive(t, windows["five-hour"], resumeStart, resumeStart+codexFiveHourSeconds*1000, "exact")
+			week := requireCodexActive(t, windows["weekly"], resumeStart, resumeStart+codexWeekSeconds*1000, "exact")
+			if five.ParentCycleID == nil || *five.ParentCycleID != week.ID {
+				t.Fatalf("resumed 5h parent = %v, want weekly cycle %d", five.ParentCycleID, week.ID)
+			}
+			for _, id := range []string{"five-hour", "weekly"} {
+				if prev := windows[id].PreviousCycle; prev == nil || prev.EndReason != "provider_reset" || prev.ActualEndMS == nil || *prev.ActualEndMS != resetAt {
+					t.Fatalf("%s lost old provider_reset: %+v", id, prev)
+				}
+			}
+			requireCodexCycleCounts(t, service, 4, 6)
+		})
+	}
+}
+
+func TestCodexZeroHeaderSurvivesIdleDriftBeforePrecisionUpgrade(t *testing.T) {
+	const start = quotaLifecycleBaseMS
+	const end = start + codexFiveHourSeconds*1000
+	service := newQuotaSnapshotTestService(t, start+quotaLifecycleHourMS)
+	writeCodexFiveHourHeader(t, service, start, start, 0, new(float64(codexFiveHourSeconds)))
+	first := requireCodexActive(t, queryQuotaLifecycleWindows(t, service, false)["five-hour"], start, end, "derived")
+	writeCodexInspectionWindows(t, service, start+20_000,
+		codexInspectionWindow("five-hour", start+20_000, codexFiveHourSeconds, 0, new(float64(codexFiveHourSeconds))))
+	if cycle := requireCodexActive(t, queryQuotaLifecycleWindows(t, service, false)["five-hour"], start, end, "derived"); cycle.ID != first.ID {
+		t.Fatalf("idle drift changed cycle ID: got %d want %d", cycle.ID, first.ID)
+	}
+	writeCodexInspectionWindows(t, service, start+120_000,
+		codexInspectionWindow("five-hour", start, codexFiveHourSeconds, 0, new(float64(codexFiveHourSeconds-120))))
+	if cycle := requireCodexActive(t, queryQuotaLifecycleWindows(t, service, false)["five-hour"], start, end, "exact"); cycle.ID != first.ID {
+		t.Fatalf("precision upgrade changed cycle ID: got %d want %d", cycle.ID, first.ID)
+	}
+	requireCodexCycleCounts(t, service, 1, 1)
+}
+
+func TestCodexIdleInspectionSkewAndScopedWindows(t *testing.T) {
+	const base = quotaLifecycleBaseMS
+	for _, tc := range []struct {
+		name           string
+		offsetMS       int64
+		resetAfter     *float64
+		wantActive     bool
+	}{
+		{name: "fast host five minutes", offsetMS: 300_000, resetAfter: new(float64(codexFiveHourSeconds-30))},
+		{name: "slow host ninety seconds without remaining seconds", offsetMS: -90_000},
+		{name: "slow host ninety seconds with remaining seconds", offsetMS: -90_000, resetAfter: new(float64(codexFiveHourSeconds))},
+		{name: "slow host cannot discredit anchored zero", offsetMS: -90_000, resetAfter: new(float64(codexFiveHourSeconds-120)), wantActive: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service := newQuotaSnapshotTestService(t, base+quotaLifecycleHourMS)
+			writeCodexInspectionWindows(t, service, base+tc.offsetMS,
+				codexInspectionWindow("five-hour", base, codexFiveHourSeconds, 0, tc.resetAfter),
+				codexInspectionWindow("code-review-five-hour", base, codexFiveHourSeconds, 0, tc.resetAfter),
+				codexInspectionWindow("codex-spark-five-hour-0", base, codexFiveHourSeconds, 0, tc.resetAfter))
+			windows := queryQuotaLifecycleWindows(t, service, false)
+			for id, scope := range map[string]string{
+				"five-hour": codexquota.MainScopeKey, "code-review-five-hour": codexquota.CodeReviewScopeKey,
+				"spark-five-hour-0": "",
+			} {
+				window := windows[id]
+				if window.ModelScopeKey != scope {
+					t.Fatalf("%s: model scope = %q want %q (windows: %#v)", id, window.ModelScopeKey, scope, windows)
+				}
+				if id == "spark-five-hour-0" && (window.ModelScopeKind != "models" || len(window.ModelIDs) != 1 || window.ModelIDs[0] != codexquota.SparkModelID) {
+					t.Fatalf("Spark model scope lost: %#v", window)
+				}
+				if tc.wantActive {
+					requireCodexActive(t, window, base, base+codexFiveHourSeconds*1000, "exact")
+				} else {
+					requireCodexIdle(t, window, "", 0)
+				}
+			}
+			if tc.wantActive {
+				requireCodexCycleCounts(t, service, 3, 0)
+				// Later conflicting exact evidence cannot treat a verified zero
+				// cycle as legacy idle history and silently move its boundary.
+				writeCodexInspectionWindows(t, service, base+5*60_000,
+					codexInspectionWindow("five-hour", base+3*60_000, codexFiveHourSeconds, 10, nil))
+				current := queryQuotaLifecycleWindows(t, service, false)["five-hour"]
+				requireCodexActive(t, current, base, base+codexFiveHourSeconds*1000, "exact")
+				requireCodexCycleCounts(t, service, 3, 0)
+			} else {
+				requireCodexCycleCounts(t, service, 0, 3)
+			}
+		})
+	}
+}
+
+func TestCodexLateIdleInspectionDoesNotLookLikeCounterDiscontinuity(t *testing.T) {
+	const base = quotaLifecycleBaseMS
+	end := base + codexFiveHourSeconds*1000
+	service := newQuotaSnapshotTestService(t, end+quotaLifecycleHourMS)
+	writeCodexFiveHourHeader(t, service, base+60_000, base, 60, nil)
+	writeCodexFiveHourHeader(t, service, base+180_000, base, 62, nil)
+	lateAt := base + 120_000
+	writeCodexInspectionWindows(t, service, lateAt,
+		codexInspectionWindow("five-hour", lateAt, codexFiveHourSeconds, 0, nil))
+	if current := queryQuotaLifecycleWindows(t, service, false)["five-hour"].CurrentCycle; current == nil || !current.ForecastEligible {
+		t.Fatalf("out-of-order idle inspection suppressed forecast (#1534): %+v", current)
+	}
+	writeCodexInspectionWindows(t, service, end,
+		codexInspectionWindow("five-hour", end, codexFiveHourSeconds, 0, nil))
+	window := queryQuotaLifecycleWindows(t, service, false)["five-hour"]
+	requireCodexIdle(t, window, "scheduled", end)
+	if !window.PreviousCycle.ForecastEligible {
+		t.Fatalf("idle view marked a scheduled cycle discontinuous: %+v", window.PreviousCycle)
+	}
+	requireCodexCycleCounts(t, service, 1, 2)
+}
+
+func TestCodexStableEvidenceRepairsLegacyIdleCycleInPlace(t *testing.T) {
+	const base = quotaLifecycleBaseMS
+	const newStart = base + quotaLifecycleHourMS
+	const newEnd = newStart + codexWeekSeconds*1000
+	for _, prior := range []string{"none", "key collision", "overlap fence"} {
+		t.Run(prior, func(t *testing.T) {
+			// The legacy writer attached idle polls and copied the first reset
+			// time into later snapshots.
+			service := newQuotaSnapshotTestService(t, base+8*quotaLifecycleHourMS)
+			for _, at := range []int64{base, base + 5*60_000} {
+				writeCodexInspectionWindows(t, service, at, codexInspectionWindow("weekly", at, codexWeekSeconds, 0, nil))
+			}
+			db := service.store.SQLDB()
+			var legacyID, activationID int64
+			if err := db.QueryRow(`insert into account_quota_cycles (activation_id, provider_cycle_key, state,
+				scheduled_start_ms, scheduled_end_ms, actual_start_ms, duration_seconds, boundary_accuracy,
+				first_observation_id, last_observation_id, created_at_ms, updated_at_ms)
+				select activation_id, 'legacy-idle', 'active', ?, ?, ?, ?, 'exact', min(observation_id), max(observation_id), ?, ?
+				from account_quota_snapshots returning id, activation_id`, base, base+codexWeekSeconds*1000, base,
+				codexWeekSeconds, base, base+5*60_000).Scan(&legacyID, &activationID); err != nil {
+				t.Fatalf("seed legacy cycle: %v", err)
+			}
+			if _, err := db.Exec(`update account_quota_snapshots set cycle_id = ?, boundary_accuracy = 'exact', cycle_start_ms = ?, cycle_end_ms = ?`,
+				legacyID, base, base+codexWeekSeconds*1000); err != nil {
+				t.Fatalf("seed legacy snapshots: %v", err)
+			}
+			key := fmt.Sprintf("%d:%d:%d", newStart, newEnd, codexWeekSeconds)
+			if prior != "none" {
+				priorEnd := base - quotaLifecycleHourMS
+				if prior == "overlap fence" {
+					priorEnd = newStart + 10*60_000
+				}
+				if _, err := db.Exec(`insert into account_quota_cycles (activation_id, provider_cycle_key, state,
+					scheduled_start_ms, scheduled_end_ms, actual_start_ms, actual_end_ms, duration_seconds,
+					boundary_accuracy, end_reason, created_at_ms, updated_at_ms)
+					values (?, ?, 'closed', ?, ?, ?, ?, ?, 'exact', 'scheduled', ?, ?)`, activationID, key,
+					newStart, newEnd, base-quotaLifecycleDayMS, priorEnd, codexWeekSeconds, base-quotaLifecycleDayMS, priorEnd); err != nil {
+					t.Fatalf("seed closed cycle: %v", err)
+				}
+			}
+			window := queryQuotaLifecycleWindows(t, service, false)["weekly"]
+			if cycle := window.CurrentCycle; cycle == nil || cycle.ID != legacyID || cycle.State != "provisional" || cycle.BoundaryAccuracy != "unknown" {
+				t.Fatalf("missed legacy multi-poll provisional cycle: %+v", cycle)
+			}
+
+			firstChildStart := base + 30*60_000
+			secondChildStart := firstChildStart + 6*quotaLifecycleHourMS
+			writeCodexFiveHourHeader(t, service, firstChildStart+60_000, firstChildStart, 5, nil)
+			firstChild := requireCodexActive(t, queryQuotaLifecycleWindows(t, service, false)["five-hour"], firstChildStart, firstChildStart+codexFiveHourSeconds*1000, "exact")
+			writeCodexFiveHourHeader(t, service, secondChildStart+60_000, secondChildStart, 5, nil)
+			if _, err := db.Exec(`update account_quota_cycles set parent_cycle_id = ? where id = ?`, legacyID, firstChild.ID); err != nil {
+				t.Fatalf("seed historical link to legacy weekly cycle: %v", err)
+			}
+			at := secondChildStart + 120_000
+			writeCodexInspectionWindows(t, service, at, codexInspectionWindow("weekly", newStart, codexWeekSeconds, 10, nil))
+			windows := queryQuotaLifecycleWindows(t, service, false)
+			if prior == "overlap fence" {
+				if current := requireCodexActive(t, windows["weekly"], base, base+codexWeekSeconds*1000, "exact"); current.ID != legacyID {
+					t.Fatalf("blocked repair changed weekly ID: %+v", current)
+				}
+				requireCodexCycleCounts(t, service, 4, 0)
+				return
+			}
+			current := requireCodexActive(t, windows["weekly"], newStart, newEnd, "exact")
+			if current.ID != legacyID {
+				t.Fatalf("repair replaced cycle: got %d want %d", current.ID, legacyID)
+			}
+			var storedKey string
+			var firstObservedAt, lastObservedAt int64
+			if err := db.QueryRow(`select c.provider_cycle_key, f.observed_at_ms, l.observed_at_ms
+				from account_quota_cycles c join account_quota_observations f on f.id = c.first_observation_id
+				join account_quota_observations l on l.id = c.last_observation_id where c.id = ?`, legacyID).
+				Scan(&storedKey, &firstObservedAt, &lastObservedAt); err != nil || firstObservedAt != at || lastObservedAt != at {
+				t.Fatalf("repair observations = %d / %d want %d: %v", firstObservedAt, lastObservedAt, at, err)
+			}
+			cycleCount := 3
+			if prior == "key collision" {
+				cycleCount++
+				if !strings.HasPrefix(storedKey, key+":observation:") {
+					t.Fatalf("repair did not resolve existing key %q: got %q", key, storedKey)
+				}
+			} else if storedKey != key {
+				t.Fatalf("repaired key = %q want %q", storedKey, key)
+			}
+			var historicalParent sql.NullInt64
+			if err := db.QueryRow(`select parent_cycle_id from account_quota_cycles where id = ?`, firstChild.ID).Scan(&historicalParent); err != nil || historicalParent.Valid {
+				t.Fatalf("old child link outside the corrected weekly start survived: %+v err=%v", historicalParent, err)
+			}
+			if child := windows["five-hour"].CurrentCycle; child == nil || child.ParentCycleID == nil || *child.ParentCycleID != legacyID {
+				t.Fatalf("active child didn't retain corrected weekly parent %d: %+v", legacyID, child)
+			}
+			requireCodexCycleCounts(t, service, cycleCount, 2)
+		})
+	}
+}
+
+func TestCodexRestoresAnchoredZeroAcrossModeChange(t *testing.T) {
+	const base = quotaLifecycleBaseMS
+	const end = base + codexFiveHourSeconds*1000
+	service := newQuotaSnapshotTestService(t, base+quotaLifecycleHourMS)
+	writeCodexInspectionWindows(t, service, base-90_000,
+		codexInspectionWindow("five-hour", base, codexFiveHourSeconds, 0, new(float64(codexFiveHourSeconds-120))))
+	initial := requireCodexActive(t, queryQuotaLifecycleWindows(t, service, false)["five-hour"], base, end, "exact")
+	rolling := WindowInput{
+		ProviderWindowID: "five-hour", WindowKind: "five_hour", WindowMode: "rolling",
+		ModelScopeKind: "family", ModelScopeKey: codexquota.MainScopeKey,
+		BoundaryAccuracy: "estimated", DurationSeconds: new(codexFiveHourSeconds), UsedPercent: new(1.0),
+	}
+	if _, err := service.Write(context.Background(), WriteRequest{Entries: []WriteEntry{
+		quotaLifecycleWriteEntryWithObservation("partial", "inspection", "rolling", "codex:rate-limits", base+60_000, []WindowInput{rolling}),
+	}}); err != nil {
+		t.Fatalf("write mode change: %v", err)
+	}
+	window := queryQuotaLifecycleWindows(t, service, false)["five-hour"]
+	if window.CurrentCycle != nil || window.PreviousCycle != nil {
+		t.Fatalf("mode change leaked cycle history into idle view: %#v", window)
+	}
+	writeCodexInspectionWindows(t, service, base+120_000,
+		codexInspectionWindow("five-hour", base, codexFiveHourSeconds, 0, new(float64(codexFiveHourSeconds-120))))
+	restored := requireCodexActive(t, queryQuotaLifecycleWindows(t, service, false)["five-hour"], base, end, "exact")
+	if restored.ID != initial.ID {
+		t.Fatalf("marked key didn't restore with unmarked boundary: got %d, want %d", restored.ID, initial.ID)
+	}
+	requireCodexCycleCounts(t, service, 1, 0)
+}
+
+func TestCodexFirstCallAfterEarlierInspectionCommitOpensCycleInBothOrders(t *testing.T) {
+	const base = quotaLifecycleBaseMS
+	const scheduledEnd = base + codexFiveHourSeconds*1000
+	for _, tc := range []struct {
+		name              string
+		inspectionFirst   bool
+		inspectionOffset  int64
+	}{
+		{name: "same-ms inspection before header", inspectionFirst: true, inspectionOffset: 0},
+		{name: "same-ms header before inspection", inspectionFirst: false, inspectionOffset: 0},
+		{name: "later inspection before earlier header", inspectionFirst: true, inspectionOffset: 2_000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service := newQuotaSnapshotTestService(t, scheduledEnd+quotaLifecycleHourMS)
+			writeCodexFiveHourHeader(t, service, base+60_000, base, 80, nil)
+
+			requestAt := scheduledEnd + 120_000
+			providerStart := requestAt + 5_000
+			inspectionAt := requestAt + tc.inspectionOffset
+			if tc.inspectionFirst {
+				writeCodexInspectionWindows(t, service, inspectionAt,
+					codexInspectionWindow("five-hour", inspectionAt, codexFiveHourSeconds, 0, new(float64(codexFiveHourSeconds))))
+				requireCodexIdle(t, queryQuotaLifecycleWindows(t, service, false)["five-hour"], "scheduled", scheduledEnd)
+				writeCodexFiveHourHeader(t, service, requestAt, providerStart, 0, nil)
+			} else {
+				writeCodexFiveHourHeader(t, service, requestAt, providerStart, 0, nil)
+				writeCodexInspectionWindows(t, service, inspectionAt,
+					codexInspectionWindow("five-hour", inspectionAt, codexFiveHourSeconds, 0, new(float64(codexFiveHourSeconds))))
+			}
+
+			window := queryQuotaLifecycleWindows(t, service, false)["five-hour"]
+			cycle := requireCodexActive(t, window, requestAt, providerStart+codexFiveHourSeconds*1000, "exact")
+			if cycle.ScheduledStartMS == nil || *cycle.ScheduledStartMS != providerStart {
+				t.Fatalf("scheduled start = %v, want %d", cycle.ScheduledStartMS, providerStart)
+			}
+			if window.PreviousCycle == nil || window.PreviousCycle.EndReason != "scheduled" ||
+				window.PreviousCycle.ActualEndMS == nil || *window.PreviousCycle.ActualEndMS != scheduledEnd {
+				t.Fatalf("unexpected previous cycle: %+v", window.PreviousCycle)
+			}
+		})
+	}
+}
+
+func TestCodexStartCycleAfterIdleRejectsStaleAndOverlappingScheduledBoundaries(t *testing.T) {
+	const base = quotaLifecycleBaseMS
+	const scheduledEnd = base + codexFiveHourSeconds*1000
+	service := newQuotaSnapshotTestService(t, scheduledEnd+2*quotaLifecycleHourMS)
+	writeCodexFiveHourHeader(t, service, base+60_000, base, 80, nil)
+	writeCodexInspectionWindows(t, service, scheduledEnd+60_000,
+		codexInspectionWindow("five-hour", scheduledEnd+60_000, codexFiveHourSeconds, 0, new(float64(codexFiveHourSeconds))))
+	requireCodexIdle(t, queryQuotaLifecycleWindows(t, service, false)["five-hour"], "scheduled", scheduledEnd)
+
+	// Stale inspection still reporting the closed cycle's reset_at = scheduledEnd
+	// must stay unattached and must not reopen the expired cycle.
+	writeCodexInspectionWindows(t, service, scheduledEnd+120_000,
+		codexInspectionWindow("five-hour", base, codexFiveHourSeconds, 0, nil))
+	requireCodexIdle(t, queryQuotaLifecycleWindows(t, service, false)["five-hour"], "scheduled", scheduledEnd)
+
+	// A boundary whose start overlaps the closed scheduled predecessor by more
+	// than boundary jitter must also be rejected rather than creating overlapping ranges.
+	overlapStart := scheduledEnd - 10*60_000
+	writeCodexInspectionWindows(t, service, scheduledEnd+180_000,
+		codexInspectionWindow("five-hour", overlapStart, codexFiveHourSeconds, 5, nil))
+	requireCodexIdle(t, queryQuotaLifecycleWindows(t, service, false)["five-hour"], "scheduled", scheduledEnd)
+
+	// Slow host with high prior usage (80%) near scheduled expiry must neither
+	// close early as scheduled nor misclassify as early_reset/provider_reset,
+	// while negative-jitter provisional samples after expiry keep no-rollover.
+	skewService := newQuotaSnapshotTestService(t, scheduledEnd+quotaLifecycleHourMS)
+	writeCodexInspectionWindows(t, skewService, base+60_000,
+		codexInspectionWindow("five-hour", base, codexFiveHourSeconds, 80, new(float64(codexFiveHourSeconds-60))),
+		codexInspectionWindow("weekly", base, codexWeekSeconds, 40, new(float64(codexWeekSeconds-60))))
+	// Observed before scheduledEnd, derived start past scheduledEnd -> must NOT close early or early_reset.
+	writeCodexInspectionWindows(t, skewService, scheduledEnd-10_000,
+		codexInspectionWindow("five-hour", scheduledEnd+20_000, codexFiveHourSeconds, 0, new(float64(codexFiveHourSeconds))),
+		codexInspectionWindow("weekly", base, codexWeekSeconds, 40, new(float64(codexWeekSeconds-(codexFiveHourSeconds-10)))))
+	requireCodexActive(t, queryQuotaLifecycleWindows(t, skewService, false)["five-hour"], base, scheduledEnd, "exact")
+	// Observed past scheduledEnd, derived start past scheduledEnd -> closes scheduled and preserves forecast eligibility.
+	writeCodexInspectionWindows(t, skewService, scheduledEnd+10_000,
+		codexInspectionWindow("five-hour", scheduledEnd+10_000, codexFiveHourSeconds, 0, new(float64(codexFiveHourSeconds))),
+		codexInspectionWindow("weekly", base, codexWeekSeconds, 40, new(float64(codexWeekSeconds-(codexFiveHourSeconds+10)))))
+	closed := queryQuotaLifecycleWindows(t, skewService, false)["five-hour"]
+	requireCodexIdle(t, closed, "scheduled", scheduledEnd)
+	if !closed.PreviousCycle.ForecastEligible {
+		t.Fatalf("scheduled previous cycle lost forecast eligibility after slow-clock skew: %+v", closed.PreviousCycle)
+	}
+}
+
+func TestCodexFirstFiveHourCallAfterEarlyAndProviderResetRetainsRequestStart(t *testing.T) {
+	const base = quotaLifecycleBaseMS
+	for _, providerReset := range []bool{false, true} {
+		name := "early_reset"
+		if providerReset {
+			name = "provider_reset"
+		}
+		t.Run(name, func(t *testing.T) {
+			resetAt := base + 2*quotaLifecycleHourMS
+			requestAt := resetAt + quotaLifecycleHourMS
+			providerStart := requestAt + 5_000
+			service := newQuotaSnapshotTestService(t, requestAt+quotaLifecycleHourMS)
+			if providerReset {
+				writeCodexInspectionWindows(t, service, base+quotaLifecycleHourMS,
+					codexInspectionWindow("five-hour", base, codexFiveHourSeconds, 60, new(float64(codexFiveHourSeconds-3600))),
+					codexInspectionWindow("weekly", base, codexWeekSeconds, 40, new(float64(codexWeekSeconds-3600))))
+				writeCodexInspectionWindows(t, service, resetAt,
+					codexInspectionWindow("five-hour", resetAt, codexFiveHourSeconds, 0, new(float64(codexFiveHourSeconds))),
+					codexInspectionWindow("weekly", resetAt, codexWeekSeconds, 0, new(float64(codexWeekSeconds))))
+			} else {
+				writeCodexInspectionWindows(t, service, base+quotaLifecycleHourMS,
+					codexInspectionWindow("five-hour", base, codexFiveHourSeconds, 60, new(float64(codexFiveHourSeconds-3600))))
+				writeCodexInspectionWindows(t, service, resetAt,
+					codexInspectionWindow("five-hour", resetAt, codexFiveHourSeconds, 0, new(float64(codexFiveHourSeconds))))
+			}
+			requireCodexIdle(t, queryQuotaLifecycleWindows(t, service, false)["five-hour"], name, resetAt)
+
+			writeCodexFiveHourHeader(t, service, requestAt, providerStart, 0, nil)
+			window := queryQuotaLifecycleWindows(t, service, false)["five-hour"]
+			cycle := requireCodexActive(t, window, requestAt, providerStart+codexFiveHourSeconds*1000, "exact")
+			if cycle.ScheduledStartMS == nil || *cycle.ScheduledStartMS != providerStart {
+				t.Fatalf("scheduled start = %v, want %d", cycle.ScheduledStartMS, providerStart)
+			}
+			if window.PreviousCycle == nil || window.PreviousCycle.EndReason != name {
+				t.Fatalf("lost previous %s: %+v", name, window.PreviousCycle)
+			}
+		})
+	}
+}
+
+func TestCodexRepairPrecedesUpgradeAndPersistsAnchoredZeroMarker(t *testing.T) {
+	const base = quotaLifecycleBaseMS
+	const newStart = base + quotaLifecycleHourMS
+	const newEnd = newStart + codexFiveHourSeconds*1000
+
+	t.Run("derived legacy idle repaired before exact accuracy upgrade", func(t *testing.T) {
+		service := newQuotaSnapshotTestService(t, base+3*quotaLifecycleHourMS)
+		for _, at := range []int64{base, base + 5*60_000} {
+			writeCodexInspectionWindows(t, service, at, codexInspectionWindow("five-hour", at, codexFiveHourSeconds, 0, nil))
+		}
+		db := service.store.SQLDB()
+		var legacyID int64
+		if err := db.QueryRow(`insert into account_quota_cycles (activation_id, provider_cycle_key, state,
+			scheduled_start_ms, scheduled_end_ms, actual_start_ms, duration_seconds, boundary_accuracy,
+			first_observation_id, last_observation_id, created_at_ms, updated_at_ms)
+			select activation_id, 'legacy-derived-idle', 'active', ?, ?, ?, ?, 'derived', min(observation_id), max(observation_id), ?, ?
+			from account_quota_snapshots returning id`,
+			base, base+codexFiveHourSeconds*1000, base, codexFiveHourSeconds, base, base+5*60_000).Scan(&legacyID); err != nil {
+			t.Fatalf("seed legacy derived cycle: %v", err)
+		}
+		if _, err := db.Exec(`update account_quota_snapshots set cycle_id = ?, boundary_accuracy = 'derived', cycle_start_ms = ?, cycle_end_ms = ?`,
+			legacyID, base, base+codexFiveHourSeconds*1000); err != nil {
+			t.Fatalf("seed legacy snapshots: %v", err)
+		}
+		at := newStart + 5*60_000
+		writeCodexInspectionWindows(t, service, at, codexInspectionWindow("five-hour", newStart, codexFiveHourSeconds, 10, nil))
+		current := requireCodexActive(t, queryQuotaLifecycleWindows(t, service, false)["five-hour"], newStart, newEnd, "exact")
+		if current.ID != legacyID {
+			t.Fatalf("cycle ID changed: got %d want %d", current.ID, legacyID)
+		}
+		var storedKey string
+		var firstObservedAt int64
+		if err := db.QueryRow(`select c.provider_cycle_key, o.observed_at_ms
+			from account_quota_cycles c join account_quota_observations o on o.id = c.first_observation_id where c.id = ?`, legacyID).
+			Scan(&storedKey, &firstObservedAt); err != nil || storedKey != fmt.Sprintf("%d:%d:%d", newStart, newEnd, codexFiveHourSeconds) || firstObservedAt != at {
+			t.Fatalf("legacy derived cycle was not repaired cleanly: key=%q firstObservedAt=%d err=%v", storedKey, firstObservedAt, err)
+		}
+		requireCodexCycleCounts(t, service, 1, 2)
+	})
+
+	t.Run("matching anchored zero inspection promotes legacy exact idle cycle", func(t *testing.T) {
+		service := newQuotaSnapshotTestService(t, base+quotaLifecycleHourMS)
+		writeCodexInspectionWindows(t, service, base, codexInspectionWindow("five-hour", base, codexFiveHourSeconds, 0, nil))
+		db := service.store.SQLDB()
+		var legacyID int64
+		if err := db.QueryRow(`insert into account_quota_cycles (activation_id, provider_cycle_key, state,
+			scheduled_start_ms, scheduled_end_ms, actual_start_ms, duration_seconds, boundary_accuracy,
+			first_observation_id, last_observation_id, created_at_ms, updated_at_ms)
+			select activation_id, ?, 'active', ?, ?, ?, ?, 'exact', min(observation_id), max(observation_id), ?, ?
+			from account_quota_snapshots returning id`,
+			fmt.Sprintf("%d:%d:%d", base, base+codexFiveHourSeconds*1000, codexFiveHourSeconds),
+			base, base+codexFiveHourSeconds*1000, base, codexFiveHourSeconds, base, base).Scan(&legacyID); err != nil {
+			t.Fatalf("seed legacy exact cycle: %v", err)
+		}
+		if _, err := db.Exec(`update account_quota_snapshots set cycle_id = ?, boundary_accuracy = 'exact'`, legacyID); err != nil {
+			t.Fatalf("attach legacy snapshot: %v", err)
+		}
+		// Before anchored-zero confirmation, read-side treats it as provisional.
+		if c := queryQuotaLifecycleWindows(t, service, false)["five-hour"].CurrentCycle; c == nil || c.State != "provisional" {
+			t.Fatalf("expected legacy exact idle cycle to read as provisional, got %+v", c)
+		}
+		// Slow-clock inspection within ±60s jitter whose reset_after_seconds proves 120s elapsed.
+		writeCodexInspectionWindows(t, service, base+30_000,
+			codexInspectionWindow("five-hour", base+20_000, codexFiveHourSeconds, 0, new(float64(codexFiveHourSeconds-120))))
+		current := requireCodexActive(t, queryQuotaLifecycleWindows(t, service, false)["five-hour"], base, base+codexFiveHourSeconds*1000, "exact")
+		if current.ID != legacyID {
+			t.Fatalf("cycle ID changed: got %d want %d", current.ID, legacyID)
+		}
+	})
+
+	t.Run("repair rolls back atomically on mid-transaction DB failure", func(t *testing.T) {
+		service := newQuotaSnapshotTestService(t, base+3*quotaLifecycleHourMS)
+		writeCodexInspectionWindows(t, service, base, codexInspectionWindow("five-hour", base, codexFiveHourSeconds, 0, nil))
+		db := service.store.SQLDB()
+		var legacyID int64
+		if err := db.QueryRow(`insert into account_quota_cycles (activation_id, provider_cycle_key, state,
+			scheduled_start_ms, scheduled_end_ms, actual_start_ms, duration_seconds, boundary_accuracy,
+			first_observation_id, last_observation_id, created_at_ms, updated_at_ms)
+			select activation_id, 'legacy-rollback', 'active', ?, ?, ?, ?, 'exact', min(observation_id), max(observation_id), ?, ?
+			from account_quota_snapshots returning id`,
+			base, base+codexFiveHourSeconds*1000, base, codexFiveHourSeconds, base, base).Scan(&legacyID); err != nil {
+			t.Fatalf("seed legacy rollback cycle: %v", err)
+		}
+		if _, err := db.Exec(`update account_quota_snapshots set cycle_id = ?, boundary_accuracy = 'exact'`, legacyID); err != nil {
+			t.Fatalf("attach legacy snapshot: %v", err)
+		}
+		triggerSQL := fmt.Sprintf(`create trigger fail_repair_cycle_update before update on account_quota_cycles
+			when new.scheduled_start_ms = %d
+			begin select raise(abort, 'injected repair failure'); end`, newStart)
+		if _, err := db.Exec(triggerSQL); err != nil {
+			t.Fatalf("create trigger: %v", err)
+		}
+		account := quotaSnapshotTestAccount()
+		err := service.WriteCodexInspectionResult(context.Background(), model.CodexInspectionResult{
+			ID: newStart + 5*60_000, Provider: "codex", PlanType: "plus", CreatedAtMS: newStart + 5*60_000,
+			FileName: account.AuthFileSnapshot, AuthIndex: account.AuthIndex, AccountSnapshot: account.AccountSnapshot,
+			StatusCode: new(http.StatusOK), QuotaInventoryObserved: true,
+			QuotaWindows: []model.CodexInspectionQuotaWindow{
+				codexInspectionWindow("five-hour", newStart, codexFiveHourSeconds, 10, nil),
+			},
+		})
+		if err == nil {
+			t.Fatalf("expected injected repair failure")
+		}
+		var attachedCount int
+		var storedKey string
+		if err := db.QueryRow(`select provider_cycle_key, (select count(*) from account_quota_snapshots where cycle_id = ?)
+			from account_quota_cycles where id = ?`, legacyID, legacyID).Scan(&storedKey, &attachedCount); err != nil || storedKey != "legacy-rollback" || attachedCount != 1 {
+			t.Fatalf("repair did not roll back cleanly: key=%q attached=%d err=%v", storedKey, attachedCount, err)
+		}
+	})
+}
+
+func TestCodexIdleViewMarksDiscontinuousPreviousCycleIneligible(t *testing.T) {
+	const base = quotaLifecycleBaseMS
+	const end = base + codexFiveHourSeconds*1000
+	service := newQuotaSnapshotTestService(t, end+quotaLifecycleHourMS)
+	// Build a scheduled cycle that suffered an internal counter drop (50% -> 10% -> 20%)
+	// by attaching a mid-cycle lower sample inside the same boundary.
+	writeCodexFiveHourHeader(t, service, base+60_000, base, 50, nil)
+	writeCodexFiveHourHeader(t, service, base+120_000, base, 55, nil)
+	db := service.store.SQLDB()
+	var cycleID int64
+	if err := db.QueryRow(`select id from account_quota_cycles limit 1`).Scan(&cycleID); err != nil {
+		t.Fatalf("find cycle: %v", err)
+	}
+	// Seed a confirmed drop inside the closed cycle to exercise #1534 discontinuity while idle.
+	if _, err := db.Exec(`update account_quota_snapshots set used_percent = 10, remaining_percent = 90 where observed_at_ms = ?`, base+120_000); err != nil {
+		t.Fatalf("seed counter drop: %v", err)
+	}
+	writeCodexInspectionWindows(t, service, end+60_000,
+		codexInspectionWindow("five-hour", end+60_000, codexFiveHourSeconds, 0, new(float64(codexFiveHourSeconds))))
+	window := queryQuotaLifecycleWindows(t, service, false)["five-hour"]
+	requireCodexIdle(t, window, "scheduled", end)
+	if window.PreviousCycle.ForecastEligible {
+		t.Fatalf("discontinuous scheduled previous cycle remained forecast eligible while idle: %+v", window.PreviousCycle)
+	}
+}
+
+func TestCodexHistoricalResponseHeaderCannotReopenClosedResetOrPriorActivation(t *testing.T) {
+	const base = quotaLifecycleBaseMS
+	const resetAt = base + 2*quotaLifecycleHourMS
+	const oldFiveEnd = base + codexFiveHourSeconds*1000
+
+	t.Run("pre-reset late header and jittered/stale old geometry stay unattached", func(t *testing.T) {
+		service := newQuotaSnapshotTestService(t, resetAt+quotaLifecycleHourMS)
+		writeCodexInspectionWindows(t, service, base+quotaLifecycleHourMS,
+			codexInspectionWindow("five-hour", base, codexFiveHourSeconds, 60, new(float64(codexFiveHourSeconds-3600))),
+			codexInspectionWindow("weekly", base, codexWeekSeconds, 40, new(float64(codexWeekSeconds-3600))))
+		writeCodexInspectionWindows(t, service, resetAt,
+			codexInspectionWindow("five-hour", resetAt, codexFiveHourSeconds, 0, new(float64(codexFiveHourSeconds))),
+			codexInspectionWindow("weekly", resetAt, codexWeekSeconds, 0, new(float64(codexWeekSeconds))))
+		requireCodexIdle(t, queryQuotaLifecycleWindows(t, service, false)["five-hour"], "provider_reset", resetAt)
+		requireCodexIdle(t, queryQuotaLifecycleWindows(t, service, false)["weekly"], "provider_reset", resetAt)
+
+		// Path A: late pre-reset response_header for old 5h and weekly geometry.
+		account := quotaSnapshotTestAccount()
+		if err := service.WriteUsageEvents(context.Background(), []usage.Event{{
+			TimestampMS: resetAt - 5*60_000, Provider: "codex", Model: "gpt-5.6-sol", AnalyticsModel: "gpt-5.6-sol",
+			AuthFileSnapshot: account.AuthFileSnapshot, AuthProviderSnapshot: "codex", AuthIndex: account.AuthIndex,
+			AccountSnapshot: account.AccountSnapshot, RequestID: "codex-late-pre-reset",
+			ResponseMetadata: &usage.ResponseHeaderMetadata{Quota: &usage.HeaderQuotaMetadata{
+				PlanType: "plus",
+				Primary: &usage.HeaderQuotaWindow{
+					UsedPercent: new(80.0), ResetAtMS: oldFiveEnd, WindowMinutes: new(300.0),
+				},
+				Secondary: &usage.HeaderQuotaWindow{
+					UsedPercent: new(45.0), ResetAtMS: base + codexWeekSeconds*1000, WindowMinutes: new(10080.0),
+				},
+			}},
+		}}); err != nil {
+			t.Fatalf("write late pre-reset header: %v", err)
+		}
+		// Path A-jitter: +10s jittered pre-reset header must not shrink predecessor or reopen.
+		writeCodexFiveHourHeader(t, service, resetAt-4*60_000, base+10_000, 82, nil)
+		// Path B: forward stale cached inspection still reporting old geometry.
+		writeCodexInspectionWindows(t, service, resetAt+5*60_000,
+			codexInspectionWindow("five-hour", base, codexFiveHourSeconds, 60, nil),
+			codexInspectionWindow("weekly", base, codexWeekSeconds, 40, nil))
+		// Next idle inspection must NOT trigger a second bogus reset or overwrite real PreviousCycle.
+		writeCodexInspectionWindows(t, service, resetAt+10*60_000,
+			codexInspectionWindow("five-hour", resetAt+10*60_000, codexFiveHourSeconds, 0, new(float64(codexFiveHourSeconds))),
+			codexInspectionWindow("weekly", resetAt+10*60_000, codexWeekSeconds, 0, new(float64(codexWeekSeconds))))
+
+		windows := queryQuotaLifecycleWindows(t, service, false)
+		requireCodexIdle(t, windows["five-hour"], "provider_reset", resetAt)
+		requireCodexIdle(t, windows["weekly"], "provider_reset", resetAt)
+		if windows["five-hour"].PreviousCycle.ActualStartMS != base || windows["weekly"].PreviousCycle.ActualStartMS != base {
+			t.Fatalf("real previous cycle was overwritten: 5h=%+v weekly=%+v", windows["five-hour"].PreviousCycle, windows["weekly"].PreviousCycle)
+		}
+	})
+
+	t.Run("late header from prior deactivated generation cannot open new idle activation", func(t *testing.T) {
+		service := newQuotaSnapshotTestService(t, base+4*quotaLifecycleHourMS)
+		writeCodexInspectionWindows(t, service, base+60_000,
+			codexInspectionWindow("five-hour", base, codexFiveHourSeconds, 25, new(float64(codexFiveHourSeconds-60))))
+		// Two consecutive complete observations omitting five-hour deactivate generation 1.
+		writeCodexInspectionWindows(t, service, base+10*60_000,
+			codexInspectionWindow("weekly", base, codexWeekSeconds, 10, new(float64(codexWeekSeconds-600))))
+		writeCodexInspectionWindows(t, service, base+20*60_000,
+			codexInspectionWindow("weekly", base, codexWeekSeconds, 10, new(float64(codexWeekSeconds-1200))))
+		// Generation 2 reappears idle with 0% sliding inspection.
+		reactivateAt := base + 30*60_000
+		writeCodexInspectionWindows(t, service, reactivateAt,
+			codexInspectionWindow("five-hour", reactivateAt, codexFiveHourSeconds, 0, new(float64(codexFiveHourSeconds))),
+			codexInspectionWindow("weekly", base, codexWeekSeconds, 10, new(float64(codexWeekSeconds-1800))))
+		requireCodexIdle(t, queryQuotaLifecycleWindows(t, service, false)["five-hour"], "", 0)
+
+		// Late header from generation 1 (observed before deactivation) must stay unattached.
+		writeCodexFiveHourHeader(t, service, base+5*60_000, base+4*60_000, 30, nil)
+		requireCodexIdle(t, queryQuotaLifecycleWindows(t, service, false)["five-hour"], "", 0)
+	})
+
+	t.Run("late header whose cycle already expired before latest watermark stays unattached", func(t *testing.T) {
+		const laterAt = oldFiveEnd + 2*quotaLifecycleHourMS
+		service := newQuotaSnapshotTestService(t, laterAt+quotaLifecycleHourMS)
+		writeCodexInspectionWindows(t, service, laterAt,
+			codexInspectionWindow("five-hour", laterAt, codexFiveHourSeconds, 0, new(float64(codexFiveHourSeconds))))
+		requireCodexIdle(t, queryQuotaLifecycleWindows(t, service, false)["five-hour"], "", 0)
+		// Late header from a much earlier already-expired window must not open active.
+		writeCodexFiveHourHeader(t, service, base+60_000, base, 5, nil)
+		requireCodexIdle(t, queryQuotaLifecycleWindows(t, service, false)["five-hour"], "", 0)
+	})
+}
+
+func TestCodexLateFirstCallRepairsLegacyProvisionalCycleInBothOrders(t *testing.T) {
+	const base = quotaLifecycleBaseMS
+	const requestAt = base + quotaLifecycleHourMS
+	const providerStart = requestAt + 5_000
+	const providerEnd = providerStart + codexFiveHourSeconds*1000
+	const inspectionAt = requestAt + 2_000
+
+	seedLegacy := func(t *testing.T) (*Service, int64) {
+		t.Helper()
+		service := newQuotaSnapshotTestService(t, requestAt+quotaLifecycleHourMS)
+		writeCodexInspectionWindows(t, service, base, codexInspectionWindow("five-hour", base, codexFiveHourSeconds, 0, nil))
+		db := service.store.SQLDB()
+		var legacyID int64
+		if err := db.QueryRow(`insert into account_quota_cycles (activation_id, provider_cycle_key, state,
+			scheduled_start_ms, scheduled_end_ms, actual_start_ms, duration_seconds, boundary_accuracy,
+			first_observation_id, last_observation_id, created_at_ms, updated_at_ms)
+			select activation_id, 'legacy-idle-order', 'active', ?, ?, ?, ?, 'exact', min(observation_id), max(observation_id), ?, ?
+			from account_quota_snapshots returning id`,
+			base, base+codexFiveHourSeconds*1000, base, codexFiveHourSeconds, base, base).Scan(&legacyID); err != nil {
+			t.Fatalf("seed legacy cycle: %v", err)
+		}
+		if _, err := db.Exec(`update account_quota_snapshots set cycle_id = ?, boundary_accuracy = 'exact'`, legacyID); err != nil {
+			t.Fatalf("attach legacy snapshot: %v", err)
+		}
+		return service, legacyID
+	}
+
+	for _, inspectionFirst := range []bool{true, false} {
+		name := "header_first"
+		if inspectionFirst {
+			name = "inspection_first"
+		}
+		t.Run(name, func(t *testing.T) {
+			service, legacyID := seedLegacy(t)
+			if inspectionFirst {
+				writeCodexInspectionWindows(t, service, inspectionAt,
+					codexInspectionWindow("five-hour", inspectionAt, codexFiveHourSeconds, 0, new(float64(codexFiveHourSeconds))))
+				writeCodexFiveHourHeader(t, service, requestAt, providerStart, 0, nil)
+			} else {
+				writeCodexFiveHourHeader(t, service, requestAt, providerStart, 0, nil)
+				writeCodexInspectionWindows(t, service, inspectionAt,
+					codexInspectionWindow("five-hour", inspectionAt, codexFiveHourSeconds, 0, new(float64(codexFiveHourSeconds))))
+			}
+			cycle := requireCodexActive(t, queryQuotaLifecycleWindows(t, service, false)["five-hour"], requestAt, providerEnd, "exact")
+			if cycle.ID != legacyID || cycle.ScheduledStartMS == nil || *cycle.ScheduledStartMS != providerStart {
+				t.Fatalf("repaired cycle = %+v, want id=%d scheduledStart=%d", cycle, legacyID, providerStart)
+			}
+			requireCodexCycleCounts(t, service, 1, 2)
+		})
+	}
+}
+
+func TestCodexMatchingNormalClockAnchoredZeroPromotesLegacyIdleCycle(t *testing.T) {
+	const base = quotaLifecycleBaseMS
+	service := newQuotaSnapshotTestService(t, base+quotaLifecycleHourMS)
+	writeCodexInspectionWindows(t, service, base, codexInspectionWindow("five-hour", base, codexFiveHourSeconds, 0, nil))
+	db := service.store.SQLDB()
+	var legacyID int64
+	if err := db.QueryRow(`insert into account_quota_cycles (activation_id, provider_cycle_key, state,
+		scheduled_start_ms, scheduled_end_ms, actual_start_ms, duration_seconds, boundary_accuracy,
+		first_observation_id, last_observation_id, created_at_ms, updated_at_ms)
+		select activation_id, ?, 'active', ?, ?, ?, ?, 'exact', min(observation_id), max(observation_id), ?, ?
+		from account_quota_snapshots returning id`,
+		fmt.Sprintf("%d:%d:%d", base, base+codexFiveHourSeconds*1000, codexFiveHourSeconds),
+		base, base+codexFiveHourSeconds*1000, base, codexFiveHourSeconds, base, base).Scan(&legacyID); err != nil {
+		t.Fatalf("seed legacy cycle: %v", err)
+	}
+	if _, err := db.Exec(`update account_quota_snapshots set cycle_id = ?, boundary_accuracy = 'exact'`, legacyID); err != nil {
+		t.Fatalf("attach legacy snapshot: %v", err)
+	}
+	// Normal-clock anchored 0% inspection 3 minutes later (same boundary, elapsed > 60s).
+	writeCodexInspectionWindows(t, service, base+3*60_000,
+		codexInspectionWindow("five-hour", base, codexFiveHourSeconds, 0, new(float64(codexFiveHourSeconds-180))))
+	current := requireCodexActive(t, queryQuotaLifecycleWindows(t, service, false)["five-hour"], base, base+codexFiveHourSeconds*1000, "exact")
+	if current.ID != legacyID {
+		t.Fatalf("cycle ID changed: got %d want %d", current.ID, legacyID)
+	}
+}
+
+func TestCodexNewCycleWithinJitterAfterQuickEarlyAndProviderResetOpensAndKeepsRequestStart(t *testing.T) {
+	const base = quotaLifecycleBaseMS
+	const resetAt = base + 30_000
+	const requestAt = base + 35_000
+	const providerStart = base + 40_000
+	const providerEnd = providerStart + codexFiveHourSeconds*1000
+
+	for _, providerReset := range []bool{false, true} {
+		name := "early_reset"
+		if providerReset {
+			name = "provider_reset"
+		}
+		t.Run(name, func(t *testing.T) {
+			service := newQuotaSnapshotTestService(t, providerEnd)
+			if providerReset {
+				writeCodexInspectionWindows(t, service, base+5_000,
+					codexInspectionWindow("five-hour", base, codexFiveHourSeconds, 60, new(float64(codexFiveHourSeconds-5))),
+					codexInspectionWindow("weekly", base, codexWeekSeconds, 40, new(float64(codexWeekSeconds-5))))
+				writeCodexInspectionWindows(t, service, resetAt,
+					codexInspectionWindow("five-hour", resetAt, codexFiveHourSeconds, 0, new(float64(codexFiveHourSeconds))),
+					codexInspectionWindow("weekly", resetAt, codexWeekSeconds, 0, new(float64(codexWeekSeconds))))
+			} else {
+				writeCodexInspectionWindows(t, service, base+5_000,
+					codexInspectionWindow("five-hour", base, codexFiveHourSeconds, 60, new(float64(codexFiveHourSeconds-5))))
+				writeCodexInspectionWindows(t, service, resetAt,
+					codexInspectionWindow("five-hour", resetAt, codexFiveHourSeconds, 0, new(float64(codexFiveHourSeconds))))
+			}
+			requireCodexIdle(t, queryQuotaLifecycleWindows(t, service, false)["five-hour"], name, resetAt)
+
+			// New cycle opens 40s after old start (within 60s of old scheduledEnd),
+			// with both ObservedAtMS and CycleStartMS strictly after resetAt.
+			writeCodexFiveHourHeader(t, service, requestAt, providerStart, 0, nil)
+			window := queryQuotaLifecycleWindows(t, service, false)["five-hour"]
+			cycle := requireCodexActive(t, window, requestAt, providerEnd, "exact")
+			if cycle.ScheduledStartMS == nil || *cycle.ScheduledStartMS != providerStart {
+				t.Fatalf("scheduled start = %v, want %d", cycle.ScheduledStartMS, providerStart)
+			}
+			if window.PreviousCycle == nil || window.PreviousCycle.EndReason != name ||
+				window.PreviousCycle.ActualEndMS == nil || *window.PreviousCycle.ActualEndMS != resetAt {
+				t.Fatalf("unexpected previous cycle: %+v", window.PreviousCycle)
+			}
+		})
+	}
+}
+
+func TestCodexLateFirstCallWithinJitterConfirmsLegacyProvisionalCycleInBothOrders(t *testing.T) {
+	const base = quotaLifecycleBaseMS
+	const requestAt = base + 20_000
+	const providerStart = base + 25_000
+	const inspectionAt = base + 22_000
+
+	for _, tc := range []struct {
+		name           string
+		legacyAccuracy string
+		wantStart      int64
+		wantEnd        int64
+	}{
+		{name: "exact_legacy_within_jitter", legacyAccuracy: "exact", wantStart: base, wantEnd: base + codexFiveHourSeconds*1000},
+		{name: "derived_legacy_upgraded_to_exact_within_jitter", legacyAccuracy: "derived", wantStart: requestAt, wantEnd: providerStart + codexFiveHourSeconds*1000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, inspectionFirst := range []bool{true, false} {
+				order := "header_first"
+				if inspectionFirst {
+					order = "inspection_first"
+				}
+				t.Run(order, func(t *testing.T) {
+					service := newQuotaSnapshotTestService(t, base+quotaLifecycleHourMS)
+					writeCodexInspectionWindows(t, service, base, codexInspectionWindow("five-hour", base, codexFiveHourSeconds, 0, nil))
+					db := service.store.SQLDB()
+					var legacyID int64
+					if err := db.QueryRow(`insert into account_quota_cycles (activation_id, provider_cycle_key, state,
+						scheduled_start_ms, scheduled_end_ms, actual_start_ms, duration_seconds, boundary_accuracy,
+						first_observation_id, last_observation_id, created_at_ms, updated_at_ms)
+						select activation_id, 'legacy-jitter-confirm', 'active', ?, ?, ?, ?, ?, min(observation_id), max(observation_id), ?, ?
+						from account_quota_snapshots returning id`,
+						base, base+codexFiveHourSeconds*1000, base, codexFiveHourSeconds, tc.legacyAccuracy, base, base).Scan(&legacyID); err != nil {
+						t.Fatalf("seed legacy cycle: %v", err)
+					}
+					if _, err := db.Exec(`update account_quota_snapshots set cycle_id = ?, boundary_accuracy = ?`, legacyID, tc.legacyAccuracy); err != nil {
+						t.Fatalf("attach legacy snapshot: %v", err)
+					}
+					if inspectionFirst {
+						writeCodexInspectionWindows(t, service, inspectionAt,
+							codexInspectionWindow("five-hour", inspectionAt, codexFiveHourSeconds, 0, new(float64(codexFiveHourSeconds))))
+						writeCodexFiveHourHeader(t, service, requestAt, providerStart, 0, nil)
+					} else {
+						writeCodexFiveHourHeader(t, service, requestAt, providerStart, 0, nil)
+						writeCodexInspectionWindows(t, service, inspectionAt,
+							codexInspectionWindow("five-hour", inspectionAt, codexFiveHourSeconds, 0, new(float64(codexFiveHourSeconds))))
+					}
+					cycle := requireCodexActive(t, queryQuotaLifecycleWindows(t, service, false)["five-hour"], tc.wantStart, tc.wantEnd, "exact")
+					if cycle.ID != legacyID {
+						t.Fatalf("cycle ID changed: got %d want %d", cycle.ID, legacyID)
+					}
+					// One legacy snapshot + one confirmed response_header attached; one sliding inspection unattached.
+					requireCodexCycleCounts(t, service, 1, 1)
+				})
+			}
+		})
+	}
+}
+
+func TestCodexJitteredStalePassiveInspectionCannotReopenQuickProviderReset(t *testing.T) {
+	const base = quotaLifecycleBaseMS
+	const resetAt = base + 5_000
+	service := newQuotaSnapshotTestService(t, base+quotaLifecycleHourMS)
+	writeCodexInspectionWindows(t, service, base+1_000,
+		codexInspectionWindow("five-hour", base, codexFiveHourSeconds, 60, new(float64(codexFiveHourSeconds-1))),
+		codexInspectionWindow("weekly", base, codexWeekSeconds, 40, new(float64(codexWeekSeconds-1))))
+	writeCodexInspectionWindows(t, service, resetAt,
+		codexInspectionWindow("five-hour", resetAt, codexFiveHourSeconds, 0, new(float64(codexFiveHourSeconds))),
+		codexInspectionWindow("weekly", resetAt, codexWeekSeconds, 0, new(float64(codexWeekSeconds))))
+	requireCodexIdle(t, queryQuotaLifecycleWindows(t, service, false)["five-hour"], "provider_reset", resetAt)
+	requireCodexIdle(t, queryQuotaLifecycleWindows(t, service, false)["weekly"], "provider_reset", resetAt)
+
+	// Stale non-zero passive inspection arrives at T+15s with +10s jitter on old geometry:
+	// even though T+10s > resetAt (T+5s), passive inspection must stay unattached.
+	writeCodexInspectionWindows(t, service, base+15_000,
+		codexInspectionWindow("five-hour", base+10_000, codexFiveHourSeconds, 60, nil),
+		codexInspectionWindow("weekly", base+10_000, codexWeekSeconds, 40, nil))
+	windows := queryQuotaLifecycleWindows(t, service, false)
+	requireCodexIdle(t, windows["five-hour"], "provider_reset", resetAt)
+	requireCodexIdle(t, windows["weekly"], "provider_reset", resetAt)
+}
+
+func TestCodexEqualAccuracyLegacyWithinJitterPullsActualStartInBothOrders(t *testing.T) {
+	const base = quotaLifecycleBaseMS
+	const legacyStart = base + 30_000
+	const requestAt = base + 15_000
+	const providerStart = base + 35_000
+	const inspectionAt = base + 22_000
+
+	for _, inspectionFirst := range []bool{true, false} {
+		order := "header_first"
+		if inspectionFirst {
+			order = "inspection_first"
+		}
+		t.Run(order, func(t *testing.T) {
+			service := newQuotaSnapshotTestService(t, base+quotaLifecycleHourMS)
+			writeCodexInspectionWindows(t, service, base, codexInspectionWindow("five-hour", legacyStart, codexFiveHourSeconds, 0, nil))
+			db := service.store.SQLDB()
+			var legacyID int64
+			if err := db.QueryRow(`insert into account_quota_cycles (activation_id, provider_cycle_key, state,
+				scheduled_start_ms, scheduled_end_ms, actual_start_ms, duration_seconds, boundary_accuracy,
+				first_observation_id, last_observation_id, created_at_ms, updated_at_ms)
+				select activation_id, 'legacy-exact-skew', 'active', ?, ?, ?, ?, 'exact', min(observation_id), max(observation_id), ?, ?
+				from account_quota_snapshots returning id`,
+				legacyStart, legacyStart+codexFiveHourSeconds*1000, legacyStart, codexFiveHourSeconds, base, base).Scan(&legacyID); err != nil {
+				t.Fatalf("seed legacy exact skew cycle: %v", err)
+			}
+			if _, err := db.Exec(`update account_quota_snapshots set cycle_id = ?, boundary_accuracy = 'exact'`, legacyID); err != nil {
+				t.Fatalf("attach legacy snapshot: %v", err)
+			}
+			if inspectionFirst {
+				writeCodexInspectionWindows(t, service, inspectionAt,
+					codexInspectionWindow("five-hour", inspectionAt, codexFiveHourSeconds, 0, new(float64(codexFiveHourSeconds))))
+				writeCodexFiveHourHeader(t, service, requestAt, providerStart, 0, nil)
+			} else {
+				writeCodexFiveHourHeader(t, service, requestAt, providerStart, 0, nil)
+				writeCodexInspectionWindows(t, service, inspectionAt,
+					codexInspectionWindow("five-hour", inspectionAt, codexFiveHourSeconds, 0, new(float64(codexFiveHourSeconds))))
+			}
+			cycle := requireCodexActive(t, queryQuotaLifecycleWindows(t, service, false)["five-hour"], requestAt, legacyStart+codexFiveHourSeconds*1000, "exact")
+			if cycle.ID != legacyID {
+				t.Fatalf("cycle ID changed: got %d want %d", cycle.ID, legacyID)
+			}
+			requireCodexCycleCounts(t, service, 1, 1)
 		})
 	}
 }

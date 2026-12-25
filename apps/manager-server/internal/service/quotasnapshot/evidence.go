@@ -119,6 +119,7 @@ func (s *Service) WriteCodexInspectionResult(ctx context.Context, result model.C
 			CycleStartMS:          cycleStartMS,
 			CycleEndMS:            cycleEndMS,
 			DurationSeconds:       duration,
+			ResetAfterSeconds:     roundedPositiveInt64(window.ResetAfterSeconds),
 			UsedPercent:           usedPercent,
 			RemainingPercent:      remainingPercent(usedPercent),
 			PlanType:              result.PlanType,

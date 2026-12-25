@@ -163,6 +163,82 @@ func requireInspectionLog(t *testing.T, logs []model.CodexInspectionLog, message
 	return model.CodexInspectionLog{}
 }
 
+func TestInspectionBatchPreservesQuotaProbeTimeAtPersistence(t *testing.T) {
+	ctx := context.Background()
+	db := newCodexInspectionTestStore(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != managementAPICallV8Path || r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = io.WriteString(w, `{"status_code":200,"body":{"plan_type":"plus",
+			"rate_limit":{"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_after_seconds":18000},
+			"secondary_window":{"used_percent":0,"limit_window_seconds":604800,"reset_after_seconds":604800}},
+			"code_review_rate_limit":{"primary_window":{"used_percent":0,"limit_window_seconds":18000,"reset_after_seconds":18000}},
+			"additional_rate_limits":[{"metered_feature":"codex_spark","rate_limit":{"primary_window":
+			{"used_percent":0,"limit_window_seconds":18000,"reset_after_seconds":18000}}}]}}`)
+	}))
+	t.Cleanup(upstream.Close)
+	svc := New(db, nil, upstream.Client())
+	// The first probe took place 120 seconds before the persistence phase;
+	// advance the fake clock instead of sleeping for the batch.
+	persistAt := time.Now().Truncate(time.Second)
+	firstProbeAt := persistAt.Add(-120 * time.Second)
+	clock := firstProbeAt
+	svc.now = func() time.Time {
+		sampled := clock
+		clock = clock.Add(time.Second)
+		return sampled
+	}
+	settings := model.DefaultCodexInspectionConfig()
+	setup := store.Setup{CPAUpstreamURL: upstream.URL, ManagementKey: "test-management-key"}
+	results := make([]model.CodexInspectionResult, 3)
+	for i := range results {
+		result, err := svc.inspectSingleAccount(ctx, setup, settings, account{
+			Key: fmt.Sprintf("key-%d", i), FileName: fmt.Sprintf("codex-%d.json", i), AuthIndex: fmt.Sprintf("auth-%d", i),
+			AccountSnapshot: fmt.Sprintf("user-%d@example.com", i), Provider: "codex",
+		}, runLogger{})
+		wantAt := firstProbeAt.Add(time.Duration(i) * time.Second).UnixMilli()
+		if err != nil || result.CreatedAtMS != wantAt || len(result.QuotaWindows) != 4 {
+			t.Fatalf("result %d = %+v err=%v, want probe time %d and four quota windows", i, result, err, wantAt)
+		}
+		results[i] = result
+	}
+	clock = persistAt
+	run, err := db.CreateCodexInspectionRun(ctx, model.CodexInspectionRun{
+		TriggerType: "manual", Status: model.CodexInspectionStatusCompleted, StartedAtMS: firstProbeAt.UnixMilli(), Settings: settings,
+	})
+	if err != nil {
+		t.Fatalf("create inspection run: %v", err)
+	}
+	if failures := svc.persistInspectionResults(ctx, run.ID, results, runLogger{}); failures != 0 {
+		t.Fatalf("persist inspection batch: %d failures", failures)
+	}
+	stored, err := db.ListCodexInspectionResults(ctx, run.ID)
+	if err != nil || len(stored) != len(results) {
+		t.Fatalf("re-read inspection batch: %d results, err=%v", len(stored), err)
+	}
+	for _, item := range stored {
+		if item.ID <= 0 || len(item.QuotaWindows) != 4 || item.CreatedAtMS < firstProbeAt.UnixMilli() ||
+			item.CreatedAtMS >= firstProbeAt.Add(time.Duration(len(results))*time.Second).UnixMilli() {
+			t.Fatalf("persisted result did not retain probe time and windows: %+v", item)
+		}
+		for _, window := range item.QuotaWindows {
+			if window.ResetAfterSeconds == nil || window.LimitWindowSeconds == nil ||
+				*window.ResetAfterSeconds != *window.LimitWindowSeconds || window.ResetAccuracy != "derived" ||
+				window.ResetAtMS != item.CreatedAtMS+int64(*window.ResetAfterSeconds*1000) {
+				t.Fatalf("window uses a different clock or lost reset_after_seconds: %+v", window)
+			}
+		}
+		var provisional int
+		if err := db.SQLDB().QueryRow(`select count(*) from account_quota_snapshots
+			where observed_at_ms = ? and source = 'inspection' and cycle_id is null and boundary_accuracy = 'unknown'`,
+			item.CreatedAtMS).Scan(&provisional); err != nil || provisional != len(item.QuotaWindows) {
+			t.Fatalf("probe-time provisional snapshots = %d, err=%v; want %d", provisional, err, len(item.QuotaWindows))
+		}
+	}
+}
+
 func TestPersistInspectionResultsKeepsOneQuotaObservationStableAcrossLifecyclePhases(t *testing.T) {
 	db := newCodexInspectionTestStore(t)
 	svc := New(db, nil)
@@ -536,7 +612,7 @@ func TestBuildCodexInspectionQuotaWindowsKeepsGenericFamiliesDistinct(t *testing
 			map[string]any{"limit_name": "Credits", "rate_limit": genericWindow(30)},
 			map[string]any{"limit_name": "Credits", "rate_limit": genericWindow(40)},
 		},
-	}, "")
+	}, "", time.Now())
 
 	want := []string{
 		"window-2d-0",
@@ -578,7 +654,7 @@ func TestBuildCodexInspectionQuotaWindowsAssignsCodexScopes(t *testing.T) {
 				"limit_name": "Future Feature", "metered_feature": "future_feature", "rate_limit": weekly(10),
 			},
 		},
-	}, "")
+	}, "", time.Now())
 	byID := make(map[string]model.CodexInspectionQuotaWindow, len(windows))
 	for _, window := range windows {
 		byID[window.ID] = window
@@ -624,7 +700,7 @@ func TestBuildCodexInspectionQuotaWindowsKeepsDistinctAdditionalFamiliesStableAc
 		}
 	}
 	idsByUsage := func(items []map[string]any) map[float64]string {
-		windows := buildCodexInspectionQuotaWindows(map[string]any{"additional_rate_limits": items}, "")
+		windows := buildCodexInspectionQuotaWindows(map[string]any{"additional_rate_limits": items}, "", time.Now())
 		result := make(map[float64]string, len(windows))
 		for _, window := range windows {
 			if window.UsedPercent != nil {
@@ -657,7 +733,7 @@ func TestBuildCodexInspectionQuotaWindowsUsesMeteredFeatureForDuplicateNames(t *
 		}
 	}
 	idsByUsage := func(items []map[string]any) map[float64]string {
-		windows := buildCodexInspectionQuotaWindows(map[string]any{"additional_rate_limits": items}, "")
+		windows := buildCodexInspectionQuotaWindows(map[string]any{"additional_rate_limits": items}, "", time.Now())
 		result := make(map[float64]string, len(windows))
 		for _, window := range windows {
 			if window.UsedPercent != nil {

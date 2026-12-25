@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +21,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -2395,11 +2397,11 @@ func TestWaitForTrialEmbeddedReadiness(t *testing.T) {
 			supSvc := newFakeRunningServiceForTrialTest(t)
 			mgrSvc := newFakeRunningServiceForTrialTest(t)
 			ingSvc := newFakeRunningServiceForTrialTest(t)
-			preCode := waitForTrialEmbeddedReadinessWithGate(t.Context(), t.Context(), cfg, time.Time{}, nil, supSvc, mgrSvc, ingSvc, make(chan error), func() string { return "" }, &stderr, &gateObserved)
+			preCode := waitForTrialEmbeddedReadinessWithGate(t.Context(), t.Context(), cfg, time.Time{}, nil, supSvc, mgrSvc, ingSvc, make(chan error), func() string { return "" }, &stderr, &gateObserved).Code
 			if preCode != "" {
 				t.Fatalf("preCode = %q, want empty", preCode)
 			}
-			soakCode := runTrialStabilizationSoakWithGate(t.Context(), t.Context(), cfg, nil, supSvc, mgrSvc, ingSvc, make(chan error), func() string { return "" }, &gateObserved)
+			soakCode := runTrialStabilizationSoakWithGate(t.Context(), t.Context(), cfg, time.Time{}, nil, supSvc, mgrSvc, ingSvc, make(chan error), func() string { return "" }, &gateObserved, nil).Code
 			if soakCode != FailureCodeEmbeddedRuntimeFailed {
 				t.Fatalf("soak 404-after-supported code = %q, want %q", soakCode, FailureCodeEmbeddedRuntimeFailed)
 			}
@@ -2454,13 +2456,25 @@ func TestWaitForTrialEmbeddedReadiness(t *testing.T) {
 }
 
 func TestNativeSupervisorProbeConfigAndSoakListenerFailure(t *testing.T) {
-	var handshakeCalls atomic.Int32
-	supSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var handshakeCalls, mgrHealthCalls atomic.Int32
+	var closeListenerOnce sync.Once
+	var supSrv *httptest.Server
+	supSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/runtime/handshake" {
-			handshakeCalls.Add(1)
+			n := handshakeCalls.Add(1)
 			if r.Header.Get("Authorization") != "Bearer runtime-tok" {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
+			}
+			// The first handshake passes during soak_initial and the manager
+			// health check finishes before soakTimer starts. On the second
+			// handshake (inside soak_poll), close the listener so the next
+			// periodic poll observes a real mid-soak listener loss.
+			if n == 2 {
+				if mgrHealthCalls.Load() < 1 {
+					t.Error("second handshake arrived before initial sample completed")
+				}
+				closeListenerOnce.Do(func() { _ = supSrv.Listener.Close() })
 			}
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"protocolVersion":"v1"}`))
@@ -2472,6 +2486,10 @@ func TestNativeSupervisorProbeConfigAndSoakListenerFailure(t *testing.T) {
 
 	mgrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/health" {
+			if handshakeCalls.Load() == 0 {
+				t.Error("manager was probed before the supervisor handshake")
+			}
+			mgrHealthCalls.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"ok":true}`))
 			return
@@ -2487,7 +2505,7 @@ func TestNativeSupervisorProbeConfigAndSoakListenerFailure(t *testing.T) {
 	cfg.ManagerHealthURL = mgrSrv.URL + "/health"
 	cfg.Timings = TimingConfig{
 		ReadinessPollInterval:    10 * time.Millisecond,
-		TrialStabilizationWindow: 250 * time.Millisecond,
+		TrialStabilizationWindow: 500 * time.Millisecond,
 	}
 	configureNativeSupervisorReadiness(
 		&cfg,
@@ -2500,34 +2518,757 @@ func TestNativeSupervisorProbeConfigAndSoakListenerFailure(t *testing.T) {
 	if cfg.SupervisorTCPAddr != runtimeAddr {
 		t.Fatalf("SupervisorTCPAddr = %q, want %q", cfg.SupervisorTCPAddr, runtimeAddr)
 	}
-	if cfg.SupervisorReadyFunc == nil {
-		t.Fatal("expected SupervisorReadyFunc to be configured")
+	if cfg.SupervisorReadyFunc == nil || cfg.SupervisorReadyCheckFunc == nil {
+		t.Fatal("expected both supervisor readiness callbacks")
 	}
-
-	// Close the supervisor HTTP/TCP listener after initial soak probe while the
-	// supervisor managedService process remains alive.
-	go func() {
-		time.Sleep(40 * time.Millisecond)
-		supSrv.Close()
-	}()
 
 	supSvc := newFakeRunningServiceForTrialTest(t)
 	mgrSvc := newFakeRunningServiceForTrialTest(t)
 	ingSvc := newFakeRunningServiceForTrialTest(t)
-	code := runTrialStabilizationSoak(
+	rec := runTrialStabilizationSoakWithGate(
 		t.Context(),
 		t.Context(),
 		cfg,
+		time.Time{},
 		nil,
 		supSvc,
 		mgrSvc,
 		ingSvc,
 		make(chan error),
 		func() string { return "" },
+		&atomic.Bool{}, nil,
 	)
-	if code != FailureCodeSupervisorStartupFailed {
-		t.Fatalf("soak code after supervisor listener loss = %q, want %q", code, FailureCodeSupervisorStartupFailed)
+	if rec.Code != FailureCodeSupervisorStartupFailed || rec.Stage != "soak_poll" || rec.Category != "tcp_refused" || handshakeCalls.Load() != 2 || mgrHealthCalls.Load() < 2 {
+		t.Fatalf("expected healthy soak_initial then mid-soak listener loss in soak_poll, got %+v, handshakes=%d mgrHealth=%d", rec, handshakeCalls.Load(), mgrHealthCalls.Load())
 	}
+}
+
+func trialTestChildren(t *testing.T) [3]trialChild {
+	t.Helper()
+	return trialCoreChildren(newFakeRunningServiceForTrialTest(t), newFakeRunningServiceForTrialTest(t), newFakeRunningServiceForTrialTest(t))
+}
+
+func noTrialFailure() string { return "" }
+
+func runTrialTestSoak(op, shutdown context.Context, cfg SupervisorConfig, deadline time.Time, children [3]trialChild, getFailure func() string, logs io.Writer) trialFailureRecord {
+	return runTrialStabilizationSoakWithGate(op, shutdown, cfg, deadline, nil, children[0].svc, children[1].svc, children[2].svc, nil, getFailure, &atomic.Bool{}, logs)
+}
+
+func TestTrialProbeFastHandshakeSkipsSlowStatus(t *testing.T) {
+	const runtimeToken = "test-runtime-token"
+	var handshakes, status atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case runtimeHandshakeProbePath:
+			handshakes.Add(1)
+			if r.Header.Get("Authorization") != "Bearer "+runtimeToken {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		case runtimeStatusProbePath:
+			status.Add(1)
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	ctx := t.Context()
+	children := trialTestChildren(t)
+	cfg := SupervisorConfig{Timings: TimingConfig{
+		TrialProbeTimeout: 300 * time.Millisecond, TrialStabilizationWindow: 30 * time.Millisecond, ReadinessPollInterval: time.Second,
+	}}
+	configureNativeSupervisorReadiness(&cfg, strings.TrimPrefix(srv.URL, "http://"), runtimeToken,
+		newLoopbackNoProxyHTTPClient(cfg.Timings.TrialProbeTimeout), &sync.Mutex{}, map[string]int{"supervisor": os.Getpid()})
+	deadline := time.Now().Add(3 * time.Second)
+	if rec := runTrialTestSoak(ctx, ctx, cfg, deadline, children, noTrialFailure, nil); rec.Code != "" {
+		t.Fatalf("soak failed: %+v", rec)
+	}
+	checkProcesses := func() trialFailureRecord { return trialChildFailure(children[:], false) }
+	if rec := checkTrialChildrenReadyForCommit(ctx, ctx, cfg, deadline, children, checkProcesses, noTrialFailure, &atomic.Bool{}); rec.Code != "" {
+		t.Fatalf("pre-commit failed: %+v", rec)
+	}
+	if handshakes.Load() != 3 || status.Load() != 0 {
+		t.Fatalf("want initial, closing and pre-commit handshakes, no status: handshake=%d status=%d", handshakes.Load(), status.Load())
+	}
+}
+
+func TestTrialSoakTimeoutStages(t *testing.T) {
+	for _, tc := range []struct {
+		name, wantStage string
+		attempts        string // T times out; H is a healthy sample
+		poll, window    time.Duration
+		warnings        string // sequence of tolerated timeout counts, per sample
+	}{
+		{name: "initial_recovers_after_one", attempts: "THH", poll: time.Second, window: 20 * time.Millisecond, warnings: "1"},
+		{name: "initial_recovers_after_two", attempts: "TTHH", poll: time.Second, window: 20 * time.Millisecond, warnings: "12"},
+		{name: "initial_third_timeout_aborts", attempts: "TTT", poll: time.Second, window: 20 * time.Millisecond, warnings: "12", wantStage: "soak_initial"},
+		{name: "polling_third_timeout_aborts", attempts: "HTTT", poll: 20 * time.Millisecond, window: time.Second, warnings: "12", wantStage: "soak_poll"},
+		{name: "polling_healthy_sample_resets_count", attempts: "HTTHTTHHT", poll: 20 * time.Millisecond, window: 150 * time.Millisecond, warnings: "1212", wantStage: "soak_closing"},
+		{name: "closing_timeout_is_strict", attempts: "HT", poll: time.Second, window: 20 * time.Millisecond, wantStage: "soak_closing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var calls int
+				var logs bytes.Buffer
+				cfg := SupervisorConfig{ActiveSlot: "v2.0.0-rc.1", Timings: TimingConfig{
+					TrialProbeTimeout: 12 * time.Millisecond, ReadinessPollInterval: tc.poll, TrialStabilizationWindow: tc.window,
+				}}
+				cfg.SupervisorReadyCheckFunc = func(ctx context.Context) error {
+					if calls >= len(tc.attempts) {
+						t.Fatalf("unexpected sample %d", calls+1)
+					}
+					result := tc.attempts[calls]
+					calls++
+					if result == 'T' {
+						<-ctx.Done()
+						return ctx.Err()
+					}
+					return nil
+				}
+				rec := runTrialTestSoak(t.Context(), t.Context(), cfg, time.Time{}, trialTestChildren(t), noTrialFailure, &logs)
+				if tc.wantStage == "" && rec.Code != "" || tc.wantStage != "" && (rec.Code != FailureCodeSupervisorStartupFailed || rec.Stage != tc.wantStage || rec.Category != "http_timeout") {
+					t.Fatalf("unexpected sample result: %+v", rec)
+				}
+				if calls != len(tc.attempts) {
+					t.Fatalf("observed %d attempts, want %d", calls, len(tc.attempts))
+				}
+				lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
+				if strings.Count(logs.String(), "soak probe transient timeout") != len(tc.warnings) {
+					t.Fatalf("unexpected transient warnings: %s", &logs)
+				}
+				for i, warning := range tc.warnings {
+					if !strings.Contains(lines[i], fmt.Sprintf("consecutive=%c/2", warning)) {
+						t.Fatalf("warning %d: %s", i, lines[i])
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestTrialProbePhaseInterruptionPrecedence(t *testing.T) {
+	for _, phase := range []string{"soak_initial", "soak_poll", "soak_closing", "pre_commit"} {
+		for _, tc := range []struct{ name, want string }{
+			{"op_canceled", "canceled"}, {"op_deadline", "canceled"}, {"shutdown_canceled", "canceled"},
+			{"trial_deadline", FailureCodeTrialTimeout}, {"recorded_failure_wins", FailureCodeIngressStartupFailed},
+		} {
+			t.Run(phase+"/"+tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					op, cancelOp := context.WithCancel(t.Context())
+					defer cancelOp()
+					if tc.name == "op_deadline" {
+						var cancelTimeout context.CancelFunc
+						op, cancelTimeout = context.WithTimeout(op, 120*time.Millisecond)
+						defer cancelTimeout()
+					}
+					shutdown, cancelShutdown := context.WithCancel(t.Context())
+					defer cancelShutdown()
+					var deadline time.Time
+					if tc.name == "trial_deadline" {
+						deadline = time.Now().Add(120 * time.Millisecond)
+					} else if tc.name == "op_deadline" {
+						deadline = time.Now().Add(5 * time.Second)
+					}
+					var recorded string
+					getFailure := func() string { return recorded }
+					var calls int
+					cfg := SupervisorConfig{Timings: TimingConfig{
+						ReadinessPollInterval:    20 * time.Millisecond,
+						TrialStabilizationWindow: 50 * time.Millisecond,
+						TrialProbeTimeout:        time.Second,
+					}}
+					cfg.SupervisorReadyCheckFunc = func(attempt context.Context) error {
+						calls++
+						switch phase {
+						case "soak_poll":
+							if calls == 1 {
+								return nil
+							}
+						case "soak_closing":
+							if calls <= 3 {
+								return nil
+							}
+						}
+						switch tc.name {
+						case "recorded_failure_wins":
+							recorded = tc.want
+							cancelOp()
+							cancelShutdown()
+						case "op_canceled":
+							cancelOp()
+						case "shutdown_canceled":
+							cancelShutdown()
+						}
+						<-attempt.Done()
+						return &probeError{Category: "http_timeout"}
+					}
+					var rec trialFailureRecord
+					var logs bytes.Buffer
+					children := trialTestChildren(t)
+					if phase == "pre_commit" {
+						rec = checkTrialChildrenReadyForCommit(op, shutdown, cfg, deadline, children, func() trialFailureRecord { return trialChildFailure(children[:], false) }, getFailure, &atomic.Bool{})
+					} else {
+						rec = runTrialTestSoak(op, shutdown, cfg, deadline, children, getFailure, &logs)
+					}
+					if rec.Code != tc.want || logs.Len() != 0 {
+						t.Fatalf("got %+v logs=%s; want %s and no warnings", rec, &logs, tc.want)
+					}
+					if rec.Stage != phase {
+						t.Fatalf("stage = %q, want %q (%+v)", rec.Stage, phase, rec)
+					}
+					if (tc.name == "trial_deadline" || tc.name == "op_deadline") && rec.Elapsed != 120*time.Millisecond {
+						t.Fatalf("deadline did not clamp the phase: elapsed=%s (%+v)", rec.Elapsed, rec)
+					}
+				})
+			})
+		}
+	}
+	// The five-second recheck ceiling also applies without a trial deadline.
+	synctest.Test(t, func(t *testing.T) {
+		children := trialTestChildren(t)
+		cfg := SupervisorConfig{
+			Timings: TimingConfig{TrialProbeTimeout: 20 * time.Second},
+			SupervisorReadyCheckFunc: func(ctx context.Context) error {
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		}
+		rec := checkTrialChildrenReadyForCommit(t.Context(), t.Context(), cfg, time.Time{}, children, func() trialFailureRecord { return trialChildFailure(children[:], false) }, noTrialFailure, &atomic.Bool{})
+		if rec.Code != FailureCodeTrialTimeout || rec.Category != "pre_commit_budget" || rec.Elapsed != 5*time.Second {
+			t.Fatalf("pre-commit ceiling not enforced: %+v", rec)
+		}
+	})
+}
+
+func TestTrialProbePreCommitChecksBothIngressListeners(t *testing.T) {
+	pub, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pub.Close()
+	admin, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+	cfg := SupervisorConfig{IngressPublicTCPAddr: pub.Addr().String(), IngressAdminTCPAddr: admin.Addr().String()}
+	children := trialTestChildren(t)
+	checkProcesses := func() trialFailureRecord { return trialChildFailure(children[:], false) }
+	check := func() trialFailureRecord {
+		return checkTrialChildrenReadyForCommit(t.Context(), t.Context(), cfg, time.Time{}, children, checkProcesses, noTrialFailure, &atomic.Bool{})
+	}
+	if rec := check(); rec.Code != "" {
+		t.Fatalf("both listeners alive: %+v", rec)
+	}
+	for _, svc := range []struct {
+		ln        net.Listener
+		component string
+	}{{admin, "ingress_admin"}, {pub, "ingress_public"}} {
+		_ = svc.ln.Close()
+		if rec := check(); rec.Code != FailureCodeIngressStartupFailed || rec.Component != svc.component || rec.Category != "tcp_refused" || rec.Addr != svc.ln.Addr().String() {
+			t.Fatalf("%s failure not identified: %+v", svc.component, rec)
+		}
+	}
+}
+
+func TestTrialSoakHardFailuresAreNeverRetried(t *testing.T) {
+	for _, tc := range []struct{ name, category, code string }{
+		{"tcp_refused", "tcp_refused", FailureCodeSupervisorStartupFailed},
+		{"foreign_listener", "proc_foreign_listener", FailureCodeSupervisorStartupFailed},
+		{"unauthorized", "auth_rejected", FailureCodeSupervisorStartupFailed},
+		{"unavailable", "http_status", FailureCodeSupervisorStartupFailed},
+		{"ready_false", "ready_false", FailureCodeEmbeddedRuntimeFailed},
+		{"ready_failed", "ready_failed", FailureCodeEmbeddedRuntimeFailed},
+		{"bool_check_false", "ready_check_false", FailureCodeSupervisorStartupFailed},
+		{"child_exit", "child_exit", FailureCodeManagerStartupFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			var wantCalls int32 = 1
+			cfg := SupervisorConfig{Timings: TimingConfig{TrialProbeTimeout: 300 * time.Millisecond, TrialStabilizationWindow: time.Second}}
+			children := trialTestChildren(t)
+			switch tc.name {
+			case "tcp_refused":
+				cfg.SupervisorTCPAddr = reserveLoopbackAddr(t)
+				cfg.SupervisorReadyCheckFunc = func(context.Context) error { calls.Add(1); return nil }
+				wantCalls = 0
+			case "foreign_listener":
+				proc := t.TempDir()
+				fdDir := filepath.Join(proc, "42", "fd")
+				if err := os.MkdirAll(fdDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("socket:[1]", filepath.Join(fdDir, "3")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(filepath.Join(proc, "net"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(proc, "net", "tcp"), []byte("header\n0: 00000000:3039 00000000:0000 0A 0 0 0 0 0 2\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				cfg.SupervisorReadyCheckFunc = func(context.Context) error {
+					calls.Add(1)
+					return procPIDListensOnTCPAddrErr(proc, 42, "127.0.0.1:12345")
+				}
+			case "unauthorized", "unavailable":
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					calls.Add(1)
+					if tc.name == "unauthorized" {
+						w.WriteHeader(http.StatusUnauthorized)
+					} else {
+						w.WriteHeader(http.StatusServiceUnavailable)
+					}
+				}))
+				defer srv.Close()
+				client := newLoopbackNoProxyHTTPClient(time.Second)
+				cfg.SupervisorReadyCheckFunc = func(ctx context.Context) error {
+					return probeRuntimeSupervisorHTTPReadyErr(ctx, client, srv.Listener.Addr().String(), "runtime-token")
+				}
+			case "ready_false", "ready_failed":
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					calls.Add(1)
+					_, _ = fmt.Fprintf(w, `{"required":true,"ready":false,"failed":%t}`, tc.name == "ready_failed")
+				}))
+				defer srv.Close()
+				cfg.Trial = &TrialWatchdogConfig{ManagerAddr: srv.Listener.Addr().String()}
+			case "bool_check_false":
+				cfg.SupervisorReadyFunc = func(context.Context) bool { calls.Add(1); return false }
+			case "child_exit":
+				mgr := children[1].svc
+				mgr.current.waitStatus = 7 << 8
+				mgr.current.reaped = true
+				close(mgr.current.exitCh)
+				cfg.SupervisorReadyCheckFunc = func(context.Context) error { calls.Add(1); return nil }
+				wantCalls = 0
+			}
+			var logs bytes.Buffer
+			rec := runTrialTestSoak(t.Context(), t.Context(), cfg, time.Time{}, children, noTrialFailure, &logs)
+			if rec.Code != tc.code || rec.Category != tc.category || rec.Stage != "soak_initial" || calls.Load() != wantCalls || logs.Len() != 0 {
+				t.Fatalf("got %+v, attempts=%d logs=%s; want %s/%s and no retries", rec, calls.Load(), &logs, tc.code, tc.category)
+			}
+			if tc.name == "child_exit" && (!rec.HasExit || rec.Running || rec.ExitCode != 7 || rec.NonZeroExits != 1) {
+				t.Fatalf("child exit snapshot lost: %+v", rec)
+			}
+		})
+	}
+}
+
+type blockingRollbackWriter struct {
+	trigger         string
+	started         chan struct{}
+	unblock         <-chan struct{}
+	blockOnce       sync.Once
+	mu              sync.Mutex
+	inFlight        bool
+	concurrentWrite bool
+	afterBlockLines []string
+	blocked         bool
+	buf             bytes.Buffer
+}
+
+func (w *blockingRollbackWriter) Write(p []byte) (int, error) {
+	s := string(p)
+	w.mu.Lock()
+	if w.inFlight {
+		w.concurrentWrite = true
+	}
+	if w.blocked {
+		w.afterBlockLines = append(w.afterBlockLines, s)
+	}
+	shouldBlock := false
+	if w.trigger != "" && strings.Contains(s, w.trigger) {
+		w.blockOnce.Do(func() {
+			shouldBlock = true
+			w.blocked = true
+			w.inFlight = true
+		})
+	}
+	w.mu.Unlock()
+	if shouldBlock {
+		close(w.started)
+		<-w.unblock
+		w.mu.Lock()
+		w.inFlight = false
+		_, _ = w.buf.Write(p)
+		w.mu.Unlock()
+		return len(p), nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+func (w *blockingRollbackWriter) stats() (concurrent bool, afterBlock []string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.concurrentWrite, append([]string(nil), w.afterBlockLines...)
+}
+
+func TestTrialProbeRollbackDiagnosticsAndCancellation(t *testing.T) {
+	for _, name := range []string{
+		"timeout_threshold",
+		"redacts_body_and_reason",
+		"pre_commit_caller_canceled",
+		"soak_publish_caller_canceled",
+		"blocked_stderr_does_not_block_rollback",
+		"stalled_sink_skips_rollback_writes",
+	} {
+		t.Run(name, func(t *testing.T) {
+			const slot = "v2.0.0-beta.2"
+			const runtimeToken = "runtime-secret-not-for-logs"
+			const reason = "untrusted-readiness-reason"
+			const body = "untrusted-http-body"
+			fx := setupSubprocessNativeFixture(t, "v2.0.0-beta.1")
+			store := newTestNativeSlotStore(fx)
+			archive, digest := buildRealBinarySlotArchive(t, fx.TestSelfExe, slot, slotSubprocessBehavior{})
+			if _, _, err := store.StageSlotArchive(bytes.NewReader(archive), slot, digest, int64(len(archive)), nil); err != nil {
+				t.Fatal(err)
+			}
+			snapshot := writeVerifiedSnapshotDir(t, fx.DataDir, "pre-trial-probe-test", []byte("pre-trial-db"), []byte("pre-trial-key"))
+			if err := store.WriteSlotState(SlotState{
+				SchemaVersion: 1, State: SlotStateTrial, ActiveSlot: slot, BaseVersionAtSwitch: "v2.0.0-beta.1",
+				SnapshotDir: snapshot, SchemaGeneration: 2, PreviousSchemaGeneration: 1,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var logs lockedBuffer
+			var blockWriter *blockingRollbackWriter
+			var unblock chan struct{}
+			var unblockOnce sync.Once
+			releaseUnblock := func() {
+				if unblock != nil {
+					unblockOnce.Do(func() { close(unblock) })
+				}
+			}
+			var stderrOut io.Writer = &logs
+			if name == "blocked_stderr_does_not_block_rollback" || name == "stalled_sink_skips_rollback_writes" {
+				origBudget := rollbackLogWriteBudget
+				rollbackLogWriteBudget = 30 * time.Millisecond
+				t.Cleanup(func() { rollbackLogWriteBudget = origBudget })
+				unblock = make(chan struct{})
+				defer releaseUnblock()
+				trigger := "failure detail"
+				if name == "stalled_sink_skips_rollback_writes" {
+					trigger = "soak probe transient timeout"
+				}
+				blockWriter = &blockingRollbackWriter{
+					trigger: trigger,
+					started: make(chan struct{}),
+					unblock: unblock,
+				}
+				stderrOut = blockWriter
+			}
+			var handshakes, readiness atomic.Int32
+			var launcherToken atomic.Value
+			// Bind the mock probe server before allocating simulated child ports
+			// so the OS cannot hand the child's recently closed ephemeral port to
+			// httptest.NewServer.
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				tok, _ := launcherToken.Load().(string)
+				switch r.URL.Path {
+				case runtimeHandshakeProbePath:
+					if r.Header.Get("Authorization") != "Bearer "+runtimeToken {
+						t.Error("missing runtime authorization")
+					}
+					attempt := handshakes.Add(1)
+					if name == "timeout_threshold" || name == "soak_publish_caller_canceled" || name == "blocked_stderr_does_not_block_rollback" || name == "stalled_sink_skips_rollback_writes" || (name == "redacts_body_and_reason" && attempt == 1) {
+						<-r.Context().Done()
+						return
+					}
+					_, _ = fmt.Fprint(w, body)
+				case trialReadinessProbePath:
+					if r.Header.Get("Authorization") != "Bearer "+tok {
+						t.Error("missing launcher authorization")
+					}
+					reqNum := readiness.Add(1)
+					if name == "redacts_body_and_reason" {
+						switch reqNum {
+						case 1:
+							// Exercise embedded_wait log path with untrusted reason.
+							_, _ = fmt.Fprintf(w, `{"required":true,"ready":false,"failed":false,"reason":%q}`, reason+body+runtimeToken+tok)
+							return
+						case 2:
+							_, _ = fmt.Fprintf(w, `{"required":true,"ready":true,"failed":false,"reason":%q}`, reason)
+							return
+						default:
+							_, _ = fmt.Fprintf(w, `{"required":true,"ready":false,"failed":true,"reason":%q}`, reason+body+runtimeToken+tok)
+							return
+						}
+					}
+					_, _ = fmt.Fprintf(w, `{"required":true,"ready":true,"failed":false,"reason":%q}`, reason+body+runtimeToken+tok)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			cfg := buildTrialSupervisorTestConfig(t, fx, store, slot, filepath.Join(t.TempDir(), "hold.log"), stderrOut)
+			cfg.Timings.TrialProbeTimeout = 250 * time.Millisecond
+			cfg.Timings.TrialWatchdogTimeout = 8 * time.Second
+			if name == "stalled_sink_skips_rollback_writes" {
+				cfg.Timings.SIGKILLReapWait = 40 * time.Millisecond
+			}
+			launcherToken.Store(cfg.Trial.LauncherToken)
+			cfg.Trial.ManagerAddr = server.Listener.Addr().String()
+			client := newLoopbackNoProxyHTTPClient(time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			preCommitStarted := false
+			cfg.beforeTrialCommit = func() { preCommitStarted = true }
+			publishHookCalled := false
+			if name == "soak_publish_caller_canceled" {
+				cfg.beforeTrialFailurePublish = func() {
+					publishHookCalled = true
+					cancel()
+				}
+			}
+			cfg.SupervisorReadyCheckFunc = func(attempt context.Context) error {
+				if preCommitStarted && name == "pre_commit_caller_canceled" {
+					cancel()
+					<-attempt.Done()
+					return attempt.Err()
+				}
+				return probeRuntimeSupervisorHTTPReadyErr(attempt, client, server.Listener.Addr().String(), runtimeToken)
+			}
+			var tr *ExecTransition
+			var err error
+			if name == "blocked_stderr_does_not_block_rollback" || name == "stalled_sink_skips_rollback_writes" {
+				type runRes struct {
+					tr  *ExecTransition
+					err error
+				}
+				done := make(chan runRes, 1)
+				go func() {
+					rTr, rErr := RunSupervisorWithSlotTransition(ctx, cfg)
+					done <- runRes{tr: rTr, err: rErr}
+				}()
+				select {
+				case res := <-done:
+					tr, err = res.tr, res.err
+				case <-time.After(12 * time.Second):
+					releaseUnblock()
+					cancel()
+					<-done
+					t.Fatalf("rollback hung on blocked stderr writer for %s", name)
+				}
+			} else {
+				tr, err = RunSupervisorWithSlotTransition(ctx, cfg)
+			}
+			if err != nil {
+				t.Fatalf("supervision: %v\n%s", err, logs.String())
+			}
+			state, exists, err := store.ReadSlotStateIfExists()
+			if err != nil || !exists {
+				t.Fatalf("read slot state: exists=%t err=%v", exists, err)
+			}
+			if name == "blocked_stderr_does_not_block_rollback" || name == "stalled_sink_skips_rollback_writes" {
+				select {
+				case <-blockWriter.started:
+				default:
+					t.Fatalf("expected blocked writer to be triggered for %s", name)
+				}
+				concurrent, afterBlock := blockWriter.stats()
+				if concurrent {
+					t.Fatalf("detected concurrent Write on blocked stderr writer for %s", name)
+				}
+				if len(afterBlock) != 0 {
+					t.Fatalf("expected subsequent rollback writes to be suppressed after stall for %s, got %q", name, afterBlock)
+				}
+				if tr == nil || state.State != SlotStateRolledBack || state.LastFailureCode != FailureCodeSupervisorStartupFailed {
+					t.Fatalf("blocked stderr prevented durable rollback (%s): state=%+v transition=%+v", name, state, tr)
+				}
+				return
+			}
+			output := logs.String()
+			for _, secret := range []string{runtimeToken, cfg.Trial.LauncherToken, reason, body} {
+				if strings.Contains(output, secret) {
+					t.Fatal("trial output contains untrusted probe material")
+				}
+			}
+			if name == "pre_commit_caller_canceled" || name == "soak_publish_caller_canceled" {
+				if (name == "pre_commit_caller_canceled" && !preCommitStarted) || (name == "soak_publish_caller_canceled" && !publishHookCalled) {
+					t.Fatalf("expected cancellation hook to fire for %s", name)
+				}
+				if tr != nil || state.State != SlotStateTrial || state.LastFailureCode != "" || strings.Contains(output, "failure detail") {
+					t.Fatalf("caller cancellation changed trial state: state=%+v transition=%+v\n%s", state, tr, output)
+				}
+				return
+			}
+			wantCode, component, category, probePath, warnings, wantHandshakes := FailureCodeSupervisorStartupFailed, "supervisor", "http_timeout", runtimeHandshakeProbePath, 2, int32(3)
+			if name == "redacts_body_and_reason" {
+				wantCode, component, category, probePath, warnings, wantHandshakes = FailureCodeEmbeddedRuntimeFailed, "embedded", "ready_failed", trialReadinessProbePath, 1, 2
+				if !strings.Contains(output, "waiting up to ") || !strings.Contains(output, "(category=ready_false)") {
+					t.Fatalf("expected redacted embedded_wait log line:\n%s", output)
+				}
+			}
+			if tr == nil || state.State != SlotStateRolledBack || state.LastFailureCode != wantCode || handshakes.Load() != wantHandshakes {
+				t.Fatalf("unexpected rollback: state=%+v transition=%+v handshakes=%d\n%s", state, tr, handshakes.Load(), output)
+			}
+			if strings.Count(output, "soak probe transient timeout") != warnings {
+				t.Fatalf("wrong transient warning count:\n%s", output)
+			}
+			detail := fmt.Sprintf("[launcher] trial %s failure detail (stage=soak_initial, code=%s, component=%s, category=%s, elapsed=", slot, wantCode, component, category)
+			failureLine := fmt.Sprintf("[launcher] trial %s failed (%s)", slot, wantCode)
+			lines := strings.Split(output, "\n")
+			for i, line := range lines[:len(lines)-1] {
+				if strings.HasPrefix(line, detail) && strings.Contains(line, "path="+probePath) && strings.HasPrefix(lines[i+1], failureLine) {
+					return
+				}
+			}
+			t.Fatalf("missing structured detail adjacent to rollback:\n%s", output)
+		})
+	}
+}
+
+func TestTrialProbeMidSampleChildCrashAttribution(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		children := trialTestChildren(t)
+		var probeCalls int
+		cfg := SupervisorConfig{
+			Timings: TimingConfig{TrialProbeTimeout: 50 * time.Millisecond},
+			SupervisorReadyCheckFunc: func(ctx context.Context) error {
+				probeCalls++
+				// Simulate supervisor crashing mid-probe and causing the probe
+				// to hit its attempt-local timeout.
+				children[0].svc.mu.Lock()
+				children[0].svc.current.waitStatus = syscall.WaitStatus(9)
+				children[0].svc.current.reaped = true
+				close(children[0].svc.current.exitCh)
+				children[0].svc.mu.Unlock()
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		}
+		var logs bytes.Buffer
+		rec := runTrialTestSoak(t.Context(), t.Context(), cfg, time.Time{}, children, noTrialFailure, &logs)
+		if rec.Code != FailureCodeSupervisorStartupFailed || rec.Category != "child_exit" || rec.Signal != syscall.SIGKILL || probeCalls != 1 || logs.Len() != 0 {
+			t.Fatalf("mid-sample child crash misattributed or retried: rec=%+v calls=%d logs=%s", rec, probeCalls, &logs)
+		}
+	})
+}
+
+func TestManagedServiceDiagnosticSnapshotTwoGenerations(t *testing.T) {
+	svc := &managedService{
+		starts:         2,
+		reapedCount:    1,
+		nonZeroExits:   1,
+		lastExitPID:    101,
+		lastExitStatus: syscall.WaitStatus(7 << 8),
+		lastExitReaped: true,
+		current:        &runningChild{pid: 202, exitCh: make(chan struct{})},
+	}
+	snap := svc.diagnosticSnapshot()
+	if snap.PID != 202 || snap.ExitPID != 101 || !snap.Running || !snap.HasExit || snap.ExitCode != 7 || snap.Starts != 2 || snap.NonZeroExits != 1 {
+		t.Fatalf("unexpected two-generation snapshot: %+v", snap)
+	}
+	child := trialChild{svc: svc, component: "supervisor", code: FailureCodeSupervisorStartupFailed}
+	rec := child.failure(snap)
+	rec.Stage = "soak_poll"
+	var out bytes.Buffer
+	rec.log(&out, "v2.0.0-rc.3", 0, 0)
+	line := out.String()
+	if !strings.Contains(line, "category=child_restarted") || !strings.Contains(line, "pid=202") || !strings.Contains(line, "exit_pid=101, exit_code=7") {
+		t.Fatalf("expected distinct pid and exit_pid in restart diagnostic log:\n%s", line)
+	}
+}
+
+func TestTrialHelperStartupFailureAttribution(t *testing.T) {
+	runningHelper := newFakeRunningServiceForTrialTest(t)
+	rec := trialHelperStartupFailure(trialChild{svc: runningHelper, component: "upgrade_worker", code: FailureCodeManagerStartupFailed, optional: true}, 250*time.Millisecond)
+	if rec.Code != FailureCodeManagerStartupFailed || rec.Component != "upgrade_worker" || rec.Category != "startup_failed" || rec.Stage != "startup" || !rec.Running {
+		t.Fatalf("unexpected running helper startup failure: %+v", rec)
+	}
+
+	exitedHelper := &managedService{
+		starts:         1,
+		reapedCount:    1,
+		lastExitPID:    303,
+		lastExitStatus: syscall.WaitStatus(0),
+		lastExitReaped: true,
+	}
+	rec = trialHelperStartupFailure(trialChild{svc: exitedHelper, component: "backfill_reader", code: FailureCodeManagerStartupFailed, optional: true}, 100*time.Millisecond)
+	if rec.Code != FailureCodeManagerStartupFailed || rec.Component != "backfill_reader" || rec.Category != "child_exit" || rec.PID != 303 || !rec.HasExit || rec.ExitCode != 0 {
+		t.Fatalf("unexpected exited helper startup failure: %+v", rec)
+	}
+}
+
+func TestProcPIDListensOnTCPAddrContextCancellation(t *testing.T) {
+	procRoot := t.TempDir()
+	fdDir := filepath.Join(procRoot, "42", "fd")
+	if err := os.MkdirAll(fdDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("socket:[12345]", filepath.Join(fdDir, "3")); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err := procPIDListensOnTCPAddrErrContext(ctx, procRoot, 42, "127.0.0.1:18318")
+	var detail *probeError
+	if !errors.As(err, &detail) || detail.Category != "proc_canceled" || isProbeTimeout(err) {
+		t.Fatalf("expected non-timeout proc_canceled on canceled ctx, got %v", err)
+	}
+	expiredCtx, cancelExpired := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+	err = procPIDListensOnTCPAddrErrContext(expiredCtx, procRoot, 42, "127.0.0.1:18318")
+	if !errors.As(err, &detail) || detail.Category != "proc_timeout" || !isProbeTimeout(err) {
+		t.Fatalf("expected retryable proc_timeout on deadline exceeded, got %v", err)
+	}
+
+	// Mid-scan deadline expiry during the final Readlink must surface as
+	// retryable proc_timeout rather than hard proc_no_sockets.
+	t.Run("mid_scan_readlink_deadline", func(t *testing.T) {
+		origReadlink := procReadlinkFn
+		t.Cleanup(func() { procReadlinkFn = origReadlink })
+		scanCtx, scanCancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+		defer scanCancel()
+		var readlinkCalls atomic.Int32
+		procReadlinkFn = func(string) (string, error) {
+			readlinkCalls.Add(1)
+			<-scanCtx.Done()
+			return "", os.ErrNotExist
+		}
+		err := procPIDListensOnTCPAddrErrContext(scanCtx, procRoot, 42, "127.0.0.1:18318")
+		var d *probeError
+		if readlinkCalls.Load() != 1 || !errors.As(err, &d) || d.Category != "proc_timeout" || !isProbeTimeout(err) {
+			t.Fatalf("expected proc_timeout after final Readlink expiry (calls=%d), got %v", readlinkCalls.Load(), err)
+		}
+	})
+
+	// Mid-scan deadline expiry during the final table ReadFile error (tcp6)
+	// must surface as retryable proc_timeout rather than hard
+	// proc_tables_unreadable.
+	t.Run("mid_scan_readfile_deadline", func(t *testing.T) {
+		origReadFile := procReadFileFn
+		t.Cleanup(func() { procReadFileFn = origReadFile })
+		scanCtx, scanCancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+		defer scanCancel()
+		var readFileCalls atomic.Int32
+		procReadFileFn = func(path string) ([]byte, error) {
+			n := readFileCalls.Add(1)
+			if n == 1 {
+				// First table (tcp) fails immediately; expire during the final table (tcp6).
+				return nil, os.ErrNotExist
+			}
+			<-scanCtx.Done()
+			return nil, os.ErrNotExist
+		}
+		err := procPIDListensOnTCPAddrErrContext(scanCtx, procRoot, 42, "127.0.0.1:18318")
+		var d *probeError
+		if readFileCalls.Load() != 2 || !errors.As(err, &d) || d.Category != "proc_timeout" || !isProbeTimeout(err) {
+			t.Fatalf("expected proc_timeout after final tcp6 ReadFile expiry (calls=%d), got %v", readFileCalls.Load(), err)
+		}
+	})
+
+	t.Run("typed_nil_bounded_rollback_writer_falls_back", func(t *testing.T) {
+		var typedNil *boundedRollbackLogWriter
+		got := newBoundedRollbackLogWriter(typedNil, 10*time.Millisecond)
+		if got == nil || got.w != os.Stderr {
+			t.Fatalf("expected typed-nil writer to fall back to os.Stderr, got %+v", got)
+		}
+	})
 }
 
 func TestNewSupervisorConfigHandlesNilPreparedRuntime(t *testing.T) {

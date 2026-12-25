@@ -22,25 +22,30 @@ const (
 	SupervisorShortRunWindow              = 10 * time.Second
 	SupervisorMaxConsecutiveShortFailures = 5
 
-	DefaultDrainTimeout             = 90 * time.Second
-	IngressDrainGraceExtra          = 5 * time.Second
-	ManagerShutdownTimeout          = 15 * time.Second
-	SupervisorShutdownTimeout       = 15 * time.Second
-	ProcessGroupKillGrace           = 5 * time.Second
-	SIGKILLReapWait                 = 500 * time.Millisecond
-	ChildIODrainTimeout             = 1 * time.Second
-	DefaultReadinessPollInterval    = 100 * time.Millisecond
-	ReadinessLogInterval            = 15 * time.Second
-	UpgradeWorkerReadyTimeout       = 30 * time.Second
-	UpgradeWorkerMaxInitialFailures  = 3
-	BackfillReaderReadyTimeout       = 30 * time.Second
-	CPAQuiescenceTimeout             = 5 * time.Second
-	CPAQuiescencePollInterval        = 10 * time.Millisecond
-	DefaultTrialWatchdogTimeout      = 60 * time.Second
-	DefaultTrialStabilizationWindow  = 5 * time.Second
-	DefaultTrialEmbeddedReadyTimeout  = 30 * time.Second
-	DefaultTrialEmbeddedReadyPoll     = 250 * time.Millisecond
+	DefaultDrainTimeout                     = 90 * time.Second
+	IngressDrainGraceExtra                  = 5 * time.Second
+	ManagerShutdownTimeout                  = 15 * time.Second
+	SupervisorShutdownTimeout               = 15 * time.Second
+	ProcessGroupKillGrace                   = 5 * time.Second
+	SIGKILLReapWait                         = 500 * time.Millisecond
+	ChildIODrainTimeout                     = 1 * time.Second
+	DefaultReadinessPollInterval            = 100 * time.Millisecond
+	ReadinessLogInterval                    = 15 * time.Second
+	UpgradeWorkerReadyTimeout               = 30 * time.Second
+	UpgradeWorkerMaxInitialFailures         = 3
+	BackfillReaderReadyTimeout              = 30 * time.Second
+	CPAQuiescenceTimeout                    = 5 * time.Second
+	CPAQuiescencePollInterval               = 10 * time.Millisecond
+	DefaultTrialWatchdogTimeout             = 60 * time.Second
+	DefaultTrialStabilizationWindow         = 5 * time.Second
+	DefaultTrialEmbeddedReadyTimeout        = 30 * time.Second
+	DefaultTrialEmbeddedReadyPoll           = 250 * time.Millisecond
+
+	DefaultTrialProbeTimeout                = 1500 * time.Millisecond
+	DefaultTrialPreCommitRecheckBudget      = 5 * time.Second
+	DefaultTrialProbeMaxConsecutiveTimeouts = 2
 )
+
 // TimingConfig holds tunable supervision durations. Zero values fall back to
 // the production package constants.
 type TimingConfig struct {
@@ -58,12 +63,14 @@ type TimingConfig struct {
 	ChildIODrainTimeout                   time.Duration
 	ReadinessPollInterval                 time.Duration
 	UpgradeWorkerReadyTimeout             time.Duration
-	UpgradeWorkerMaxInitialFailures int
-	BackfillReaderReadyTimeout      time.Duration
-	TrialWatchdogTimeout            time.Duration
-	TrialStabilizationWindow        time.Duration
-	TrialEmbeddedReadyTimeout       time.Duration
-	TrialEmbeddedReadyPollInterval  time.Duration
+	UpgradeWorkerMaxInitialFailures       int
+	BackfillReaderReadyTimeout            time.Duration
+	TrialWatchdogTimeout                  time.Duration
+	TrialStabilizationWindow              time.Duration
+	TrialEmbeddedReadyTimeout             time.Duration
+	TrialEmbeddedReadyPollInterval        time.Duration
+	TrialProbeTimeout                     time.Duration
+	TrialProbeMaxConsecutiveTimeouts      int
 }
 
 func (t TimingConfig) withDefaults(getenv func(string) string) TimingConfig {
@@ -117,6 +124,12 @@ func (t TimingConfig) withDefaults(getenv func(string) string) TimingConfig {
 	}
 	if t.TrialWatchdogTimeout <= 0 {
 		t.TrialWatchdogTimeout = DefaultTrialWatchdogTimeout
+	}
+	if t.TrialProbeTimeout <= 0 {
+		t.TrialProbeTimeout = DefaultTrialProbeTimeout
+	}
+	if t.TrialProbeMaxConsecutiveTimeouts <= 0 {
+		t.TrialProbeMaxConsecutiveTimeouts = DefaultTrialProbeMaxConsecutiveTimeouts
 	}
 	if t.TrialStabilizationWindow <= 0 {
 		t.TrialStabilizationWindow = parseTrialStabilizationWindowEnv(getenv)

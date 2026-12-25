@@ -296,6 +296,13 @@ func writeCPAImportOutput(w io.Writer, asJSON bool, output cpaImportOutput) {
 			_, _ = fmt.Fprintf(w, "  lineage: %s (linked=%d, unchanged=%d, unresolved=%d, preserved_revoked=%d)\n",
 				result.LineageStatus, result.LineageLinkedCount, result.LineageUnchangedCount, result.LineageUnresolvedCount, result.LineagePreservedRevokedCount)
 		}
+		if result.RuntimeRebindStatus != "" {
+			_, _ = fmt.Fprintf(w, "  runtime rebind: %s (rebound=%d, merged=%d, skipped=%d)\n",
+				result.RuntimeRebindStatus, result.RuntimeReboundCount, result.RuntimeMergedCount, result.RuntimeSkippedCount)
+		}
+		if result.RuntimeRebindWarning != "" {
+			_, _ = fmt.Fprintf(w, "  runtime rebind warning: %s\n", result.RuntimeRebindWarning)
+		}
 		_, _ = fmt.Fprintf(w, "  manual items: %d\n", len(result.ManualItems))
 		for _, item := range result.ManualItems {
 			_, _ = fmt.Fprintf(w, "    %s %s\n", item.Item, item.Reason)

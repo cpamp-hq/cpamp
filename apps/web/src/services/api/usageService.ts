@@ -64,6 +64,15 @@ const USAGE_SERVICE_ERROR_CODES = new Set([
   'usage_archive_delete_unavailable',
   'usage_archive_not_found',
   'usage_archive_unavailable',
+  'database_maintenance_active',
+  'self_update_active',
+  'archive_active',
+  'historical_backfill_active',
+  'subscribe_gap_ack_required',
+  'offline_maintenance_required',
+  'insufficient_disk_space',
+  'startup_write_freeze',
+  'operation_mismatch',
 ]);
 
 export interface UsageServiceApiError extends Error {
@@ -128,6 +137,73 @@ export type UsageServiceDatabaseMaintenanceReason =
   | 'legacy_index_replacement'
   | string;
 
+export type UsageServiceDatabaseMaintenanceExecutionState =
+  | 'idle'
+  | 'auto_pending'
+  | 'running'
+  | 'pausing'
+  | 'completed'
+  | 'failed'
+  | 'offline_only';
+
+export type UsageServiceDatabaseMaintenanceMode = '' | 'auto' | 'manual';
+
+export type UsageServiceDatabaseMaintenanceEligibility =
+  | 'auto'
+  | 'manual_recommended'
+  | 'offline_only';
+
+export type UsageServiceDatabaseMaintenanceStepKind = 'query_index' | 'draining_queue' | string;
+
+export type UsageServiceDatabaseMaintenanceBlockedReasonCode =
+  | ''
+  | 'self_update_active'
+  | 'archive_active'
+  | 'historical_backfill_active'
+  | 'insufficient_disk_space'
+  | 'subscribe_mode'
+  | 'retention_unverified'
+  | 'retention_budget_too_short'
+  | 'startup_write_freeze'
+  | 'offline_only_items'
+  | 'pending_receipts'
+  | string;
+
+export type UsageServiceDatabaseMaintenanceErrorCode =
+  | ''
+  | 'disk_full'
+  | 'sqlite_busy'
+  | 'step_failed'
+  | 'quiesce_timeout'
+  | 'collector_backlog_deferred'
+  | 'preempted_by_self_update'
+  | 'cancelled'
+  | string;
+
+export interface UsageServiceDatabaseMaintenanceExecution {
+  operationId: string;
+  state: UsageServiceDatabaseMaintenanceExecutionState;
+  mode?: UsageServiceDatabaseMaintenanceMode;
+  eligibility: UsageServiceDatabaseMaintenanceEligibility;
+  onlineEligibleCount: number;
+  offlineOnlyCount: number;
+  dbSizeBytes: number;
+  walSizeBytes: number;
+  diskSpaceOk: boolean;
+  subscribeGapWarning: boolean;
+  totalSteps: number;
+  completedSteps: number;
+  currentStepKind?: UsageServiceDatabaseMaintenanceStepKind;
+  canStart: boolean;
+  canCancel: boolean;
+  cancelRequested: boolean;
+  blockedReasonCode: UsageServiceDatabaseMaintenanceBlockedReasonCode;
+  lastErrorCode: UsageServiceDatabaseMaintenanceErrorCode;
+  startedAtMs: number;
+  updatedAtMs: number;
+  finishedAtMs: number;
+}
+
 export interface UsageServiceDatabaseMaintenanceStatus {
   required: boolean;
   performanceDegraded: boolean;
@@ -135,6 +211,15 @@ export interface UsageServiceDatabaseMaintenanceStatus {
   offlineJobs: number;
   reasons: UsageServiceDatabaseMaintenanceReason[];
   command?: string;
+  execution?: UsageServiceDatabaseMaintenanceExecution;
+}
+
+export interface UsageServiceDatabaseMaintenanceRunOptions {
+  acknowledgeSubscribeGap?: boolean;
+}
+
+export interface UsageServiceDatabaseMaintenanceActionResponse {
+  databaseMaintenance: UsageServiceDatabaseMaintenanceStatus;
 }
 
 export interface UsageServiceDataMigrationStatus {
@@ -2409,12 +2494,16 @@ const readUsageServiceErrorMessage = (value: unknown): string => {
 const toUsageServiceApiError = (error: unknown): UsageServiceApiError => {
   if (axios.isAxiosError(error)) {
     const data = error.response?.data;
+    const extractedCode = getUsageServiceErrorCode(error);
     const message =
-      readUsageServiceErrorMessage(data) || error.message || 'Manager Server request failed';
+      readUsageServiceErrorMessage(data) ||
+      (error.response?.status === 503 && extractedCode === 'database_maintenance_active'
+        ? 'Database index optimization is in progress. Please try again shortly (AI inference is unaffected).'
+        : error.message || 'Manager Server request failed');
     const apiError = new Error(message) as UsageServiceApiError;
     apiError.name = 'UsageServiceApiError';
     apiError.status = error.response?.status;
-    apiError.code = getUsageServiceErrorCode(error) || error.code;
+    apiError.code = extractedCode || error.code;
     apiError.details = data;
     apiError.data = data;
     if (isProxyRedirectFailure(error)) {
@@ -2906,6 +2995,42 @@ export const usageServiceApi = {
         timeout: USAGE_SERVICE_TIMEOUT_MS,
         headers: authHeaders(managementKey),
       });
+      return response.data;
+    });
+  },
+
+  runDatabaseMaintenance: async (
+    base: string,
+    managementKey?: string,
+    options?: UsageServiceDatabaseMaintenanceRunOptions
+  ): Promise<UsageServiceDatabaseMaintenanceActionResponse> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.post<UsageServiceDatabaseMaintenanceActionResponse>(
+        buildUrl(base, '/usage-service/database-maintenance/run'),
+        { acknowledgeSubscribeGap: Boolean(options?.acknowledgeSubscribeGap) },
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+        }
+      );
+      return response.data;
+    });
+  },
+
+  cancelDatabaseMaintenance: async (
+    base: string,
+    managementKey: string | undefined,
+    operationId: string
+  ): Promise<UsageServiceDatabaseMaintenanceActionResponse> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.post<UsageServiceDatabaseMaintenanceActionResponse>(
+        buildUrl(base, '/usage-service/database-maintenance/cancel'),
+        { operationId },
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+        }
+      );
       return response.data;
     });
   },

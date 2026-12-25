@@ -1,4 +1,13 @@
-import { Component, type ErrorInfo, type ReactNode } from 'react';
+import {
+  Component,
+  createElement,
+  useCallback,
+  useEffect,
+  useState,
+  type ComponentType,
+  type ErrorInfo,
+  type ReactNode,
+} from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/Button';
 import { IconRefreshCw, IconTriangleAlert } from '@/components/ui/icons';
@@ -9,6 +18,7 @@ interface LabsChunkErrorBoundaryInnerProps {
   readonly title: string;
   readonly description: string;
   readonly retryLabel: string;
+  readonly onRetry?: () => void;
   readonly children: ReactNode;
 }
 
@@ -28,6 +38,7 @@ class LabsChunkErrorBoundaryInner extends Component<
 
   componentDidUpdate(prevProps: LabsChunkErrorBoundaryInnerProps): void {
     if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
+      this.props.onRetry?.();
       this.setState({ hasError: false });
     }
   }
@@ -53,8 +64,9 @@ class LabsChunkErrorBoundaryInner extends Component<
                 variant="primary"
                 size="sm"
                 onClick={() => {
-                  // Route-local recovery only: never force a full-page reload
-                  // that would discard retained Key/Gateway drafts.
+                  // Route-local recovery only: trigger a fresh chunk load without
+                  // reloading the page and discarding retained Key/Gateway drafts.
+                  this.props.onRetry?.();
                   this.setState({ hasError: false });
                 }}
               >
@@ -77,15 +89,18 @@ class LabsChunkErrorBoundaryInner extends Component<
  */
 export function LabsChunkErrorBoundary({
   resetKey,
+  onRetry,
   children,
 }: {
   readonly resetKey: string;
+  readonly onRetry?: () => void;
   readonly children: ReactNode;
 }) {
   const { t } = useTranslation();
   return (
     <LabsChunkErrorBoundaryInner
       resetKey={resetKey}
+      onRetry={onRetry}
       title={t('labs.chunk_error.title', { defaultValue: 'Unable to load Labs view' })}
       description={t('labs.chunk_error.description', {
         defaultValue:
@@ -95,5 +110,90 @@ export function LabsChunkErrorBoundary({
     >
       {children}
     </LabsChunkErrorBoundaryInner>
+  );
+}
+
+interface LabsLazyChunkState<P extends object> {
+  readonly attempt: number;
+  readonly loaded: ComponentType<P> | null;
+  readonly error: unknown;
+}
+
+function LabsLazyChunkContent<P extends object>({
+  attempt,
+  load,
+  componentProps,
+  fallback,
+}: {
+  readonly attempt: number;
+  readonly load: () => Promise<ComponentType<P>>;
+  readonly componentProps: P;
+  readonly fallback: ReactNode;
+}) {
+  const [state, setState] = useState<LabsLazyChunkState<P>>({
+    attempt: -1,
+    loaded: null,
+    error: null,
+  });
+
+  useEffect(() => {
+    let cancelled = false;
+    void load().then(
+      (loaded) => {
+        if (!cancelled) {
+          setState({ attempt, loaded, error: null });
+        }
+      },
+      (error: unknown) => {
+        if (!cancelled) {
+          setState({ attempt, loaded: null, error });
+        }
+      }
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [attempt, load]);
+
+  if (state.attempt === attempt && state.error !== null) {
+    throw state.error;
+  }
+  if (state.attempt === attempt && state.loaded) {
+    return createElement(state.loaded, componentProps);
+  }
+  return <>{fallback}</>;
+}
+
+/**
+ * Retryable lazy chunk host wrapped in LabsChunkErrorBoundary. Unlike a
+ * module-scoped React.lazy wrapper (which caches rejected promises forever),
+ * clicking Retry increments `attempt` and invokes `load()` again while keeping
+ * retained sibling workspaces mounted.
+ */
+export function LabsLazyChunk<P extends object>({
+  load,
+  componentProps,
+  resetKey,
+  fallback,
+}: {
+  readonly load: () => Promise<ComponentType<P>>;
+  readonly componentProps: P;
+  readonly resetKey: string;
+  readonly fallback: ReactNode;
+}) {
+  const [attempt, setAttempt] = useState(0);
+  const handleRetry = useCallback(() => {
+    setAttempt((prev) => prev + 1);
+  }, []);
+
+  return (
+    <LabsChunkErrorBoundary resetKey={resetKey} onRetry={handleRetry}>
+      <LabsLazyChunkContent
+        attempt={attempt}
+        load={load}
+        componentProps={componentProps}
+        fallback={fallback}
+      />
+    </LabsChunkErrorBoundary>
   );
 }

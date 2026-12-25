@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState, type ComponentType, type ReactNode } from 'react';
+import { useEffect, useState, type ComponentType, type ReactNode } from 'react';
 import type * as ReactDomModule from 'react-dom';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { MemoryRouter, useLocation } from 'react-router-dom';
@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PublicApiError, type PublicApiClient } from '@/fullweb/publicApi';
 import { useLabsAuthority, type LabsAuthorityContextValue } from './LabsAuthorityContext';
 import { LabsAuthorityProvider } from './LabsAuthorityProvider';
-import { LabsChunkErrorBoundary } from './LabsChunkErrorBoundary';
+import { LabsLazyChunk } from './LabsChunkErrorBoundary';
 import { LabsRouteGate } from './LabsRouteGate';
 import { LabsRouteView } from './LabsRouteView';
 import { LabsSettingsPage } from './LabsSettingsPage';
@@ -607,11 +607,20 @@ describe('LabsSettingsPage, LabsRouteGate, LabsRouteView, and LabSlot', () => {
     expect(slotLoader).not.toHaveBeenCalled();
   });
 
-  it('isolates outer Labs chunk rejection via LabsChunkErrorBoundary without unmounting retained sibling editors', async () => {
+  it('isolates outer Labs chunk rejection via LabsLazyChunk and retries cleanly without unmounting retained sibling editors', async () => {
     const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     try {
       let siblingMounts = 0;
-      const FailingChunk = lazy(() => Promise.reject(new Error('chunk fetch failed')));
+      let loadAttempts = 0;
+      const loadRouteView = vi.fn(async () => {
+        loadAttempts += 1;
+        if (loadAttempts === 1) {
+          throw new Error('chunk fetch failed');
+        }
+        return function RecoveredLabsRoute({ routePath }: { readonly routePath: string }) {
+          return <div data-testid="labs-chunk-recovered">{routePath}</div>;
+        };
+      });
 
       function RetainedSiblingEditor() {
         const [secretDraft, setSecretDraft] = useState('sk-one-time-draft');
@@ -631,18 +640,37 @@ describe('LabsSettingsPage, LabsRouteGate, LabsRouteView, and LabSlot', () => {
       await act(async () => {
         renderer = create(
           <div>
-            <LabsChunkErrorBoundary resetKey="/labs/settings">
-              <Suspense fallback={<span>loading</span>}>
-                <FailingChunk />
-              </Suspense>
-            </LabsChunkErrorBoundary>
+            <LabsLazyChunk
+              resetKey="/labs/settings"
+              load={loadRouteView}
+              componentProps={{ routePath: '/labs/settings' }}
+              fallback={<span>loading</span>}
+            />
             <RetainedSiblingEditor />
           </div>
         );
       });
       await flushMicrotasks();
 
-      expect(renderer!.root.findByProps({ 'data-testid': 'labs-chunk-error' })).toBeTruthy();
+      expect(loadRouteView).toHaveBeenCalledTimes(1);
+      const errorBox = renderer!.root.findByProps({ 'data-testid': 'labs-chunk-error' });
+      expect(errorBox).toBeTruthy();
+      expect(
+        renderer!.root.findByProps({ 'data-testid': 'retained-sibling-draft' }).props.value
+      ).toBe('sk-one-time-draft');
+      expect(siblingMounts).toBe(1);
+
+      // Clicking Retry invokes `load()` again and recovers route-locally while keeping sibling draft mounted
+      const retryBtn = errorBox.findByType('button');
+      await act(async () => {
+        retryBtn.props.onClick();
+      });
+      await flushMicrotasks();
+
+      expect(loadRouteView).toHaveBeenCalledTimes(2);
+      expect(renderer!.root.findByProps({ 'data-testid': 'labs-chunk-recovered' }).children).toEqual([
+        '/labs/settings',
+      ]);
       expect(
         renderer!.root.findByProps({ 'data-testid': 'retained-sibling-draft' }).props.value
       ).toBe('sk-one-time-draft');

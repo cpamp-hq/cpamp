@@ -273,6 +273,8 @@ function ProxyUrlComboboxInner({
 
   const fetchDirectory = useCallback(async (targetApi: ProxyDirectoryApi) => {
     const seq = ++listSeqRef.current;
+    // Never offer an earlier snapshot while reopening or refreshing a picker.
+    setLoadedForApi(null);
     setLoadingList(true);
     setListErrorKey(null);
     try {
@@ -317,10 +319,8 @@ function ProxyUrlComboboxInner({
     setSearchQuery('');
     setOpen(true);
     setHighlightedIndex(0);
-    if (loadedForApi !== api) {
-      void fetchDirectory(api);
-    }
-  }, [api, disabled, featureEffective, fetchDirectory, instanceId, isRouteActive, loadedForApi]);
+    void fetchDirectory(api);
+  }, [api, disabled, featureEffective, fetchDirectory, instanceId, isRouteActive]);
 
   const handleToggleOpen = useCallback(() => {
     if (isOpen) {
@@ -490,6 +490,8 @@ function ProxyUrlComboboxInner({
         return;
       }
 
+      if (!isOpen || loadingList || loadedForApi !== api) return;
+
       if (!choice.requiresResolve) {
         closeDropdown(true);
         onChangeRef.current(choice.item.display_url);
@@ -552,7 +554,7 @@ function ProxyUrlComboboxInner({
         setResolveErrorKey(getSanitizedErrorKey(err, 'labs.proxy_directory.errors.resolve_failed'));
       }
     },
-    [allowCredentials, api, canInteract, closeDropdown]
+    [allowCredentials, api, canInteract, closeDropdown, isOpen, loadedForApi, loadingList]
   );
 
   const findNextEnabledIndex = useCallback(

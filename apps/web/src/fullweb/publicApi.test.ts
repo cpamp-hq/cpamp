@@ -80,17 +80,21 @@ describe('canonical Full Web Public API transport', () => {
     );
   });
 
-  it('discards directory failure payload text, including with a recognized code', async () => {
+  it.each([
+    [503, 'proxy_directory_credentials_unavailable'],
+    [413, 'request_body_too_large'],
+    [415, 'unsupported_media_type'],
+  ])('retains the directory code but discards failure payload text on %s', async (status, code) => {
     browserOrigin();
     const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
-      code: 'proxy_directory_credentials_unavailable',
+      code,
       message: 'http://test-user:test-password@proxy.example:8080',
       reason: 'test-password',
-    }, { status: 503 }));
+    }, { status }));
     const error = await createPublicApiClient(() => context, transport)
       .post('labs/proxy-directory/items/item-id/resolve', {}, credential)
       .catch((value: unknown) => value);
-    expect(error).toMatchObject({ code: 'proxy_directory_credentials_unavailable', detail: undefined, reason: undefined });
+    expect(error).toMatchObject({ code, detail: undefined, reason: undefined });
     expect(JSON.stringify(error)).not.toContain('test-password');
   });
 

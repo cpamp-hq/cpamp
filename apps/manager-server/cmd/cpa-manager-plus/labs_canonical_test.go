@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -210,7 +211,11 @@ func doCanonicalRequest(
 	body string,
 	extraHeaders map[string]string,
 ) *httptest.ResponseRecorder {
-	req := httptest.NewRequest(method, target, strings.NewReader(body))
+	var reader io.Reader
+	if body != "" {
+		reader = strings.NewReader(body)
+	}
+	req := httptest.NewRequest(method, target, reader)
 	if authHeader != "" {
 		req.Header.Set("Authorization", authHeader)
 	}

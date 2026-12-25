@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -34,11 +35,9 @@ func newTestHandler(t *testing.T, defs ...labssvc.FeatureDefinition) (*Handler, 
 }
 
 func doLabsReq(h *Handler, method, fullPath, resource, contentType, body string) *httptest.ResponseRecorder {
-	var reader *strings.Reader
+	var reader io.Reader
 	if body != "" {
 		reader = strings.NewReader(body)
-	} else {
-		reader = strings.NewReader("")
 	}
 	req := httptest.NewRequest(method, fullPath, reader)
 	if contentType != "" {

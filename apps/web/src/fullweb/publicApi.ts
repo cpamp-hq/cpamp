@@ -167,6 +167,8 @@ const LABS_ERROR_CODES: Record<string, true> = {
   lab_feature_not_found: true,
   invalid_lab_request: true,
   invalid_lab_config: true,
+  request_body_too_large: true,
+  unsupported_media_type: true,
   lab_revision_conflict: true,
   lab_feature_disabled: true,
   labs_unavailable: true,
@@ -387,6 +389,8 @@ export function createPublicApiClient(
             (response.status === 400 ||
               response.status === 404 ||
               response.status === 409 ||
+              response.status === 413 ||
+              response.status === 415 ||
               response.status === 429 ||
               response.status === 428 ||
               response.status === 503)) ||

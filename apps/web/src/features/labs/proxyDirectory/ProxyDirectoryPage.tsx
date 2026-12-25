@@ -629,7 +629,9 @@ export function ProxyDirectoryPage(_props: LabPageProps) {
       name: trimmedName,
       proxy_url: proxyUrl,
       enabled: formModal.enabled,
-      tags: extractTags(formModal.tagsInput),
+      tags: formModal.editingItem && formModal.tagsInput === formModal.editingItem.tags.join(', ')
+        ? formModal.editingItem.tags
+        : extractTags(formModal.tagsInput),
       note: formModal.note.trim(),
       fallback_group: formModal.fallbackGroup.trim(),
       expected_revision: formModal.expectedRevision,

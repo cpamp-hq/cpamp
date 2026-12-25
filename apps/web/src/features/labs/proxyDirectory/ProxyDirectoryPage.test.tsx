@@ -380,6 +380,22 @@ describe('ProxyDirectoryPage', () => {
     expect(noticeText).not.toContain('alice');
   });
 
+  it('retains API-authored tags unchanged when editing another field', async () => {
+    const item = makeItem({ tags: ['zone,us', 'duplicate', 'duplicate'] });
+    const api = createFakeApi({ revision: 5, items: [item] });
+    mocks.setCurrentApi(api);
+    await act(async () => {
+      renderer = create(<ProxyDirectoryPage featureId="proxy_directory" featureState={makeFeatureState()} subpath="" />);
+    });
+    await act(async () => {
+      findByTestId(renderer!.root, 'proxy-edit-btn-item-1')!.props.onClick();
+    });
+    await act(async () => {
+      findByTestId(renderer!.root, 'proxy-form-save-btn')!.props.onClick();
+    });
+    expect(api.update).toHaveBeenCalledWith(item.id, expect.objectContaining({ tags: item.tags }));
+  });
+
   it('blocks changing destination with retained credentials until explicitly cleared or replaced', async () => {
     const credItem = makeItem({
       id: 'cred-1',

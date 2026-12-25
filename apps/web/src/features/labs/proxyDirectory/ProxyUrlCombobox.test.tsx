@@ -247,6 +247,29 @@ describe('ProxyUrlCombobox and ProxyUrlComboboxSlot', () => {
     expect(onChange).toHaveBeenCalledWith('http://us.proxy.example:8080');
   });
 
+  it('refreshes directory options when reopened without retaining choices from the previous list', async () => {
+    const api = createFakeApi([makeItem()]);
+    const onChange = vi.fn();
+    mocks.setCurrentApi(api);
+    await act(async () => {
+      renderer = create(<ProxyUrlCombobox value="" onChange={onChange} allowCredentials allowEmptyGlobalFallback />);
+    });
+    const toggle = async () => {
+      await act(async () => findByTestId(renderer!.root, 'proxy-combobox-trigger')!.props.onClick());
+    };
+    await toggle();
+    expect(findByTestId(renderer!.root, 'proxy-combobox-option-plain-1')).not.toBeNull();
+    await toggle();
+    const pending = deferred<ProxyDirectorySnapshot>();
+    api.list.mockReturnValueOnce(pending.promise);
+    await toggle();
+    expect(api.list).toHaveBeenCalledTimes(2);
+    expect(findByTestId(renderer!.root, 'proxy-combobox-option-plain-1')).toBeNull();
+    await act(async () => pending.resolve({ revision: 2, items: [makeItem({ enabled: false })] }));
+    expect(findByTestId(renderer!.root, 'proxy-combobox-option-plain-1')).toBeNull();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
   it('uses the freshest onChange callback when resolve finishes and masks standalone credential input', async () => {
     const resolveDeferred = deferred<string>();
     const api = createFakeApi(SAMPLE_ITEMS);

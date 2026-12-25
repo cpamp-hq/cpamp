@@ -10,7 +10,15 @@ export class PublicApiError extends Error {
     readonly kind: PublicApiErrorKind,
     readonly status?: number,
     readonly operationResult?: unknown,
-    readonly code?: string
+    readonly code?: string,
+    readonly field?: string,
+    readonly detail?: string,
+    readonly retryable?: number,
+    readonly unsupported?: readonly string[],
+    readonly key?: unknown,
+    readonly proxyRedirect = false,
+    readonly currentRevision?: number,
+    readonly reason?: string
   ) {
     super(`Public API ${kind}`);
     this.name = 'PublicApiError';

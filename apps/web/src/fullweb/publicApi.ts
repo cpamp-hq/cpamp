@@ -163,6 +163,18 @@ const KEY_OPERATION_ERROR_CODES: Record<string, true> = {
   client_key_retired: true,
 };
 
+const LABS_ERROR_CODES: Record<string, true> = {
+  lab_feature_not_found: true,
+  invalid_lab_request: true,
+  invalid_lab_config: true,
+  lab_revision_conflict: true,
+  lab_feature_disabled: true,
+  labs_unavailable: true,
+};
+
+const isLabsResource = (resource: string) =>
+  resource === 'labs' || resource.startsWith('labs/');
+
 // Every resource whose failure carries a typed code the page must act on. The
 // payload is parsed for exactly these; every other failure stays a bare HTTP
 // error, because a page must never guess a cause from a status alone.
@@ -170,6 +182,7 @@ const isTypedErrorResource = (resource: string) =>
   isGatewayConfigResource(resource) ||
   isExternalResource(resource) ||
   isArtifactResource(resource) ||
+  isLabsResource(resource) ||
   resource === 'installation/access/completion' ||
   resource === 'api-keys' ||
   resource.startsWith('api-keys/');
@@ -188,7 +201,11 @@ export class PublicApiError extends Error {
     readonly unsupported?: readonly string[],
     // A saved Key may accompany an unconfirmed creation, but is not a success.
     readonly key?: unknown,
-    readonly proxyRedirect = false
+    readonly proxyRedirect = false,
+    // Current server revision returned on 409 `lab_revision_conflict`.
+    readonly currentRevision?: number,
+    // Bounded machine reason returned on 409 `lab_feature_disabled`.
+    readonly reason?: string
   ) {
     super(`Public API ${kind}`);
     this.name = 'PublicApiError';
@@ -332,7 +349,10 @@ export function createPublicApiClient(
         let detail: string | undefined;
         let unsupported: readonly string[] | undefined;
         let retryable: number | undefined;
+        let currentRevision: number | undefined;
+        let reason: string | undefined;
         const retryResource = isGatewayConfigResource(resource);
+        const labsResource = isLabsResource(resource);
         // The External pages act on the same wire shape: a bounded `code` and,
         // for a refused credential, the rebind `detail`. The key list answers
         // from the same authority, so it is read the same way.
@@ -356,6 +376,12 @@ export function createPublicApiClient(
         const accessCompletionResource = resource === 'installation/access/completion';
         if (
           artifactResource ||
+          (labsResource &&
+            (response.status === 400 ||
+              response.status === 404 ||
+              response.status === 409 ||
+              response.status === 428 ||
+              response.status === 503)) ||
           ((retryResource ||
             externalResource ||
             operationResource ||
@@ -374,6 +400,21 @@ export function createPublicApiClient(
             if (artifactResource) {
               if (typeof payload.code === 'string' && ARTIFACT_ERROR_CODES[payload.code] === true) {
                 code = payload.code;
+              }
+            } else if (labsResource) {
+              if (typeof payload.code === 'string' && LABS_ERROR_CODES[payload.code] === true) {
+                code = payload.code;
+              }
+              if (code) {
+                if (typeof payload.message === 'string') detail = payload.message;
+                if (typeof payload.reason === 'string') reason = payload.reason;
+                if (
+                  typeof payload.current_revision === 'number' &&
+                  Number.isSafeInteger(payload.current_revision) &&
+                  payload.current_revision >= 0
+                ) {
+                  currentRevision = payload.current_revision;
+                }
               }
             } else if (accessCompletionResource) {
               if (
@@ -461,7 +502,10 @@ export function createPublicApiClient(
           detail,
           retryable,
           unsupported,
-          key
+          key,
+          false,
+          currentRevision,
+          reason
         );
       }
       // The gateway projection carries family rules, whose wide integers must not

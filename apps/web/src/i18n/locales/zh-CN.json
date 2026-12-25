@@ -1016,7 +1016,10 @@
     "model_prices": "模型价格",
     "provider_models": "提供商模型",
     "usage_maintenance": "用量维护",
-    "usage_maintenance_short": "维护"
+    "usage_maintenance_short": "维护",
+    "group_labs": "实验室",
+    "labs_settings": "实验室设置",
+    "labs_settings_short": "设置"
   },
   "account_actions": {
     "eyebrow": "账号异常",
@@ -7051,5 +7054,115 @@
     "end_label": "结束时间",
     "error_required": "请选择开始和结束时间。",
     "error_invalid": "结束时间必须晚于开始时间。"
+  },
+  "labs": {
+    "loading": "正在加载实验室状态…",
+    "saving": "保存中…",
+    "state_on": "已开启",
+    "state_off": "已关闭",
+    "toggle_aria": "切换 {{name}}",
+    "confirm_enable_title": "确认启用 {{name}}？",
+    "confirm_enable_message": "该实验功能为可选项，可随时在实验室设置中关闭。",
+    "confirm_enable_action": "启用实验",
+    "unavailable": {
+      "title": "实验室仅在完整 Web 控制台可用",
+      "description": "实验功能由已认证的 Full Web Manager 控制台统一管理。"
+    },
+    "control_bar": {
+      "status_ready": "实验室就绪",
+      "status_error": "无法加载实验室状态",
+      "status_summary": "已生效 {{active}} / {{total}}"
+    },
+    "catalog": {
+      "title": "内置实验功能",
+      "subtitle": "每项实验独立控制，并由 Manager Server 统一评估有效状态。"
+    },
+    "empty": {
+      "title": "当前暂无内置实验功能",
+      "description": "当前版本未注册默认实验功能。后续合入官方内置实验后将展示在此处，默认保持关闭直至你手动开启。",
+      "principle_independent_title": "单功能独立控制",
+      "principle_independent_desc": "不设实验室总开关，每项实验独立启停，不改写网关核心配置。",
+      "principle_lifecycle_title": "清晰的生命周期阶段",
+      "principle_lifecycle_desc": "每项实验标明实验/测试/稳定/弃用阶段，并展示服务端核验的可用性原因。",
+      "principle_exit_title": "可退出与零自动遥测",
+      "principle_exit_desc": "关闭后立即移除侧栏菜单并守卫深链接，不破坏既有业务数据，也不会自动上传日志或遥测。"
+    },
+    "lifecycle": {
+      "experimental": "实验中",
+      "beta": "测试版",
+      "stable": "稳定",
+      "deprecated": "已弃用"
+    },
+    "kind": {
+      "page": "独立页面",
+      "embedded": "局部嵌入",
+      "background": "后台能力",
+      "composite": "页面与嵌入"
+    },
+    "status": {
+      "effective": "已生效",
+      "disabled": "已关闭",
+      "needs_config": "待配置",
+      "blocked": "未生效",
+      "unsupported": "当前不支持"
+    },
+    "orthogonal": {
+      "supported": "支持",
+      "enabled": "开关",
+      "effective": "生效",
+      "runtime": "运行态",
+      "revision": "修订 #{{revision}}"
+    },
+    "runtime": {
+      "stopped": "已停止",
+      "running": "运行中",
+      "degraded": "已降级",
+      "unknown": "未知"
+    },
+    "actions": {
+      "open_feature": "前往使用",
+      "submit_feedback": "提交反馈"
+    },
+    "notifications": {
+      "enabled": "已开启 {{name}}。",
+      "disabled": "已关闭 {{name}}。"
+    },
+    "errors": {
+      "load_failed": "无法从 Manager Server 获取实验室功能状态。",
+      "toggle_failed": "更新实验状态失败，请重试。",
+      "revision_conflict_refreshed": "该实验在其他会话中被并发修改，已自动刷新最新服务端状态，请核对后再操作。",
+      "precondition_required": "请先完成控制台初始化或升级后再修改实验室设置。"
+    },
+    "feedback": {
+      "modal_title": "反馈模板：{{name}}",
+      "privacy_notice": "不会自动上传任何数据。复制或跳转 GitHub Issue 前可先检查以下脱敏模板内容。",
+      "copy_template": "复制模板",
+      "copied_short": "已复制",
+      "copied": "脱敏反馈模板已复制到剪贴板。",
+      "copy_failed": "自动复制失败，请手动选中并复制文本。",
+      "open_github": "前往 GitHub 提交"
+    },
+    "gate": {
+      "unavailable_title": "实验功能当前不可用",
+      "unavailable_description": "当前控制台会话中该实验页面尚未生效。",
+      "load_error_title": "无法核验实验状态",
+      "load_error_description": "控制台暂时无法从 Manager Server 读取权威实验室状态。",
+      "render_error_title": "实验页面渲染异常",
+      "render_error_description": "该实验视图发生错误，已与控制台其他页面隔离。",
+      "unknown_title": "未找到该实验功能",
+      "unknown_description": "当前版本未注册该实验功能。",
+      "unsupported_title": "当前部署不支持 {{name}}",
+      "unsupported_description": "当前 Manager Server 运行环境不支持启用该实验功能。",
+      "disabled_title": "{{name}} 当前已关闭",
+      "disabled_description": "请前往实验室设置开启该实验后再访问其页面。",
+      "unconfigured_title": "{{name}} 尚需完成配置",
+      "unconfigured_description": "请在实验室设置中检查前置配置要求后再打开。",
+      "badge_unknown": "未注册",
+      "badge_unsupported": "不支持",
+      "badge_disabled": "已关闭",
+      "badge_unconfigured": "未配置",
+      "badge_unavailable": "不可用",
+      "go_to_settings": "前往实验室设置"
+    }
   }
 }

@@ -1464,6 +1464,8 @@ func TestCompletedManagedUpgradeMountsConsoleResourcesAndIsolatesBridge(t *testi
 	manager := collector.NewManager(cfg, st)
 	t.Cleanup(func() { manager.Stop() })
 	serverApp := httpapi.New(cfg, st, manager)
+	maintenance := attachDerivedMaintenance(t.Context(), serverApp.AppContext(), cfg.DBPath)
+	t.Cleanup(maintenance.Close)
 	if err := attachCompletedUpgradeRouting(context.Background(), cfg, st, serverApp, func(context.Context) bool { return true }, upgradeCanonicalDependencies{
 		Protector: protector,
 		Runtime:   rt,
@@ -1585,6 +1587,20 @@ func TestCompletedManagedUpgradeMountsConsoleResourcesAndIsolatesBridge(t *testi
 	_ = bridgeStatusRes.Body.Close()
 	if bridgeStatusRes.StatusCode != http.StatusOK {
 		t.Fatalf("GET cpamp/status status = %d, want 200", bridgeStatusRes.StatusCode)
+	}
+	scopedStatus := authReq(http.MethodGet, "/upg-console/api/v2/cpamp/status?scope=database-maintenance", "")
+	var scopedPayload map[string]json.RawMessage
+	err = json.NewDecoder(scopedStatus.Body).Decode(&scopedPayload)
+	_ = scopedStatus.Body.Close()
+	if scopedStatus.StatusCode != http.StatusOK || err != nil || scopedPayload["dbPath"] != nil || !strings.Contains(string(scopedPayload["databaseMaintenance"]), `"execution"`) {
+		t.Fatalf("scoped maintenance status = %d %+v %v", scopedStatus.StatusCode, scopedPayload, err)
+	}
+	for _, leaf := range []string{"run", "cancel"} {
+		res := authReq(http.MethodPost, "/upg-console/api/v2/cpamp/usage-service/database-maintenance/"+leaf, `{`)
+		_ = res.Body.Close()
+		if res.StatusCode != http.StatusBadRequest {
+			t.Fatalf("maintenance %s did not reach the request handler: %d", leaf, res.StatusCode)
+		}
 	}
 	v8KeysRes := authReq(http.MethodGet, "/upg-console/api/v2/cpamp/v8/management/config/api-keys", "")
 	v8KeysBody, _ := io.ReadAll(v8KeysRes.Body)

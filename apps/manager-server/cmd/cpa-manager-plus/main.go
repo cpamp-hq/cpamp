@@ -470,6 +470,8 @@ func runServerWithOptions(options legacypreflight.Options) {
 	}
 
 	serverApp := httpapi.New(cfg, db, manager)
+	derivedMaintenance := attachDerivedMaintenance(ctx, serverApp.AppContext(), cfg.DBPath)
+	defer derivedMaintenance.Close()
 	if serverApp.AppContext() != nil && serverApp.AppContext().UpdateCheckService != nil {
 		updateSvc := serverApp.AppContext().UpdateCheckService
 		updateSvc.WithPostFreezeInitHook(
@@ -693,6 +695,7 @@ func runServerWithOptions(options legacypreflight.Options) {
 		}
 		upgradeHistoricalBackfillWorker := worker.NewUpgradeHistoricalBackfillWorker(db, historicalBackfillOpts)
 		upgradeHistoricalBackfillWorker.Start(ctx)
+		derivedMaintenance.StartupReady()
 
 		shutdownLegacyRuntime(
 			ctx,
@@ -1285,7 +1288,17 @@ func runUsageResponseMetadataBackfill(ctx context.Context, db *store.Store) erro
 	const batchLimit = 1000
 	total := 0
 	for {
+		done, blocked := middleware.BeginBackgroundMutation()
+		if blocked {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(100 * time.Millisecond):
+				continue
+			}
+		}
 		updated, err := db.BackfillUsageResponseMetadata(ctx, batchLimit)
+		done()
 		if err != nil {
 			return err
 		}

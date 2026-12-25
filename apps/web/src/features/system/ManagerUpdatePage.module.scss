@@ -1982,3 +1982,120 @@
     flex-wrap: wrap;
   }
 }
+
+.inlineMaintenance {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.inlineMaintenanceRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+}
+
+.inlineMaintenanceText {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.inlineMaintenanceDot {
+  width: 8px;
+  height: 8px;
+  flex: 0 0 auto;
+  margin-top: 6px;
+  border-radius: 50%;
+  background: var(--status-graphic-warning);
+
+  &.isActive {
+    background: var(--status-graphic-info);
+  }
+
+  &.isDone {
+    background: var(--status-graphic-success);
+  }
+
+  &.isFailed {
+    background: var(--status-graphic-danger);
+  }
+}
+
+.inlineMaintenanceCopy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+
+  strong {
+    color: var(--text-primary);
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  span {
+    color: var(--text-secondary);
+  }
+}
+
+.inlineMaintenanceActions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.inlineMaintenanceTrack {
+  width: 96px;
+  height: 6px;
+  overflow: hidden;
+  border-radius: var(--app-radius-pill);
+  background: var(--border-subtle);
+}
+
+.inlineMaintenanceFill {
+  height: 100%;
+  border-radius: var(--app-radius-pill);
+  background: var(--status-graphic-info);
+  transition: width 0.25s ease;
+}
+
+.inlineMaintenanceConfirm {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding-left: 18px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.inlineMaintenanceNote,
+.inlineMaintenanceError {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.inlineMaintenanceNote {
+  color: var(--text-secondary);
+}
+
+.inlineMaintenanceError {
+  color: var(--data-badge-danger-text);
+}

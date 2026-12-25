@@ -257,7 +257,7 @@ func (a *freshApplication) startExternalUsageCollector(ctx context.Context) usag
 		return usageStartOutcome{Reason: usageStartReasonExternalUnavailable}
 	case !enabled:
 		if a.usage != nil {
-			if gapErr := a.usage.RecordUnreplayedGap(ctx); gapErr != nil {
+			if gapErr := a.recordUnreplayedGapWithLease(ctx); gapErr != nil {
 				hold.finish()
 				log.Printf("Fresh external usage gap persistence unavailable: %v", gapErr)
 				return usageStartOutcome{Reason: usageStartReasonExternalUnavailable}
@@ -300,9 +300,9 @@ func (a *freshApplication) startExternalUsageCollector(ctx context.Context) usag
 	hold.finish()
 	// address and never to the managed destination: another CPA is another
 	// identity, so a rebind can never inherit this history.
-	bound, err := a.keyRepo.BindFreshKeySources(ctx, install.Identity, time.Now().UnixMilli())
-	if err != nil {
-		log.Printf("Fresh external key usage bindings unavailable: %v", err)
+	bound, blocked, err := a.bindFreshKeySourcesWithLease(ctx, install.Identity, time.Now().UnixMilli())
+	if blocked || err != nil {
+		log.Printf("Fresh external key usage bindings unavailable: blocked=%v err=%v", blocked, err)
 		return usageStartOutcome{Reason: usageStartReasonExternalUnavailable}
 	}
 	if bound > 0 && a.usageProjection != nil {

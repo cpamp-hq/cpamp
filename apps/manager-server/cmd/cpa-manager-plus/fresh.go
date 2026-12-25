@@ -382,6 +382,11 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 		&freshOpenRouterModelPriceSyncURL,
 		"cpamp",
 	)
+	derivedDBPath := strings.TrimSpace(opened.Record.Operation.Identity.DatabasePath)
+	if derivedDBPath == "" {
+		derivedDBPath = appCfg.DBPath
+	}
+	attachDerivedMaintenance(closeCtx, legacyContext, derivedDBPath)
 	if legacyContext != nil && legacyContext.UpdateCheckService != nil {
 		updateSvc := legacyContext.UpdateCheckService
 		updateSvc.WithPostFreezeInitHook(
@@ -399,11 +404,7 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 			},
 		)
 		middleware.SetProcessTrialHoldReleaseHook(func() {
-			releaseCtx := a.closeCtx
-			if releaseCtx == nil {
-				releaseCtx = context.Background()
-			}
-			updateSvc.RecoverPendingActivation(releaseCtx)
+			a.launchBackground(func() { updateSvc.RecoverPendingActivation(a.closeCtx) })
 		})
 		updateSvc.RecoverPendingActivation(context.Background())
 	}
@@ -1024,6 +1025,7 @@ func (a *freshApplication) Close() {
 		a.bgWG.Wait()
 		// 4. Drain legacy async jobs reachable through the Fresh router bridge.
 		if a.legacyApp != nil {
+			a.legacyApp.DerivedMaintenance.Close()
 			if a.legacyApp.UpdateCheckService != nil {
 				stopCtx, cancelStop := context.WithTimeout(context.Background(), 10*time.Second)
 				_ = a.legacyApp.UpdateCheckService.StopAndWait(stopCtx)
@@ -2013,6 +2015,9 @@ func serveExistingFresh(ctx context.Context, cfg config.Config, paths sqliterepo
 		if op.Strategy.Strategy == bootstrap.AdoptExisting {
 			app.launchBackground(func() { app.awaitCompletedAdoptionBackfill(workerCtx) })
 		}
+	}
+	if app.legacyApp != nil {
+		app.legacyApp.DerivedMaintenance.StartupReady()
 	}
 	app.launchBackground(func() { restoreFreshRouting(workerCtx, app.routing) })
 	app.launchBackground(func() { app.runFreshUpdateChecks(workerCtx) })

@@ -554,8 +554,8 @@ describe('accountQuotaDisplayWindows', () => {
   });
 
   it('carries non-Codex fetchedAt through the production forecast chain', () => {
-    const fetchedAtMs = Date.parse('2026-07-01T00:00:00Z');
-    const resetAtMs = fetchedAtMs + 5 * 60 * 60 * 1000;
+    const fetchedAtMs = Date.parse('2026-07-01T01:00:00Z');
+    const resetAtMs = fetchedAtMs + 4 * 60 * 60 * 1000;
     const nowMs = fetchedAtMs + 60 * 60 * 1000;
     const stores = {
       ...emptyStores(),
@@ -606,19 +606,44 @@ describe('accountQuotaDisplayWindows', () => {
       sync_status: 'ready',
       scope_match_status: 'complete',
     };
-    const detail = buildAccountDetailViewModel(row, {
+    const usageByKey = new Map([
+      [
+        accountWindowUsageRequestKey(
+          row.selectionKey,
+          definition.providerWindowId,
+          'current',
+          definition.modelScope
+        ),
+        currentUsage,
+      ],
+    ]);
+    const unconfirmedDetail = buildAccountDetailViewModel(row, {
       quotaWindows: [{ ...definition, resetLabel: definition.display.resetLabel }],
-      windowUsageByKey: new Map([
-        [
-          accountWindowUsageRequestKey(
-            row.selectionKey,
-            definition.providerWindowId,
-            'current',
-            definition.modelScope
-          ),
-          currentUsage,
-        ],
-      ]),
+      windowUsageByKey: usageByKey,
+    });
+    const detail = buildAccountDetailViewModel(row, {
+      quotaWindows: [
+        {
+          ...definition,
+          availability: 'active',
+          currentCycle: {
+            id: 1,
+            activationId: 1,
+            state: 'active',
+            scheduledStartMs: definition.cycleStartMs ?? fetchedAtMs,
+            scheduledEndMs: definition.cycleEndMs ?? resetAtMs,
+            actualStartMs: definition.cycleStartMs ?? fetchedAtMs,
+            actualEndMs: null,
+            durationSeconds: definition.durationSeconds ?? 5 * 60 * 60,
+            boundaryAccuracy: 'exact',
+            endReason: '',
+            parentCycleId: null,
+            forecastEligible: true,
+          },
+          resetLabel: definition.display.resetLabel,
+        },
+      ],
+      windowUsageByKey: usageByKey,
     });
 
     expect(displayWindows[0]).toMatchObject({
@@ -630,6 +655,7 @@ describe('accountQuotaDisplayWindows', () => {
       observedAtMs: fetchedAtMs,
       quotaProgressObservedAtMs: fetchedAtMs,
     });
+    expect(unconfirmedDetail.quota.windows[0].forecast).toBeNull();
     expect(detail.quota.windows[0].forecast).toMatchObject({ basis: 'quota' });
   });
 

@@ -23,6 +23,9 @@ type stubLauncherServer struct {
 	status            LauncherSlotStatus
 	statusErr         bool
 	activateErrStatus int
+	rollbackErrStatus int
+	rollbackDropConn  bool
+	abortFailCount    int
 	activateDropConn  bool
 	activateDelay     time.Duration
 	activateCalls     []LauncherActivateRequest
@@ -104,6 +107,10 @@ func newStubLauncherServer(t *testing.T, initial LauncherSlotStatus) *stubLaunch
 			st.mu.Lock()
 			st.abortCalls = append(st.abortCalls, req.AttemptID)
 			errOut := st.abortErr
+			if !errOut && st.abortFailCount > 0 {
+				st.abortFailCount--
+				errOut = true
+			}
 			outcome := st.abortOutcome
 			st.mu.Unlock()
 			if errOut {
@@ -114,6 +121,39 @@ func newStubLauncherServer(t *testing.T, initial LauncherSlotStatus) *stubLaunch
 			_ = json.NewEncoder(w).Encode(LauncherAbortAttemptResponse{
 				AttemptID: req.AttemptID,
 				Outcome:   outcome,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/launcher/slot/rollback":
+			var req LauncherRollbackRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			st.mu.Lock()
+			dropConn := st.rollbackDropConn
+			errStatus := st.rollbackErrStatus
+			prevSlot := st.status.PreviousSlot
+			st.mu.Unlock()
+			if dropConn {
+				if hj, ok := w.(http.Hijacker); ok {
+					if conn, _, hijackErr := hj.Hijack(); hijackErr == nil {
+						_ = conn.Close()
+						return
+					}
+				}
+			}
+			if errStatus != 0 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(errStatus)
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"code":  "rollback_blocked",
+					"error": "rejected by launcher",
+				})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(SlotActionAccepted{
+				Accepted:            true,
+				TargetVersion:       prevSlot,
+				TrialTimeoutSeconds: 60,
+				AttemptID:           req.AttemptID,
 			})
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -1192,6 +1232,13 @@ func TestActivateSlotAsync_ReviewRegressions(t *testing.T) {
 			hookSawHold = middleware.IsProcessTrialHoldActive()
 			return nil
 		})
+		settled := false
+		svc.WithActivationSettledHook(func() {
+			if !hookRan || middleware.IsProcessSelfUpdateHoldActive() || middleware.SelfUpdateOwnsWriteAuthority() {
+				t.Error("settled callback ran before local reconciliation finished")
+			}
+			settled = true
+		})
 
 		if _, err := svc.StatusWithAttempt(context.Background(), attemptID); err != nil {
 			t.Fatalf("StatusWithAttempt: %v", err)
@@ -1207,6 +1254,9 @@ func TestActivateSlotAsync_ReviewRegressions(t *testing.T) {
 		}
 		if middleware.IsProcessTrialHoldActive() || middleware.IsProcessStartupWriteFreezeActive() {
 			t.Fatal("expected both hold and freeze cleared after post-freeze init hook succeeded")
+		}
+		if !settled {
+			t.Fatal("expected settled callback after startup initialization")
 		}
 	})
 
@@ -1356,4 +1406,259 @@ func TestActivateSlotAsync_ReviewRegressions(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestRollbackSlotHoldsWriteAuthorityAfterAccepted202(t *testing.T) {
+	gate := middleware.NewTrialHoldGate(false, "")
+	middleware.SetProcessTrialHoldGate(gate)
+	t.Cleanup(func() { middleware.SetProcessTrialHoldGate(nil) })
+
+	statePath := filepath.Join(t.TempDir(), "slot-activation-state.json")
+	stub := newStubLauncherServer(t, LauncherSlotStatus{
+		Supported:      true,
+		State:          "committed",
+		RunningVersion: "v2.0.0-rc.3",
+		ActiveSlot:     "v2.0.0-rc.3",
+		PreviousSlot:   "v2.0.0-rc.2",
+	})
+	svc := newAsyncTestService(t, stub, statePath)
+	t.Cleanup(func() { _ = svc.StopAndWait(context.Background()) })
+
+	if _, err := svc.RollbackSlot(context.Background(), "v2.0.0-rc.3"); err != nil {
+		t.Fatalf("RollbackSlot accepted 202 failed: %v", err)
+	}
+	if !middleware.IsProcessSelfUpdateHoldActive() {
+		t.Fatal("expected self-update hold to remain active after Launcher accepted rollback 202")
+	}
+
+	// Definite rejection must release the hold it engaged.
+	middleware.ReleaseProcessTrialHold()
+	svc.asyncMu.Lock()
+	svc.asyncLocalHold = false
+	svc.rollbackHoldAttemptID = ""
+	svc.asyncMu.Unlock()
+	stub.mu.Lock()
+	stub.rollbackErrStatus = http.StatusConflict
+	stub.mu.Unlock()
+	if _, err := svc.RollbackSlot(context.Background(), "v2.0.0-rc.3"); err == nil {
+		t.Fatal("expected rollback conflict error")
+	}
+	if middleware.IsProcessSelfUpdateHoldActive() {
+		t.Fatal("expected definite rejection to release newly engaged rollback hold")
+	}
+}
+
+func TestTrialReleaseTransientLauncherStatusFailureRecoversAndSettles(t *testing.T) {
+	gate := middleware.NewTrialHoldGate(false, "")
+	middleware.SetProcessTrialHoldGate(gate)
+	t.Cleanup(func() { middleware.SetProcessTrialHoldGate(nil) })
+
+	statePath := filepath.Join(t.TempDir(), "slot-activation-state.json")
+	stub := newStubLauncherServer(t, LauncherSlotStatus{
+		Supported:      true,
+		State:          "committed",
+		RunningVersion: "v2.0.0-rc.4",
+		ActiveSlot:     "v2.0.0-rc.4",
+	})
+	stub.statusErr = true
+	svc := newAsyncTestService(t, stub, statePath)
+	t.Cleanup(func() { _ = svc.StopAndWait(context.Background()) })
+
+	settledCh := make(chan struct{}, 1)
+	svc.WithActivationSettledHook(func() {
+		select {
+		case settledCh <- struct{}{}:
+		default:
+		}
+	})
+
+	// First recovery call with Active == nil hits transient 503 from Launcher.
+	svc.RecoverPendingActivation(context.Background())
+	select {
+	case <-settledCh:
+		t.Fatal("settled hook must not fire while launcher status failed")
+	default:
+	}
+
+	// Launcher recovers: subsequent reconciliation (or background retry) must fire settled hook.
+	stub.mu.Lock()
+	stub.statusErr = false
+	stub.mu.Unlock()
+	_ = svc.attachSelfUpdateStatus(context.Background(), Status{})
+	select {
+	case <-settledCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected activation settled hook to fire after launcher recovered")
+	}
+}
+
+func TestRollbackSlotAmbiguousErrorReconcilesViaAbortAttempt(t *testing.T) {
+	gate := middleware.NewTrialHoldGate(false, "")
+	middleware.SetProcessTrialHoldGate(gate)
+	t.Cleanup(func() { middleware.SetProcessTrialHoldGate(nil) })
+
+	// Case 1: Genuine dropped connection (DefiniteRejection == false) -> sync AbortAttempt confirms aborted -> hold released.
+	stub := newStubLauncherServer(t, LauncherSlotStatus{
+		Supported:      true,
+		State:          "committed",
+		RunningVersion: "v2.0.0-rc.3",
+		ActiveSlot:     "v2.0.0-rc.3",
+		PreviousSlot:   "v2.0.0-rc.2",
+	})
+	stub.rollbackDropConn = true
+	stub.abortOutcome = LauncherAbortOutcomeAborted
+	svc := newAsyncTestService(t, stub, filepath.Join(t.TempDir(), "slot-state-1.json"))
+	t.Cleanup(func() { _ = svc.StopAndWait(context.Background()) })
+
+	if _, err := svc.RollbackSlot(context.Background(), "v2.0.0-rc.3"); err == nil {
+		t.Fatal("expected rollback transport error")
+	}
+	stub.mu.Lock()
+	abortCount1 := len(stub.abortCalls)
+	stub.mu.Unlock()
+	if abortCount1 != 1 {
+		t.Fatalf("expected sync AbortAttempt to be called once on dropped rollback response, got %d", abortCount1)
+	}
+	if middleware.IsProcessSelfUpdateHoldActive() {
+		t.Fatal("expected hold released after sync AbortAttempt confirmed aborted")
+	}
+
+	// Case 2: Dropped connection -> sync AbortAttempt confirms accepted -> returns 202 Accepted and keeps hold active + blocks concurrent slot ops.
+	stub2 := newStubLauncherServer(t, LauncherSlotStatus{
+		Supported:      true,
+		State:          "committed",
+		RunningVersion: "v2.0.0-rc.3",
+		ActiveSlot:     "v2.0.0-rc.3",
+		PreviousSlot:   "v2.0.0-rc.2",
+	})
+	stub2.rollbackDropConn = true
+	stub2.abortOutcome = LauncherAbortOutcomeAccepted
+	svc2 := newAsyncTestService(t, stub2, filepath.Join(t.TempDir(), "slot-state-2.json"))
+	t.Cleanup(func() { _ = svc2.StopAndWait(context.Background()) })
+	res, err := svc2.RollbackSlot(context.Background(), "v2.0.0-rc.3")
+	if err != nil || !res.Accepted || res.AttemptID == "" {
+		t.Fatalf("expected accepted rollback after AbortAttempt=accepted, got %+v %v", res, err)
+	}
+	if !middleware.IsProcessSelfUpdateHoldActive() {
+		t.Fatal("expected hold to stay active after AbortAttempt=accepted")
+	}
+	// Concurrent second rollback must fail 409 slot_busy (DefiniteRejection=true) without clobbering or releasing the active rollback hold.
+	_, err = svc2.RollbackSlot(context.Background(), "v2.0.0-rc.3")
+	var busyErr *SelfUpdateError
+	if !errors.As(err, &busyErr) || busyErr.HTTPStatus != http.StatusConflict || busyErr.Code != "slot_busy" || !busyErr.DefiniteRejection {
+		t.Fatalf("expected 409 slot_busy DefiniteRejection=true for concurrent rollback, got %v", err)
+	}
+	if !middleware.IsProcessSelfUpdateHoldActive() {
+		t.Fatal("concurrent rejected rollback must not release existing rollback hold")
+	}
+
+	// Case 3: Dropped connection + first AbortAttempt fails -> background scheduleRollbackHoldReconcile
+	// deterministically fails its first reserveSelfUpdateAuthority while another self-update lease is held,
+	// preserves confirmedAborted=true without calling AbortAttempt a 3rd time, and releases hold after contention clears.
+	middleware.ReleaseProcessTrialHold()
+	stub3 := newStubLauncherServer(t, LauncherSlotStatus{
+		Supported:      true,
+		State:          "committed",
+		RunningVersion: "v2.0.0-rc.3",
+		ActiveSlot:     "v2.0.0-rc.3",
+		PreviousSlot:   "v2.0.0-rc.2",
+	})
+	stub3.rollbackDropConn = true
+	stub3.abortFailCount = 1 // fail sync AbortAttempt, succeed on async reconcile poll
+	stub3.abortOutcome = LauncherAbortOutcomeAborted
+	svc3 := newAsyncTestService(t, stub3, filepath.Join(t.TempDir(), "slot-state-3.json"))
+	t.Cleanup(func() { _ = svc3.StopAndWait(context.Background()) })
+
+	if _, err := svc3.RollbackSlot(context.Background(), "v2.0.0-rc.3"); err == nil {
+		t.Fatal("expected launcher_unavailable when sync AbortAttempt fails")
+	}
+	if !middleware.IsProcessSelfUpdateHoldActive() {
+		t.Fatal("expected hold to remain active while rollback outcome is unconfirmed")
+	}
+	contendLease, ok := middleware.AcquireSelfUpdateAuthority(context.Background())
+	if !ok {
+		t.Fatal("expected to acquire contending self-update authority lease")
+	}
+	// Wait until the background reconciler has definitely completed the 2nd AbortAttempt (receiving Aborted)
+	// while contendLease is STILL held, so its first reserveSelfUpdateAuthority deterministically fails immediately.
+	waitAbort := time.Now().Add(4 * time.Second)
+	for time.Now().Before(waitAbort) {
+		stub3.mu.Lock()
+		n := len(stub3.abortCalls)
+		stub3.mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if !middleware.IsProcessSelfUpdateHoldActive() {
+		contendLease.Release()
+		t.Fatal("hold must remain active while contending self-update authority lease is held")
+	}
+	contendLease.Release()
+
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		if !middleware.IsProcessSelfUpdateHoldActive() {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if middleware.IsProcessSelfUpdateHoldActive() {
+		t.Fatal("expected scheduleRollbackHoldReconcile to retry after authority contention and release hold")
+	}
+	stub3.mu.Lock()
+	abortCount3 := len(stub3.abortCalls)
+	stub3.mu.Unlock()
+	if abortCount3 != 2 {
+		t.Fatalf("expected exactly 2 AbortAttempt calls (reusing confirmedAborted across retry), got %d", abortCount3)
+	}
+}
+
+func TestColdStartTrialSettleRetryStopsCleanlyOnShutdownAndPreservesRollbackHold(t *testing.T) {
+	gate := middleware.NewTrialHoldGate(false, "")
+	middleware.SetProcessTrialHoldGate(gate)
+	t.Cleanup(func() { middleware.SetProcessTrialHoldGate(nil) })
+
+	statePath := filepath.Join(t.TempDir(), "slot-activation-state.json")
+	stub := newStubLauncherServer(t, LauncherSlotStatus{
+		Supported:      true,
+		State:          "committed",
+		RunningVersion: "v2.0.0-rc.4",
+		ActiveSlot:     "v2.0.0-rc.4",
+		PreviousSlot:   "v2.0.0-rc.3",
+	})
+	stub.statusErr = true
+	svc := newAsyncTestService(t, stub, statePath)
+	svc.WithActivationSettledHook(func() {})
+
+	// Cold-start recovery spawns scheduleTrialSettleRetry before any ActivateSlotAsync call.
+	svc.RecoverPendingActivation(context.Background())
+
+	// StopAndWait must cancel the cold-start retry goroutine promptly instead of hanging.
+	stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := svc.StopAndWait(stopCtx); err != nil {
+		t.Fatalf("StopAndWait hung on cold-start trial settle retry: %v", err)
+	}
+
+	// Fresh service: stale committed status must NOT release a newly engaged RollbackSlot hold.
+	stub2 := newStubLauncherServer(t, LauncherSlotStatus{
+		Supported:      true,
+		State:          "committed",
+		RunningVersion: "v2.0.0-rc.4",
+		ActiveSlot:     "v2.0.0-rc.4",
+		PreviousSlot:   "v2.0.0-rc.3",
+	})
+	svc2 := newAsyncTestService(t, stub2, filepath.Join(t.TempDir(), "slot-state-2.json"))
+	t.Cleanup(func() { _ = svc2.StopAndWait(context.Background()) })
+	svc2.WithActivationSettledHook(func() {})
+	if _, err := svc2.RollbackSlot(context.Background(), "v2.0.0-rc.4"); err != nil {
+		t.Fatalf("RollbackSlot: %v", err)
+	}
+	_ = svc2.attachSelfUpdateStatus(context.Background(), Status{})
+	if !middleware.IsProcessSelfUpdateHoldActive() {
+		t.Fatal("stale committed status must not release an active RollbackSlot hold")
+	}
 }

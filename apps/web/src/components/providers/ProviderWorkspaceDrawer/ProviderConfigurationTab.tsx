@@ -1,4 +1,4 @@
-import { useState, type Dispatch, type SetStateAction } from 'react';
+import { useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/Button';
 import { HeaderInputList } from '@/components/ui/HeaderInputList';
@@ -42,6 +42,8 @@ export interface ProviderConfigurationTabProps {
   onOpenAIKeyCountChange?: (action: 'add' | 'remove', index?: number) => void;
   proxySlotInstanceKey?: string;
   proxySlotActive?: boolean;
+  draftEpoch?: number;
+  isCurrentDraftEpoch?: (epoch: number) => boolean;
 }
 
 const cleanLabelText = (text: string): string =>
@@ -57,11 +59,14 @@ export function ProviderConfigurationTab({
   onOpenAIKeyCountChange,
   proxySlotInstanceKey,
   proxySlotActive = true,
+  draftEpoch = 0,
+  isCurrentDraftEpoch,
 }: ProviderConfigurationTabProps) {
   const { t } = useTranslation();
   const [singleKeyRevealed, setSingleKeyRevealed] = useState(false);
   const [revealedOpenAIKeys, setRevealedOpenAIKeys] = useState<Set<number>>(() => new Set());
   const [openAIProxySlotGeneration, setOpenAIProxySlotGeneration] = useState(0);
+  const openAIProxySlotGenRef = useRef(0);
 
   const controlsDisabled = actionsDisabled || saving;
   const isOpenAI = activeKind === 'openai';
@@ -198,7 +203,14 @@ export function ProviderConfigurationTab({
                   defaultValue: 'socks5://... 或 http://...',
                 })}
                 value={form.proxyUrl}
-                onChange={(value) => setForm((prev) => ({ ...prev, proxyUrl: value }))}
+                onChange={(value) => {
+                  if (isCurrentDraftEpoch && !isCurrentDraftEpoch(draftEpoch)) return;
+                  setForm((prev) =>
+                    isCurrentDraftEpoch && !isCurrentDraftEpoch(draftEpoch)
+                      ? prev
+                      : { ...prev, proxyUrl: value }
+                  );
+                }}
                 disabled={controlsDisabled}
               />
             </div>
@@ -251,7 +263,8 @@ export function ProviderConfigurationTab({
                             ...prev,
                             apiKeyEntries: prev.apiKeyEntries.filter((_, i) => i !== idx),
                           }));
-                          setOpenAIProxySlotGeneration((value) => value + 1);
+                          openAIProxySlotGenRef.current += 1;
+                          setOpenAIProxySlotGeneration(openAIProxySlotGenRef.current);
                           onOpenAIKeyCountChange?.('remove', idx);
                           void prevCount;
                         }}
@@ -339,19 +352,45 @@ export function ProviderConfigurationTab({
                       label={t('ai_providers.proxy_url_label', { defaultValue: '代理' })}
                       placeholder={t('ai_providers.openai_proxy_placeholder')}
                       value={entry.proxyUrl ?? ''}
-                      onChange={(value) =>
-                        setForm((prev) => ({
-                          ...prev,
-                          apiKeyEntries: prev.apiKeyEntries.map((item, i) =>
-                            i === idx
-                              ? preservePersistedOpenAIKeyEntry(item, {
-                                  ...item,
-                                  proxyUrl: value,
-                                })
-                              : item
-                          ),
-                        }))
-                      }
+                      onChange={(value) => {
+                        const capturedEpoch = draftEpoch;
+                        const capturedGen = openAIProxySlotGeneration;
+                        const expectedAuthIndex = entry.authIndex;
+                        const expectedApiKey = entry.apiKey;
+                        if (
+                          (isCurrentDraftEpoch && !isCurrentDraftEpoch(capturedEpoch)) ||
+                          openAIProxySlotGenRef.current !== capturedGen
+                        ) {
+                          return;
+                        }
+                        setForm((prev) => {
+                          if (
+                            (isCurrentDraftEpoch && !isCurrentDraftEpoch(capturedEpoch)) ||
+                            openAIProxySlotGenRef.current !== capturedGen
+                          ) {
+                            return prev;
+                          }
+                          const currentItem = prev.apiKeyEntries[idx];
+                          if (
+                            !currentItem ||
+                            currentItem.authIndex !== expectedAuthIndex ||
+                            currentItem.apiKey !== expectedApiKey
+                          ) {
+                            return prev;
+                          }
+                          return {
+                            ...prev,
+                            apiKeyEntries: prev.apiKeyEntries.map((item, i) =>
+                              i === idx
+                                ? preservePersistedOpenAIKeyEntry(item, {
+                                    ...item,
+                                    proxyUrl: value,
+                                  })
+                                : item
+                            ),
+                          };
+                        });
+                      }}
                       disabled={controlsDisabled}
                     />
                   </div>

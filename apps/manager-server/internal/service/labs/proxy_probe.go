@@ -172,6 +172,7 @@ var excludedProbeNetworks = [...]netip.Prefix{
 	netip.MustParsePrefix("240.0.0.0/4"),        // Reserved + 255.255.255.255/32 broadcast
 	netip.MustParsePrefix("100::/64"),           // IPv6 discard-only
 	netip.MustParsePrefix("2001:db8::/32"),      // IPv6 documentation
+	netip.MustParsePrefix("3fff::/20"),          // RFC 9637 IPv6 documentation
 	netip.MustParsePrefix("fd00:ec2::254/128"),  // AWS IPv6 IMDS
 }
 

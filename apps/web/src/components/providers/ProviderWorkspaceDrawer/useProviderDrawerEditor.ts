@@ -1255,6 +1255,7 @@ export function useProviderDrawerEditor({
   const [form, setForm] = useState<ProviderDrawerFormState>(() =>
     mode === 'view-edit' && row ? buildFormFromRow(row) : buildEmptyForm(activeKind)
   );
+  const draftEpochRef = useRef(0);
   const [draftEpoch, setDraftEpoch] = useState(0);
   const [baseline, setBaseline] = useState<ProviderDrawerBaseline>(() =>
     buildBaseline(
@@ -1516,7 +1517,8 @@ export function useProviderDrawerEditor({
           committedAnchorRef.current = null;
           const nextForm = buildFormFromRow(row);
           setForm(nextForm);
-          setDraftEpoch((value) => value + 1);
+          draftEpochRef.current += 1;
+          setDraftEpoch(draftEpochRef.current);
           setBaseline(buildBaseline(activeKind, nextForm, row.enabled));
           setError('');
           setModelDiscoveryOpen(false);
@@ -1574,7 +1576,8 @@ export function useProviderDrawerEditor({
     const nextForm =
       mode === 'view-edit' && row ? buildFormFromRow(row) : buildEmptyForm(activeKind);
     setForm(nextForm);
-    setDraftEpoch((value) => value + 1);
+    draftEpochRef.current += 1;
+    setDraftEpoch(draftEpochRef.current);
     setBaseline(
       buildBaseline(activeKind, nextForm, mode === 'view-edit' && row ? row.enabled : undefined)
     );
@@ -1650,7 +1653,8 @@ export function useProviderDrawerEditor({
         ? buildFormFromRow(row)
         : buildEmptyForm(activeKind);
     setForm(nextForm);
-    setDraftEpoch((value) => value + 1);
+    draftEpochRef.current += 1;
+    setDraftEpoch(draftEpochRef.current);
     setBaseline(
       buildBaseline(activeKind, nextForm, mode === 'view-edit' && row ? row.enabled : undefined)
     );
@@ -3353,7 +3357,8 @@ export function useProviderDrawerEditor({
               };
             }
             setForm(committedForm);
-            setDraftEpoch((value) => value + 1);
+            draftEpochRef.current += 1;
+            setDraftEpoch(draftEpochRef.current);
             setBaseline(committedBaseline);
           }
           const savedResult = await onSaved('openai', {
@@ -3844,7 +3849,8 @@ export function useProviderDrawerEditor({
             };
           }
           setForm(committedForm);
-          setDraftEpoch((value) => value + 1);
+          draftEpochRef.current += 1;
+          setDraftEpoch(draftEpochRef.current);
           setBaseline(committedBaseline);
         }
         const savedResult = await onSaved(activeKind, {
@@ -3931,6 +3937,7 @@ export function useProviderDrawerEditor({
     form,
     setForm,
     draftEpoch,
+    isCurrentDraftEpoch: useCallback((epoch: number) => draftEpochRef.current === epoch, []),
     saving,
     error,
     isConfigDirty,

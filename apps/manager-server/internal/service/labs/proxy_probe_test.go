@@ -20,7 +20,7 @@ func TestProxyProbeAddressPolicyAndDNSPinning(t *testing.T) {
 		"0.0.0.0", "0.0.0.1", "100.100.100.200", "169.254.169.254", "168.63.129.16",
 		"192.0.0.192", "192.0.2.1", "198.18.0.1", "198.51.100.1", "203.0.113.1",
 		"224.0.0.1", "240.0.0.1", "255.255.255.255",
-		"::", "::ffff:100.100.100.200", "::ffff:169.254.169.254", "100::1", "2001:db8::1",
+		"::", "::ffff:100.100.100.200", "::ffff:169.254.169.254", "100::1", "2001:db8::1", "3fff::1",
 		"fe80::1", "ff02::1", "fd00:ec2::254",
 	} {
 		if allowedProbeIP(netip.MustParseAddr(raw)) {
@@ -44,7 +44,7 @@ func TestProxyProbeAddressPolicyAndDNSPinning(t *testing.T) {
 			t.Fatalf("metadata host %s produced %q, want %q", host, code, probeBlocked)
 		}
 	}
-	for _, blockedAddr := range []string{"100.100.100.200", "192.0.0.192", "169.254.169.254", "198.51.100.1"} {
+	for _, blockedAddr := range []string{"100.100.100.200", "192.0.0.192", "169.254.169.254", "198.51.100.1", "3fff::1"} {
 		if code := pNoDial.run(t.Context(), proxyEndpoint{"http", blockedAddr, 80}, nil); code != probeBlocked {
 			t.Fatalf("metadata/non-routable literal %s produced %q, want %q", blockedAddr, code, probeBlocked)
 		}

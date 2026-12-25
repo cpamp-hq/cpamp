@@ -5294,4 +5294,125 @@ describe('ProviderWorkspaceDrawer', () => {
     );
     expect(proxyInputs.map((input) => input.props.value)).toEqual(['', '']);
   });
+
+  it('rejects a stale captured OpenAI proxy onChange callback fired after a clean refresh before cleanup runs', async () => {
+    const capturedOnChanges: Array<(value: string) => void> = [];
+    const captureRegistry = createLabRegistry([{
+      id: 'proxy_directory',
+      lifecycle: 'experimental',
+      kind: 'composite',
+      nameKey: 'labs.proxy_directory.title',
+      descriptionKey: 'labs.proxy_directory.description',
+      slotId: 'form.proxy-url',
+      loadComponent: () => Promise.resolve({ default: () => null }),
+      loadSlotComponent: () => Promise.resolve({
+        default: ({ slotProps }) => {
+          const props = slotProps as unknown as { onChange: (value: string) => void; value: string };
+          capturedOnChanges.push(props.onChange);
+          return <input data-testid="captured-proxy-slot" value={props.value} readOnly />;
+        },
+      }),
+    }]);
+    const featureState: LabFeatureState = {
+      id: 'proxy_directory',
+      lifecycle: 'experimental',
+      kind: 'composite',
+      supported: true,
+      enabled: true,
+      configured: true,
+      effective: true,
+      revision: 1,
+      config: {},
+      reason: '',
+      updated_at_ms: 1700000000000,
+    };
+    const authority: LabsAuthorityContextValue = {
+      available: true,
+      status: 'loaded',
+      featuresById: { proxy_directory: featureState },
+      featureOrder: ['proxy_directory'],
+      loadError: null,
+      pendingById: {},
+      mutationErrorById: {},
+      registry: captureRegistry,
+      refreshAll: async () => {},
+      refreshFeature: async () => featureState,
+      setFeatureEnabled: async () => ({ ok: true, state: featureState }),
+      setFeatureConfig: async () => ({ ok: true, state: featureState }),
+      clearMutationError: () => {},
+    };
+
+    const initialRow = buildProviderRows({
+      gemini: [], codex: [], vertex: [], claude: [],
+      openai: [{
+        name: 'OpenAI Group',
+        baseUrl: 'https://api.openai.com/v1',
+        authIndex: 'oa-group-1',
+        apiKeyEntries: [
+          markPersistedOpenAIKeyEntry({ apiKey: 'sk-first', proxyUrl: '', authIndex: 'k-1' }, 0),
+          markPersistedOpenAIKeyEntry({ apiKey: 'sk-second', proxyUrl: '', authIndex: 'k-2' }, 1),
+        ],
+      }],
+      usageByProvider: emptyUsageByProvider,
+    })[0];
+    const refreshedRow = buildProviderRows({
+      gemini: [], codex: [], vertex: [], claude: [],
+      openai: [{
+        name: 'OpenAI Group',
+        baseUrl: 'https://api.openai.com/v1',
+        authIndex: 'oa-group-1',
+        apiKeyEntries: [
+          markPersistedOpenAIKeyEntry({ apiKey: 'sk-second', proxyUrl: '', authIndex: 'k-2' }, 0),
+          markPersistedOpenAIKeyEntry({ apiKey: 'sk-first', proxyUrl: '', authIndex: 'k-1' }, 1),
+        ],
+      }],
+      usageByProvider: emptyUsageByProvider,
+    })[0];
+
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(
+        <LabsAuthorityContext.Provider value={authority}>
+          <ProviderWorkspaceDrawer
+            open
+            mode="view-edit"
+            row={initialRow}
+            initialTab="config"
+            usageByProvider={emptyUsageByProvider}
+            onClose={vi.fn()}
+            onSaved={vi.fn()}
+          />
+        </LabsAuthorityContext.Provider>
+      );
+    });
+    renderers.push(renderer);
+    await flush();
+    const staleFirstKeyOnChange = capturedOnChanges[0];
+    expect(typeof staleFirstKeyOnChange).toBe('function');
+
+    await act(async () => {
+      renderer.update(
+        <LabsAuthorityContext.Provider value={authority}>
+          <ProviderWorkspaceDrawer
+            open
+            mode="view-edit"
+            row={refreshedRow}
+            initialTab="config"
+            usageByProvider={emptyUsageByProvider}
+            onClose={vi.fn()}
+            onSaved={vi.fn()}
+          />
+        </LabsAuthorityContext.Provider>
+      );
+    });
+    await flush();
+
+    await act(async () => {
+      staleFirstKeyOnChange('socks5://u:p@relay.example:1080');
+    });
+    await flush();
+
+    const slotInputs = renderer.root.findAll((n) => n.props['data-testid'] === 'captured-proxy-slot');
+    expect(slotInputs.map((n) => n.props.value)).toEqual(['', '']);
+  });
 });

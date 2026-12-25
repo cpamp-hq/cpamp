@@ -104,6 +104,17 @@ const buildSourceKeysFromAnalyticsIdentity = (
 const normalizeFilterText = (value: string | null | undefined) =>
   readString(value).trim().toLowerCase();
 
+export const normalizeScopeProvider = (value: string | null | undefined) => {
+  const normalized = normalizeFilterText(value).replace(/_/g, '-');
+  if (normalized === 'x-ai' || normalized === 'grok') return 'xai';
+  if (normalized === 'gemini-interactions') return 'interactions';
+  if (normalized === 'vertex-compat') return 'vertex';
+  if (normalized === 'openai' || normalized === 'openai-compatibility' || normalized.startsWith('openai-compatible-')) {
+    return 'openai-compatibility';
+  }
+  return normalized;
+};
+
 const ACCOUNT_FILTER_PREFIXES = {
   auth: 'auth:',
   source: 'source:',
@@ -320,9 +331,9 @@ const addFilterValueConstraint = (
 const addProviderFilterConstraint = (current: string[] | undefined, value: string): string[] => {
   const trimmed = value.trim();
   if (!trimmed) return current ?? [];
-  const normalized = normalizeFilterText(trimmed);
+  const normalized = normalizeScopeProvider(trimmed);
   if (!current || current.length === 0) return [trimmed];
-  const constrained = current.filter((item) => normalizeFilterText(item) === normalized);
+  const constrained = current.filter((item) => normalizeScopeProvider(item) === normalized);
   return constrained.length > 0 ? constrained : [NO_MATCH_FILTER_VALUE];
 };
 

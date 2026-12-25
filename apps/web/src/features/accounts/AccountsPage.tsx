@@ -5137,6 +5137,7 @@ export function AccountsPage() {
         managerConnectionFingerprint,
         requestMonitoringAvailable: featureAvailability.requestMonitoringAvailable,
         selectedRowKey: selectedRow?.selectionKey ?? selectedRowKey,
+        selectedProvider: selectedRow ? normalizeAccountProvider(selectedRow.raw) : '',
       }),
     [
       accountHistoryRefreshRevision,
@@ -5156,6 +5157,7 @@ export function AccountsPage() {
         managerConnectionFingerprint,
         requestMonitoringAvailable: featureAvailability.requestMonitoringAvailable,
         selectedRowKey: selectedRow?.selectionKey ?? selectedRowKey,
+        selectedProvider: selectedRow ? normalizeAccountProvider(selectedRow.raw) : '',
       }),
     [
       connectionFingerprint,
@@ -7599,6 +7601,7 @@ export function AccountsPage() {
     try {
       const toMs = Date.now();
       const authIndex = selectedRow.authIndex ? String(selectedRow.authIndex) : '';
+      const provider = selectedRow.provider?.trim();
       const response = await monitoringAnalyticsApi.getAnalytics(
         featureAvailability.managerServiceBase,
         managementKey,
@@ -7609,6 +7612,7 @@ export function AccountsPage() {
           filters: {
             auth_files: [selectedRow.fileName],
             ...(authIndex ? { auth_indices: [authIndex] } : {}),
+            ...(provider && provider !== 'unknown' ? { providers: [provider] } : {}),
           },
           include: {
             summary: true,
@@ -7934,6 +7938,7 @@ export function AccountsPage() {
       try {
         const toMs = Date.now();
         const authIndex = row.authIndex ? String(row.authIndex) : '';
+        const provider = row.provider?.trim();
         const response = await monitoringAnalyticsApi.getAnalytics(
           featureAvailability.managerServiceBase,
           managementKey,
@@ -7944,6 +7949,7 @@ export function AccountsPage() {
             filters: {
               auth_files: [row.fileName],
               ...(authIndex ? { auth_indices: [authIndex] } : {}),
+              ...(provider && provider !== 'unknown' ? { providers: [provider] } : {}),
             },
             include: {
               summary: true,

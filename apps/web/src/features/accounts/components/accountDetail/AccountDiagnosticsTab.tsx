@@ -87,6 +87,8 @@ export function AccountDiagnosticsTab({
   const activity = detailView.strategy.activity;
   const monitoringParams = new URLSearchParams({ auth_file: row.fileName });
   if (row.authIndex) monitoringParams.set('auth_index', row.authIndex);
+  const provider = row.provider?.trim();
+  if (provider && provider !== 'unknown') monitoringParams.set('provider', provider);
 
   const hasInspectionEvidence = detailView.strategy.inspectionFields.length > 0;
   const hasCodexEvidence = detailView.strategy.codexBadges.length > 0;

@@ -772,3 +772,436 @@ func TestDiscoverTextPreservesFilenameCaseChange(t *testing.T) {
 		t.Fatalf("case change hidden: %s", out.String())
 	}
 }
+
+func seedRebindFixture(t *testing.T, mixed bool) string {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "usage.sqlite")
+	db, err := managersqlite.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(query, args...); err != nil {
+			t.Fatalf("seed rebind: %v", err)
+		}
+	}
+	insertLink := func(old, head string, provenance domain.ProvenanceKind) {
+		link := (domain.LineageLink{Provider: "codex", CredentialKind: domain.CredentialKindOAuthFile,
+			OldFileName: old + ".json", OldAuthIndex: old, NewFileName: head + ".json", NewAuthIndex: head,
+			AccountSnapshot: "member@example.test", AccountIDSnapshot: "workspace", ProvenanceKind: provenance,
+			UpgradeOperationID: 17, UpgradeAttempt: "attempt", DestinationRuntimeGeneration: "42",
+			Status: domain.LinkStatusActive, ValidFromMS: 10, ValidUntilMS: 30, CreatedAtMS: 31, UpdatedAtMS: 31}).Normalize()
+		exec(`insert into upgrade_credential_lineage_links (lineage_key, provider, credential_kind, old_auth_index, old_file_name,
+			new_auth_index, new_file_name, member_discriminator, account_snapshot, account_id_snapshot, provenance_kind,
+			upgrade_operation_id, upgrade_attempt, destination_runtime_generation, valid_from_ms, valid_until_ms, status, created_at_ms, updated_at_ms)
+			values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, link.LineageKey, link.Provider, link.CredentialKind,
+			link.OldAuthIndex, link.OldFileName, link.NewAuthIndex, link.NewFileName, link.MemberDiscriminator, link.AccountSnapshot,
+			link.AccountIDSnapshot, link.ProvenanceKind, link.UpgradeOperationID, link.UpgradeAttempt, link.DestinationRuntimeGeneration,
+			link.ValidFromMS, link.ValidUntilMS, link.Status, link.CreatedAtMS, link.UpdatedAtMS)
+	}
+	insertState := func(file, index string) {
+		exec(`insert into quota_cooldowns (auth_file_name, auth_index, owner, provider, account_snapshot, evidence_json, status, recover_at_ms, disabled_at_ms, pre_disabled_state, created_at_ms, updated_at_ms)
+			values (?, ?, 'rate', 'codex', 'member@example.test', '{"workspace":"workspace","member":"member@example.test"}', 'active', 80, 8, 1, 1, 20)`, file, index)
+		exec(`insert into account_action_candidates (auth_file_name, auth_index, action_type, reason_code, provider, account_snapshot, account_id_snapshot, status, auto_disable_eligible, hit_count, first_seen_at_ms, last_seen_at_ms, created_at_ms, updated_at_ms)
+			values (?, ?, 'disable', 'exhausted', 'codex', 'member@example.test', 'workspace', 'pending', 1, 3, 8, 80, 1, 20)`, file, index)
+		exec(`insert into codex_inspection_disable_ownership (file_name, auth_index, provider, account_id, account_snapshot, disabled_at_ms, updated_at_ms)
+			values (?, ?, 'codex', 'workspace', 'member@example.test', 8, 20)`, file, index)
+	}
+	insertLink("old", "head", domain.ProvenanceUpgradeVerified)
+	insertState("old.json", "old")
+	if mixed {
+		insertLink("merge", "merged", domain.ProvenanceOperatorConfirmed)
+		insertState("merge.json", "merge")
+		insertState("merged.json", "merged")
+		insertLink("blocked", "blocked-head", domain.ProvenanceOperatorConfirmed)
+		insertState("blocked.json", "blocked")
+		exec(`insert into gateway_credential_delete_intents (id, runtime_identity, observed_runtime_generation, physical_name, owner_instance, created_at_ms, revoked_ownership_json)
+			values ('intent', 'runtime', '42', 'blocked.json', 'owner', 9, '[]')`)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return dbPath
+}
+
+func decodeRebind(t *testing.T, output string) rebindOutput {
+	t.Helper()
+	var report rebindOutput
+	if err := json.Unmarshal([]byte(output), &report); err != nil {
+		t.Fatalf("decode %q: %v", output, err)
+	}
+	return report
+}
+
+func TestRebindPreviewAndLock(t *testing.T) {
+	dbPath := seedRebindFixture(t, true)
+	before := sha256File(t, dbPath)
+	entriesBefore, err := os.ReadDir(filepath.Dir(dbPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, _, err := runCLI(t, "rebind", "--db-path", dbPath, "--dry-run", "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entriesAfter, err := os.ReadDir(filepath.Dir(dbPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entriesBefore) != len(entriesAfter) || sha256File(t, dbPath) != before {
+		t.Fatal("preview changed database or created files")
+	}
+	report := decodeRebind(t, output)
+	if report.DatabasePath != dbPath || report.Status != "dry_run" || !report.DryRun || !report.SchemaInitialized || report.EvaluatedLinks != 3 || report.ReboundCount != 3 || report.MergedCount != 3 || report.SkippedCount != 3 || report.SkippedPendingDeleteCount != 3 || len(report.Items) != 9 {
+		t.Fatalf("preview report: %+v", report)
+	}
+	lock, err := processlock.Acquire(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Close() }()
+	before = sha256File(t, dbPath)
+	entriesBefore, err = os.ReadDir(filepath.Dir(dbPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, _, err = runCLI(t, "rebind", "--db-path", dbPath, "--dry-run", "--json")
+	if err != nil {
+		t.Fatalf("preview with lock: %v", err)
+	}
+	lockedReport := decodeRebind(t, output)
+	if lockedReport.ReboundCount != 3 || lockedReport.MergedCount != 3 || lockedReport.SkippedCount != 3 {
+		t.Fatalf("locked preview: %+v", lockedReport)
+	}
+	entriesAfter, err = os.ReadDir(filepath.Dir(dbPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entriesBefore) != len(entriesAfter) || sha256File(t, dbPath) != before {
+		t.Fatal("locked preview changed database or created files")
+	}
+	_, _, err = runCLI(t, "rebind", "--db-path", dbPath, "--json")
+	if !errors.Is(err, processlock.ErrLocked) || ExitCode(err) != 1 || !strings.Contains(err.Error(), "stop Manager Server") {
+		t.Fatalf("locked apply: %v", err)
+	}
+}
+
+func TestRebindApplyAndReplay(t *testing.T) {
+	dbPath := seedRebindFixture(t, false)
+	text, _, err := runCLI(t, "rebind", "--db-path", dbPath, "--dry-run")
+	if err != nil || !strings.Contains(text, "TABLE") || !strings.Contains(text, "quota_cooldowns") || !strings.Contains(text, "dry-run") {
+		t.Fatalf("preview text %q: %v", text, err)
+	}
+	output, _, err := runCLI(t, "rebind", "--db-path", dbPath, "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := decodeRebind(t, output)
+	if report.Status != "rebound" || report.DryRun || !report.SchemaInitialized || report.EvaluatedLinks != 1 || report.ReboundCount != 3 || report.MergedCount != 0 || report.SkippedCount != 0 || len(report.Items) != 3 {
+		t.Fatalf("apply report: %+v", report)
+	}
+	for _, item := range report.Items {
+		if item.Outcome != domain.RuntimeRebindOutcomeRebound || item.LineageKey == "" || item.OldAuthIndex == "" || item.NewAuthIndex == "" || item.OldAuthIndex == "old" || item.NewAuthIndex == "head" || item.OldAuthIndex == item.NewAuthIndex || item.AffectedRows != 1 {
+			t.Fatalf("item: %+v", item)
+		}
+	}
+	if err := withReadOnlyDB(context.Background(), dbPath, func(db *sql.DB) error {
+		for _, query := range []string{
+			"select count(*) from quota_cooldowns where auth_file_name='head.json' and auth_index='head'",
+			"select count(*) from account_action_candidates where auth_file_name='head.json' and auth_index='head' and auto_disable_eligible=0",
+			"select count(*) from codex_inspection_disable_ownership where file_name='head.json' and auth_index='head'",
+			"select count(*) from upgrade_credential_runtime_rebinds",
+		} {
+			var count int
+			if err := db.QueryRow(query).Scan(&count); err != nil {
+				return err
+			}
+			want := 1
+			if strings.Contains(query, "runtime_rebinds") {
+				want = 3
+			}
+			if count != want {
+				t.Errorf("%s = %d, want %d", query, count, want)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	output, _, err = runCLI(t, "rebind", "--db-path", dbPath, "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	report = decodeRebind(t, output)
+	if report.Status != "no_op" || report.Items == nil || len(report.Items) != 0 {
+		t.Fatalf("replay: %s", output)
+	}
+	text, _, err = runCLI(t, "rebind", "--db-path", dbPath, "--dry-run")
+	if err != nil || !strings.Contains(text, "No runtime state changes.") {
+		t.Fatalf("no-op text %q: %v", text, err)
+	}
+}
+
+func TestRebindOlderSchemaAndUsage(t *testing.T) {
+	dbPath := seedRebindFixture(t, false)
+	db, err := managersqlite.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("drop table upgrade_credential_lineage_links"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before := sha256File(t, dbPath)
+	output, _, err := runCLI(t, "rebind", "--db-path", dbPath, "--dry-run", "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := decodeRebind(t, output)
+	if report.SchemaInitialized || report.Status != "no_op" || report.Items == nil || len(report.Items) != 0 || sha256File(t, dbPath) != before {
+		t.Fatalf("older schema: %s", output)
+	}
+	help, _, err := runCLI(t, "help", "rebind")
+	if err != nil || !strings.Contains(help, "--dry-run") {
+		t.Fatalf("help %q: %v", help, err)
+	}
+	for _, args := range [][]string{{"rebind", "--unknown"}, {"rebind", "extra"}} {
+		_, _, err := runCLI(t, args...)
+		if !errors.Is(err, ErrUsage) || ExitCode(err) != 2 {
+			t.Fatalf("%v: %v", args, err)
+		}
+	}
+}
+
+func TestLineageLinkDoesNotRebindRuntimeState(t *testing.T) {
+	dbPath := seedUpgradeFixtureDB(t, t.TempDir())
+	db, err := managersqlite.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`insert into quota_cooldowns (auth_file_name, auth_index, owner, provider, status, recover_at_ms, disabled_at_ms, created_at_ms, updated_at_ms)
+		values ('codex-tom.json', 'old-tom-idx', 'rate', 'codex', 'active', 80, 8, 1, 20);
+		insert into account_action_candidates (auth_file_name, auth_index, action_type, provider, status, auto_disable_eligible, first_seen_at_ms, last_seen_at_ms, created_at_ms, updated_at_ms)
+		values ('codex-tom.json', 'old-tom-idx', 'disable', 'codex', 'pending', 1, 8, 80, 1, 20);
+		insert into codex_inspection_disable_ownership (file_name, auth_index, provider, account_id, account_snapshot, disabled_at_ms, updated_at_ms)
+		values ('codex-tom.json', 'old-tom-idx', 'codex', 'workspace', 'member@example.test', 8, 20)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = runCLI(t, "link", "--db-path", dbPath, "--all-eligible", "--yes", "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := withReadOnlyDB(context.Background(), dbPath, func(db *sql.DB) error {
+		for _, query := range []string{
+			`select count(*) from quota_cooldowns where auth_file_name='codex-tom.json' and auth_index='old-tom-idx'`,
+			`select count(*) from account_action_candidates where auth_file_name='codex-tom.json' and auth_index='old-tom-idx' and auto_disable_eligible=1`,
+			`select count(*) from codex_inspection_disable_ownership where file_name='codex-tom.json' and auth_index='old-tom-idx'`,
+		} {
+			var count int
+			if err := db.QueryRow(query).Scan(&count); err != nil {
+				return err
+			}
+			if count != 1 {
+				t.Errorf("link mutated runtime row: %s, count = %d", query, count)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRebindApplyReportsExpectedSkips(t *testing.T) {
+	dbPath := seedRebindFixture(t, true)
+	output, _, err := runCLI(t, "rebind", "--db-path", dbPath, "--json")
+	if err != nil || ExitCode(err) != 0 {
+		t.Fatalf("apply with skips: %s, %v", output, err)
+	}
+	report := decodeRebind(t, output)
+	if report.Status != "rebound_with_skips" || report.ReboundCount != 3 || report.MergedCount != 3 || report.SkippedCount != 3 || report.SkippedPendingDeleteCount != 3 || len(report.Items) != 9 {
+		t.Fatalf("apply with skips: %+v", report)
+	}
+}
+
+func TestRebindApplyRollsBackOnWriteFailure(t *testing.T) {
+	dbPath := seedRebindFixture(t, false)
+	db, err := managersqlite.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`create trigger fail_ownership_rebind before update on codex_inspection_disable_ownership begin select raise(abort, 'injected failure'); end`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = runCLI(t, "rebind", "--db-path", dbPath, "--json")
+	if err == nil || ExitCode(err) != 2 {
+		t.Fatalf("expected write error, got %v", err)
+	}
+	if err := withReadOnlyDB(context.Background(), dbPath, func(db *sql.DB) error {
+		for _, query := range []string{
+			`select count(*) from quota_cooldowns where auth_file_name='old.json' and auth_index='old'`,
+			`select count(*) from account_action_candidates where auth_file_name='old.json' and auth_index='old' and auto_disable_eligible=1`,
+			`select count(*) from codex_inspection_disable_ownership where file_name='old.json' and auth_index='old'`,
+		} {
+			var count int
+			if err := db.QueryRow(query).Scan(&count); err != nil {
+				return err
+			}
+			if count != 1 {
+				t.Errorf("rollback did not preserve row: %s", query)
+			}
+		}
+		var audit int
+		if err := db.QueryRow(`select count(*) from upgrade_credential_runtime_rebinds`).Scan(&audit); err != nil {
+			return err
+		}
+		if audit != 0 {
+			t.Errorf("rollback retained %d audit rows", audit)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRebindTargetAndOutputPaths(t *testing.T) {
+	dbPath := seedRebindFixture(t, false)
+	for _, dryRun := range []bool{true, false} {
+		args := []string{"rebind", "--target", filepath.Dir(dbPath), "--json"}
+		if dryRun {
+			args = append(args, "--dry-run")
+		}
+		output, _, err := runCLI(t, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(output), &fields); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := fields["databasePath"]; !ok {
+			t.Fatalf("missing databasePath: %s", output)
+		}
+		if _, ok := fields["dbPath"]; ok {
+			t.Fatalf("unexpected dbPath: %s", output)
+		}
+		wantPath := dbPath
+		if !dryRun {
+			wantPath, err = filepath.EvalSymlinks(dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := decodeRebind(t, output).DatabasePath; got != wantPath {
+			t.Fatalf("database path = %q, want %q", got, wantPath)
+		}
+	}
+	_, _, err := runCLI(t, "rebind", "--db-path", dbPath, "--target", filepath.Dir(dbPath))
+	if !errors.Is(err, ErrUsage) {
+		t.Fatalf("conflicting flags: %v", err)
+	}
+	text, _, err := runCLI(t, "rebind", "--target", filepath.Dir(dbPath), "--dry-run")
+	if err != nil || !strings.HasPrefix(text, "Database: "+dbPath+"\n") {
+		t.Fatalf("text header %q: %v", text, err)
+	}
+	for _, args := range [][]string{{"help"}, {"help", "rebind"}} {
+		help, _, err := runCLI(t, args...)
+		if err != nil || !strings.Contains(help, "--target DIR") {
+			t.Fatalf("help %v: %q, %v", args, help, err)
+		}
+	}
+}
+
+func TestRebindOutputOmitsIdentityEvidence(t *testing.T) {
+	dbPath := seedRebindFixture(t, false)
+	db, err := managersqlite.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`update upgrade_credential_lineage_links
+		set old_file_name='oauth-alice@example.com.json', new_file_name='oauth-alice@example.com.json',
+		member_discriminator='member:alice@example.com|acct:12345678-1234-1234-1234-123456789abc';
+		update quota_cooldowns set auth_file_name='oauth-alice@example.com.json';
+		delete from account_action_candidates;
+		delete from codex_inspection_disable_ownership;
+		insert into gateway_credential_delete_intents (id, runtime_identity, observed_runtime_generation, physical_name, owner_instance, created_at_ms, revoked_ownership_json)
+		values ('intent', 'runtime', '42', 'oauth-alice@example.com.json', 'owner', 9, '[]')`)
+	if err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, dryRun := range []bool{true, false} {
+		for _, jsonMode := range []bool{true, false} {
+			args := []string{"rebind", "--db-path", dbPath}
+			if dryRun {
+				args = append(args, "--dry-run")
+			}
+			if jsonMode {
+				args = append(args, "--json")
+			}
+			output, _, err := runCLI(t, args...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(output, "quota_cooldowns") {
+				t.Fatalf("expected an item: %s", output)
+			}
+			for _, forbidden := range []string{"alice@example.com", "oauth-alice", "member:alice", "12345678-1234-1234-1234-123456789abc"} {
+				if strings.Contains(output, forbidden) {
+					t.Fatalf("output contains %q: %s", forbidden, output)
+				}
+			}
+		}
+	}
+}
+
+func TestRebindRepeatedPendingDeleteSkipDoesNotDuplicateAudit(t *testing.T) {
+	dbPath := seedRebindFixture(t, false)
+	db, err := managersqlite.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`delete from account_action_candidates;
+		delete from codex_inspection_disable_ownership;
+		insert into gateway_credential_delete_intents (id, runtime_identity, observed_runtime_generation, physical_name, owner_instance, created_at_ms, revoked_ownership_json)
+		values ('intent', 'runtime', '42', 'old.json', 'owner', 9, '[]')`)
+	if err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		output, _, err := runCLI(t, "rebind", "--db-path", dbPath, "--json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report := decodeRebind(t, output); report.SkippedPendingDeleteCount != 1 {
+			t.Fatalf("run %d: %+v", i+1, report)
+		}
+		if err := withReadOnlyDB(context.Background(), dbPath, func(db *sql.DB) error {
+			var count int
+			if err := db.QueryRow(`select count(*) from upgrade_credential_runtime_rebinds`).Scan(&count); err != nil {
+				return err
+			}
+			if count != 1 {
+				t.Errorf("run %d: audit count = %d, want 1", i+1, count)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

@@ -3,6 +3,7 @@ package quotacooldown
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -135,5 +136,73 @@ func TestConditionalRecoveryRequiresCompleteGeneration(t *testing.T) {
 	}
 	if spy.calls != 1 || spy.expected == nil || !spy.expected.Conditional || spy.expected.ID != 42 || spy.expected.UpdatedAtMS != 123 || spy.expected.AccountID != "workspace-1" || spy.expected.AccountSnapshot != "alice@example.com" {
 		t.Fatalf("unexpected forwarded expectation: calls=%d expected=%#v", spy.calls, spy.expected)
+	}
+}
+
+func TestClaudeConditionalRecoveryRequest(t *testing.T) {
+	const identity = `"authFileName":"claude.json","authIndex":"claude-index","provider":"claude"`
+	for _, payload := range []string{
+		identity + `,"cooldownId":42,"updatedAtMs":123`,
+		identity + `,"mode":"unconditional","cooldownId":42,"updatedAtMs":123`,
+		identity + `,"mode":null,"cooldownId":42,"updatedAtMs":123`,
+		identity + `,"mode":"conditional","cooldownId":0,"updatedAtMs":123`,
+		identity + `,"mode":"conditional","cooldownId":42,"updatedAtMs":-5`,
+		identity + `,"mode":"conditional","expectedCooldownId":42,"expectedUpdatedAtMs":123`,
+		identity + `,"mode":"conditional","cooldownId":42,"updatedAtMs":123,"expectedAccountSnapshot":"   "`,
+		identity + `,"mode":"conditional","cooldownId":42,"updatedAtMs":123,"expectedAccountSnapshot":"account\n"`,
+		identity + `,"mode":"conditional","cooldownId":42,"updatedAtMs":123,"expectedAccountSnapshot":null`,
+		identity + `,"mode":"conditional","cooldownId":42,"updatedAtMs":123,"expectedAccountId":"workspace"`,
+		`"provider":"claude","authFileName":"claude.json","mode":"conditional","cooldownId":42,"updatedAtMs":123`,
+		`"provider":"claude","authIndex":"claude-index","mode":"conditional","cooldownId":42,"updatedAtMs":123`,
+	} {
+		spy := &spyCooldownRecoveryService{}
+		h := &Handler{App: &app.Context{QuotaCooldownRecoveryService: spy}}
+		res := httptest.NewRecorder()
+		h.handleRecover(res, httptest.NewRequest(http.MethodPost, "/usage-service/quota-cooldowns/recover", bytes.NewBufferString("{"+payload+"}")))
+		if res.Code != http.StatusBadRequest || spy.calls != 0 {
+			t.Errorf("accepted %s: %d %s / %d calls", payload, res.Code, res.Body, spy.calls)
+		}
+	}
+	for _, recovered := range []bool{true, false} {
+		spy := &spyCooldownRecoveryService{recovered: recovered}
+		h := &Handler{App: &app.Context{QuotaCooldownRecoveryService: spy}}
+		res := httptest.NewRecorder()
+		h.handleRecover(res, httptest.NewRequest(http.MethodPost, "/usage-service/quota-cooldowns/recover", bytes.NewBufferString(`{`+identity+`,"mode":"conditional","cooldownId":42,"updatedAtMs":123,"expectedAccountSnapshot":"  Team Claude  "}`)))
+		if res.Code != http.StatusOK || spy.calls != 1 || spy.authFileName != "claude.json" || spy.authIndex != "claude-index" || spy.provider != "claude" || spy.expected == nil || spy.expected.ID != 42 || spy.expected.UpdatedAtMS != 123 || !spy.expected.Conditional || spy.expected.AccountSnapshot != "team claude" || spy.expected.AccountID != "" {
+			t.Fatalf("not forwarded as a Claude expectation: status=%d body=%s service=%+v", res.Code, res.Body, spy)
+		}
+		var body recoverResponse
+		if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil || body.Recovered != recovered || (recovered && body.Reason != "") || (!recovered && (body.Reason == "" || len(body.Reason) > 80)) {
+			t.Fatalf("result: %s / %v", res.Body, err)
+		}
+	}
+}
+
+func TestMapCooldownExposesClaudeEarlyRecoveryBlocked(t *testing.T) {
+	blocked := mapCooldown(model.QuotaCooldown{
+		ID:               21,
+		UpdatedAtMS:      2000,
+		AuthFileName:     "claude.json",
+		AuthIndex:        "claude-index",
+		AccountSnapshot:  "team@example.test",
+		Provider:         "claude",
+		Owner:            model.QuotaCooldownOwnerClaudeUsage429,
+		PreDisabledState: true,
+	})
+	if !blocked.EarlyRecoveryBlocked {
+		t.Fatalf("expected Claude PreDisabledState=true to expose EarlyRecoveryBlocked=true: %#v", blocked)
+	}
+	owned := mapCooldown(model.QuotaCooldown{
+		ID:               22,
+		UpdatedAtMS:      2001,
+		AuthFileName:     "claude.json",
+		AuthIndex:        "claude-index",
+		AccountSnapshot:  "team@example.test",
+		Provider:         "claude",
+		Owner:            model.QuotaCooldownOwnerClaudeUsage429,
+		PreDisabledState: false,
+	})
+	if owned.EarlyRecoveryBlocked {
+		t.Fatalf("expected Claude PreDisabledState=false to expose EarlyRecoveryBlocked=false: %#v", owned)
 	}
 }

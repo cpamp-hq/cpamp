@@ -53,6 +53,16 @@ func (s *Service) AnalyticsClients(ctx context.Context, req AnalyticsClientsRequ
 
 	ctx, cancel := context.WithTimeout(ctx, defaultAnalyticsQueryTimeout)
 	defer cancel()
+	filter, _, err := s.buildAnalyticsFilter(ctx, buildFilter(Request{
+		FromMS:           req.FromMS,
+		ToMS:             req.ToMS,
+		SearchQuery:      req.SearchQuery,
+		SearchAPIKeyHash: req.SearchAPIKeyHash,
+		Filters:          req.Filters,
+	}))
+	if err != nil {
+		return nil, err
+	}
 
 	tx, err := s.store.SQLDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -80,13 +90,6 @@ func (s *Service) AnalyticsClients(ctx context.Context, req AnalyticsClientsRequ
 		return nil, err
 	}
 
-	filter := buildFilter(Request{
-		FromMS:           req.FromMS,
-		ToMS:             req.ToMS,
-		SearchQuery:      req.SearchQuery,
-		SearchAPIKeyHash: req.SearchAPIKeyHash,
-		Filters:          req.Filters,
-	})
 	aggRows, err := usageeventrepo.QueryClientCategoriesTx(ctx, tx, filter, clientCategoryRawPrefixCandidates)
 	if err != nil {
 		return nil, err

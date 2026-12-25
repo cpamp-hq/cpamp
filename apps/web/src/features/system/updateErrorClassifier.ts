@@ -155,6 +155,10 @@ const SELF_UPDATE_ERROR_KEYS: Record<
     key: 'manager_updates.slot_error_slot_not_staged',
     suggestManualUpgrade: false,
   },
+  database_maintenance_active: {
+    key: 'usage_service_errors.database_maintenance_active',
+    suggestManualUpgrade: false,
+  },
 };
 
 export function resolveSelfUpdateErrorGuidance(

@@ -485,14 +485,29 @@ func stageCacheAccountingRow(ctx context.Context, tx *sql.Tx, row cacheAccountin
 }
 
 func correctedDerivedTotal(row cacheAccountingRow, context usage.CacheInputContext, hints usage.RawCacheAccountingHints, accounting usage.CacheAccounting) int64 {
-	if !hints.ValidPayload || hints.HasExplicitTotal {
+	if !hints.ValidPayload {
 		return row.TotalTokens
 	}
-	oldTotalInput := int64(0)
+	if row.TotalTokens <= 0 {
+		if hints.HasExplicitTotal && hints.ExplicitTotal > 0 {
+			return hints.ExplicitTotal
+		}
+		newDerived := accounting.TotalInputTokens + max(row.OutputTokens, int64(0))
+		if usage.ReasoningTokensSeparateFromOutput(context) {
+			newDerived += max(row.ReasoningTokens, int64(0))
+		}
+		return newDerived
+	}
+	if hints.HasExplicitTotal {
+		return row.TotalTokens
+	}
+	matchesOldDerived := false
 	if row.NormalizedTotalInput.Valid {
-		oldTotalInput = row.NormalizedTotalInput.Int64
+		oldDerivedIncluded := row.NormalizedTotalInput.Int64 + max(row.OutputTokens, int64(0))
+		oldDerivedSeparate := oldDerivedIncluded + max(row.ReasoningTokens, int64(0))
+		matchesOldDerived = row.TotalTokens == oldDerivedIncluded || row.TotalTokens == oldDerivedSeparate
 	} else {
-		oldTotalInput = usage.NormalizeCacheAccounting(
+		oldTotalInput := usage.NormalizeCacheAccounting(
 			usage.CacheInputContext{ExplicitMode: row.StoredMode.String},
 			row.InputTokens,
 			row.CachedTokens,
@@ -500,15 +515,20 @@ func correctedDerivedTotal(row cacheAccountingRow, context usage.CacheInputConte
 			row.CacheReadTokens,
 			row.CacheCreationTokens,
 		).TotalInputTokens
+		oldDerivedIncluded := oldTotalInput + max(row.OutputTokens, int64(0))
+		oldDerivedSeparate := oldDerivedIncluded + max(row.ReasoningTokens, int64(0))
+		rawDerivedIncluded := max(row.InputTokens, int64(0)) + max(row.OutputTokens, int64(0))
+		rawDerivedSeparate := rawDerivedIncluded + max(row.ReasoningTokens, int64(0))
+		matchesOldDerived = row.TotalTokens == oldDerivedIncluded ||
+			row.TotalTokens == oldDerivedSeparate ||
+			row.TotalTokens == rawDerivedIncluded ||
+			row.TotalTokens == rawDerivedSeparate
 	}
-	separateReasoning := usage.ReasoningTokensSeparateFromOutput(context)
-	oldDerivedIncluded := oldTotalInput + max(row.OutputTokens, int64(0))
-	oldDerivedSeparate := oldDerivedIncluded + max(row.ReasoningTokens, int64(0))
-	if row.TotalTokens != oldDerivedIncluded && row.TotalTokens != oldDerivedSeparate {
+	if !matchesOldDerived {
 		return row.TotalTokens
 	}
 	newDerived := accounting.TotalInputTokens + max(row.OutputTokens, int64(0))
-	if separateReasoning {
+	if usage.ReasoningTokensSeparateFromOutput(context) {
 		newDerived += max(row.ReasoningTokens, int64(0))
 	}
 	return newDerived

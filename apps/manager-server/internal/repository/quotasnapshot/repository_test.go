@@ -82,3 +82,47 @@ func TestListCandidatesKeepsLatestEvidenceForEveryActiveWindow(t *testing.T) {
 		t.Fatalf("candidate windows = %d, want %d", len(windows), windowCount)
 	}
 }
+
+func TestClaudeProgressOnlySnapshotsRetainIndependentBoundaryEvidence(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	const now = int64(1794538800000)
+	start, end, duration := now-1000, now-1000+18000000, int64(18000)
+	var writes []model.AccountQuotaObservationWrite
+	for i := int64(0); i < 20; i++ {
+		id := fmt.Sprintf("observation-%d", i)
+		used := float64(i)
+		snapshot := model.AccountQuotaSnapshot{AccountKey: "claude-account", Provider: "claude", ProviderWindowID: "five-hour", ScopeFingerprint: quotasnapshot.ScopeFingerprint("all", "", nil),
+			InventoryScopeKey: "claude:quota-windows", ContentHash: id, WindowKind: "five_hour", WindowMode: "unknown", ModelScopeKind: "all",
+			Source: "response_header", SourceObservationID: id, ObservedAtMS: now + i, CreatedAtMS: now + i, BoundaryAccuracy: "unknown", UsedPercent: &used, DurationSeconds: &duration}
+		if i == 0 {
+			snapshot.WindowMode, snapshot.BoundaryAccuracy, snapshot.CycleStartMS, snapshot.CycleEndMS = "fixed", "derived", &start, &end
+		}
+		writes = append(writes, model.AccountQuotaObservationWrite{Observation: model.AccountQuotaObservation{AccountKey: snapshot.AccountKey, Provider: snapshot.Provider,
+			Source: snapshot.Source, SourceObservationID: id, ObservationHash: id, InventoryMode: "partial", InventoryScopeKey: snapshot.InventoryScopeKey,
+			ObservedAtMS: snapshot.ObservedAtMS, CreatedAtMS: snapshot.ObservedAtMS, WindowCount: 1}, Snapshots: []model.AccountQuotaSnapshot{snapshot}})
+	}
+	if err := st.QuotaSnapshots.InsertObservationWrites(ctx, writes); err != nil {
+		t.Fatal(err)
+	}
+	candidates, err := st.QuotaSnapshots.ListCandidates(ctx, "claude-account", "claude", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var boundary, progress model.AccountQuotaSnapshot
+	for _, item := range candidates {
+		if item.ObservedAtMS == now {
+			boundary = item
+		}
+		if item.ObservedAtMS == now+19 {
+			progress = item
+		}
+	}
+	if boundary.CycleEndMS == nil || *boundary.CycleEndMS != end || boundary.CycleID == 0 || progress.CycleID != boundary.CycleID || progress.WindowMode != "unknown" || progress.CycleEndMS != nil || progress.CycleStartMS != nil || progress.UsedPercent == nil || *progress.UsedPercent != 19 {
+		t.Fatalf("missing or conflated evidence: boundary=%+v progress=%+v", boundary, progress)
+	}
+}

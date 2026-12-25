@@ -227,6 +227,12 @@ func seedUpdateCheckFixture(t *testing.T, st interface{ SaveUpdateCheck(context.
 }
 
 func TestUpdateCheckHandlerSlotRoutesAndAuth(t *testing.T) {
+	gate := middleware.NewTrialHoldGate(false, "")
+	middleware.SetProcessTrialHoldGate(gate)
+	t.Cleanup(func() {
+		middleware.ReleaseProcessTrialHold()
+		middleware.SetProcessTrialHoldGate(nil)
+	})
 	cfg := testutil.NewConfig(t)
 	st := testutil.NewStore(t, cfg)
 	seedUpdateCheckFixture(t, st, "v2.0.0-beta.2")
@@ -374,33 +380,6 @@ func TestUpdateCheckHandlerSlotRoutesAndAuth(t *testing.T) {
 		}
 	})
 
-	t.Run("POST /slot/rollback returns 202 and maps 409 schema_rollback_forbidden", func(t *testing.T) {
-		rec := doReq(http.MethodPost, "/usage-service/updates/slot/rollback", "application/json", strings.NewReader(`{"expected_active_slot":"v2.0.0-beta.2"}`), true)
-		if rec.Code != http.StatusAccepted {
-			t.Fatalf("expected 202, got %d: %s", rec.Code, rec.Body.String())
-		}
-		var rbAccepted updatechecksvc.SlotActionAccepted
-		if err := json.Unmarshal(rec.Body.Bytes(), &rbAccepted); err != nil {
-			t.Fatal(err)
-		}
-		if !rbAccepted.Accepted || rbAccepted.TargetVersion != "v2.0.0-beta.1" || rbAccepted.AttemptID != "att-rollback-01" {
-			t.Fatalf("unexpected rollback body: %+v", rbAccepted)
-		}
-
-		launcher.rollbackErr = "schema_rollback_forbidden"
-		rec = doReq(http.MethodPost, "/usage-service/updates/slot/rollback", "application/json", strings.NewReader(`{"expected_active_slot":"v2.0.0-beta.2"}`), true)
-		if rec.Code != http.StatusConflict {
-			t.Fatalf("expected 409, got %d: %s", rec.Code, rec.Body.String())
-		}
-		var errBody map[string]string
-		if err := json.Unmarshal(rec.Body.Bytes(), &errBody); err != nil {
-			t.Fatal(err)
-		}
-		if errBody["code"] != "schema_rollback_forbidden" {
-			t.Fatalf("expected schema_rollback_forbidden, got %v", errBody)
-		}
-	})
-
 	t.Run("DELETE /slot/staged validates query, surfaces 404/409, and succeeds with 200", func(t *testing.T) {
 		for _, badPath := range []string{
 			"/usage-service/updates/slot/staged",
@@ -445,6 +424,34 @@ func TestUpdateCheckHandlerSlotRoutesAndAuth(t *testing.T) {
 		}
 		if slices.Contains(out.StagedSlots, "v2.0.0-beta.3") || !slices.Contains(out.StagedSlots, "v2.0.0-beta.2") {
 			t.Fatalf("unexpected StagedSlots after DELETE: %+v", out.StagedSlots)
+		}
+	})
+
+	t.Run("POST /slot/rollback returns 202 and maps 409 schema_rollback_forbidden", func(t *testing.T) {
+		launcher.rollbackErr = "schema_rollback_forbidden"
+		rec := doReq(http.MethodPost, "/usage-service/updates/slot/rollback", "application/json", strings.NewReader(`{"expected_active_slot":"v2.0.0-beta.2"}`), true)
+		launcher.rollbackErr = ""
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("expected 409, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var errBody map[string]string
+		if err := json.Unmarshal(rec.Body.Bytes(), &errBody); err != nil {
+			t.Fatal(err)
+		}
+		if errBody["code"] != "schema_rollback_forbidden" {
+			t.Fatalf("expected schema_rollback_forbidden, got %v", errBody)
+		}
+
+		rec = doReq(http.MethodPost, "/usage-service/updates/slot/rollback", "application/json", strings.NewReader(`{"expected_active_slot":"v2.0.0-beta.2"}`), true)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("expected 202, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var rbAccepted updatechecksvc.SlotActionAccepted
+		if err := json.Unmarshal(rec.Body.Bytes(), &rbAccepted); err != nil {
+			t.Fatal(err)
+		}
+		if !rbAccepted.Accepted || rbAccepted.TargetVersion != "v2.0.0-beta.1" || rbAccepted.AttemptID != "att-rollback-01" {
+			t.Fatalf("unexpected rollback body: %+v", rbAccepted)
 		}
 	})
 

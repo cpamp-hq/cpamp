@@ -91,6 +91,19 @@ func (p UsageIdentityProjection) Validate() error {
 	return nil
 }
 
+// LegacyArchiveGap describes the immutable, provenance-bound set of pre-upgrade
+// 1.x archived raw deletions that predated v2 canonical identity projection.
+type LegacyArchiveGap struct {
+	Reason            string `json:"reason"`
+	DeletedRefCount   int64  `json:"deleted_ref_count"`
+	MinEventID        int64  `json:"min_event_id"`
+	MaxEventID        int64  `json:"max_event_id"`
+	MinTimestampMS    int64  `json:"min_timestamp_ms"`
+	MaxTimestampMS    int64  `json:"max_timestamp_ms"`
+	MaxRawDeletedAtMS int64  `json:"max_raw_deleted_at_ms"`
+	SealedAtMS        int64  `json:"sealed_at_ms"`
+}
+
 // State represents the persistent checkpoint / catch-up state.
 type State struct {
 	StateName            string `json:"state_name"`
@@ -103,6 +116,7 @@ type State struct {
 	UpdatedAtMS          int64  `json:"updated_at_ms"`
 	FinishedAtMS         *int64 `json:"finished_at_ms,omitempty"`
 	LastError            string `json:"last_error,omitempty"`
+	LegacyArchiveGap     *LegacyArchiveGap `json:"legacy_archive_gap,omitempty"`
 }
 
 // CatchUpResult summarizes a bounded batch catch-up iteration.

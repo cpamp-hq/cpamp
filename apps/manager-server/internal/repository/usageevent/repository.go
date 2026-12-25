@@ -64,6 +64,7 @@ type Repository interface {
 	EventsPageWithFilter(ctx context.Context, filter AnalyticsFilter, beforeMS int64, beforeID int64, limit int) (EventsPage, error)
 	EventsCountWithFilter(ctx context.Context, filter AnalyticsFilter) (int64, error)
 	LatestHeaderSnapshots(ctx context.Context, sinceMS int64, limit int) ([]HeaderSnapshot, error)
+	LatestHeaderSnapshotsForScopes(ctx context.Context, fromMS int64, scopes CredentialScopeFilter) ([]HeaderSnapshot, error)
 	ActiveDaysWithFilter(ctx context.Context, filter AnalyticsFilter, location *time.Location) (int64, error)
 	ZeroTokenModelsWithFilter(ctx context.Context, filter AnalyticsFilter) ([]string, error)
 }
@@ -294,9 +295,13 @@ func (r *repository) prepareUsageEvent(rawEvent model.UsageEvent) (preparedUsage
 			}
 		}
 		if recomputeDerivedTotal {
-			event.TotalTokens = accounting.TotalInputTokens + max(event.OutputTokens, int64(0))
-			if usage.ReasoningTokensSeparateFromOutput(accountingContext) {
-				event.TotalTokens += max(event.ReasoningTokens, int64(0))
+			if event.TotalTokens <= 0 && rawHints.HasExplicitTotal && rawHints.ExplicitTotal > 0 {
+				event.TotalTokens = rawHints.ExplicitTotal
+			} else {
+				event.TotalTokens = accounting.TotalInputTokens + max(event.OutputTokens, int64(0))
+				if usage.ReasoningTokensSeparateFromOutput(accountingContext) {
+					event.TotalTokens += max(event.ReasoningTokens, int64(0))
+				}
 			}
 		}
 		if event.RequestServiceTier == "" {

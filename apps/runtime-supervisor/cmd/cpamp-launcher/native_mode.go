@@ -304,7 +304,7 @@ func runNativeLauncher(opts LauncherCLIOptions, args []string, environ []string,
 		}
 	}()
 
-	supProbeClient := newLoopbackNoProxyHTTPClient(max(timings.ReadinessPollInterval*2, 500*time.Millisecond))
+	supProbeClient := newLoopbackNoProxyHTTPClient(max(timings.ReadinessPollInterval*2, timings.TrialProbeTimeout))
 	var preparedCopy PreparedRuntime
 	if prepared != nil {
 		preparedCopy = *prepared
@@ -972,29 +972,64 @@ func stopNativeOrphanedCPAProcesses(runDir, cpaAddr, cpaBin, gatewayDir, artifac
 // socket matching runtimeAddr and that no foreign process owns another TCP_LISTEN
 // socket capable of accepting connections to runtimeAddr.
 func procPIDListensOnTCPAddr(procRoot string, pid int, runtimeAddr string) bool {
+	return procPIDListensOnTCPAddrErr(procRoot, pid, runtimeAddr) == nil
+}
+
+func procPIDListensOnTCPAddrErr(procRoot string, pid int, runtimeAddr string) error {
+	return procPIDListensOnTCPAddrErrContext(context.Background(), procRoot, pid, runtimeAddr)
+}
+
+var (
+	procReadlinkFn = os.Readlink
+	procReadFileFn = os.ReadFile
+)
+
+func procContextErr(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return &probeError{Category: "proc_timeout"}
+	}
+	return &probeError{Category: "proc_canceled"}
+}
+
+// procPIDListensOnTCPAddrErrContext verifies Linux /proc listener ownership and
+// checks ctx cancellation between filesystem reads and table rows. Individual
+// kernel os.ReadDir/os.Readlink/os.ReadFile syscalls remain synchronous.
+func procPIDListensOnTCPAddrErrContext(ctx context.Context, procRoot string, pid int, runtimeAddr string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return procContextErr(err)
+	}
 	if pid <= 0 {
-		return false
+		return &probeError{Category: "proc_pid_invalid"}
 	}
 	host, portStr, err := net.SplitHostPort(strings.TrimSpace(runtimeAddr))
 	if err != nil {
-		return false
+		return &probeError{Category: "proc_addr_invalid"}
 	}
 	if strings.EqualFold(host, "localhost") {
 		host = "127.0.0.1"
 	}
 	targetIP, err := netip.ParseAddr(host)
 	if err != nil {
-		return false
+		return &probeError{Category: "proc_addr_invalid"}
 	}
 	targetIP = targetIP.Unmap()
 	portNum, err := strconv.ParseUint(portStr, 10, 16)
 	if err != nil || portNum == 0 {
-		return false
+		return &probeError{Category: "proc_addr_invalid"}
 	}
 
-	ownedInodes := readProcPIDSocketInodes(procRoot, pid)
+	ownedInodes, err := readProcPIDSocketInodesContext(ctx, procRoot, pid)
+	if err != nil {
+		if ctx.Err() != nil {
+			return procContextErr(ctx.Err())
+		}
+		return &probeError{Category: "proc_fd_unreadable"}
+	}
 	if len(ownedInodes) == 0 {
-		return false
+		return &probeError{Category: "proc_no_sockets"}
 	}
 
 	tables := []struct {
@@ -1007,18 +1042,30 @@ func procPIDListensOnTCPAddr(procRoot string, pid int, runtimeAddr string) bool 
 	readableTables := 0
 	matchedListeners := 0
 	for _, tbl := range tables {
-		raw, readErr := os.ReadFile(tbl.path)
+		if err := ctx.Err(); err != nil {
+			return procContextErr(err)
+		}
+		raw, readErr := procReadFileFn(tbl.path)
+		if err := ctx.Err(); err != nil {
+			return procContextErr(err)
+		}
 		if readErr != nil {
 			continue
 		}
 		readableTables++
 		lines := strings.Split(string(raw), "\n")
 		for idx, line := range lines {
+			if err := ctx.Err(); err != nil {
+				return procContextErr(err)
+			}
 			if idx == 0 {
 				continue
 			}
 			fields := strings.Fields(line)
 			if len(fields) < 10 {
+				if len(fields) >= 4 && strings.EqualFold(fields[3], "0A") {
+					return &probeError{Category: "proc_parse_error"}
+				}
 				continue
 			}
 			// st == 0A is TCP_LISTEN; inode 0 is an unhashed/closing socket placeholder.
@@ -1031,37 +1078,65 @@ func procPIDListensOnTCPAddr(procRoot string, pid int, runtimeAddr string) bool 
 			}
 			hexIP, hexPort, ok := strings.Cut(fields[1], ":")
 			if !ok {
-				continue
+				return &probeError{Category: "proc_parse_error"}
 			}
 			listenPort, parseErr := strconv.ParseUint(hexPort, 16, 16)
-			if parseErr != nil || uint16(listenPort) != uint16(portNum) {
+			if parseErr != nil {
+				return &probeError{Category: "proc_parse_error"}
+			}
+			if listenPort != portNum {
 				continue
 			}
 			listenIP, ipOK := parseProcNetHexIP(hexIP, tbl.isIPv6)
 			if !ipOK {
-				return false
+				return &probeError{Category: "proc_parse_error"}
 			}
 			if !procListenIPMatchesTarget(listenIP, targetIP) {
 				continue
 			}
 			if _, ok := ownedInodes[inode]; !ok {
-				return false
+				return &probeError{Category: "proc_foreign_listener"}
 			}
 			matchedListeners++
 		}
 	}
-	return readableTables > 0 && matchedListeners > 0
+	if err := ctx.Err(); err != nil {
+		return procContextErr(err)
+	}
+	if readableTables == 0 {
+		return &probeError{Category: "proc_tables_unreadable"}
+	}
+	if matchedListeners == 0 {
+		return &probeError{Category: "proc_listen_missing"}
+	}
+	return nil
 }
 
-func readProcPIDSocketInodes(procRoot string, pid int) map[string]struct{} {
+func readProcPIDSocketInodes(procRoot string, pid int) (map[string]struct{}, error) {
+	return readProcPIDSocketInodesContext(context.Background(), procRoot, pid)
+}
+
+func readProcPIDSocketInodesContext(ctx context.Context, procRoot string, pid int) (map[string]struct{}, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	fdDir := filepath.Join(procRoot, strconv.Itoa(pid), "fd")
 	entries, err := os.ReadDir(fdDir)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	inodes := make(map[string]struct{}, len(entries))
 	for _, entry := range entries {
-		target, linkErr := os.Readlink(filepath.Join(fdDir, entry.Name()))
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		target, linkErr := procReadlinkFn(filepath.Join(fdDir, entry.Name()))
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if linkErr != nil {
 			continue
 		}
@@ -1072,7 +1147,10 @@ func readProcPIDSocketInodes(procRoot string, pid int) map[string]struct{} {
 			}
 		}
 	}
-	return inodes
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return inodes, nil
 }
 
 func parseProcNetHexIP(hexIP string, isIPv6 bool) (netip.Addr, bool) {
@@ -1131,16 +1209,22 @@ func configureNativeSupervisorReadiness(
 		return
 	}
 	cfg.SupervisorTCPAddr = runtimeAddr
-	cfg.SupervisorReadyFunc = func(checkCtx context.Context) bool {
+	check := func(checkCtx context.Context) error {
 		pidsMu.Lock()
 		supPID := childPIDs["supervisor"]
 		pidsMu.Unlock()
 		if supPID <= 0 {
-			return false
+			return &probeError{Category: "proc_pid_invalid"}
 		}
-		if runtime.GOOS == "linux" && !procPIDListensOnTCPAddr("/proc", supPID, runtimeAddr) {
-			return false
+		if runtime.GOOS == "linux" {
+			if err := procPIDListensOnTCPAddrErrContext(checkCtx, "/proc", supPID, runtimeAddr); err != nil {
+				return err
+			}
 		}
-		return probeRuntimeSupervisorHTTPReady(checkCtx, supProbeClient, runtimeAddr, runtimeToken)
+		return probeRuntimeSupervisorHTTPReadyErr(checkCtx, supProbeClient, runtimeAddr, runtimeToken)
+	}
+	cfg.SupervisorReadyCheckFunc = check
+	cfg.SupervisorReadyFunc = func(checkCtx context.Context) bool {
+		return check(checkCtx) == nil
 	}
 }

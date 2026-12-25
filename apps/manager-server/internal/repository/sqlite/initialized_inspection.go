@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/processlock"
@@ -29,9 +30,36 @@ var ErrSourceVersionChanged = errors.New("source changed since prior verificatio
 // Unexported test seams. Production leaves them at their platform defaults or nil.
 var (
 	beforeInitializedWALHeaderValidation func()
+	onWALHeaderValidation                atomic.Pointer[func()]
+	beforeMatchesPathsWALSnapshot        atomic.Pointer[func(string)]
+	beforeLegacyInPlaceCloseCheck        atomic.Pointer[func(string)]
 	resolveFileChangeStampForPath        = fileChangeStampForPath
 	resolveFileChangeStampForFile        = fileChangeStampForFile
 )
+
+// SetWALHeaderValidationObserverForTest registers a callback invoked whenever
+// ValidateWALHeader or ValidateWALHeaderWithWitness runs a full WAL header and
+// frame validation scan, and returns a restore callback. It panics outside go test.
+func SetWALHeaderValidationObserverForTest(fn func()) func() {
+	if !testing.Testing() {
+		panic("sqlite: SetWALHeaderValidationObserverForTest called outside go test")
+	}
+	var next *func()
+	if fn != nil {
+		f := fn
+		next = &f
+	}
+	prev := onWALHeaderValidation.Swap(next)
+	return func() {
+		onWALHeaderValidation.Store(prev)
+	}
+}
+
+func invokeWALHeaderValidationObserver() {
+	if fn := onWALHeaderValidation.Load(); fn != nil && *fn != nil {
+		(*fn)()
+	}
+}
 
 // SetFileChangeStampResolverForTest overrides the path and file change-stamp
 // resolvers during tests and returns a restore callback. It panics outside
@@ -79,6 +107,99 @@ func (w *ValidatedWALWitness) matches(databasePath string, dbFile, walFile Inspe
 	}
 	return sameWitnessMember(w.databaseInfo, w.databaseStamp, dbFile) &&
 		sameWitnessMember(w.walInfo, w.walStamp, walFile)
+}
+
+// snapshotWitnessMemberFromPath opens a single audited, non-following,
+// single-link descriptor for path and derives FileInfo and platform change
+// stamp from that exact open descriptor, then verifies os.Lstat still refers to
+// the same file before closing. Callers must invoke this only when no live
+// SQLite connection holds POSIX fcntl locks on path.
+func snapshotWitnessMemberFromPath(path string, role string) (InspectionFile, error) {
+	file, err := openRegularSingleLinkReadOnly(path)
+	if err != nil {
+		return InspectionFile{}, err
+	}
+	defer func() { _ = file.Close() }()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return InspectionFile{}, errors.New("witness member unavailable")
+	}
+	stamp, stampOK := resolveFileChangeStampForFile(file, info)
+	lstatInfo, err := os.Lstat(path)
+	if err != nil || lstatInfo.Mode()&os.ModeSymlink != 0 || !lstatInfo.Mode().IsRegular() || !os.SameFile(info, lstatInfo) {
+		return InspectionFile{}, errors.New("witness member changed during check")
+	}
+	return InspectionFile{
+		Role:           role,
+		State:          "present",
+		Size:           info.Size(),
+		Mode:           info.Mode().String(),
+		info:           info,
+		changeStamp:    stamp,
+		hasChangeStamp: stampOK,
+	}, nil
+}
+
+// MatchesPaths reports whether the live database and WAL files at databasePath
+// still match this witness in canonical path, single-descriptor file identity,
+// size, mode, modification time, and non-empty platform change stamp, while
+// enforcing the regular single-link source-file policy on both members. It
+// holds the database descriptor open across the WAL snapshot and re-verifies
+// the database descriptor afterward so main-file replacement or rewrite during
+// the pair check cannot pass with a stale database snapshot. Any error,
+// missing member, drift, or unavailable change stamp fails closed (false).
+// Callers must invoke MatchesPaths only when no live SQLite connection holds
+// POSIX fcntl locks on databasePath.
+func (w *ValidatedWALWitness) MatchesPaths(databasePath string) bool {
+	if w == nil {
+		return false
+	}
+	canonicalDB, err := canonicalInspectionDatabasePath(databasePath)
+	if err != nil || w.databasePath != canonicalDB {
+		return false
+	}
+	db, err := openRegularSingleLinkReadOnly(canonicalDB)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = db.Close() }()
+	dbBeforeInfo, err := db.Stat()
+	if err != nil || !dbBeforeInfo.Mode().IsRegular() {
+		return false
+	}
+	dbBeforeStamp, dbBeforeOK := resolveFileChangeStampForFile(db, dbBeforeInfo)
+	if !dbBeforeOK || dbBeforeStamp == "" {
+		return false
+	}
+	if fn := beforeMatchesPathsWALSnapshot.Load(); fn != nil && *fn != nil {
+		(*fn)(canonicalDB)
+	}
+	walFile, err := snapshotWitnessMemberFromPath(canonicalDB+"-wal", "wal")
+	if err != nil || walFile.Size == 0 {
+		return false
+	}
+	dbAfterInfo, err := db.Stat()
+	if err != nil || !dbAfterInfo.Mode().IsRegular() {
+		return false
+	}
+	dbAfterStamp, dbAfterOK := resolveFileChangeStampForFile(db, dbAfterInfo)
+	if !sameOpenFileSnapshot(dbBeforeInfo, dbBeforeStamp, dbBeforeOK, dbAfterInfo, dbAfterStamp, dbAfterOK) {
+		return false
+	}
+	dbLstatInfo, err := os.Lstat(canonicalDB)
+	if err != nil || dbLstatInfo.Mode()&os.ModeSymlink != 0 || !dbLstatInfo.Mode().IsRegular() || !os.SameFile(dbAfterInfo, dbLstatInfo) {
+		return false
+	}
+	dbFile := InspectionFile{
+		Role:           "database",
+		State:          "present",
+		Size:           dbAfterInfo.Size(),
+		Mode:           dbAfterInfo.Mode().String(),
+		info:           dbAfterInfo,
+		changeStamp:    dbAfterStamp,
+		hasChangeStamp: dbAfterOK,
+	}
+	return w.matches(canonicalDB, dbFile, walFile)
 }
 
 func sameWitnessMember(expectedInfo os.FileInfo, expectedStamp string, actual InspectionFile) bool {
@@ -433,19 +554,29 @@ func InspectInitializedSource(
 		if _, err := processlock.InspectDatabaseFile(paths.Database); err != nil {
 			return result, errors.New("inspection source unavailable")
 		}
-		if !options.ValidatedWALWitness.matches(paths.Database, result.Files[0], result.Files[1]) {
+		var activeWitness *ValidatedWALWitness
+		if options.ValidatedWALWitness.matches(paths.Database, result.Files[0], result.Files[1]) &&
+			options.ValidatedWALWitness.MatchesPaths(paths.Database) {
+			activeWitness = options.ValidatedWALWitness
+		} else {
 			if beforeInitializedWALHeaderValidation != nil {
 				beforeInitializedWALHeaderValidation()
 			}
-			if err := validateInspectionWALHeader(paths.Database); err != nil {
+			minted, walErr := ValidateWALHeaderWithWitness(paths.Database)
+			if walErr != nil {
 				return result, ErrInitializedInspectionFallback
 			}
+			if minted != nil && !minted.matches(paths.Database, result.Files[0], result.Files[1]) {
+				return result, errors.New("source changed during WAL validation")
+			}
+			activeWitness = minted
 		}
 		if err := platformVFSReady(); err != nil {
 			return result, err
 		}
 		immutable = false
 		inPlaceWAL = true
+		result.validatedWALWitness = activeWitness
 		result.Consistency = "manager-fenced-wal-inplace"
 	} else {
 		if !hasRequiredChangeStamps(result.Files, false) {
@@ -458,7 +589,7 @@ func InspectInitializedSource(
 		after, checkErr := inspectFiles(paths)
 		var stable bool
 		if inPlaceWAL {
-			stable = checkErr == nil && sameInspectionFilesStrictAllowingSHM(result.Files, after)
+			stable = checkErr == nil && sameInPlaceWALInspectionFiles(result.Files, after, paths.Database, result.validatedWALWitness)
 		} else {
 			stable = checkErr == nil && sameInspectionFilesStrict(result.Files, after)
 		}
@@ -466,14 +597,17 @@ func InspectInitializedSource(
 			stable = options.ExpectedVersion.matchesCurrent(paths.Database, paths.DataKey, after)
 		}
 		if !stable {
+			result.validatedWALWitness = nil
 			result.Consistency = "changed"
 			result.Issues = append(result.Issues, "source-changed")
 			changeErr := errors.New("source changed during inspection")
-			if errors.Is(err, ErrInitializedInspectionFallback) {
+			if err == ErrInitializedInspectionFallback {
 				err = changeErr
 			} else {
 				err = errors.Join(err, changeErr)
 			}
+		} else if err != nil && err != ErrInitializedInspectionFallback {
+			result.validatedWALWitness = nil
 		}
 	}()
 
@@ -493,7 +627,12 @@ func InspectInitializedSource(
 	}
 	defer func() {
 		if closeErr := closeDB(); closeErr != nil {
-			err = errors.Join(err, errors.New("SQLite inspection close failed"))
+			result.validatedWALWitness = nil
+			if err == ErrInitializedInspectionFallback {
+				err = errors.New("SQLite inspection close failed")
+			} else {
+				err = errors.Join(err, errors.New("SQLite inspection close failed"))
+			}
 		}
 	}()
 
@@ -533,12 +672,13 @@ func InspectInitializedSource(
 	// close descriptors to paths.Database and sidecars, which drops POSIX fcntl
 	// record locks held by any still-open SQLite connection on those inodes.
 	if closeErr := closeDB(); closeErr != nil {
+		result.validatedWALWitness = nil
 		return result, errors.New("SQLite inspection close failed")
 	}
 	during, checkErr := inspectFiles(paths)
 	var duringStable bool
 	if inPlaceWAL {
-		duringStable = checkErr == nil && sameInspectionFilesStrictAllowingSHM(result.Files, during)
+		duringStable = checkErr == nil && sameInPlaceWALInspectionFiles(result.Files, during, paths.Database, result.validatedWALWitness)
 	} else {
 		duringStable = checkErr == nil && sameInspectionFilesStrict(result.Files, during)
 	}
@@ -546,9 +686,11 @@ func InspectInitializedSource(
 		duringStable = options.ExpectedVersion.matchesCurrent(paths.Database, paths.DataKey, during)
 	}
 	if !duringStable {
+		result.validatedWALWitness = nil
 		return result, errors.New("source changed while SQLite was open")
 	}
 	if err := options.ManagerLock.Validate(); err != nil {
+		result.validatedWALWitness = nil
 		return result, errors.New("manager ownership fence changed")
 	}
 	return result, nil

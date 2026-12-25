@@ -14,6 +14,7 @@ type AccountQuotaSnapshot struct {
 	ProviderWindowID      string
 	ProviderWindowAliases []string
 	WindowLabel           string
+	Description           string
 	WindowKind            string
 	WindowMode            string
 	ModelScopeKind        string
@@ -31,6 +32,8 @@ type AccountQuotaSnapshot struct {
 	CycleStartMS          *int64
 	CycleEndMS            *int64
 	DurationSeconds       *int64
+	// Incoming evidence only; not stored with the snapshot.
+	ResetAfterSeconds     *int64 `json:"-"`
 	UsedPercent           *float64
 	RemainingPercent      *float64
 	UsedValue             *float64

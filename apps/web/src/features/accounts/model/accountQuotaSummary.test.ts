@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { AuthFileItem, CodexQuotaState, XaiBillingSummary } from '@/types';
+import type { AccountQuotaSnapshotWindow } from '@/services/api/usageService';
 import { getAuthFileSelectionKey } from '@/features/authFiles/model/credentialStatus';
 import { CODEX_SPARK_MODEL_ID } from '@/utils/quota/codexQuota';
 import { buildQuotaCredentialIdentity } from '@/utils/quota/credentialScope';
@@ -528,5 +529,204 @@ describe('hasConfirmedXaiBillingEntitlement', () => {
     expect(hasConfirmedXaiBillingEntitlement(withOnDemandLimit, null)).toBe(false);
     expect(hasConfirmedXaiBillingEntitlement(withOnDemandLimit, undefined)).toBe(false);
     expect(hasConfirmedXaiBillingEntitlement(withOnDemandLimit, 'unknown')).toBe(false);
+  });
+});
+
+describe('resolveAccountQuota passive Claude snapshots', () => {
+  const makeClaudeSnapshot = (
+    overrides: Partial<AccountQuotaSnapshotWindow> = {}
+  ): AccountQuotaSnapshotWindow => ({
+    provider_window_id: 'five-hour',
+    window_kind: 'five_hour',
+    window_mode: 'fixed',
+    model_scope_kind: 'all',
+    source: 'response_header',
+    observed_at_ms: 2_000,
+    boundary_accuracy: 'derived',
+    duration_seconds: 18_000,
+    cycle_start_ms: 1_794_524_400_000,
+    cycle_end_ms: 1_794_542_400_000,
+    used_percent: 28,
+    remaining_percent: 72,
+    stale: false,
+    availability: 'active',
+    ...overrides,
+  });
+
+  it('computes summary health from passive five-hour and seven-day snapshots before manual refresh', () => {
+    const file = {
+      name: 'claude-passive.json',
+      type: 'claude',
+      provider: 'claude',
+      auth_index: 'auth-c1',
+    } as AuthFileItem;
+    const selectionKey = getAuthFileSelectionKey(file);
+    const summary = resolveAccountQuota(file, emptyStores(), {
+      claudeQuotaSnapshotsBySelectionKey: new Map([
+        [
+          selectionKey,
+          [
+            makeClaudeSnapshot({ provider_window_id: 'five-hour', used_percent: 0, remaining_percent: 100 }),
+            makeClaudeSnapshot({
+              provider_window_id: 'seven-day',
+              window_kind: 'weekly',
+              duration_seconds: 604_800,
+              used_percent: 32,
+              remaining_percent: 68,
+            }),
+            makeClaudeSnapshot({
+              provider_window_id: 'extra-usage',
+              window_kind: 'billing',
+              window_mode: 'non_window',
+              used_percent: 99,
+              remaining_percent: 1,
+            }),
+            makeClaudeSnapshot({
+              provider_window_id: 'weekly-scoped-sonnet',
+              window_kind: 'weekly',
+              model_scope_kind: 'models',
+              model_ids: ['claude-sonnet'],
+              used_percent: 100,
+              remaining_percent: 0,
+            }),
+          ],
+        ],
+      ]),
+    });
+
+    expect(summary).toMatchObject({
+      status: 'ok',
+      usedPercent: 32,
+      remainingPercent: 68,
+      source: 'observed-header',
+      observedAtMs: 2_000,
+      observedQuotaAtMs: 2_000,
+    });
+  });
+
+  it('preserves manual 401/403 auth errors over passive Claude snapshots', () => {
+    const file = {
+      name: 'claude-auth-fail.json',
+      type: 'claude',
+      provider: 'claude',
+      auth_index: 'auth-c2',
+    } as AuthFileItem;
+    const selectionKey = getAuthFileSelectionKey(file);
+    const stores = emptyStores();
+    stores.claudeQuota[file.name] = {
+      ...buildQuotaCredentialIdentity(file),
+      status: 'error',
+      error: 'Unauthorized',
+      errorStatus: 401,
+      failedAtMs: 5_000,
+      windows: [],
+    };
+
+    const summary = resolveAccountQuota(file, stores, {
+      claudeQuotaSnapshotsBySelectionKey: new Map([[selectionKey, [makeClaudeSnapshot()]]]),
+    });
+
+    expect(summary.status).toBe('error');
+    expect(summary.errorStatus).toBe(401);
+  });
+
+  it('keeps disabled Claude credentials disabled while displaying known snapshot percentages', () => {
+    const file = {
+      name: 'claude-disabled.json',
+      type: 'claude',
+      provider: 'claude',
+      auth_index: 'auth-c3',
+      disabled: true,
+    } as AuthFileItem;
+    const selectionKey = getAuthFileSelectionKey(file);
+
+    const summary = resolveAccountQuota(file, emptyStores(), {
+      claudeQuotaSnapshotsBySelectionKey: new Map([
+        [selectionKey, [makeClaudeSnapshot({ used_percent: 100, remaining_percent: 0 })]],
+      ]),
+    });
+
+    expect(summary).toMatchObject({
+      status: 'disabled',
+      usedPercent: 100,
+      remainingPercent: 0,
+      source: 'observed-header',
+    });
+  });
+
+  it('clears cached 100% Claude summary on a newer boundary-only rollover and adopts fresh progress', () => {
+    const file = {
+      name: 'claude-rollover.json',
+      type: 'claude',
+      provider: 'claude',
+      auth_index: 'auth-c4',
+    } as AuthFileItem;
+    const selectionKey = getAuthFileSelectionKey(file);
+    const oldCycleEnd = 1_794_542_400_000;
+    const newCycleEnd = oldCycleEnd + 18_000_000;
+    const stores = emptyStores();
+    stores.claudeQuota[file.name] = {
+      ...buildQuotaCredentialIdentity(file),
+      status: 'success',
+      fetchedAtMs: oldCycleEnd - 60_000,
+      windows: [
+        {
+          id: 'five-hour',
+          label: '5-hour limit',
+          usedPercent: 100,
+          resetLabel: 'old-reset',
+          resetAtMs: oldCycleEnd,
+          resetAccuracy: 'exact',
+        },
+      ],
+    };
+
+    const rolloverOnlySummary = resolveAccountQuota(file, stores, {
+      claudeQuotaSnapshotsBySelectionKey: new Map([
+        [
+          selectionKey,
+          [
+            makeClaudeSnapshot({
+              observed_at_ms: oldCycleEnd + 30_000,
+              cycle_start_ms: oldCycleEnd,
+              cycle_end_ms: newCycleEnd,
+              used_percent: undefined,
+              remaining_percent: undefined,
+              field_sources: {
+                boundary: { source: 'response_header', observed_at_ms: oldCycleEnd + 30_000 },
+              },
+            }),
+          ],
+        ],
+      ]),
+    });
+    expect(rolloverOnlySummary.usedPercent).toBeNull();
+    expect(rolloverOnlySummary.remainingPercent).toBeNull();
+
+    const freshSummary = resolveAccountQuota(file, stores, {
+      claudeQuotaSnapshotsBySelectionKey: new Map([
+        [
+          selectionKey,
+          [
+            makeClaudeSnapshot({
+              observed_at_ms: oldCycleEnd + 60_000,
+              cycle_start_ms: oldCycleEnd,
+              cycle_end_ms: newCycleEnd,
+              used_percent: 12,
+              remaining_percent: 88,
+              field_sources: {
+                quota: { source: 'response_header', observed_at_ms: oldCycleEnd + 60_000 },
+                boundary: { source: 'response_header', observed_at_ms: oldCycleEnd + 30_000 },
+              },
+            }),
+          ],
+        ],
+      ]),
+    });
+    expect(freshSummary).toMatchObject({
+      status: 'ok',
+      usedPercent: 12,
+      remainingPercent: 88,
+    });
   });
 });

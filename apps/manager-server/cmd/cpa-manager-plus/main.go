@@ -34,6 +34,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/command/derivedmaintenance"
 	legacyartifactcommand "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/command/legacyartifact"
 	legacypreflightcommand "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/command/legacypreflight"
+	lineagecommand "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/command/lineage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/command/managerdatabundle"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/command/managerdatasnapshot"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/command/restorepremigrate"
@@ -147,6 +148,17 @@ func main() {
 				}
 				log.Printf("compact usage database: %v", err)
 				os.Exit(1)
+			}
+			return
+		case "lineage":
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			if err := lineagecommand.Run(ctx, os.Args[2:], os.Stdout, os.Stderr); err != nil {
+				if lineagecommand.IsHelp(err) {
+					return
+				}
+				log.Printf("manage credential lineage: %v", err)
+				os.Exit(lineagecommand.ExitCode(err))
 			}
 			return
 		case "store-cpa-connection":
@@ -458,6 +470,8 @@ func runServerWithOptions(options legacypreflight.Options) {
 	}
 
 	serverApp := httpapi.New(cfg, db, manager)
+	derivedMaintenance := attachDerivedMaintenance(ctx, serverApp.AppContext(), cfg.DBPath)
+	defer derivedMaintenance.Close()
 	if serverApp.AppContext() != nil && serverApp.AppContext().UpdateCheckService != nil {
 		updateSvc := serverApp.AppContext().UpdateCheckService
 		updateSvc.WithPostFreezeInitHook(
@@ -681,6 +695,7 @@ func runServerWithOptions(options legacypreflight.Options) {
 		}
 		upgradeHistoricalBackfillWorker := worker.NewUpgradeHistoricalBackfillWorker(db, historicalBackfillOpts)
 		upgradeHistoricalBackfillWorker.Start(ctx)
+		derivedMaintenance.StartupReady()
 
 		shutdownLegacyRuntime(
 			ctx,
@@ -1273,7 +1288,17 @@ func runUsageResponseMetadataBackfill(ctx context.Context, db *store.Store) erro
 	const batchLimit = 1000
 	total := 0
 	for {
+		done, blocked := middleware.BeginBackgroundMutation()
+		if blocked {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(100 * time.Millisecond):
+				continue
+			}
+		}
 		updated, err := db.BackfillUsageResponseMetadata(ctx, batchLimit)
+		done()
 		if err != nil {
 			return err
 		}

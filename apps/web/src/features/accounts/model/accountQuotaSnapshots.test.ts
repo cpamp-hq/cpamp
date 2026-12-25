@@ -25,7 +25,10 @@ import {
   getAccountQuotaSemanticGroup,
   type AccountQuotaDisplayWindow,
 } from './accountQuotaDisplayWindows';
-import { buildAccountQuotaWindowDefinitions } from './accountQuotaWindowDefinitions';
+import {
+  buildAccountQuotaUsageRanges,
+  buildAccountQuotaWindowDefinitions,
+} from './accountQuotaWindowDefinitions';
 import { buildAccountSubscriptionPresentation } from './accountSubscriptionPresentation';
 
 const makeDefinition = (
@@ -136,6 +139,154 @@ const makeSnapshotRow = (provider: 'codex' | 'antigravity' = 'codex'): AccountRo
   }) as unknown as AccountRow;
 
 describe('account quota snapshots', () => {
+  it.each([null, 'scheduled', 'provider_reset'] as const)(
+    'clears idle sliding boundaries and retains previous cycle %s',
+    (endReason) => {
+      const liveReset = Date.parse('2026-12-25T14:05:00Z');
+      const previousStart = Date.parse('2026-12-25T04:00:00Z');
+      const previousEnd = Date.parse('2026-12-25T09:00:00Z');
+      const live = makeDefinition({
+        cycleEndMs: liveReset,
+        display: { ...makeDefinition().display, resetAtMs: liveReset, resetLabel: 'sliding' },
+      });
+      const snapshot = makeSnapshot({
+        logical_window_id: 1,
+        availability: 'active',
+        current_cycle: null as unknown as AccountQuotaSnapshotCycle,
+        previous_cycle: endReason
+          ? makeSnapshotCycle({
+              state: 'closed',
+              actual_start_ms: previousStart,
+              actual_end_ms: previousEnd,
+              end_reason: endReason,
+            })
+          : undefined,
+        boundary_accuracy: 'unknown',
+        cycle_end_ms: liveReset,
+        used_percent: 0,
+      });
+      for (const definitions of [[live], []]) {
+        const [merged] = mergeAccountQuotaSnapshotWindows(definitions, [snapshot], {
+          provider: 'codex',
+        });
+        expect(merged).toMatchObject({
+          cycleStartMs: null,
+          cycleEndMs: null,
+          currentCycle: null,
+          display: { resetAtMs: null, resetLabel: '-', fromMs: null, toMs: null },
+        });
+        const ranges = buildAccountQuotaUsageRanges(merged, liveReset);
+        expect(ranges.some((range) => range.period === 'current')).toBe(false);
+        if (endReason) {
+          expect(merged.previousCycle).toMatchObject({
+            endReason,
+            actualStartMs: previousStart,
+            actualEndMs: previousEnd,
+          });
+          expect(ranges).toEqual([{ period: 'previous', fromMs: previousStart, toMs: previousEnd }]);
+        } else {
+          expect(merged.previousCycle).toBeNull();
+          expect(ranges).toEqual([]);
+        }
+      }
+    }
+  );
+
+  it('restores a confirmed current cycle after an idle snapshot', () => {
+    const start = Date.parse('2026-12-25T10:00:00Z');
+    const end = Date.parse('2026-12-25T15:00:00Z');
+    const [idle] = mergeAccountQuotaSnapshotWindows(
+      [makeDefinition()],
+      [makeSnapshot({
+        availability: 'active',
+        current_cycle: null as unknown as AccountQuotaSnapshotCycle,
+        boundary_accuracy: 'unknown',
+      })]
+    );
+    const [confirmed] = mergeAccountQuotaSnapshotWindows(
+      [idle],
+      [makeSnapshot({
+        observed_at_ms: 30_000,
+        availability: 'active',
+        current_cycle: makeSnapshotCycle({ actual_start_ms: start, scheduled_end_ms: end }),
+      })]
+    );
+    expect(confirmed).toMatchObject({
+      cycleStartMs: start,
+      cycleEndMs: end,
+      display: { resetAtMs: end },
+    });
+    expect(buildAccountQuotaUsageRanges(confirmed, start + 60_000)).toContainEqual({
+      period: 'current',
+      fromMs: start,
+      toMs: start + 60_000,
+    });
+  });
+
+  it('keeps live reset times without lifecycle evidence, for unknown availability, degraded sync, or rolling windows', () => {
+    const live = makeDefinition({ display: { ...makeDefinition().display, resetAtMs: 50_000 } });
+    const [standalone] = mergeAccountQuotaSnapshotWindows(
+      [live],
+      [makeSnapshot({ boundary_accuracy: 'unknown' })]
+    );
+    expect(standalone.display.resetAtMs).toBe(50_000);
+    const [unknownAvailability] = mergeAccountQuotaSnapshotWindows(
+      [live],
+      [makeSnapshot({ availability: 'unknown', boundary_accuracy: 'unknown' })]
+    );
+    expect(unknownAvailability.display.resetAtMs).toBe(50_000);
+    expect(unknownAvailability.currentCycle).toBeUndefined();
+    expect(unknownAvailability.previousCycle).toBeUndefined();
+    const [rolling] = mergeAccountQuotaSnapshotWindows([live], [makeSnapshot({
+      window_mode: 'rolling',
+      availability: 'active',
+      boundary_accuracy: 'unknown',
+      cycle_end_ms: 60_000,
+    })]);
+    expect(rolling.cycleEndMs).toBe(60_000);
+    expect(rolling.display.resetAtMs).toBe(50_000);
+    const liveWithBounds = makeDefinition({
+      cycleStartMs: 20_000,
+      cycleEndMs: 50_000,
+      display: { ...makeDefinition().display, resetAtMs: 50_000 },
+    });
+    const [unavailable] = mergeAccountQuotaSnapshotWindows(
+      [{ ...liveWithBounds, snapshotUnavailable: true }],
+      [makeSnapshot({ availability: 'active', boundary_accuracy: 'unknown', cycle_end_ms: 99_000 })]
+    );
+    expect(unavailable.cycleEndMs).toBe(50_000);
+    expect(unavailable.display.resetAtMs).toBe(50_000);
+    const [degradedOption] = mergeAccountQuotaSnapshotWindows(
+      [liveWithBounds],
+      [makeSnapshot({
+        observed_at_ms: liveWithBounds.observedAtMs ?? 10_000,
+        availability: 'active',
+        current_cycle: null as unknown as AccountQuotaSnapshotCycle,
+        boundary_accuracy: 'unknown',
+        cycle_start_ms: 81_000,
+        cycle_end_ms: 99_000,
+      })],
+      { snapshotUnavailable: true }
+    );
+    expect(degradedOption.cycleEndMs).toBe(50_000);
+    expect(degradedOption.display.resetAtMs).toBe(50_000);
+    expect(degradedOption.cycleEndMs ?? degradedOption.display.resetAtMs).toBe(50_000);
+  });
+
+  it('clears provisional calendar cycle boundaries', () => {
+    const [merged] = mergeAccountQuotaSnapshotWindows([makeDefinition()], [makeSnapshot({
+      window_mode: 'calendar',
+      availability: 'active',
+      current_cycle: makeSnapshotCycle({ state: 'provisional', boundary_accuracy: 'unknown' }),
+    })]);
+    expect(merged).toMatchObject({
+      cycleStartMs: null,
+      cycleEndMs: null,
+      display: { resetAtMs: null, resetLabel: '-' },
+    });
+    expect(buildAccountQuotaUsageRanges(merged, 20_000)).toEqual([]);
+  });
+
   it('overlays server provenance, boundaries, scope, and stale state', () => {
     const merged = mergeAccountQuotaSnapshotWindows(
       [makeDefinition()],
@@ -3484,6 +3635,569 @@ describe('account quota snapshots', () => {
     expect(restoredById.get('generic:bucket:id=grp%3A1:id=bkt%232')?.display).toMatchObject({
       label: 'Monthly Fast Lane',
       groupLabel: 'Pro Tier',
+    });
+  });
+
+  it('persists and restores generic bucket description without affecting non-generic providers', () => {
+    const observedAtMs = 1_774_100_000_000;
+    const genericRow = makeCustomSnapshotRow({
+      selectionKey: 'workbuddy:wb-1',
+      provider: 'workbuddy-cn',
+      authIndex: 'wb-1',
+      supportsQuota: true,
+      quotaProvider: 'workbuddy-cn',
+      quotaPluginId: 'workbuddy-quota',
+    });
+    const genericState = {
+      status: 'success' as const,
+      pluginId: 'workbuddy-quota',
+      provider: 'workbuddy-cn',
+      fetchedAtMs: observedAtMs,
+      groups: [
+        {
+          displayName: '',
+          buckets: [
+            {
+              window: '总积分',
+              remainingFraction: 0.8915,
+              description: '  \u0000838\n/\t940 积分  ',
+            },
+          ],
+        },
+      ],
+      summary: [],
+    };
+    const liveDefinitions = buildAccountQuotaWindowDefinitions(
+      buildGenericQuotaDisplayWindows(genericState, { locale: 'zh-CN' })
+    );
+    const [writeEntry] = buildAccountQuotaSnapshotWriteEntries(
+      [genericRow],
+      new Map([[genericRow.selectionKey, liveDefinitions]]),
+      {
+        getGenericQuota: () => genericState,
+        getObservation: () => ({
+          source: 'api_query',
+          source_observation_id: `accounts-provider-query:${observedAtMs}`,
+          observed_at_ms: observedAtMs,
+          inventory_scope_key: 'generic-plugin:workbuddy-quota',
+          inventory_mode: 'complete',
+        }),
+      }
+    );
+    expect(writeEntry.windows).toHaveLength(1);
+    expect(writeEntry.windows[0]).toMatchObject({
+      provider_window_id: 'generic:bucket:default:%E6%80%BB%E7%A7%AF%E5%88%86',
+      window_label: '总积分',
+      description: '838 / 940 积分',
+    });
+
+    const persistedSnapshot: AccountQuotaSnapshotWindow = {
+      ...writeEntry.windows[0],
+      stale: false,
+    };
+    const [restoredOnly] = mergeAccountQuotaSnapshotWindows([], [persistedSnapshot], {
+      provider: 'workbuddy-cn',
+      locale: 'zh-CN',
+    });
+    expect(restoredOnly?.display).toMatchObject({
+      source: 'generic',
+      label: '总积分',
+      description: '838 / 940 积分',
+    });
+
+    const newerSnapshot: AccountQuotaSnapshotWindow = {
+      ...persistedSnapshot,
+      observed_at_ms: observedAtMs + 60_000,
+      description: '837 / 940 积分',
+    };
+    const [mergedNewer] = mergeAccountQuotaSnapshotWindows(liveDefinitions, [newerSnapshot], {
+      provider: 'workbuddy-cn',
+      locale: 'zh-CN',
+    });
+    expect(mergedNewer?.display.description).toBe('837 / 940 积分');
+
+    const clearedNewerSnapshot: AccountQuotaSnapshotWindow = {
+      ...persistedSnapshot,
+      observed_at_ms: observedAtMs + 120_000,
+      description: undefined,
+    };
+    const [mergedCleared] = mergeAccountQuotaSnapshotWindows(
+      liveDefinitions,
+      [clearedNewerSnapshot],
+      {
+        provider: 'workbuddy-cn',
+        locale: 'zh-CN',
+      }
+    );
+    expect(mergedCleared?.display.description).toBeUndefined();
+
+    const legacyEqualTsSnapshot: AccountQuotaSnapshotWindow = {
+      ...persistedSnapshot,
+      observed_at_ms: observedAtMs,
+      description: undefined,
+    };
+    const [mergedEqualTs] = mergeAccountQuotaSnapshotWindows(
+      liveDefinitions,
+      [legacyEqualTsSnapshot],
+      {
+        provider: 'workbuddy-cn',
+        locale: 'zh-CN',
+      }
+    );
+    expect(mergedEqualTs?.display.description).toBe('838 / 940 积分');
+
+    // Colliding ID-less generic buckets must not be persisted with unstable suffix IDs or
+    // silently reuse legacy persisted windows, while sibling unique buckets persist normally.
+    const collidingState = {
+      status: 'success' as const,
+      pluginId: 'workbuddy-quota',
+      provider: 'workbuddy-cn',
+      fetchedAtMs: observedAtMs,
+      groups: [
+        {
+          displayName: 'Chat',
+          buckets: [
+            { window: '5h', remainingFraction: 0.8, description: 'Fast tier' },
+            { window: '5h', remainingFraction: 0.3, description: 'Slow tier' },
+            { id: 'stable-5h', window: '5h', remainingFraction: 0.5, description: '50 / 100 积分' },
+          ],
+        },
+      ],
+      summary: [],
+    };
+    const collidingDefs = buildAccountQuotaWindowDefinitions(
+      buildGenericQuotaDisplayWindows(collidingState, { locale: 'zh-CN' })
+    );
+    const [collidingWriteEntry] = buildAccountQuotaSnapshotWriteEntries(
+      [genericRow],
+      new Map([[genericRow.selectionKey, collidingDefs]]),
+      {
+        getGenericQuota: () => collidingState,
+        getObservation: () => ({
+          source: 'api_query',
+          source_observation_id: `accounts-provider-query:${observedAtMs}`,
+          observed_at_ms: observedAtMs,
+          inventory_scope_key: 'generic-plugin:workbuddy-quota',
+          inventory_mode: 'complete',
+        }),
+      }
+    );
+    expect(collidingWriteEntry.windows.map((w) => w.provider_window_id)).toEqual([
+      'generic:bucket:Chat:id=stable-5h',
+    ]);
+    expect(collidingWriteEntry.windows[0]?.description).toBe('50 / 100 积分');
+
+    expect(collidingWriteEntry.observation?.inventory_mode).toBe('partial');
+
+    // When every bucket in a response is ambiguous, do not emit an empty complete write entry.
+    const allCollidingState = {
+      ...collidingState,
+      groups: [
+        {
+          displayName: 'Chat',
+          buckets: [
+            { window: '5h', remainingFraction: 0.8, description: 'Fast tier' },
+            { window: '5h', remainingFraction: 0.3, description: 'Slow tier' },
+          ],
+        },
+      ],
+    };
+    const allCollidingDefs = buildAccountQuotaWindowDefinitions(
+      buildGenericQuotaDisplayWindows(allCollidingState, { locale: 'zh-CN' })
+    );
+    const allCollidingWriteEntries = buildAccountQuotaSnapshotWriteEntries(
+      [genericRow],
+      new Map([[genericRow.selectionKey, allCollidingDefs]]),
+      {
+        getGenericQuota: () => allCollidingState,
+        getObservation: () => ({
+          source: 'api_query',
+          source_observation_id: `accounts-provider-query:${observedAtMs}`,
+          observed_at_ms: observedAtMs,
+          inventory_scope_key: 'generic-plugin:workbuddy-quota',
+          inventory_mode: 'complete',
+        }),
+      }
+    );
+    expect(allCollidingWriteEntries).toEqual([]);
+    // Legacy persisted collision snapshots must not attach to or duplicate live ambiguous buckets.
+    const legacyCollisionSnapshots: AccountQuotaSnapshotWindow[] = [
+      {
+        provider_window_id: 'generic:bucket:Chat:5h',
+        window_label: '5h',
+        description: 'Legacy owner A',
+        window_kind: 'five_hour',
+        window_mode: 'unknown',
+        model_scope_kind: 'family',
+        model_scope_key: 'Chat',
+        source: 'api_query',
+        observed_at_ms: observedAtMs + 60_000,
+        boundary_accuracy: 'unknown',
+        used_percent: 90,
+        remaining_percent: 10,
+        stale: false,
+      },
+      {
+        provider_window_id: 'generic:bucket:Chat:5h#2',
+        window_label: '5h',
+        description: 'Legacy owner B',
+        window_kind: 'five_hour',
+        window_mode: 'unknown',
+        model_scope_kind: 'family',
+        model_scope_key: 'Chat',
+        source: 'api_query',
+        observed_at_ms: observedAtMs + 60_000,
+        boundary_accuracy: 'unknown',
+        used_percent: 10,
+        remaining_percent: 90,
+        stale: false,
+      },
+    ];
+    const mergedColliding = mergeAccountQuotaSnapshotWindows(
+      collidingDefs,
+      legacyCollisionSnapshots,
+      { provider: 'workbuddy-cn', locale: 'zh-CN' }
+    );
+    expect(mergedColliding).toHaveLength(3);
+    expect(
+      mergedColliding.find((d) => d.key === 'generic:bucket:Chat:5h')?.display.description
+    ).toBe('Fast tier');
+    expect(
+      mergedColliding.find((d) => d.key === 'generic:bucket:Chat:5h#2')?.display.description
+    ).toBe('Slow tier');
+
+    // Non-generic providers (e.g. Antigravity) must neither serialize nor inject description.
+    const agRow = makeCustomSnapshotRow({
+      selectionKey: 'antigravity:ag-1',
+      provider: 'antigravity',
+      authIndex: 'ag-1',
+    });
+    const agDef = makeDefinition({
+      key: 'gemini-models:gemini-models-weekly',
+      providerWindowId: 'gemini-models:gemini-models-weekly',
+      provider: 'antigravity',
+      label: 'Weekly limit',
+      kind: 'weekly',
+      windowMode: 'fixed',
+      observedAtMs,
+      display: {
+        key: 'gemini-models:gemini-models-weekly',
+        label: 'Weekly limit',
+        kind: 'weekly',
+        remainingPercent: 80,
+        usedPercent: 20,
+        resetLabel: '-',
+        resetAccuracy: 'exact',
+        limitWindowSeconds: 604_800,
+        resetAtMs: observedAtMs + 604_800_000,
+        fromMs: observedAtMs,
+        toMs: observedAtMs + 604_800_000,
+        description: 'Antigravity prose description must stay local',
+        source: 'antigravity',
+      },
+    });
+    const [agWriteEntry] = buildAccountQuotaSnapshotWriteEntries(
+      [agRow],
+      new Map([[agRow.selectionKey, [agDef]]]),
+      {
+        getObservation: () => ({
+          source: 'api_query',
+          observed_at_ms: observedAtMs,
+          inventory_scope_key: 'antigravity:quota',
+          inventory_mode: 'complete',
+        }),
+      }
+    );
+    expect(agWriteEntry.windows[0]).not.toHaveProperty('description');
+
+    const [agRestored] = mergeAccountQuotaSnapshotWindows(
+      [],
+      [
+        {
+          ...agWriteEntry.windows[0],
+          description: 'should not leak to antigravity',
+          stale: false,
+        },
+      ],
+      { provider: 'antigravity', locale: 'en-US' }
+    );
+    expect(agRestored?.display.description).toBeUndefined();
+  });
+
+  it('restores deterministic Antigravity groupLabel for snapshot-only windows when live quota is absent', () => {
+    const observedAtMs = 1_774_200_000_000;
+    const cycleStartMs = observedAtMs - 2 * 24 * 3600 * 1000;
+    const cycleEndMs = cycleStartMs + 7 * 24 * 3600 * 1000;
+    const snapshots: AccountQuotaSnapshotWindow[] = [
+      {
+        provider_window_id: 'gemini-models:gemini-models-weekly',
+        window_kind: 'weekly',
+        window_mode: 'fixed',
+        model_scope_kind: 'family',
+        model_scope_key: 'gemini',
+        model_ids: [],
+        source: 'api_query',
+        observed_at_ms: observedAtMs,
+        boundary_accuracy: 'exact',
+        duration_seconds: 7 * 24 * 3600,
+        cycle_start_ms: cycleStartMs,
+        cycle_end_ms: cycleEndMs,
+        remaining_percent: 98,
+        used_percent: 2,
+        stale: false,
+        availability: 'active',
+      },
+      {
+        provider_window_id: 'claude-and-gpt-models:claude-and-gpt-models-5h',
+        window_kind: 'five_hour',
+        window_mode: 'fixed',
+        model_scope_kind: 'family',
+        model_scope_key: 'claude_gpt',
+        model_ids: [],
+        source: 'api_query',
+        observed_at_ms: observedAtMs,
+        boundary_accuracy: 'exact',
+        duration_seconds: 5 * 3600,
+        cycle_start_ms: observedAtMs - 3600 * 1000,
+        cycle_end_ms: observedAtMs + 4 * 3600 * 1000,
+        remaining_percent: 100,
+        used_percent: 0,
+        stale: false,
+        availability: 'active',
+      },
+    ];
+    const restored = mergeAccountQuotaSnapshotWindows([], snapshots, {
+      provider: 'antigravity',
+      locale: 'en-US',
+    });
+    const byId = new Map(restored.map((item) => [item.providerWindowId, item]));
+    expect(byId.get('gemini-models:gemini-models-weekly')?.display.groupLabel).toBe('Gemini');
+    expect(byId.get('claude-and-gpt-models:claude-and-gpt-models-5h')?.display.groupLabel).toBe('Claude');
+  });
+
+  it('prefers api_query over response_header at equal timestamp for Claude, preserves fieldSources, keeps scoped/extra-usage windows, and skips inactive unmatched windows', () => {
+    const sharedCycleStart = 1_794_524_400_000;
+    const sharedCycleEnd = 1_794_542_400_000;
+    const liveFiveHour = makeDefinition({
+      key: 'five-hour',
+      providerWindowId: 'five-hour',
+      provider: 'claude',
+      label: '5-hour limit',
+      kind: 'five_hour',
+      windowMode: 'fixed',
+      observationSource: 'api_query',
+      observedAtMs: 2_000,
+      quotaProgressObservedAtMs: 2_000,
+      cycleStartMs: sharedCycleStart,
+      cycleEndMs: sharedCycleEnd,
+      durationSeconds: 18_000,
+      usedPercent: 40,
+      remainingPercent: 60,
+      display: {
+        ...makeDefinition().display,
+        key: 'five-hour',
+        label: '5-hour limit',
+        kind: 'five_hour',
+        source: 'claude',
+        observationSource: 'api_query',
+        observedAtMs: 2_000,
+        quotaProgressObservedAtMs: 2_000,
+        usedPercent: 40,
+        remainingPercent: 60,
+      },
+    });
+    const liveScoped = makeDefinition({
+      key: 'weekly-scoped-sonnet',
+      providerWindowId: 'weekly-scoped-sonnet',
+      provider: 'claude',
+      label: '7-day Sonnet',
+      kind: 'weekly',
+      windowMode: 'fixed',
+      modelScope: { kind: 'models', models: ['claude-sonnet'], complete: true },
+      observationSource: 'api_query',
+      observedAtMs: 1_500,
+      quotaProgressObservedAtMs: 1_500,
+      durationSeconds: 604_800,
+      usedPercent: 12,
+      remainingPercent: 88,
+    });
+    const snapshots: AccountQuotaSnapshotWindow[] = [
+      makeSnapshot({
+        provider_window_id: 'five-hour',
+        window_kind: 'unknown',
+        window_mode: 'fixed',
+        model_scope_kind: 'all',
+        source: 'response_header',
+        observed_at_ms: 2_000,
+        used_percent: 99,
+        remaining_percent: 1,
+        cycle_start_ms: sharedCycleStart,
+        cycle_end_ms: sharedCycleEnd,
+        duration_seconds: 18_000,
+        availability: 'active',
+        field_sources: {
+          quota: { source: 'response_header', observed_at_ms: 2_000 },
+        },
+      }),
+      makeSnapshot({
+        provider_window_id: 'seven-day',
+        window_kind: 'unknown',
+        window_mode: 'fixed',
+        model_scope_kind: 'all',
+        source: 'response_header',
+        observed_at_ms: 2_500,
+        used_percent: 0,
+        remaining_percent: 100,
+        cycle_start_ms: sharedCycleEnd - 604_800_000,
+        cycle_end_ms: sharedCycleEnd,
+        duration_seconds: undefined,
+        availability: 'active',
+        field_sources: {
+          quota: { source: 'response_header', observed_at_ms: 2_500 },
+        },
+      }),
+      makeSnapshot({
+        provider_window_id: 'extra-usage',
+        window_kind: 'billing',
+        window_mode: 'non_window',
+        model_scope_kind: 'all',
+        source: 'api_query',
+        observed_at_ms: 1_500,
+        used_percent: 5,
+        remaining_percent: 95,
+        availability: 'active',
+      }),
+      makeSnapshot({
+        provider_window_id: 'weekly-scoped-opus',
+        window_kind: 'weekly',
+        window_mode: 'fixed',
+        model_scope_kind: 'models',
+        model_ids: ['claude-opus'],
+        source: 'api_query',
+        observed_at_ms: 1_500,
+        used_percent: 10,
+        remaining_percent: 90,
+        availability: 'inactive',
+      }),
+    ];
+
+    const merged = mergeAccountQuotaSnapshotWindows([liveFiveHour, liveScoped], snapshots, {
+      provider: 'claude',
+    });
+    const byId = new Map(merged.map((item) => [item.providerWindowId, item]));
+    expect(byId.get('five-hour')).toMatchObject({
+      observationSource: 'api_query',
+      usedPercent: 40,
+      remainingPercent: 60,
+    });
+    expect(byId.get('seven-day')).toMatchObject({
+      kind: 'weekly',
+      label: '7-day limit',
+      durationSeconds: 604_800,
+      observationSource: 'response_header',
+      usedPercent: 0,
+      remainingPercent: 100,
+      fieldSources: {
+        quota: { source: 'response_header', observed_at_ms: 2_500 },
+      },
+    });
+    expect(byId.get('weekly-scoped-sonnet')).toMatchObject({
+      usedPercent: 12,
+    });
+    expect(byId.get('extra-usage')).toMatchObject({
+      kind: 'billing',
+      windowMode: 'non_window',
+    });
+    expect(byId.has('weekly-scoped-opus')).toBe(false);
+  });
+
+  it('clears cached Claude percentage on a newer boundary-only rollover and accepts subsequent fresh progress', () => {
+    const oldCycleStart = 1_794_524_400_000;
+    const oldCycleEnd = 1_794_542_400_000;
+    const newCycleStart = oldCycleEnd;
+    const newCycleEnd = oldCycleEnd + 18_000_000;
+    const liveExhaustedFiveHour = makeDefinition({
+      key: 'five-hour',
+      providerWindowId: 'five-hour',
+      provider: 'claude',
+      label: '5-hour limit',
+      kind: 'five_hour',
+      windowMode: 'fixed',
+      observationSource: 'api_query',
+      observedAtMs: oldCycleEnd - 60_000,
+      quotaProgressObservedAtMs: oldCycleEnd - 60_000,
+      cycleStartMs: oldCycleStart,
+      cycleEndMs: oldCycleEnd,
+      durationSeconds: 18_000,
+      usedPercent: 100,
+      remainingPercent: 0,
+      display: {
+        ...makeDefinition().display,
+        key: 'five-hour',
+        label: '5-hour limit',
+        kind: 'five_hour',
+        source: 'claude',
+        observationSource: 'api_query',
+        observedAtMs: oldCycleEnd - 60_000,
+        quotaProgressObservedAtMs: oldCycleEnd - 60_000,
+        usedPercent: 100,
+        remainingPercent: 0,
+      },
+    });
+
+    const rolloverBoundaryOnly = makeSnapshot({
+      provider_window_id: 'five-hour',
+      window_kind: 'five_hour',
+      window_mode: 'fixed',
+      model_scope_kind: 'all',
+      source: 'response_header',
+      observed_at_ms: newCycleStart + 30_000,
+      cycle_start_ms: newCycleStart,
+      cycle_end_ms: newCycleEnd,
+      duration_seconds: 18_000,
+      used_percent: undefined,
+      remaining_percent: undefined,
+      availability: 'active',
+      field_sources: {
+        boundary: { source: 'response_header', observed_at_ms: newCycleStart + 30_000 },
+      },
+    });
+
+    const afterRollover = mergeAccountQuotaSnapshotWindows(
+      [liveExhaustedFiveHour],
+      [rolloverBoundaryOnly],
+      { provider: 'claude' }
+    );
+    expect(afterRollover).toHaveLength(1);
+    expect(afterRollover[0]).toMatchObject({
+      providerWindowId: 'five-hour',
+      cycleEndMs: newCycleEnd,
+      usedPercent: null,
+      remainingPercent: null,
+    });
+    expect(afterRollover[0].display.usedPercent).toBeNull();
+    expect(afterRollover[0].display.remainingPercent).toBeNull();
+
+    const freshProgress = makeSnapshot({
+      ...rolloverBoundaryOnly,
+      observed_at_ms: newCycleStart + 60_000,
+      used_percent: 14,
+      remaining_percent: 86,
+      field_sources: {
+        quota: { source: 'response_header', observed_at_ms: newCycleStart + 60_000 },
+        boundary: { source: 'response_header', observed_at_ms: newCycleStart + 30_000 },
+      },
+    });
+    const afterFresh = mergeAccountQuotaSnapshotWindows(
+      [liveExhaustedFiveHour],
+      [freshProgress],
+      { provider: 'claude' }
+    );
+    expect(afterFresh[0]).toMatchObject({
+      providerWindowId: 'five-hour',
+      cycleEndMs: newCycleEnd,
+      usedPercent: 14,
+      remainingPercent: 86,
     });
   });
 });

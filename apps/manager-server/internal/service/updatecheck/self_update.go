@@ -630,6 +630,11 @@ func (s *Service) ActivateSlot(ctx context.Context, version string, optionalAtte
 			}
 		}
 	}
+	lease, err := reserveSelfUpdateAuthority(ctx, defaultSelfUpdateAuthorityBudget)
+	if err != nil {
+		return SlotActionAccepted{}, err
+	}
+	defer lease.Release()
 	var releaseFence func()
 	if fenceFn != nil {
 		var fenceErr error
@@ -797,17 +802,85 @@ func (s *Service) RollbackSlot(ctx context.Context, expectedActiveSlot string, o
 	if conflictErr := s.hasConflictingActivationError(); conflictErr != nil {
 		return SlotActionAccepted{}, conflictErr
 	}
-	accepted, err := launcher.Rollback(ctx, LauncherRollbackRequest{
-		ExpectedActiveSlot:      activeSlot,
-		CurrentSchemaGeneration: schemaGen,
-		AttemptID:               clientAttemptID,
-	})
+	attemptID := clientAttemptID
+	if attemptID == "" {
+		generated, genErr := generateSlotAttemptID()
+		if genErr != nil {
+			return SlotActionAccepted{}, genErr
+		}
+		attemptID = generated
+	}
+	lease, err := reserveSelfUpdateAuthority(ctx, defaultSelfUpdateAuthorityBudget)
 	if err != nil {
 		return SlotActionAccepted{}, err
 	}
-	attemptID := strings.TrimSpace(accepted.AttemptID)
-	if attemptID == "" {
-		attemptID = clientAttemptID
+	defer lease.Release()
+	s.asyncMu.Lock()
+	if s.rollbackHoldAttemptID != "" || s.asyncRunningAttemptID != "" || s.asyncState.Active != nil || s.asyncStateCorrupt {
+		s.asyncMu.Unlock()
+		return SlotActionAccepted{}, &SelfUpdateError{
+			Code:              "slot_busy",
+			Message:           "another slot activation or rollback is already active or awaiting confirmation",
+			HTTPStatus:        http.StatusConflict,
+			DefiniteRejection: true,
+		}
+	}
+	hadLocalHold := s.asyncLocalHold
+	prevRollbackAttempt := s.rollbackHoldAttemptID
+	s.asyncLocalHold = true
+	s.rollbackHoldAttemptID = attemptID
+	s.asyncMu.Unlock()
+	middleware.EngageProcessTrialHold()
+	releaseRollbackHold := func() {
+		s.asyncMu.Lock()
+		if s.rollbackHoldAttemptID == attemptID {
+			s.rollbackHoldAttemptID = prevRollbackAttempt
+			s.asyncLocalHold = hadLocalHold
+		}
+		stillHeld := s.asyncLocalHold || s.rollbackHoldAttemptID != ""
+		s.asyncMu.Unlock()
+		if !stillHeld && !middleware.IsInitialEnvTrialHoldPending() {
+			middleware.ReleaseProcessTrialHold()
+		}
+	}
+	accepted, err := launcher.Rollback(ctx, LauncherRollbackRequest{
+		ExpectedActiveSlot:      activeSlot,
+		CurrentSchemaGeneration: schemaGen,
+		AttemptID:               attemptID,
+	})
+	if err != nil {
+		var suErr *SelfUpdateError
+		if errors.As(err, &suErr) && suErr != nil && suErr.DefiniteRejection {
+			releaseRollbackHold()
+			return SlotActionAccepted{}, err
+		}
+		abortCtx, cancelAbort := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		abortRes, abortErr := launcher.AbortAttempt(abortCtx, attemptID)
+		cancelAbort()
+		if abortErr == nil && strings.TrimSpace(abortRes.AttemptID) == attemptID {
+			switch strings.TrimSpace(abortRes.Outcome) {
+			case LauncherAbortOutcomeAborted:
+				releaseRollbackHold()
+				return SlotActionAccepted{}, err
+			case LauncherAbortOutcomeAccepted:
+				return SlotActionAccepted{
+					Accepted:            true,
+					TrialTimeoutSeconds: 60,
+					AttemptID:           attemptID,
+				}, nil
+			}
+		}
+		// Launcher outcome could not be confirmed: keep hold engaged and reconcile asynchronously.
+		s.scheduleRollbackHoldReconcile(attemptID)
+		return SlotActionAccepted{}, &SelfUpdateError{
+			Code:              "launcher_unavailable",
+			Message:           "launcher rollback outcome could not be confirmed after dropped response",
+			HTTPStatus:        http.StatusBadGateway,
+			DefiniteRejection: false,
+		}
+	}
+	if strings.TrimSpace(accepted.AttemptID) != "" {
+		attemptID = strings.TrimSpace(accepted.AttemptID)
 	}
 	return SlotActionAccepted{
 		Accepted:            accepted.Accepted,

@@ -4449,6 +4449,8 @@ func (u *upgradeCanonicalServer) serveBridgedLegacyResource(w http.ResponseWrite
 		parsed = &url.URL{Path: "/usage-service/config", RawQuery: r.URL.RawQuery}
 	case sub == "status" && r.Method == http.MethodGet:
 		parsed = &url.URL{Path: "/status", RawQuery: r.URL.RawQuery}
+	case (sub == "usage-service/database-maintenance/run" || sub == "usage-service/database-maintenance/cancel") && r.Method == http.MethodPost:
+		parsed = &url.URL{Path: "/" + sub, RawQuery: r.URL.RawQuery}
 	case sub == "usage" && r.Method == http.MethodGet:
 		parsed = &url.URL{Path: "/v0/management/usage", RawQuery: r.URL.RawQuery}
 	case sub == "model-prices" && (r.Method == http.MethodGet || r.Method == http.MethodPut):

@@ -20,22 +20,26 @@ const (
 // TelemetryEventRow carries only the columns required for streaming telemetry
 // aggregation. Raw fail_body and payload fields are intentionally never queried.
 type TelemetryEventRow struct {
-	TimestampMS     int64
-	AnalyticsModel  string
-	RequestedModel  string
-	ResolvedModel   string
-	ResponseModel   string
-	Provider        string
-	Credential      string
-	OutputTokens    int64
-	ReasoningTokens int64
-	Stream          bool
-	LatencyMS       int64
-	TTFTMS          int64
-	Failed          bool
-	FailStatusCode  int64
-	FailCode        string
-	FailSummary     string
+	TimestampMS          int64
+	AnalyticsModel       string
+	RequestedModel       string
+	ResolvedModel        string
+	ResponseModel        string
+	Provider             string
+	RawProvider          string
+	AuthProviderSnapshot string
+	ExecutorType         string
+	AuthType             string
+	Credential           string
+	OutputTokens         int64
+	ReasoningTokens      int64
+	Stream               bool
+	LatencyMS            int64
+	TTFTMS               int64
+	Failed               bool
+	FailStatusCode       int64
+	FailCode             string
+	FailSummary          string
 }
 
 // TelemetryDimensionBucketRow carries hourly call counts per dimension key for
@@ -65,6 +69,10 @@ func StreamTelemetryEventsTx(
 		coalesce(resolved_model, ''),
 		coalesce(response_model, ''),
 		lower(trim(coalesce(nullif(trim(auth_provider_snapshot), ''), provider, ''))),
+		coalesce(provider, ''),
+		coalesce(auth_provider_snapshot, ''),
+		coalesce(executor_type, ''),
+		coalesce(auth_type, ''),
 		%s,
 		coalesce(output_tokens, 0),
 		coalesce(reasoning_tokens, 0),
@@ -110,6 +118,10 @@ func StreamTelemetryEventsTx(
 			&ev.ResolvedModel,
 			&ev.ResponseModel,
 			&ev.Provider,
+			&ev.RawProvider,
+			&ev.AuthProviderSnapshot,
+			&ev.ExecutorType,
+			&ev.AuthType,
 			&ev.Credential,
 			&ev.OutputTokens,
 			&ev.ReasoningTokens,
@@ -171,6 +183,7 @@ func QueryTelemetryDimensionBucketsWithBucketTx(
 		rawBucketMS = analyticsCubeHourMS
 	}
 	if useCubeIfReady &&
+		len(filter.CredentialScopes) == 0 &&
 		rawBucketMS == analyticsCubeHourMS &&
 		dimension != TelemetryDimCredential &&
 		filter.FromMS%analyticsCubeHourMS == 0 &&
@@ -255,7 +268,7 @@ func queryCubeDimensionBucketsTx(
 ) ([]TelemetryDimensionBucketRow, error) {
 	dimCol := "analytics_model"
 	if dimension == TelemetryDimProvider {
-		dimCol = "lower(trim(provider))"
+		dimCol = NormalizedProviderCaseSQL("provider")
 	}
 
 	conditions := []string{
@@ -273,7 +286,7 @@ func queryCubeDimensionBucketsTx(
 		args = append(args, encodeJSONFilterValues(values))
 	}
 	addIn("analytics_model", normalizeModelFilterValues(filter.Models))
-	addIn("lower(trim(provider))", normalizeLowerFilterValues(filter.Providers))
+	addIn(NormalizedProviderCaseSQL("provider"), NormalizeProviderFilterValues(filter.Providers))
 	addIn("api_key_hash", normalizeFilterValues(filter.APIKeyHashes))
 	addIn("auth_file_snapshot", normalizeFilterValues(filter.AuthFiles))
 	if !filter.IncludeFailed {
@@ -305,7 +318,7 @@ func queryRawDimensionBucketsTx(
 	var dimExpr string
 	switch dimension {
 	case TelemetryDimProvider:
-		dimExpr = "lower(trim(coalesce(nullif(trim(auth_provider_snapshot), ''), provider, '')))"
+		dimExpr = NormalizedEventProviderSQL("")
 	case TelemetryDimCredential:
 		dimExpr = credentialIDExpr
 	default:

@@ -6,19 +6,22 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
+	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/upgradebackfill"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/upgradeoperation"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/fresh"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/legacypreflight"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
-	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
-	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
-	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/fresh"
-	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/legacypreflight"
-	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 )
 
 const (
@@ -326,6 +329,108 @@ func TestStartupAdmissionNonEmptyWALMissingSHMWithBlockedTempDir(t *testing.T) {
 			t.Fatal("completed Fresh store with missing data.key was opened")
 		} else if !strings.Contains(err.Error(), "data key") {
 			t.Fatalf("missing data.key error = %v, want mention of data key", err)
+		}
+	})
+
+	t.Run("completed-deferred-upgrade-external-fast-path-and-routing", func(t *testing.T) {
+		dir := t.TempDir()
+		databasePath := filepath.Join(dir, "usage.sqlite")
+		writeOwnedProvisioningConfig(t, dir)
+		seedCopiedStore(t, databasePath)
+		recordUpgradeStage(t, databasePath, string(model.UpgradeStageExternalConnect))
+		recordUpgradeStage(t, databasePath, string(model.UpgradeStageComplete))
+
+		const cutoff int64 = 1773360000000
+		const deferredRec = `{"historyMode":"deferred","deferredHistoryBeforeMs":1773360000000,"domains":[{"domain":"retained","applicable":true},{"domain":"pricing","applicable":false,"reason":"deferred_backfill"},{"domain":"coverage","applicable":true},{"domain":"history","applicable":false,"reason":"deferred_backfill"}]}`
+		db, err := sql.Open("sqlite", databasePath)
+		if err != nil {
+			t.Fatalf("open completed deferred store: %v", err)
+		}
+		if _, err := db.Exec(`update upgrade_operations set reconciliation = ?, control_base_path = '/cpamp', routing_committed = 1 where id = 1`, deferredRec); err != nil {
+			_ = db.Close()
+			t.Fatalf("update deferred upgrade_operations: %v", err)
+		}
+		tx, err := db.BeginTx(t.Context(), nil)
+		if err != nil {
+			_ = db.Close()
+			t.Fatalf("begin deferred backfill tx: %v", err)
+		}
+		if err := upgradebackfill.New(db).InitTx(t.Context(), tx, model.UpgradeHistoricalBackfill{
+			Status:               model.UpgradeBackfillStatusRunning,
+			SourcePath:           "/legacy/usage.sqlite",
+			SourceDBSHA256:       strings.Repeat("a", 64),
+			SourceFingerprint:    "source-fingerprint",
+			HotWindowMS:          7 * 24 * 60 * 60 * 1000,
+			HotCutoffTimestampMS: cutoff,
+			SourceMinEventID:     1,
+			SourceMaxEventID:     100,
+			TotalSourceEvents:    100,
+			HotCopiedEvents:      20,
+			UpdatedAtMS:          1_700_000_000_000,
+		}); err != nil {
+			_ = tx.Rollback()
+			_ = db.Close()
+			t.Fatalf("init deferred backfill row: %v", err)
+		}
+		if err := tx.Commit(); err != nil {
+			_ = db.Close()
+			t.Fatalf("commit deferred backfill row: %v", err)
+		}
+		if _, err := db.Exec(`pragma wal_checkpoint(truncate)`); err != nil {
+			_ = db.Close()
+			t.Fatalf("checkpoint deferred store: %v", err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatalf("close deferred store: %v", err)
+		}
+		writeStartupWALMarker(t, databasePath)
+		writeStartupWALFixture(t, databasePath)
+
+		var walScans atomic.Int64
+		restoreObserver := sqliterepo.SetWALHeaderValidationObserverForTest(func() { walScans.Add(1) })
+		defer restoreObserver()
+		blockStartupTempStaging(t, dir)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		paths := legacypreflight.DefaultPaths(databasePath)
+		admission, err := legacypreflight.AdmitStartup(ctx, paths, legacypreflight.Options{
+			UpgradeAdmission: legacypreflight.DatabaseUpgradeAdmission{DatabasePath: databasePath},
+		})
+		if err != nil {
+			t.Fatalf("AdmitStartup completed deferred Upgrade with WAL: %v", err)
+		}
+		defer func() {
+			if err := admission.Close(); err != nil {
+				t.Errorf("close admission: %v", err)
+			}
+		}()
+		if admission.UpgradeStage != legacypreflight.UpgradeStageComplete || admission.Surface() != legacypreflight.SurfaceFull {
+			t.Fatalf("stage=%q surface=%q", admission.UpgradeStage, admission.Surface())
+		}
+		if admission.Report.Observed.Consistency != "manager-fenced-wal-inplace" {
+			t.Fatalf("consistency=%q, want manager-fenced-wal-inplace", admission.Report.Observed.Consistency)
+		}
+		if admission.Report.Observed.History["migrations"] != "not-inspected" {
+			t.Fatalf("deferred Upgrade did not take fast path: %v", admission.Report.Observed.History)
+		}
+		if walScans.Load() != 1 {
+			t.Fatalf("walScans = %d, want 1", walScans.Load())
+		}
+		st, err := store.Open(databasePath)
+		if err != nil {
+			t.Fatalf("store.Open after deferred WAL admission: %v", err)
+		}
+		defer func() {
+			if err := st.Close(); err != nil {
+				t.Errorf("close store: %v", err)
+			}
+		}()
+		routing := loadCompletedUpgradeRouting(t.Context(), upgradeoperation.New(st.SQLDB()))
+		if routing.err != nil {
+			t.Fatalf("loadCompletedUpgradeRouting: code=%q err=%v", routing.failureCode, routing.err)
+		}
+		if routing.evidence.TargetMode != model.UpgradeTargetExternal {
+			t.Fatalf("persisted target mode = %q, want %q", routing.evidence.TargetMode, model.UpgradeTargetExternal)
 		}
 	})
 }

@@ -1,3 +1,4 @@
+import type { AccountQuotaSnapshotWindow } from '@/services/api/usageService';
 import type { TFunction } from 'i18next';
 import { getCredentialScopedQuotaState } from '@/utils/quota/credentialScope';
 import type {
@@ -29,6 +30,7 @@ import {
   encodeGenericQuotaMetricUnit,
   formatGenericQuotaMetricValue,
   resolveGenericQuotaPlanType,
+  sanitizeQuotaDescription,
 } from '@/utils/quota/genericQuota';
 import {
   hasConfirmedXaiBillingEntitlement,
@@ -85,6 +87,7 @@ export interface AccountQuotaDisplayWindow {
   cycleEndMs?: number | null;
   modelScope?: QuotaModelScope;
   providerWindowAliases?: string[];
+  ambiguousIdentity?: boolean;
 }
 
 export type TranslateQuotaWindowLabel = (
@@ -111,6 +114,7 @@ export interface BuildAccountQuotaDisplayWindowsOptions {
   t: TFunction;
   locale?: string;
   nowMs?: number;
+  quotaSnapshotWindows?: readonly AccountQuotaSnapshotWindow[];
 }
 
 const ANTIGRAVITY_GROUP_LABEL_KEYS = new Map<string, string>([
@@ -538,12 +542,158 @@ const buildCodexQuotaDisplayWindows = (
   );
 };
 
+const buildClaudePassiveSnapshotDisplayWindows = (
+  snapshots: readonly AccountQuotaSnapshotWindow[] | undefined,
+  options: BuildAccountQuotaDisplayWindowsOptions
+): AccountQuotaDisplayWindow[] => {
+  if (!snapshots?.length) return [];
+  const active = snapshots.filter(
+    (snapshot) =>
+      snapshot.availability !== 'inactive' && snapshot.availability !== 'pending_absent'
+  );
+  const deduped = new Map<string, AccountQuotaSnapshotWindow>();
+  for (const snapshot of active) {
+    const scopeKind = snapshot.model_scope_kind?.trim().toLowerCase() || 'all';
+    const scopeKey = snapshot.model_scope_key?.trim() || '';
+    const key = [snapshot.provider_window_id, scopeKind, scopeKey].join('\u0000');
+    const current = deduped.get(key);
+    if (!current) {
+      deduped.set(key, snapshot);
+      continue;
+    }
+    if (snapshot.observed_at_ms > current.observed_at_ms) {
+      deduped.set(key, snapshot);
+      continue;
+    }
+    if (
+      snapshot.observed_at_ms === current.observed_at_ms &&
+      snapshot.source === 'api_query' &&
+      current.source !== 'api_query'
+    ) {
+      deduped.set(key, snapshot);
+    }
+  }
+  return Array.from(deduped.values())
+    .map((snapshot): AccountQuotaDisplayWindow => {
+      const isExtraUsage = snapshot.provider_window_id === 'extra-usage';
+      const isFiveHour =
+        snapshot.provider_window_id === 'five-hour' &&
+        (snapshot.model_scope_kind?.trim().toLowerCase() || 'all') === 'all';
+      const isSevenDay =
+        snapshot.provider_window_id === 'seven-day' &&
+        (snapshot.model_scope_kind?.trim().toLowerCase() || 'all') === 'all';
+      const usedPercent =
+        typeof snapshot.used_percent === 'number' && Number.isFinite(snapshot.used_percent)
+          ? snapshot.used_percent
+          : null;
+      const remainingPercent =
+        typeof snapshot.remaining_percent === 'number' && Number.isFinite(snapshot.remaining_percent)
+          ? snapshot.remaining_percent
+          : remainingPercentFromUsed(usedPercent);
+      const cycleEndMs =
+        typeof snapshot.cycle_end_ms === 'number' && Number.isFinite(snapshot.cycle_end_ms)
+          ? snapshot.cycle_end_ms
+          : null;
+      const cycleStartMs =
+        typeof snapshot.cycle_start_ms === 'number' && Number.isFinite(snapshot.cycle_start_ms)
+          ? snapshot.cycle_start_ms
+          : null;
+      const kind: AccountQuotaWindowKind = isExtraUsage
+        ? 'billing'
+        : isFiveHour
+          ? 'five_hour'
+          : isSevenDay
+            ? 'weekly'
+            : snapshot.window_kind === 'five_hour' ||
+                snapshot.window_kind === 'weekly' ||
+                snapshot.window_kind === 'billing'
+              ? snapshot.window_kind
+              : 'unknown';
+      const windowMode: QuotaWindowMode = isExtraUsage
+        ? 'non_window'
+        : cycleEndMs !== null
+          ? snapshot.window_mode === 'non_window'
+            ? 'non_window'
+            : snapshot.window_mode === 'calendar'
+              ? 'calendar'
+              : 'fixed'
+          : snapshot.window_mode || 'unknown';
+      const label = isExtraUsage
+        ? options.t('claude_quota.extra_usage_label')
+        : isFiveHour
+          ? options.t('claude_quota.five_hour')
+          : isSevenDay
+            ? options.t('claude_quota.seven_day')
+            : snapshot.provider_window_id;
+      const limitWindowSeconds =
+        typeof snapshot.duration_seconds === 'number' && Number.isFinite(snapshot.duration_seconds)
+          ? snapshot.duration_seconds
+          : isFiveHour
+            ? 18_000
+            : isSevenDay
+              ? 604_800
+              : null;
+      const quotaProgressObservedAtMs =
+        usedPercent !== null
+          ? typeof snapshot.field_sources?.quota?.observed_at_ms === 'number' &&
+            Number.isFinite(snapshot.field_sources.quota.observed_at_ms)
+            ? snapshot.field_sources.quota.observed_at_ms
+            : snapshot.observed_at_ms
+          : null;
+      return buildAccountQuotaDisplayWindow({
+        key: snapshot.provider_window_id,
+        label,
+        kind,
+        windowMode,
+        remainingPercent,
+        usedPercent,
+        resetLabel: '-',
+        resetAtMs: cycleEndMs,
+        resetAccuracy:
+          snapshot.boundary_accuracy === 'exact'
+            ? 'exact'
+            : snapshot.boundary_accuracy === 'derived' ||
+                snapshot.boundary_accuracy === 'estimated'
+              ? 'estimated'
+              : 'unknown',
+        limitWindowSeconds,
+        cycleStartMs,
+        cycleEndMs,
+        modelScope: {
+          kind:
+            snapshot.model_scope_kind === 'models' ||
+            snapshot.model_scope_kind === 'family' ||
+            snapshot.model_scope_kind === 'product' ||
+            snapshot.model_scope_kind === 'feature'
+              ? snapshot.model_scope_kind
+              : 'all',
+          ...(snapshot.model_scope_key ? { key: snapshot.model_scope_key } : {}),
+          ...(snapshot.model_ids?.length ? { models: snapshot.model_ids } : {}),
+          complete: true,
+        },
+        source: 'claude',
+        observationSource: snapshot.source,
+        observedAtMs: snapshot.observed_at_ms,
+        quotaProgressObservedAtMs,
+        nowMs: options.nowMs,
+      });
+    })
+    .sort((left, right) => {
+      const leftRank = left.windowMode === 'non_window' ? 2 : left.kind === 'five_hour' ? 0 : 1;
+      const rightRank = right.windowMode === 'non_window' ? 2 : right.kind === 'five_hour' ? 0 : 1;
+      if (leftRank !== rightRank) return leftRank - rightRank;
+      return left.key.localeCompare(right.key);
+    });
+};
+
 const buildClaudeQuotaDisplayWindows = (
   row: AccountRow,
   options: BuildAccountQuotaDisplayWindowsOptions
 ): AccountQuotaDisplayWindow[] => {
   const quota = getCredentialScopedQuotaState(options.stores.claudeQuota, row.raw);
-  if (!quota) return [];
+  if (!quota || (quota.status === 'idle' && !quota.windows?.length && !quota.extraUsage?.is_enabled)) {
+    return buildClaudePassiveSnapshotDisplayWindows(options.quotaSnapshotWindows, options);
+  }
   const windows =
     quota.windows?.map((window) =>
       buildAccountQuotaDisplayWindow({
@@ -569,6 +719,7 @@ const buildClaudeQuotaDisplayWindows = (
         key: 'extra-usage',
         label: options.t('claude_quota.extra_usage_label'),
         kind: 'billing',
+        windowMode: 'non_window',
         remainingPercent: remainingPercentFromUsed(usedPercent),
         usedPercent,
         resetLabel: '-',
@@ -578,6 +729,10 @@ const buildClaudeQuotaDisplayWindows = (
         nowMs: options.nowMs,
       })
     );
+  }
+
+  if (windows.length === 0) {
+    return buildClaudePassiveSnapshotDisplayWindows(options.quotaSnapshotWindows, options);
   }
 
   return windows;
@@ -897,11 +1052,12 @@ export const buildGenericQuotaDisplayWindows = (
           label,
           limitWindowSeconds,
         }) ?? undefined;
-      const description = bucket.description?.trim() || undefined;
+      const rawDescription = bucket.description?.trim() ?? '';
+      const description = sanitizeQuotaDescription(bucket.description);
       const discriminator = JSON.stringify([
         groupDisplayName,
         bucketWindow,
-        description ?? '',
+        rawDescription,
         adjustedResetAtMs ?? bucket.resetTime?.trim() ?? '',
         remainingPercent,
       ]);
@@ -982,12 +1138,21 @@ export const buildGenericQuotaDisplayWindows = (
     });
   });
 
+  const baseKeyCounts = new Map<string, number>();
+  pending.forEach((item) => {
+    baseKeyCounts.set(item.baseKey, (baseKeyCounts.get(item.baseKey) ?? 0) + 1);
+  });
   const assignedKeys = assignOrderIndependentGenericQuotaKeys(
     pending,
     (item) => item.baseKey,
     (item) => item.discriminator
   );
-  return pending.map((item, index) => item.build(assignedKeys[index]));
+  return pending.map((item, index) => {
+    const window = item.build(assignedKeys[index]);
+    return (baseKeyCounts.get(item.baseKey) ?? 0) > 1
+      ? { ...window, ambiguousIdentity: true }
+      : window;
+  });
 };
 
 const buildSummaryQuotaDisplayWindow = (
@@ -1021,8 +1186,7 @@ export const buildAccountQuotaDisplayWindows = (
   }
 
   if (row.provider === 'claude') {
-    const windows = buildClaudeQuotaDisplayWindows(row, options);
-    if (windows.length) return windows;
+    return buildClaudeQuotaDisplayWindows(row, options);
   }
 
   if (row.provider === 'antigravity') {

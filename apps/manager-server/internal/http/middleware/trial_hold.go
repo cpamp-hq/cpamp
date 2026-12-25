@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 const (
@@ -35,15 +36,25 @@ const (
 	maxLauncherTokenBytes      = 4096
 )
 
+type HoldReason uint32
+
+const (
+	HoldReasonSelfUpdate HoldReason = 1 << iota
+	HoldReasonDatabaseMaintenance
+)
+
+const (
+	DatabaseMaintenanceRunPath    = "/usage-service/database-maintenance/run"
+	DatabaseMaintenanceCancelPath = "/usage-service/database-maintenance/cancel"
+)
+
 var (
-	currentProcessTrialHoldGate    atomic.Pointer[TrialHoldGate]
-	fallbackProcessTrialHoldActive atomic.Bool
-	startupWriteFreezeActive       atomic.Bool
-	initialEnvTrialHoldCleared     atomic.Bool
-	processTrialHoldReleaseHook    atomic.Pointer[func()]
-	fallbackTrialHoldMu            sync.Mutex
-	fallbackTrialHoldActivatedCh   chan struct{}
-	closedTrialHoldChan            = func() chan struct{} {
+	currentProcessTrialHoldGate atomic.Pointer[TrialHoldGate]
+	fallbackTrialHoldGate       TrialHoldGate
+	startupWriteFreezeActive    atomic.Bool
+	initialEnvTrialHoldCleared  atomic.Bool
+	processTrialHoldReleaseHook atomic.Pointer[func()]
+	closedTrialHoldChan         = func() chan struct{} {
 		ch := make(chan struct{})
 		close(ch)
 		return ch
@@ -57,10 +68,7 @@ type trialHoldTrackedMutationKey struct {
 // SetProcessTrialHoldGate registers (or clears when nil) the process-wide
 // TrialHoldGate so health reporting reflects live in-memory release transitions.
 func SetProcessTrialHoldGate(gate *TrialHoldGate) {
-	fallbackTrialHoldMu.Lock()
-	fallbackProcessTrialHoldActive.Store(false)
-	fallbackTrialHoldActivatedCh = make(chan struct{})
-	fallbackTrialHoldMu.Unlock()
+	fallbackTrialHoldGate.Release()
 	if gate == nil {
 		startupWriteFreezeActive.Store(false)
 		initialEnvTrialHoldCleared.Store(false)
@@ -92,16 +100,7 @@ func IsInitialEnvTrialHoldPending() bool {
 // EngageProcessTrialHold activates the process-wide write hold so new external
 // HTTP mutations and background queue/database mutators pause immediately.
 func EngageProcessTrialHold() {
-	fallbackTrialHoldMu.Lock()
-	fallbackProcessTrialHoldActive.Store(true)
-	if fallbackTrialHoldActivatedCh != nil && fallbackTrialHoldActivatedCh != closedTrialHoldChan {
-		close(fallbackTrialHoldActivatedCh)
-	}
-	fallbackTrialHoldActivatedCh = closedTrialHoldChan
-	fallbackTrialHoldMu.Unlock()
-	if gate := currentProcessTrialHoldGate.Load(); gate != nil {
-		gate.Engage()
-	}
+	processWriteGate().Engage()
 }
 
 // EngageProcessStartupWriteFreeze activates the startup write freeze so
@@ -126,72 +125,53 @@ func IsProcessStartupWriteFreezeActive() bool {
 // ReleaseProcessTrialHold clears the process-wide write hold.
 func ReleaseProcessTrialHold() {
 	startupWriteFreezeActive.Store(false)
-	initialEnvTrialHoldCleared.Store(true)
-	fallbackTrialHoldMu.Lock()
-	fallbackProcessTrialHoldActive.Store(false)
-	fallbackTrialHoldActivatedCh = make(chan struct{})
-	fallbackTrialHoldMu.Unlock()
-	if gate := currentProcessTrialHoldGate.Load(); gate != nil {
-		gate.Release()
-	}
+	processWriteGate().Release()
 }
 
 // TrialHoldActivatedChan returns a channel that is already closed when the
 // process-wide write hold is active, or closes atomically when Engage activates.
 func TrialHoldActivatedChan() <-chan struct{} {
-	if gate := currentProcessTrialHoldGate.Load(); gate != nil {
-		return gate.ActivatedChan()
-	}
-	if IsProcessTrialHoldActive() {
+	if IsInitialEnvTrialHoldPending() {
 		return closedTrialHoldChan
 	}
-	fallbackTrialHoldMu.Lock()
-	if fallbackProcessTrialHoldActive.Load() {
-		fallbackTrialHoldMu.Unlock()
-		return closedTrialHoldChan
-	}
-	if fallbackTrialHoldActivatedCh == nil || fallbackTrialHoldActivatedCh == closedTrialHoldChan {
-		fallbackTrialHoldActivatedCh = make(chan struct{})
-	}
-	ch := fallbackTrialHoldActivatedCh
-	fallbackTrialHoldMu.Unlock()
-	return ch
+	return processWriteGate().ActivatedChan()
 }
 
 // WaitOtherInflightMutations blocks until all other in-flight non-read HTTP
 // requests and background worker mutations passing through the process
 // TrialHoldGate have completed or ctx ends.
 func WaitOtherInflightMutations(ctx context.Context) error {
-	if gate := currentProcessTrialHoldGate.Load(); gate != nil {
-		return gate.WaitOtherInflightMutations(ctx)
-	}
-	if ctx != nil {
-		return ctx.Err()
-	}
-	return nil
+	return processWriteGate().WaitOtherInflightMutations(ctx)
 }
 
 // BeginBackgroundMutation atomically checks the process-wide TrialHoldGate and
 // registers an in-flight background worker mutation when inactive, returning an
 // idempotent done callback that WaitOtherInflightMutations waits on.
 func BeginBackgroundMutation() (done func(), blocked bool) {
-	if gate := currentProcessTrialHoldGate.Load(); gate != nil {
-		return gate.BeginBackgroundMutation()
-	}
-	if IsProcessTrialHoldActive() {
+	if IsInitialEnvTrialHoldPending() {
 		return nil, true
 	}
-	return func() {}, false
+	return processWriteGate().BeginBackgroundMutation()
 }
 
-// IsProcessTrialHoldActive reports whether the current process is holding
-// external writes for pre-switch snapshot fencing or post-upgrade trial verification.
-func IsProcessTrialHoldActive() bool {
+func processWriteGate() *TrialHoldGate {
 	if gate := currentProcessTrialHoldGate.Load(); gate != nil {
-		return gate.Active()
+		return gate
 	}
-	return fallbackProcessTrialHoldActive.Load() || IsInitialEnvTrialHoldPending()
+	return &fallbackTrialHoldGate
 }
+
+// IsProcessSelfUpdateHoldActive excludes database maintenance holds.
+func IsProcessSelfUpdateHoldActive() bool {
+	return IsProcessStartupWriteFreezeActive() || IsInitialEnvTrialHoldPending() || processWriteGate().hasReason(HoldReasonSelfUpdate)
+}
+
+// IsProcessWriteHoldActive reports whether either holder is pausing writes.
+func IsProcessWriteHoldActive() bool {
+	return IsProcessSelfUpdateHoldActive() || processWriteGate().hasReason(HoldReasonDatabaseMaintenance)
+}
+
+func IsProcessTrialHoldActive() bool { return IsProcessWriteHoldActive() }
 
 // TrialHoldGate holds non-idempotent HTTP mutations during pre-switch snapshot
 // fencing and the 60s post-upgrade slot trial window, and exposes a loopback-only
@@ -208,14 +188,15 @@ type TrialReadinessStatus struct {
 type TrialReadinessFunc func(ctx context.Context) (status TrialReadinessStatus, available bool)
 
 type TrialHoldGate struct {
-	mu                sync.Mutex
-	cond              *sync.Cond
-	active            atomic.Bool
-	initialEnvPending atomic.Bool
-	inflight          int
-	tokenFile         string
-	activatedCh       chan struct{}
-	readiness         atomic.Pointer[TrialReadinessFunc]
+	mu                    sync.Mutex
+	cond                  *sync.Cond
+	holders               atomic.Uint32
+	initialEnvPending     atomic.Bool
+	inflight              int
+	tokenFile             string
+	maintenanceReleasedAt time.Time
+	activatedCh           chan struct{}
+	readiness             atomic.Pointer[TrialReadinessFunc]
 }
 
 // NewTrialHoldGate constructs a TrialHoldGate with explicit initial state and
@@ -230,7 +211,9 @@ func NewTrialHoldGate(initialActive bool, tokenFile string) *TrialHoldGate {
 		activatedCh: activatedCh,
 	}
 	g.cond = sync.NewCond(&g.mu)
-	g.active.Store(initialActive)
+	if initialActive {
+		g.holders.Store(uint32(HoldReasonSelfUpdate))
+	}
 	g.initialEnvPending.Store(initialActive)
 	return g
 }
@@ -252,7 +235,7 @@ func (g *TrialHoldGate) ensureCondLocked() *sync.Cond {
 }
 func (g *TrialHoldGate) ensureActivatedChanLocked() chan struct{} {
 	if g.activatedCh == nil {
-		if g.active.Load() {
+		if g.Active() {
 			g.activatedCh = closedTrialHoldChan
 		} else {
 			g.activatedCh = make(chan struct{})
@@ -263,7 +246,11 @@ func (g *TrialHoldGate) ensureActivatedChanLocked() chan struct{} {
 
 // Active reports whether the write hold is currently active.
 func (g *TrialHoldGate) Active() bool {
-	return g != nil && g.active.Load()
+	return g != nil && g.holders.Load() != 0
+}
+
+func (g *TrialHoldGate) hasReason(reason HoldReason) bool {
+	return g != nil && HoldReason(g.holders.Load())&reason != 0
 }
 
 // ActivatedChan returns a channel that is already closed when the write hold is
@@ -281,33 +268,50 @@ func (g *TrialHoldGate) ActivatedChan() <-chan struct{} {
 	return ch
 }
 
-// Engage activates the in-memory write hold, fenced against concurrent request admission.
-func (g *TrialHoldGate) Engage() {
+// Engage activates the self-update hold, fenced against concurrent admission.
+func (g *TrialHoldGate) Engage() { g.engage(HoldReasonSelfUpdate) }
+
+func (g *TrialHoldGate) engage(reason HoldReason) {
 	if g == nil {
 		return
 	}
 	g.mu.Lock()
 	ch := g.ensureActivatedChanLocked()
-	if !g.active.Swap(true) && ch != closedTrialHoldChan {
+	if g.holders.Or(uint32(reason)) == 0 && ch != closedTrialHoldChan {
 		close(ch)
 	}
 	g.activatedCh = closedTrialHoldChan
 	g.mu.Unlock()
 }
 
-// Release clears the in-memory write hold and any startup write freeze.
-func (g *TrialHoldGate) Release() {
+// Release clears only the self-update holder. Startup freeze is reconciled separately.
+func (g *TrialHoldGate) Release() { g.release(HoldReasonSelfUpdate) }
+
+func (g *TrialHoldGate) release(reason HoldReason) {
 	if g == nil {
 		return
 	}
-	startupWriteFreezeActive.Store(false)
-	g.initialEnvPending.Store(false)
-	initialEnvTrialHoldCleared.Store(true)
 	g.mu.Lock()
-	if g.active.Swap(false) || g.activatedCh == nil || g.activatedCh == closedTrialHoldChan {
+	if reason == HoldReasonSelfUpdate {
+		g.initialEnvPending.Store(false)
+		initialEnvTrialHoldCleared.Store(true)
+	}
+	if reason == HoldReasonDatabaseMaintenance && g.hasReason(reason) {
+		g.maintenanceReleasedAt = time.Now()
+	}
+	g.holders.And(^uint32(reason))
+	if !g.Active() && (g.activatedCh == nil || g.activatedCh == closedTrialHoldChan) {
 		g.activatedCh = make(chan struct{})
 	}
 	g.mu.Unlock()
+}
+
+// DatabaseMaintenanceReleasedAt anchors a post-hold collection observation.
+func DatabaseMaintenanceReleasedAt() time.Time {
+	g := processWriteGate()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.maintenanceReleasedAt
 }
 
 // SetTrialReadinessFunc configures the readiness callback exposed on
@@ -331,7 +335,7 @@ func (g *TrialHoldGate) BeginBackgroundMutation() (done func(), blocked bool) {
 		return func() {}, false
 	}
 	g.mu.Lock()
-	if g.active.Load() {
+	if g.Active() || IsProcessStartupWriteFreezeActive() {
 		g.mu.Unlock()
 		return nil, true
 	}
@@ -409,9 +413,21 @@ func (g *TrialHoldGate) Wrap(next http.Handler) http.Handler {
 			return
 		}
 		g.mu.Lock()
-		if g.active.Load() {
+		holders := HoldReason(g.holders.Load())
+		maintenanceControl := isDatabaseMaintenanceControl(r)
+		if holders&HoldReasonSelfUpdate != 0 || (IsProcessStartupWriteFreezeActive() && !maintenanceControl) {
 			g.mu.Unlock()
 			writeTrialHoldUnavailable(w)
+			return
+		}
+		if holders&HoldReasonDatabaseMaintenance != 0 && !maintenanceControl {
+			g.mu.Unlock()
+			writeDatabaseMaintenanceUnavailable(w)
+			return
+		}
+		if maintenanceControl {
+			g.mu.Unlock()
+			next.ServeHTTP(w, r)
 			return
 		}
 		g.inflight++
@@ -548,6 +564,47 @@ func isTrialHoldReadMethod(method string) bool {
 	return method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
 }
 
+func isDatabaseMaintenanceControl(r *http.Request) bool {
+	if r.Method != http.MethodPost || r.URL == nil {
+		return false
+	}
+	p := r.URL.Path
+	if r.URL.EscapedPath() != p || strings.ContainsAny(p, `\%`) {
+		return false
+	}
+	for _, route := range []string{DatabaseMaintenanceRunPath, DatabaseMaintenanceCancelPath} {
+		if p == route {
+			return true
+		}
+		prefix, found := strings.CutSuffix(p, "/api/v2/cpamp"+route)
+		if !found || !strings.HasPrefix(prefix, "/") {
+			continue
+		}
+		segments := strings.Split(prefix[1:], "/")
+		if len(segments) == 0 {
+			continue
+		}
+		switch segments[0] {
+		case "v0", "v8", "usage-service", "internal":
+			continue
+		}
+		if strings.Contains(prefix, "/api/v2/") || strings.HasSuffix(prefix, "/api/v2") {
+			continue
+		}
+		valid := true
+		for _, segment := range segments {
+			if segment == "" || segment == "." || segment == ".." {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			return true
+		}
+	}
+	return false
+}
+
 func isStrictLoopbackRemoteAddr(remoteAddr string) bool {
 	trimmed := strings.TrimSpace(remoteAddr)
 	if trimmed == "" {
@@ -602,6 +659,15 @@ func writeTrialHoldUnavailable(w http.ResponseWriter) {
 	writeTrialJSON(w, http.StatusServiceUnavailable, map[string]string{
 		"code":    TrialHoldErrorCode,
 		"message": TrialHoldErrorMessage,
+	})
+}
+
+func writeDatabaseMaintenanceUnavailable(w http.ResponseWriter) {
+	const message = "Database maintenance is active; retry shortly"
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Retry-After", trialHoldRetryAfterSeconds)
+	writeTrialJSON(w, http.StatusServiceUnavailable, map[string]string{
+		"code": "database_maintenance_active", "error": message, "message": message,
 	})
 }
 

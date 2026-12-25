@@ -1,11 +1,46 @@
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type * as UseDatabaseMaintenanceModule from '@/components/common/useDatabaseMaintenance';
 import type { UsageServiceStatus } from '@/services/api/usageService';
 import { DatabaseStatusCard } from './DatabaseStatusCard';
 import enLocale from '@/i18n/locales/en.json';
 import ruLocale from '@/i18n/locales/ru.json';
 import zhCNLocale from '@/i18n/locales/zh-CN.json';
 import zhTWLocale from '@/i18n/locales/zh-TW.json';
+
+const mocks = vi.hoisted(() => ({
+  managerServiceAvailable: true,
+  contextStatus: null as UsageServiceStatus | null,
+  canControl: false,
+  actionPending: false,
+  actionError: '',
+  actionErrorCode: '',
+}));
+
+vi.mock('@/hooks/usePanelFeatureAvailability', () => ({
+  usePanelFeatureAvailability: () => ({
+    managerServiceAvailable: mocks.managerServiceAvailable,
+  }),
+}));
+
+vi.mock('@/components/common/useDatabaseMaintenance', async (importOriginal) => {
+  const actual = await importOriginal<typeof UseDatabaseMaintenanceModule>();
+  return {
+    ...actual,
+    useDatabaseMaintenance: () => ({
+      status: mocks.contextStatus,
+      loading: false,
+      error: '',
+      canControl: mocks.canControl,
+      actionPending: mocks.actionPending,
+      actionError: mocks.actionError,
+      actionErrorCode: mocks.actionErrorCode,
+      refresh: vi.fn(),
+      runMaintenance: vi.fn(),
+      cancelMaintenance: vi.fn(),
+    }),
+  };
+});
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -14,6 +49,15 @@ vi.mock('react-i18next', () => ({
     i18n: { language: 'en' },
   }),
 }));
+
+beforeEach(() => {
+  mocks.managerServiceAvailable = true;
+  mocks.contextStatus = null;
+  mocks.canControl = false;
+  mocks.actionPending = false;
+  mocks.actionError = '';
+  mocks.actionErrorCode = '';
+});
 
 const status: UsageServiceStatus = {
   databaseMaintenance: {
@@ -196,5 +240,94 @@ describe('DatabaseStatusCard', () => {
         locale.system_info.database_checkpoint_unavailable
       );
     }
+  });
+
+  it('prefers live maintenance context status and gates actions on managerServiceAvailable', () => {
+    mocks.canControl = true;
+    mocks.contextStatus = {
+      databaseMaintenance: {
+        required: true,
+        performanceDegraded: true,
+        deferredIndexes: 2,
+        offlineJobs: 0,
+        reasons: ['deferred_indexes'],
+        execution: {
+          operationId: 'dm-2',
+          state: 'idle',
+          mode: 'manual',
+          eligibility: 'manual_recommended',
+          onlineEligibleCount: 2,
+          offlineOnlyCount: 0,
+          dbSizeBytes: 1024,
+          walSizeBytes: 128,
+          diskSpaceOk: true,
+          subscribeGapWarning: false,
+          totalSteps: 2,
+          completedSteps: 0,
+          canStart: true,
+          canCancel: false,
+          cancelRequested: false,
+          blockedReasonCode: '',
+          lastErrorCode: 'sqlite_busy',
+          startedAtMs: 0,
+          updatedAtMs: 0,
+          finishedAtMs: 0,
+        },
+      },
+    };
+
+    const enabledMarkup = renderToStaticMarkup(
+      <DatabaseStatusCard status={status} loading={false} error="" />
+    );
+    expect(enabledMarkup).toContain('database_maintenance.status_idle');
+    expect(enabledMarkup).toContain('database_maintenance.error_sqlite_busy');
+    expect(enabledMarkup).toContain('database_maintenance.action_start');
+    expect(enabledMarkup).toContain('docker compose stop cpamp');
+
+    mocks.managerServiceAvailable = false;
+    const disabledMarkup = renderToStaticMarkup(
+      <DatabaseStatusCard status={status} loading={false} error="" />
+    );
+    expect(disabledMarkup).not.toContain('database_maintenance.action_start');
+  });
+
+  it('uses execution onlineEligibleCount and offlineOnlyCount for offline unique index summaries', () => {
+    const status: UsageServiceStatus = {
+      databaseMaintenance: {
+        required: true,
+        performanceDegraded: true,
+        deferredIndexes: 3,
+        offlineJobs: 0,
+        reasons: ['legacy_index_replacement'],
+        execution: {
+          operationId: '',
+          state: 'offline_only',
+          mode: '',
+          eligibility: 'offline_only',
+          onlineEligibleCount: 0,
+          offlineOnlyCount: 3,
+          dbSizeBytes: 1024,
+          walSizeBytes: 128,
+          diskSpaceOk: true,
+          subscribeGapWarning: false,
+          totalSteps: 0,
+          completedSteps: 0,
+          canStart: false,
+          canCancel: false,
+          cancelRequested: false,
+          blockedReasonCode: '',
+          lastErrorCode: '',
+          startedAtMs: 0,
+          updatedAtMs: 0,
+          finishedAtMs: 0,
+        },
+      },
+    };
+    const markup = renderToStaticMarkup(
+      <DatabaseStatusCard status={status} loading={false} error="" />
+    );
+    expect(markup).toContain('database_maintenance.offline_job_count');
+    expect(markup).toContain('count:3');
+    expect(markup).toContain('system_info.database_maintenance_hint');
   });
 });

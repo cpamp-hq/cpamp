@@ -1076,4 +1076,263 @@ describe('accountQuotaWindowUsagePresentation', () => {
       expect(result.forecastState).toBe('ready');
     });
   });
+
+  describe('Antigravity lifecycle generation and forecast degradation', () => {
+    const makeAntigravityRow = () =>
+      makeAccountRow({
+        selectionKey: 'antigravity:ag.json',
+        provider: 'antigravity',
+        raw: { name: 'ag.json', type: 'antigravity', provider: 'antigravity' },
+      });
+    const naturalStartMs = Date.parse('2026-12-21T00:00:00Z');
+    const naturalEndMs = naturalStartMs + 7 * 24 * 3600 * 1000;
+    const resetDetectedAtMs = naturalStartMs + 4 * 24 * 3600 * 1000;
+
+    it('requires confirmed currentCycle lifecycle evidence for Antigravity forecasts', () => {
+      const row = makeAntigravityRow();
+      const window: AccountQuotaWindowUsagePresentationInput = {
+        key: 'gemini-models:gemini-models-weekly',
+        providerWindowId: 'gemini-models:gemini-models-weekly',
+        windowMode: 'fixed',
+        usedPercent: 1.6,
+        remainingPercent: 98.4,
+        cycleStartMs: naturalStartMs,
+        cycleEndMs: naturalEndMs,
+        observedAtMs: resetDetectedAtMs,
+        quotaProgressObservedAtMs: resetDetectedAtMs,
+      };
+      const usageByKey = new Map<string, MonitoringAccountWindowUsageItem>([
+        [
+          accountWindowUsageRequestKey(row.selectionKey, window.key, 'current'),
+          makeUsageItem({
+            row_key: row.selectionKey,
+            window_key: window.key,
+            from_ms: naturalStartMs,
+            to_ms: resetDetectedAtMs,
+            total_requests: 500,
+            total_tokens: 2_800_000_000,
+            total_cost: 983.28,
+            last_seen_ms: resetDetectedAtMs - 1_000,
+          }),
+        ],
+      ]);
+
+      const result = resolveAccountQuotaWindowUsageAndForecast(row, window, usageByKey);
+      expect(result.forecast).toBeNull();
+      expect(result.forecastCost).toBeNull();
+      expect(result.forecastState).toBe('insufficient_evidence');
+      expect(result.hasTrustedCurrentActual).toBe(false);
+    });
+
+    it('stays recalibrating on Antigravity early_reset even when actualStartMs equals derived scheduledStartMs', () => {
+      const row = makeAntigravityRow();
+      const driftedStartMs = naturalStartMs + 2 * 60 * 1000;
+      const driftedEndMs = naturalEndMs + 2 * 60 * 1000;
+      const window: AccountQuotaWindowUsagePresentationInput = {
+        key: 'gemini-models:gemini-models-weekly',
+        providerWindowId: 'gemini-models:gemini-models-weekly',
+        windowMode: 'fixed',
+        availability: 'active',
+        usedPercent: 1.6,
+        remainingPercent: 98.4,
+        cycleStartMs: driftedStartMs,
+        cycleEndMs: driftedEndMs,
+        observedAtMs: resetDetectedAtMs + 60_000,
+        quotaProgressObservedAtMs: resetDetectedAtMs + 60_000,
+        currentCycle: {
+          id: 2,
+          activationId: 1,
+          state: 'active',
+          scheduledStartMs: driftedStartMs,
+          scheduledEndMs: driftedEndMs,
+          actualStartMs: driftedStartMs,
+          actualEndMs: null,
+          durationSeconds: 7 * 24 * 3600,
+          boundaryAccuracy: 'exact',
+          endReason: '',
+          parentCycleId: 1,
+          forecastEligible: true,
+        },
+        previousCycle: {
+          id: 1,
+          activationId: 1,
+          state: 'closed',
+          scheduledStartMs: naturalStartMs,
+          scheduledEndMs: naturalEndMs,
+          actualStartMs: naturalStartMs,
+          actualEndMs: resetDetectedAtMs,
+          durationSeconds: 7 * 24 * 3600,
+          boundaryAccuracy: 'exact',
+          endReason: 'early_reset',
+          parentCycleId: null,
+          forecastEligible: false,
+        },
+      };
+      const usageByKey = new Map<string, MonitoringAccountWindowUsageItem>([
+        [
+          accountWindowUsageRequestKey(row.selectionKey, window.key, 'current'),
+          makeUsageItem({
+            row_key: row.selectionKey,
+            window_key: window.key,
+            from_ms: driftedStartMs,
+            to_ms: resetDetectedAtMs + 60_000,
+            total_requests: 500,
+            total_tokens: 2_800_000_000,
+            total_cost: 983.28,
+            last_seen_ms: resetDetectedAtMs,
+          }),
+        ],
+      ]);
+
+      const result = resolveAccountQuotaWindowUsageAndForecast(row, window, usageByKey);
+      expect(result.forecast).toBeNull();
+      expect(result.forecastCost).toBeNull();
+      expect(result.forecastState).toBe('recalibrating');
+    });
+
+    it('suppresses Antigravity forecast when backend marks active cycle forecastEligible false for counter discontinuity', () => {
+      const row = makeAntigravityRow();
+      const window: AccountQuotaWindowUsagePresentationInput = {
+        key: 'gemini-models:gemini-models-weekly',
+        providerWindowId: 'gemini-models:gemini-models-weekly',
+        windowMode: 'fixed',
+        availability: 'active',
+        usedPercent: 2,
+        remainingPercent: 98,
+        cycleStartMs: naturalStartMs,
+        cycleEndMs: naturalEndMs,
+        observedAtMs: resetDetectedAtMs,
+        quotaProgressObservedAtMs: resetDetectedAtMs,
+        currentCycle: {
+          id: 1,
+          activationId: 1,
+          state: 'active',
+          scheduledStartMs: naturalStartMs,
+          scheduledEndMs: naturalEndMs,
+          actualStartMs: naturalStartMs,
+          actualEndMs: null,
+          durationSeconds: 7 * 24 * 3600,
+          boundaryAccuracy: 'exact',
+          endReason: '',
+          parentCycleId: null,
+          forecastEligible: false,
+        },
+        previousCycle: null,
+      };
+      const usageByKey = new Map<string, MonitoringAccountWindowUsageItem>([
+        [
+          accountWindowUsageRequestKey(row.selectionKey, window.key, 'current'),
+          makeUsageItem({
+            row_key: row.selectionKey,
+            window_key: window.key,
+            from_ms: naturalStartMs,
+            to_ms: resetDetectedAtMs,
+            total_requests: 500,
+            total_tokens: 2_800_000_000,
+            total_cost: 983.28,
+            last_seen_ms: resetDetectedAtMs - 1_000,
+          }),
+        ],
+      ]);
+
+      const result = resolveAccountQuotaWindowUsageAndForecast(row, window, usageByKey);
+      expect(result.forecast).toBeNull();
+      expect(result.forecastCost).toBeNull();
+      expect(result.forecastState).toBe('insufficient_evidence');
+    });
+
+    it('rejects truncated Antigravity scheduled previous cycles while tolerating <=60s rollover jitter', () => {
+      const row = makeAntigravityRow();
+      const prevScheduledStartMs = naturalStartMs - 7 * 24 * 3600 * 1000;
+      const buildWindow = (prevActualStartMs: number): AccountQuotaWindowUsagePresentationInput => ({
+        key: 'gemini-models:gemini-models-weekly',
+        providerWindowId: 'gemini-models:gemini-models-weekly',
+        windowMode: 'fixed',
+        availability: 'active',
+        usedPercent: 0,
+        remainingPercent: 100,
+        cycleStartMs: naturalStartMs,
+        cycleEndMs: naturalEndMs,
+        observedAtMs: naturalStartMs + 60_000,
+        quotaProgressObservedAtMs: naturalStartMs + 60_000,
+        currentCycle: {
+          id: 3,
+          activationId: 1,
+          state: 'active',
+          scheduledStartMs: naturalStartMs,
+          scheduledEndMs: naturalEndMs,
+          actualStartMs: naturalStartMs,
+          actualEndMs: null,
+          durationSeconds: 7 * 24 * 3600,
+          boundaryAccuracy: 'exact',
+          endReason: '',
+          parentCycleId: 2,
+          forecastEligible: true,
+        },
+        previousCycle: {
+          id: 2,
+          activationId: 1,
+          state: 'closed',
+          scheduledStartMs: prevScheduledStartMs,
+          scheduledEndMs: naturalStartMs,
+          actualStartMs: prevActualStartMs,
+          actualEndMs: naturalStartMs,
+          durationSeconds: 7 * 24 * 3600,
+          boundaryAccuracy: 'exact',
+          endReason: 'scheduled',
+          parentCycleId: 1,
+          forecastEligible: true,
+        },
+      });
+      const buildUsage = (prevFromMs: number) =>
+        new Map<string, MonitoringAccountWindowUsageItem>([
+          [
+            accountWindowUsageRequestKey(row.selectionKey, 'gemini-models:gemini-models-weekly', 'current'),
+            makeUsageItem({
+              row_key: row.selectionKey,
+              window_key: 'gemini-models:gemini-models-weekly',
+              from_ms: naturalStartMs,
+              to_ms: naturalStartMs + 60_000,
+              total_requests: 0,
+              total_tokens: 0,
+              total_cost: 0,
+              last_seen_ms: null,
+            }),
+          ],
+          [
+            accountWindowUsageRequestKey(row.selectionKey, 'gemini-models:gemini-models-weekly', 'previous'),
+            makeUsageItem({
+              row_key: row.selectionKey,
+              window_key: 'gemini-models:gemini-models-weekly',
+              from_ms: prevFromMs,
+              to_ms: naturalStartMs,
+              total_requests: 120,
+              total_tokens: 1_200_000,
+              total_cost: 120,
+              last_seen_ms: naturalStartMs - 1_000,
+            }),
+          ],
+        ]);
+
+      // Truncated post-reset cycle (started 4 days late) must be rejected.
+      const truncatedStartMs = prevScheduledStartMs + 4 * 24 * 3600 * 1000;
+      const truncatedResult = resolveAccountQuotaWindowUsageAndForecast(
+        row,
+        buildWindow(truncatedStartMs),
+        buildUsage(truncatedStartMs)
+      );
+      expect(truncatedResult.forecast).toBeNull();
+      expect(truncatedResult.forecastState).toBe('insufficient_evidence');
+
+      // Near-scheduled-rollover <= 60s jitter remains eligible.
+      const jitteredStartMs = prevScheduledStartMs + 30_000;
+      const jitteredResult = resolveAccountQuotaWindowUsageAndForecast(
+        row,
+        buildWindow(jitteredStartMs),
+        buildUsage(jitteredStartMs)
+      );
+      expect(jitteredResult.forecast).toMatchObject({ basis: 'previous', cost: 120, tokens: 1_200_000 });
+      expect(jitteredResult.forecastState).toBe('ready');
+    });
+  });
 });

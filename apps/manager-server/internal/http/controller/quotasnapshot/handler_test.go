@@ -101,6 +101,8 @@ func TestHandleWriteAndQueryCustomPluginProviderQuotaSnapshots(t *testing.T) {
 			"windows": [
 				{
 					"provider_window_id": "generic:bucket:chat:5h",
+					"window_label": "总积分",
+					"description": "745 / 838 积分",
 					"window_kind": "5h",
 					"window_mode": "unknown",
 					"model_scope_kind": "family",
@@ -151,6 +153,18 @@ func TestHandleWriteAndQueryCustomPluginProviderQuotaSnapshots(t *testing.T) {
 	}
 	if len(resp.Items) != 1 || resp.Items[0].Provider != "workbuddy" || len(resp.Items[0].Windows) != 2 {
 		t.Fatalf("query response = %#v", resp)
+	}
+	var foundBucket bool
+	for _, window := range resp.Items[0].Windows {
+		if window.ProviderWindowID == "generic:bucket:chat:5h" {
+			foundBucket = true
+			if window.WindowLabel != "总积分" || window.Description != "745 / 838 积分" {
+				t.Fatalf("bucket window = %#v, want label=总积分 description=745 / 838 积分", window)
+			}
+		}
+	}
+	if !foundBucket {
+		t.Fatalf("bucket window missing in response: %#v", resp.Items[0].Windows)
 	}
 
 	for _, rejected := range []string{"summary", "generic", "unknown", "all", "bad/provider"} {

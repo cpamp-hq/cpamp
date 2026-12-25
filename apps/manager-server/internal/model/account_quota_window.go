@@ -54,6 +54,7 @@ type AccountQuotaCycle struct {
 	ParentCycleID      *int64
 	CreatedAtMS        int64
 	UpdatedAtMS        int64
+	CounterDiscontinuous bool
 }
 
 type AccountQuotaWindowState struct {

@@ -14,6 +14,7 @@ import (
 
 type Repository interface {
 	UpsertActive(ctx context.Context, cooldown model.QuotaCooldownUpsert) (model.QuotaCooldown, error)
+	ConfirmClaudeDisable(ctx context.Context, id, generation, disabledAtMS int64, reasonCode string) error
 	ListDue(ctx context.Context, nowMS int64, limit int) ([]model.QuotaCooldown, error)
 	ListActive(ctx context.Context) ([]model.QuotaCooldown, error)
 	GetActiveByID(ctx context.Context, id int64) (model.QuotaCooldown, bool, error)
@@ -355,7 +356,9 @@ func (r *repository) ListDue(ctx context.Context, nowMS int64, limit int) ([]mod
 	if limit <= 0 {
 		limit = 100
 	}
-	rows, err := r.db.QueryContext(ctx, selectQuotaCooldowns+` where status = ? and recover_at_ms <= ? order by recover_at_ms asc, id asc limit ?`, model.QuotaCooldownStatusActive, nowMS, limit)
+	rows, err := r.db.QueryContext(ctx, selectQuotaCooldowns+` where status = ? and recover_at_ms <= ?
+		and (owner <> ? or coalesce(reason_code, '') <> ?) order by recover_at_ms asc, id asc limit ?`,
+		model.QuotaCooldownStatusActive, nowMS, model.QuotaCooldownOwnerClaudeUsage429, model.QuotaCooldownReasonClaudeDisablePending, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -385,6 +388,15 @@ func (r *repository) GetActiveByID(ctx context.Context, id int64) (model.QuotaCo
 		return model.QuotaCooldown{}, false, err
 	}
 	return item, true, nil
+}
+
+// ConfirmClaudeDisable hands recovery authority to a specific, verified disable.
+func (r *repository) ConfirmClaudeDisable(ctx context.Context, id, generation, disabledAtMS int64, reasonCode string) error {
+	return r.casGeneration(ctx, `update quota_cooldowns set pre_disabled_state = 0, reason_code = ?,
+		disabled_at_ms = ?, updated_at_ms = ?, last_error = null where id = ? and owner = ? and status = ?
+		and pre_disabled_state = 1 and reason_code = ? and updated_at_ms = ?`,
+		reasonCode, disabledAtMS, nextUpdatedAtMS(generation), id, model.QuotaCooldownOwnerClaudeUsage429,
+		model.QuotaCooldownStatusActive, model.QuotaCooldownReasonClaudeDisablePending, generation)
 }
 
 func (r *repository) MarkRecovered(ctx context.Context, id int64, expectedUpdatedAtMS int64, recoveredAtMS int64) error {

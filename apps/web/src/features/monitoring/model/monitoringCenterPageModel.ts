@@ -64,6 +64,7 @@ import {
   findCodexProviderWindowMatch,
   resolveCodexUsageQuotaScope,
   resolveGenericQuotaPlanType,
+  sanitizeQuotaDescription,
 } from '@/utils/quota';
 import { getCredentialScopedQuotaState } from '@/utils/quota/credentialScope';
 import {
@@ -1446,13 +1447,14 @@ const buildGenericAccountQuotaWindows = (
         groupName && !bucketLabel.toLowerCase().includes(groupName.toLowerCase())
           ? `${groupName} ${bucketLabel}`
           : bucketLabel;
-      const usageLabel = bucket.description?.trim() || null;
+      const rawDescription = bucket.description?.trim() ?? '';
+      const usageLabel = sanitizeQuotaDescription(bucket.description) ?? null;
       pending.push({
         baseId: `generic:bucket:${groupSegment}:${bucketSegment}`,
         discriminator: JSON.stringify([
           groupName,
           bucketWindow,
-          usageLabel ?? '',
+          rawDescription,
           adjustedResetAtMs ?? bucket.resetTime?.trim() ?? '',
           remainingPercent,
         ]),

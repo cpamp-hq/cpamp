@@ -91,6 +91,7 @@ func cpampLegacyClientKeyWriteReplaced(path, method string) bool {
 		return strings.HasPrefix(trimmed, "/v0/management/api-key-aliases/")
 	}
 }
+
 // writeLegacyRefusal answers one legacy-bridge refusal locally. Nothing is
 // forwarded, so a refused code costs the user's CPA no request.
 func writeLegacyRefusal(w http.ResponseWriter, code string) {
@@ -1029,6 +1030,9 @@ func (a *freshApplication) legacyResource(w http.ResponseWriter, r *http.Request
 		http.Error(w, "resource unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	if resource == "cpamp/status" {
+		parsed.RawQuery = r.URL.RawQuery
+	}
 	clone := r.Clone(r.Context())
 	clone.URL = parsed
 	clone.RequestURI = parsed.RequestURI()
@@ -1424,7 +1428,6 @@ func countYAMLNodesBounded(node *yaml.Node, budget int) (int, bool) {
 	}
 	return total, true
 }
-
 
 func collectStringSliceElements(val any, dst map[string]struct{}) bool {
 	if val == nil {
@@ -1856,6 +1859,8 @@ func legacyBridgePathAllowed(resource, method string) bool {
 		return proxysvc.CPAV8ManagementMethodAllowed("/"+resource, method)
 	}
 	switch resource {
+	case "usage-service/database-maintenance/run", "usage-service/database-maintenance/cancel":
+		return allowed(http.MethodPost)
 	case "usage-service/info":
 		return allowed(http.MethodGet)
 	case "usage-service/config":

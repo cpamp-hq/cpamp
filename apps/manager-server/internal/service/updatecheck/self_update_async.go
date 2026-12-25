@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"io"
 	"log"
 	"net/http"
@@ -13,7 +14,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 )
 
 const (
@@ -166,6 +166,7 @@ func settleActiveBeforeOpen(state persistedActivationState, ls LauncherSlotStatu
 	next.SchemaVersion = activationStateSchemaVersion
 	return next, true
 }
+
 // PreSlotSnapshotWithProgressFunc creates an online SQLite snapshot and emits
 // truthful phase transitions (`snapshotting`, `verifying_snapshot`).
 type PreSlotSnapshotWithProgressFunc func(ctx context.Context, targetVersion string, onPhase func(phase string)) (snapshotDir string, currentSchemaGen int, err error)
@@ -399,6 +400,37 @@ func (s *Service) WithPostFreezeInitHook(initFn func(context.Context) error, aft
 	return s
 }
 
+// WithActivationSettledHook observes terminal reconciliation, not the release request.
+func (s *Service) WithActivationSettledHook(fn func()) {
+	if fn != nil {
+		s.activationSettled.Store(&fn)
+	} else {
+		s.activationSettled.Store(nil)
+	}
+}
+
+func (s *Service) notifyActivationSettled() {
+	if !middleware.IsProcessSelfUpdateHoldActive() {
+		if fn := s.activationSettled.Swap(nil); fn != nil {
+			(*fn)()
+		}
+	}
+}
+
+const defaultSelfUpdateAuthorityBudget = 15 * time.Second
+
+func reserveSelfUpdateAuthority(ctx context.Context, budget time.Duration) (middleware.WriteAuthorityLease, error) {
+	waitCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	if lease, ok := middleware.AcquireSelfUpdateAuthority(waitCtx); ok {
+		return lease, nil
+	}
+	return middleware.WriteAuthorityLease{}, &SelfUpdateError{
+		Code: "slot_busy", Message: "database writes have not settled for the slot operation",
+		HTTPStatus: http.StatusConflict, DefiniteRejection: true,
+	}
+}
+
 func (s *Service) releaseLocalHoldWithPostFreeze(ctx context.Context) bool {
 	if ctx == nil {
 		ctx = context.Background()
@@ -418,8 +450,7 @@ func (s *Service) releaseLocalHoldWithPostFreeze(ctx context.Context) bool {
 	}
 	middleware.ReleaseProcessTrialHold()
 	if afterPtr := s.postFreezeAfterRelease.Load(); afterPtr != nil && *afterPtr != nil {
-		after := *afterPtr
-		go after(ctx)
+		(*afterPtr)(ctx)
 	}
 	return true
 }
@@ -575,6 +606,7 @@ func (s *Service) hasConflictingActivationError() error {
 	s.asyncMu.Lock()
 	corruptDetected := s.ensureAsyncStateLoadedLocked()
 	corrupt := s.asyncStateCorrupt
+	rollbackAttempt := s.rollbackHoldAttemptID
 	var active *persistedActivationRecord
 	if s.asyncState.Active != nil {
 		cp := *s.asyncState.Active
@@ -601,6 +633,14 @@ func (s *Service) hasConflictingActivationError() error {
 			DefiniteRejection: true,
 		}
 	}
+	if rollbackAttempt != "" {
+		return &SelfUpdateError{
+			Code:              "slot_busy",
+			Message:           fmt.Sprintf("slot rollback attempt %s is still active or awaiting confirmation", rollbackAttempt),
+			HTTPStatus:        http.StatusConflict,
+			DefiniteRejection: true,
+		}
+	}
 	if s.activating.Load() {
 		return &SelfUpdateError{
 			Code:              "slot_busy",
@@ -611,6 +651,7 @@ func (s *Service) hasConflictingActivationError() error {
 	}
 	return nil
 }
+
 // RecoverPendingActivation loads the private Manager activation state file on
 // startup BEFORE routes and background workers open writes, cleans up confirmed
 // pre-handoff crashes, reconciles corrupt state against Launcher (M-5), and
@@ -624,7 +665,15 @@ func (s *Service) RecoverPendingActivation(ctx context.Context) {
 		ctx = context.Background()
 	}
 
+	s.recoveryMu.Lock()
+	defer s.recoveryMu.Unlock()
 	s.asyncMu.Lock()
+	if s.asyncClosing || ctx.Err() != nil {
+		s.asyncMu.Unlock()
+		return
+	}
+	s.asyncWG.Add(1)
+	defer s.asyncWG.Done()
 	corruptDetected := s.ensureAsyncStateLoadedLocked()
 	corrupt := s.asyncStateCorrupt
 	var activeCopy *persistedActivationRecord
@@ -640,6 +689,23 @@ func (s *Service) RecoverPendingActivation(ctx context.Context) {
 	}
 
 	launcher, currentVer, _, _, _, _, _, _, _ := s.slotSettings()
+	if runningID != "" {
+		return
+	}
+	if activeCopy == nil && !corrupt && (s.activationSettled.Load() == nil || middleware.IsInitialEnvTrialHoldPending() || launcher == nil) {
+		return
+	}
+	lease, err := reserveSelfUpdateAuthority(ctx, defaultSelfUpdateAuthorityBudget)
+	if err != nil {
+		return
+	}
+	settled := false
+	defer func() {
+		lease.Release()
+		if settled {
+			s.notifyActivationSettled()
+		}
+	}()
 
 	// M-5: Corrupt/unreadable state file must still reconcile against Launcher
 	// and fail-closed with write hold when Launcher is unavailable or active in
@@ -665,7 +731,9 @@ func (s *Service) RecoverPendingActivation(ctx context.Context) {
 			// any deferred post-freeze init and release any pre-engaged startup
 			// hold while keeping asyncStateCorrupt=true so slot mutations remain
 			// blocked until operator inspects the file.
-			if !s.releaseLocalHoldWithPostFreeze(ctx) {
+			released := s.releaseLocalHoldWithPostFreeze(ctx)
+			settled = released && launcherActivationSettled(ls)
+			if !released {
 				s.asyncMu.Lock()
 				s.asyncLocalHold = true
 				s.asyncMu.Unlock()
@@ -674,7 +742,26 @@ func (s *Service) RecoverPendingActivation(ctx context.Context) {
 		return
 	}
 
-	if activeCopy == nil || runningID == activeCopy.AttemptID {
+	if activeCopy == nil {
+		s.asyncMu.Lock()
+		holdOwned := s.asyncLocalHold || s.rollbackHoldAttemptID != "" || s.asyncClosing || s.asyncRunningAttemptID != ""
+		s.asyncMu.Unlock()
+		if holdOwned {
+			return
+		}
+		reconcileCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		ls, err := launcher.Status(reconcileCtx)
+		cancel()
+		if err == nil && launcherActivationSettled(ls) {
+			s.asyncMu.Lock()
+			stillClear := !s.asyncLocalHold && s.rollbackHoldAttemptID == "" && !s.asyncClosing && s.asyncRunningAttemptID == "" && s.asyncState.Active == nil
+			s.asyncMu.Unlock()
+			if stillClear && !middleware.IsInitialEnvTrialHoldPending() {
+				settled = s.releaseLocalHoldWithPostFreeze(ctx)
+			}
+		} else {
+			s.scheduleTrialSettleRetry()
+		}
 		return
 	}
 	active := *activeCopy
@@ -732,7 +819,11 @@ func (s *Service) RecoverPendingActivation(ctx context.Context) {
 		s.markRecoveredUnknown(active.AttemptID, "launcher_unavailable", "launcher status could not be queried during startup reconciliation")
 		return
 	}
-	s.reconcileActiveWithLauncher(ls, currentVer, true)
+	settled = s.reconcileActiveWithLauncher(ls, currentVer, true)
+}
+
+func launcherActivationSettled(ls LauncherSlotStatus) bool {
+	return strings.TrimSpace(ls.ActiveAttemptID) == "" && (ls.State == "none" || ls.State == "committed" || ls.State == "rolled_back")
 }
 
 func (s *Service) markRecoveredUnknown(attemptID, errCode, errMsg string) {
@@ -875,6 +966,16 @@ func (s *Service) activateSlotAsync(ctx context.Context, version, optionalAttemp
 		return SlotActionAccepted{}, &SelfUpdateError{
 			Code:              "activation_state_corrupt",
 			Message:           "slot activation recovery state is unreadable; verify launcher status before activating",
+			HTTPStatus:        http.StatusConflict,
+			DefiniteRejection: true,
+		}
+	}
+	if s.rollbackHoldAttemptID != "" {
+		rollbackAttempt := s.rollbackHoldAttemptID
+		s.asyncMu.Unlock()
+		return SlotActionAccepted{}, &SelfUpdateError{
+			Code:              "slot_busy",
+			Message:           fmt.Sprintf("slot rollback attempt %s is still active or awaiting confirmation", rollbackAttempt),
 			HTTPStatus:        http.StatusConflict,
 			DefiniteRejection: true,
 		}
@@ -1277,6 +1378,12 @@ func (s *Service) runAsyncActivation(
 
 	var releaseFence func()
 	var snapshotDir string
+	lease, err := reserveSelfUpdateAuthority(taskCtx, fenceTimeout)
+	if err != nil {
+		s.finishActiveFailed(attemptID, targetVersion, "slot_busy", "database writes have not settled for the slot operation", nil, "", false)
+		return
+	}
+	defer lease.Release()
 
 	// Stage 1: Quiesce writes and collector.
 	if err := s.updateActivePhase(attemptID, ActivationPhaseQuiescing, nil); err != nil {
@@ -1397,7 +1504,7 @@ func (s *Service) runAsyncActivation(
 	if err := s.updateActivePhase(attemptID, ActivationPhaseActivating, func(rec *persistedActivationRecord) {
 		rec.SnapshotDir = strings.TrimSpace(snapshotDir)
 		rec.HandoffConfirmed = false
-		rec.WriteHoldActive = releaseFence != nil || middleware.IsProcessTrialHoldActive()
+		rec.WriteHoldActive = releaseFence != nil || middleware.IsProcessSelfUpdateHoldActive()
 	}); err != nil {
 		s.finishActiveFailed(attemptID, targetVersion, "activation_state_persist_failed", "failed to persist activation handoff intent", releaseFence, snapshotDir, false)
 		return
@@ -1563,7 +1670,186 @@ func selfUpdateErrCodeAndMsg(err error, fallbackCode string) (string, string) {
 // on committed and differs from target on rolled_back (H-4), and distinguishes
 // Launcher's in-memory pendingSwitch (`state=="trial"` while still on old
 // version) from actual new target trial (`running_version == target_version`).
-func (s *Service) reconcileActiveWithLauncher(ls LauncherSlotStatus, currentVer string, fromStartup bool) {
+func (s *Service) scheduleRollbackHoldReconcile(attemptID string) {
+	if s == nil || strings.TrimSpace(attemptID) == "" {
+		return
+	}
+	s.asyncMu.Lock()
+	if s.asyncClosing || s.rollbackHoldAttemptID != attemptID {
+		s.asyncMu.Unlock()
+		return
+	}
+	lifecycleCtx := s.ensureAsyncLifecycleLocked()
+	s.asyncWG.Add(1)
+	s.asyncMu.Unlock()
+	go func() {
+		defer s.asyncWG.Done()
+		backoff := time.Second
+		confirmedAborted := false
+		for {
+			timer := time.NewTimer(backoff)
+			select {
+			case <-lifecycleCtx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			s.asyncMu.Lock()
+			stillPending := !s.asyncClosing && s.rollbackHoldAttemptID == attemptID
+			s.asyncMu.Unlock()
+			if !stillPending {
+				return
+			}
+			if !confirmedAborted {
+				launcher, _, _, _, _, _, _, _, _ := s.slotSettings()
+				if launcher == nil {
+					return
+				}
+				probeCtx, cancel := context.WithTimeout(lifecycleCtx, 5*time.Second)
+				abortRes, abortErr := launcher.AbortAttempt(probeCtx, attemptID)
+				cancel()
+				if abortErr == nil && strings.TrimSpace(abortRes.AttemptID) == attemptID {
+					switch strings.TrimSpace(abortRes.Outcome) {
+					case LauncherAbortOutcomeAborted:
+						confirmedAborted = true
+					case LauncherAbortOutcomeAccepted:
+						return
+					}
+				}
+			}
+			if confirmedAborted {
+				lease, err := reserveSelfUpdateAuthority(lifecycleCtx, defaultSelfUpdateAuthorityBudget)
+				if err != nil {
+					if lifecycleCtx.Err() != nil {
+						return
+					}
+				} else {
+					s.asyncMu.Lock()
+					if s.rollbackHoldAttemptID == attemptID {
+						s.rollbackHoldAttemptID = ""
+						s.asyncLocalHold = false
+					}
+					stillHeld := s.asyncLocalHold || s.rollbackHoldAttemptID != ""
+					s.asyncMu.Unlock()
+					if !stillHeld && !middleware.IsInitialEnvTrialHoldPending() {
+						middleware.ReleaseProcessTrialHold()
+					}
+					lease.Release()
+					return
+				}
+			}
+			if backoff < 5*time.Second {
+				backoff = min(backoff*2, 5*time.Second)
+			}
+		}
+	}()
+}
+
+func (s *Service) scheduleTrialSettleRetry() {
+	if s == nil || s.activationSettled.Load() == nil || !s.trialSettleRetryActive.CompareAndSwap(false, true) {
+		return
+	}
+	s.asyncMu.Lock()
+	if s.asyncClosing {
+		s.asyncMu.Unlock()
+		s.trialSettleRetryActive.Store(false)
+		return
+	}
+	lifecycleCtx := s.ensureAsyncLifecycleLocked()
+	s.asyncWG.Add(1)
+	s.asyncMu.Unlock()
+	go func() {
+		defer s.asyncWG.Done()
+		defer s.trialSettleRetryActive.Store(false)
+		backoff := time.Second
+		for {
+			timer := time.NewTimer(backoff)
+			select {
+			case <-lifecycleCtx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			if s.activationSettled.Load() == nil {
+				return
+			}
+			s.RecoverPendingActivation(lifecycleCtx)
+			if s.activationSettled.Load() == nil {
+				return
+			}
+			if backoff < 5*time.Second {
+				backoff = min(backoff*2, 5*time.Second)
+			}
+		}
+	}()
+}
+
+func (s *Service) reconcileActiveWithLauncher(ls LauncherSlotStatus, currentVer string, fromStartup bool) (settled bool) {
+	lifecycleCtx := context.Background()
+	if !fromStartup {
+		s.asyncMu.Lock()
+		corruptDetected := s.ensureAsyncStateLoadedLocked()
+		hasActive := s.asyncState.Active != nil
+		pending := !s.asyncClosing && !s.asyncStateCorrupt && hasActive && s.asyncRunningAttemptID == ""
+		needTrialSettle := !s.asyncClosing && !s.asyncStateCorrupt && !hasActive && s.asyncRunningAttemptID == "" &&
+			!s.asyncLocalHold && s.rollbackHoldAttemptID == "" &&
+			s.activationSettled.Load() != nil && !middleware.IsInitialEnvTrialHoldPending() && launcherActivationSettled(ls)
+		if pending || needTrialSettle {
+			lifecycleCtx = s.ensureAsyncLifecycleLocked()
+			s.asyncWG.Add(1)
+		}
+		s.asyncMu.Unlock()
+		if corruptDetected {
+			s.logAsync("[self-update] phase=recover result=state_unreadable code=activation_state_corrupt")
+		}
+		if !pending && !needTrialSettle {
+			return false
+		}
+		defer s.asyncWG.Done()
+		if !s.recoveryMu.TryLock() {
+			return false
+		}
+		defer s.recoveryMu.Unlock()
+		lease, err := reserveSelfUpdateAuthority(lifecycleCtx, defaultSelfUpdateAuthorityBudget)
+		if err != nil {
+			return false
+		}
+		defer func() {
+			lease.Release()
+			if settled {
+				s.notifyActivationSettled()
+			}
+		}()
+		if needTrialSettle {
+			s.asyncMu.Lock()
+			stillEligible := !s.asyncClosing && !s.asyncStateCorrupt && s.asyncState.Active == nil &&
+				s.asyncRunningAttemptID == "" && !s.asyncLocalHold && s.rollbackHoldAttemptID == "" &&
+				s.activationSettled.Load() != nil && !middleware.IsInitialEnvTrialHoldPending()
+			s.asyncMu.Unlock()
+			if !stillEligible {
+				return false
+			}
+			launcher, _, _, _, _, _, _, _, _ := s.slotSettings()
+			if launcher == nil {
+				return false
+			}
+			recheckCtx, cancel := context.WithTimeout(lifecycleCtx, 5*time.Second)
+			freshLS, statusErr := launcher.Status(recheckCtx)
+			cancel()
+			if statusErr != nil || !launcherActivationSettled(freshLS) {
+				return false
+			}
+			s.asyncMu.Lock()
+			stillEligible = !s.asyncClosing && !s.asyncStateCorrupt && s.asyncState.Active == nil &&
+				s.asyncRunningAttemptID == "" && !s.asyncLocalHold && s.rollbackHoldAttemptID == "" &&
+				s.activationSettled.Load() != nil && !middleware.IsInitialEnvTrialHoldPending()
+			s.asyncMu.Unlock()
+			if !stillEligible {
+				return false
+			}
+			return s.releaseLocalHoldWithPostFreeze(lifecycleCtx)
+		}
+	}
 	runningVer := strings.TrimSpace(ls.RunningVersion)
 	if runningVer == "" {
 		runningVer = strings.TrimSpace(currentVer)
@@ -1579,7 +1865,7 @@ func (s *Service) reconcileActiveWithLauncher(ls LauncherSlotStatus, currentVer 
 		if corruptDetected {
 			s.logAsync("[self-update] phase=recover result=state_unreadable code=activation_state_corrupt")
 		}
-		return
+		return false
 	}
 	rec := *s.asyncState.Active
 	// H-3: While runAsyncActivation owns this attempt (including Stage 3
@@ -1587,7 +1873,7 @@ func (s *Service) reconcileActiveWithLauncher(ls LauncherSlotStatus, currentVer 
 	// into History or release the write hold out from under it.
 	if s.asyncRunningAttemptID == rec.AttemptID {
 		s.asyncMu.Unlock()
-		return
+		return false
 	}
 
 	nowStr := s.nowUTC().Format(time.RFC3339Nano)
@@ -1727,12 +2013,14 @@ func (s *Service) reconcileActiveWithLauncher(ls LauncherSlotStatus, currentVer 
 	s.asyncMu.Unlock()
 
 	if releaseLocalHold {
-		if !s.releaseLocalHoldWithPostFreeze(context.Background()) {
+		if !s.releaseLocalHoldWithPostFreeze(lifecycleCtx) {
 			s.asyncMu.Lock()
 			s.asyncLocalHold = true
 			s.asyncMu.Unlock()
+			return false
 		}
 	}
+	return releaseLocalHold
 }
 
 func (s *Service) projectActivationOperation(ls *LauncherSlotStatus, currentVer, queryAttemptID string) *SlotActivationOperation {
@@ -1762,7 +2050,7 @@ func (s *Service) projectActivationOperation(ls *LauncherSlotStatus, currentVer,
 			UpdatedAt:       nowStr,
 			ErrorCode:       "activation_state_corrupt",
 			ErrorMessage:    "slot activation recovery state is unreadable; verify launcher status manually",
-			WriteHoldActive: middleware.IsProcessTrialHoldActive(),
+			WriteHoldActive: middleware.IsProcessSelfUpdateHoldActive(),
 		}
 	}
 
@@ -1770,7 +2058,7 @@ func (s *Service) projectActivationOperation(ls *LauncherSlotStatus, currentVer,
 	if queryAttemptID != "" {
 		if activeCopy != nil && activeCopy.AttemptID == queryAttemptID {
 			op := activeCopy.toOperation()
-			if op.WriteHoldActive || (isUnresolvedHandoffOrRecoveryPhase(op.Phase) && middleware.IsProcessTrialHoldActive()) {
+			if op.WriteHoldActive || (isUnresolvedHandoffOrRecoveryPhase(op.Phase) && middleware.IsProcessSelfUpdateHoldActive()) {
 				op.WriteHoldActive = true
 			}
 			return op

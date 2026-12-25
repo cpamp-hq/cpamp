@@ -246,6 +246,16 @@ func (s *Service) AnalyticsTelemetry(ctx context.Context, req AnalyticsTelemetry
 	tpsMode := normalizeTelemetryTPSMode(req.TPSMode)
 	dimension := normalizeTelemetryDimension(req.Dimension)
 	baseSeed := telemetryQuerySeed(req, tzName, granularity, tpsMode, dimension)
+	filter, _, err := s.buildAnalyticsFilter(ctx, buildFilter(Request{
+		FromMS:           req.FromMS,
+		ToMS:             req.ToMS,
+		SearchQuery:      req.SearchQuery,
+		SearchAPIKeyHash: req.SearchAPIKeyHash,
+		Filters:          req.Filters,
+	}))
+	if err != nil {
+		return nil, err
+	}
 
 	tx, err := s.store.SQLDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -277,14 +287,6 @@ func (s *Service) AnalyticsTelemetry(ctx context.Context, req AnalyticsTelemetry
 	if err != nil {
 		return nil, err
 	}
-
-	filter := buildFilter(Request{
-		FromMS:           req.FromMS,
-		ToMS:             req.ToMS,
-		SearchQuery:      req.SearchQuery,
-		SearchAPIKeyHash: req.SearchAPIKeyHash,
-		Filters:          req.Filters,
-	})
 
 	globalLatency := newBoundedFloatReservoir(telemetryGlobalReservoirCap, deriveTelemetrySeed(baseSeed, "global", "latency"))
 	globalTTFT := newBoundedFloatReservoir(telemetryGlobalReservoirCap, deriveTelemetrySeed(baseSeed, "global", "ttft"))
@@ -396,7 +398,11 @@ func (s *Service) AnalyticsTelemetry(ctx context.Context, req AnalyticsTelemetry
 			ev.ResolvedModel,
 			ev.RequestedModel,
 			ev.AnalyticsModel,
+			ev.ExecutorType,
+			ev.RawProvider,
+			ev.AuthProviderSnapshot,
 			ev.Provider,
+			ev.AuthType,
 			ev.OutputTokens,
 			ev.ReasoningTokens,
 		)
@@ -540,24 +546,15 @@ func (s *Service) AnalyticsTelemetry(ctx context.Context, req AnalyticsTelemetry
 		BaselineMode: BaselineModeUnavailable,
 	}
 	if prevFromMS > 0 {
-		prevFilter := buildFilter(Request{
-			FromMS:           prevFromMS,
-			ToMS:             prevToMS,
-			SearchQuery:      req.SearchQuery,
-			SearchAPIKeyHash: req.SearchAPIKeyHash,
-			Filters:          req.Filters,
-		})
+		prevFilter := filter
+		prevFilter.FromMS, prevFilter.ToMS = prevFromMS, prevToMS
 		prevFilter.AggregateRowLimit = maxTelemetryPreviousBucketRows + 1
 		subHourOffset := locationHasSubHourOffset(loc, prevFromMS, prevToMS)
 		prevRawBucketMS := cubeHourMS
 		if subHourOffset {
 			prevRawBucketMS = cubeQuarterHourMS
 		}
-		useCubeIfReady := !subHourOffset && !hasCubeEventOnlyFilters(AnalyticsCubeRequest{
-			SearchQuery:      req.SearchQuery,
-			SearchAPIKeyHash: req.SearchAPIKeyHash,
-			Filters:          req.Filters,
-		})
+		useCubeIfReady := !subHourOffset && !hasCubeEventOnlyFilters(prevFilter)
 		prevRows, _, prevErr := usageeventrepo.QueryTelemetryDimensionBucketsWithBucketTx(ctx, tx, prevFilter, dimension, useCubeIfReady, prevRawBucketMS)
 		if prevErr != nil {
 			return nil, prevErr
@@ -696,7 +693,11 @@ func telemetryEffectiveOutputTokens(
 	resolvedModel string,
 	requestedModel string,
 	analyticsModel string,
+	executorType string,
+	rawProvider string,
+	providerSnapshot string,
 	provider string,
+	authType string,
 	outputTokens int64,
 	reasoningTokens int64,
 ) int64 {
@@ -709,11 +710,18 @@ func telemetryEffectiveOutputTokens(
 	if reasoningTokens == 0 {
 		return outputTokens
 	}
+	effectiveProvider := rawProvider
+	if effectiveProvider == "" {
+		effectiveProvider = provider
+	}
 	if usage.ReasoningTokensSeparateFromOutput(usage.CacheInputContext{
-		ResolvedModel:  resolvedModel,
-		RequestedModel: requestedModel,
-		DisplayModel:   analyticsModel,
-		Provider:       provider,
+		ResolvedModel:    resolvedModel,
+		RequestedModel:   requestedModel,
+		DisplayModel:     analyticsModel,
+		ExecutorType:     executorType,
+		Provider:         effectiveProvider,
+		ProviderSnapshot: providerSnapshot,
+		AuthType:         authType,
 	}) {
 		return outputTokens + reasoningTokens
 	}

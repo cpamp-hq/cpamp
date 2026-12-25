@@ -29,6 +29,11 @@ type AutomationRuntime struct {
 }
 
 func NewAutomationRuntime(settings *automationsvc.Service, quotaWorker quotaAutomationWorker, accountWorker accountAutomationWorker) *AutomationRuntime {
+	if worker, ok := quotaWorker.(*RateLimitAutoDisableWorker); ok && settings != nil {
+		worker.claudeAdmission = func(ctx context.Context) bool {
+			return settings.RuntimeSettings(ctx).QuotaCooldownEnabled
+		}
+	}
 	handler := &automationUsageHandler{
 		settings:      settings,
 		quotaWorker:   quotaWorker,

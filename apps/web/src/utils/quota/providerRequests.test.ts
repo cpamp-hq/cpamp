@@ -4848,7 +4848,57 @@ describe('fetchAntigravityQuota', () => {
     );
 
     expect(result.groups).toEqual([]);
-    expect(result.quotaInventoryObserved).toBe(true);
+    // Empty models-only fallback recovers from an earlier 403 without asserting
+    // fixed-bucket summary inventory authority (which could deactivate buckets).
+    expect(result.quotaInventoryObserved).toBe(false);
+  });
+
+  it('marks models-only fallback payloads as partial inventory so real summary buckets are not deactivated', async () => {
+    mocks.getSubscription.mockResolvedValue({
+      plan: 'pro',
+      tierName: 'Antigravity Pro',
+      tierId: 'g1-pro-tier',
+    });
+    mocks.request.mockImplementation(async (payload: { url?: string }) => {
+      if (ANTIGRAVITY_QUOTA_SUMMARY_URLS.includes(payload.url ?? '')) {
+        return {
+          statusCode: 503,
+          hasStatusCode: true,
+          header: {},
+          bodyText: '',
+          body: { error: { message: 'summary unavailable' } },
+        };
+      }
+      return {
+        statusCode: 200,
+        hasStatusCode: true,
+        header: {},
+        bodyText: '',
+        body: {
+          models: {
+            'gemini-2.5-pro': {
+              quotaInfo: {
+                remainingFraction: 0.85,
+                resetTime: '2026-07-02T00:00:00Z',
+              },
+            },
+          },
+        },
+      };
+    });
+
+    const result = await fetchAntigravityQuota(
+      {
+        name: 'antigravity-models-fallback.json',
+        type: 'antigravity',
+        authIndex: 'ag-models-fallback',
+        project_id: 'project-fallback',
+      },
+      t
+    );
+
+    expect(result.groups.length).toBeGreaterThan(0);
+    expect(result.quotaInventoryObserved).toBe(false);
   });
 });
 

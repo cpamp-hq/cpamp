@@ -43,6 +43,7 @@ import {
 } from './accountQuotaWindowDefinitions';
 import type { WindowUsageForecast } from './estimateWindowUsage';
 import {
+  requiresConfirmedQuotaLifecycle,
   resolveAccountQuotaWindowUsageAndForecast,
   type AccountQuotaForecastState,
 } from './accountQuotaWindowUsagePresentation';
@@ -648,13 +649,18 @@ const buildQuotaWindows = (
       window,
       windowUsageByKey
     );
+    const trustedCurrentUsage =
+      !usagePresentation.hasTrustedCurrentActual &&
+      (window.snapshotUnavailable === true || requiresConfirmedQuotaLifecycle(row.provider))
+        ? null
+        : usagePresentation.currentUsage;
     return {
       ...window,
       providerWindowId: usagePresentation.providerWindowId,
       resetAtMs,
       resetAccuracy: resetAtMs !== null ? (window.resetAccuracy ?? 'unknown') : 'unknown',
-      usage: usagePresentation.currentUsage,
-      currentUsage: usagePresentation.currentUsage,
+      usage: trustedCurrentUsage,
+      currentUsage: trustedCurrentUsage,
       previousUsage: usagePresentation.previousUsage,
       previousPeriod: usagePresentation.previousPeriod,
       forecast: usagePresentation.forecast,

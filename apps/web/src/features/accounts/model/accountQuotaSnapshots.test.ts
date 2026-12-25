@@ -3486,4 +3486,55 @@ describe('account quota snapshots', () => {
       groupLabel: 'Pro Tier',
     });
   });
+
+  it('restores deterministic Antigravity groupLabel for snapshot-only windows when live quota is absent', () => {
+    const observedAtMs = 1_774_200_000_000;
+    const cycleStartMs = observedAtMs - 2 * 24 * 3600 * 1000;
+    const cycleEndMs = cycleStartMs + 7 * 24 * 3600 * 1000;
+    const snapshots: AccountQuotaSnapshotWindow[] = [
+      {
+        provider_window_id: 'gemini-models:gemini-models-weekly',
+        window_kind: 'weekly',
+        window_mode: 'fixed',
+        model_scope_kind: 'family',
+        model_scope_key: 'gemini',
+        model_ids: [],
+        source: 'api_query',
+        observed_at_ms: observedAtMs,
+        boundary_accuracy: 'exact',
+        duration_seconds: 7 * 24 * 3600,
+        cycle_start_ms: cycleStartMs,
+        cycle_end_ms: cycleEndMs,
+        remaining_percent: 98,
+        used_percent: 2,
+        stale: false,
+        availability: 'active',
+      },
+      {
+        provider_window_id: 'claude-and-gpt-models:claude-and-gpt-models-5h',
+        window_kind: 'five_hour',
+        window_mode: 'fixed',
+        model_scope_kind: 'family',
+        model_scope_key: 'claude_gpt',
+        model_ids: [],
+        source: 'api_query',
+        observed_at_ms: observedAtMs,
+        boundary_accuracy: 'exact',
+        duration_seconds: 5 * 3600,
+        cycle_start_ms: observedAtMs - 3600 * 1000,
+        cycle_end_ms: observedAtMs + 4 * 3600 * 1000,
+        remaining_percent: 100,
+        used_percent: 0,
+        stale: false,
+        availability: 'active',
+      },
+    ];
+    const restored = mergeAccountQuotaSnapshotWindows([], snapshots, {
+      provider: 'antigravity',
+      locale: 'en-US',
+    });
+    const byId = new Map(restored.map((item) => [item.providerWindowId, item]));
+    expect(byId.get('gemini-models:gemini-models-weekly')?.display.groupLabel).toBe('Gemini');
+    expect(byId.get('claude-and-gpt-models:claude-and-gpt-models-5h')?.display.groupLabel).toBe('Claude');
+  });
 });

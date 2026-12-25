@@ -102,6 +102,9 @@ const formatCurrentWindowRange = (
     window.availability !== undefined ||
     window.currentCycle !== undefined ||
     window.previousCycle !== undefined;
+  if (window.snapshotUnavailable === true) {
+    return unconfirmedLabel;
+  }
   if (
     (window.windowMode === 'fixed' || window.windowMode === 'calendar') &&
     hasLifecycleEvidence &&

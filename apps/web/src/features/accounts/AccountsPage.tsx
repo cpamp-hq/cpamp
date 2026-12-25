@@ -306,7 +306,10 @@ import {
   buildAccountSubscriptionPresentation,
   resolveAccountListSubscriptionQuota,
 } from '@/features/accounts/model/accountSubscriptionPresentation';
-import { resolveAccountQuotaWindowUsageAndForecast } from '@/features/accounts/model/accountQuotaWindowUsagePresentation';
+import {
+  requiresConfirmedQuotaLifecycle,
+  resolveAccountQuotaWindowUsageAndForecast,
+} from '@/features/accounts/model/accountQuotaWindowUsagePresentation';
 import { formatCompactNumber, formatCompactUsd, formatUsd } from '@/utils/usage';
 import { formatDateTime } from '@/utils/format';
 import { resolveCredentialIdentity } from '@/utils/authFileCredentialIdentity';
@@ -569,6 +572,22 @@ type AccountQuotaRefreshMode = 'summary' | 'detail';
 
 const getAccountQuotaRefreshKey = (row: AccountRow): string =>
   `${row.provider}:${getQuotaCredentialStoreKey(row.raw)}`;
+
+const getQuotaWindowScopeIdentity = (
+  providerWindowId: string,
+  modelScope: AccountQuotaWindowDefinition['modelScope']
+): string => {
+  const normalizedModels = (modelScope.models ?? [])
+    .map((model) => model.trim().toLowerCase())
+    .filter(Boolean)
+    .sort();
+  return [
+    providerWindowId.trim(),
+    modelScope.kind.trim().toLowerCase(),
+    modelScope.key?.trim().toLowerCase() ?? '',
+    ...normalizedModels,
+  ].join('\u0000');
+};
 
 const getMainListQuotaWindowLimit = (
   layoutMode: AccountsLayoutMode,
@@ -5872,11 +5891,13 @@ export function AccountsPage() {
   const selectEffectiveListDefinitions = useCallback(
     (
       row: AccountRow,
-      localDefinitions: AccountQuotaWindowDefinition[],
+      liveDisplayWindows: AccountQuotaDisplayWindow[],
+      allLiveDefinitions: AccountQuotaWindowDefinition[],
+      fallbackLocalListDefinitions: AccountQuotaWindowDefinition[],
       effectiveDefinitions: AccountQuotaWindowDefinition[] | undefined
     ): AccountQuotaWindowDefinition[] => {
       if (!effectiveDefinitions || effectiveDefinitions.length === 0) {
-        return localDefinitions;
+        return fallbackLocalListDefinitions;
       }
       const activeEffectiveDefinitions = effectiveDefinitions.filter(
         (definition) =>
@@ -5884,33 +5905,64 @@ export function AccountsPage() {
       );
       const candidateDefinitions =
         activeEffectiveDefinitions.length > 0 ? activeEffectiveDefinitions : effectiveDefinitions;
-      const selectedKeys = new Set(localDefinitions.map((definition) => definition.key));
-      const selectedProviderWindowIds = new Set(
-        localDefinitions.map((definition) => definition.providerWindowId)
-      );
-      const matched = candidateDefinitions.filter(
-        (definition) =>
-          selectedKeys.has(definition.key) ||
-          selectedKeys.has(definition.display?.key) ||
-          selectedProviderWindowIds.has(definition.providerWindowId)
-      );
-      if (matched.length > 0) return matched;
-      // When live quota windows are absent, mirror resolveAccountRowContext and
-      // select the main-list windows directly from persisted snapshot definitions.
-      const mergedDisplayWindows = candidateDefinitions.map((definition) => ({
-        ...definition.display,
-        resetAtMs: definition.cycleEndMs ?? definition.display.resetAtMs,
-      }));
+      const mergedByKey = new Map<string, AccountQuotaDisplayWindow>();
+      const consumedKeys = new Set<string>();
+      for (const definition of candidateDefinitions) {
+        mergedByKey.set(definition.display.key, {
+          ...definition.display,
+          resetAtMs: definition.cycleEndMs ?? definition.display.resetAtMs,
+        });
+      }
+      const orderedWindows: AccountQuotaDisplayWindow[] = [];
+      for (const liveWindow of liveDisplayWindows) {
+        const mergedWindow = mergedByKey.get(liveWindow.key);
+        if (mergedWindow) {
+          orderedWindows.push(mergedWindow);
+          consumedKeys.add(liveWindow.key);
+        }
+      }
+      for (const definition of candidateDefinitions) {
+        if (consumedKeys.has(definition.display.key)) continue;
+        const mergedWindow = mergedByKey.get(definition.display.key);
+        if (mergedWindow) {
+          orderedWindows.push(mergedWindow);
+        }
+      }
       const mainListWindows = selectAccountQuotaMainListWindows(
         row,
-        mergedDisplayWindows,
+        orderedWindows,
         getMainListQuotaWindowLimit(effectiveLayoutMode, row)
       );
-      const mainKeys = new Set(mainListWindows.map((window) => window.key));
-      const selectedFromSnapshots = candidateDefinitions.filter(
-        (definition) => mainKeys.has(definition.display.key) || mainKeys.has(definition.key)
-      );
-      return selectedFromSnapshots.length > 0 ? selectedFromSnapshots : localDefinitions;
+      const matched: AccountQuotaWindowDefinition[] = [];
+      const seenDefinitions = new Set<AccountQuotaWindowDefinition>();
+      for (const selectedWindow of mainListWindows) {
+        const selectedScopeIdentity = selectedWindow.modelScope
+          ? getQuotaWindowScopeIdentity(selectedWindow.key, selectedWindow.modelScope)
+          : null;
+        const resolved =
+          candidateDefinitions.find(
+            (definition) =>
+              definition.key === selectedWindow.key || definition.display?.key === selectedWindow.key
+          ) ??
+          (selectedScopeIdentity
+            ? candidateDefinitions.find(
+                (definition) =>
+                  getQuotaWindowScopeIdentity(definition.providerWindowId, definition.modelScope) ===
+                  selectedScopeIdentity
+              )
+            : candidateDefinitions.find(
+                (definition) => definition.providerWindowId === selectedWindow.key
+              )) ??
+          allLiveDefinitions.find(
+            (definition) =>
+              definition.key === selectedWindow.key || definition.display?.key === selectedWindow.key
+          );
+        if (resolved && !seenDefinitions.has(resolved)) {
+          seenDefinitions.add(resolved);
+          matched.push(resolved);
+        }
+      }
+      return matched.length > 0 ? matched : fallbackLocalListDefinitions;
     },
     [effectiveLayoutMode]
   );
@@ -5948,20 +6000,27 @@ export function AccountsPage() {
   const listQuotaWindowsByRowKey = useMemo(() => {
     const result = new Map<string, AccountQuotaWindowDefinition[]>();
     for (const row of pageRows) {
-      const localDefinitions = localListQuotaWindowsByRowKey.get(row.selectionKey) ?? [];
-      // Claude list rows consume the same merged lifecycle as the detail
-      // quota tab so current-cycle usage and forecast share one generation.
-      if (row.provider === CLAUDE_CONFIG.type) {
+      const localListDefinitions = localListQuotaWindowsByRowKey.get(row.selectionKey) ?? [];
+      const allLiveDefinitions =
+        quotaWindowDefinitionsByRowKey.get(row.selectionKey) ?? localListDefinitions;
+      const liveDisplayWindows =
+        quotaDisplayWindowsByRowKey.get(row.selectionKey) ??
+        allLiveDefinitions.map((definition) => definition.display);
+      // Claude and Antigravity list rows consume the same merged lifecycle as
+      // the detail quota tab so current-cycle usage and forecast share one generation.
+      if (requiresConfirmedQuotaLifecycle(row.provider)) {
         result.set(
           row.selectionKey,
           selectEffectiveListDefinitions(
             row,
-            localDefinitions,
+            liveDisplayWindows,
+            allLiveDefinitions,
+            localListDefinitions,
             effectiveQuotaWindowDefinitionsByRowKey.get(row.selectionKey)
           )
         );
       } else {
-        result.set(row.selectionKey, localDefinitions);
+        result.set(row.selectionKey, localListDefinitions);
       }
     }
     return result;
@@ -5969,6 +6028,8 @@ export function AccountsPage() {
     effectiveQuotaWindowDefinitionsByRowKey,
     localListQuotaWindowsByRowKey,
     pageRows,
+    quotaDisplayWindowsByRowKey,
+    quotaWindowDefinitionsByRowKey,
     selectEffectiveListDefinitions,
   ]);
   const isListQueryContextMatching = useMemo(() => {
@@ -6023,9 +6084,15 @@ export function AccountsPage() {
   const listWindowUsageDefinitionsSignature = useMemo(() => {
     const payload = pageRows.map((row) => {
       const definitions = localListQuotaWindowsByRowKey.get(row.selectionKey) ?? [];
-      const isClaude = row.provider === CLAUDE_CONFIG.type;
+      const tracksLifecycle = requiresConfirmedQuotaLifecycle(row.provider);
+      const fullDefinitions = tracksLifecycle
+        ? (quotaWindowDefinitionsByRowKey.get(row.selectionKey) ?? definitions)
+        : null;
       return {
         rowKey: row.selectionKey,
+        ...(tracksLifecycle
+          ? { layoutLimit: getMainListQuotaWindowLimit(effectiveLayoutMode, row) }
+          : {}),
         definitions: definitions.map((def) => ({
           key: def.key,
           providerWindowId: def.providerWindowId,
@@ -6037,15 +6104,34 @@ export function AccountsPage() {
           durationSeconds: def.durationSeconds,
           stale: def.stale,
           availability: def.availability,
-          // Claude reset grants can drop usedPercent within the same natural
-          // reset boundary; track usedPercent without observedAtMs so batch
-          // quota refreshes do not trigger redundant N+1 snapshot sync bursts.
-          ...(isClaude ? { usedPercent: def.usedPercent } : {}),
+          // Claude/Antigravity mid-cycle resets can drop usedPercent within the
+          // same natural reset boundary; track usedPercent without observedAtMs
+          // so batch quota refreshes do not trigger redundant N+1 sync bursts.
+          ...(tracksLifecycle ? { usedPercent: def.usedPercent } : {}),
         })),
+        // Track full local definitions (e.g. hidden weekly buckets on compact
+        // cards) so non-visible quota counter changes still persist snapshots.
+        ...(fullDefinitions
+          ? {
+              lifecycleDefinitions: fullDefinitions.map((def) => ({
+                key: def.key,
+                providerWindowId: def.providerWindowId,
+                modelScope: def.modelScope,
+                cycleStartMs: def.cycleStartMs,
+                cycleEndMs: def.cycleEndMs,
+                usedPercent: def.usedPercent,
+              })),
+            }
+          : {}),
       };
     });
     return JSON.stringify(payload);
-  }, [localListQuotaWindowsByRowKey, pageRows]);
+  }, [
+    effectiveLayoutMode,
+    localListQuotaWindowsByRowKey,
+    pageRows,
+    quotaWindowDefinitionsByRowKey,
+  ]);
   const listWindowUsageAutoContextKey = useMemo(
     () =>
       JSON.stringify({
@@ -9616,23 +9702,28 @@ export function AccountsPage() {
     const currentPageKeys = pageRows.map((r) => r.selectionKey);
 
     try {
-      // Reuse the detail quota-snapshot coordination for Claude list rows only,
-      // keeping request volume bounded to the visible page and existing refresh
-      // triggers without adding independent background polling.
-      const claudeRows = pageRows.filter((row) => row.provider === CLAUDE_CONFIG.type);
+      // Reuse the detail quota-snapshot coordination for Claude and Antigravity
+      // list rows, keeping request volume bounded to the visible page and
+      // existing refresh triggers without adding independent background polling.
+      const lifecycleSyncRows = pageRows.filter((row) =>
+        requiresConfirmedQuotaLifecycle(row.provider)
+      );
       const effectiveListDefinitionsByRowKey = new Map(listQuotaWindowsByRowKey);
-      if (claudeRows.length > 0) {
+      if (lifecycleSyncRows.length > 0) {
         const snapshotSync = await synchronizeAccountQuotaSnapshots(
-          claudeRows,
+          lifecycleSyncRows,
           controller,
           isCurrentRequest
         );
         if (!isCurrentRequest()) return;
         if (snapshotSync) {
-          for (const row of claudeRows) {
+          for (const row of lifecycleSyncRows) {
             const localDefinitions = quotaWindowDefinitionsByRowKey.get(row.selectionKey) ?? [];
             const localListDefinitions =
               localListQuotaWindowsByRowKey.get(row.selectionKey) ?? [];
+            const liveDisplayWindows =
+              quotaDisplayWindowsByRowKey.get(row.selectionKey) ??
+              localDefinitions.map((definition) => definition.display);
             const snapshotWindows =
               snapshotSync.windowsByRowKey.get(row.selectionKey) ??
               quotaSnapshotWindowsByRowKey.get(row.selectionKey) ??
@@ -9647,7 +9738,13 @@ export function AccountsPage() {
               : merged;
             effectiveListDefinitionsByRowKey.set(
               row.selectionKey,
-              selectEffectiveListDefinitions(row, localListDefinitions, effectiveDefinitions)
+              selectEffectiveListDefinitions(
+                row,
+                liveDisplayWindows,
+                localDefinitions,
+                localListDefinitions,
+                effectiveDefinitions
+              )
             );
           }
         }
@@ -9709,6 +9806,7 @@ export function AccountsPage() {
     managerStorageAvailable,
     mergeQuotaSnapshotWindowsForRow,
     pageRows,
+    quotaDisplayWindowsByRowKey,
     quotaSnapshotWindowsByRowKey,
     quotaWindowDefinitionsByRowKey,
     selectEffectiveListDefinitions,
@@ -13957,7 +14055,7 @@ export function AccountsPage() {
         (windowUsageData.forecastState === 'insufficient_evidence' &&
           (hasActual ||
             quotaDefinition?.snapshotUnavailable === true ||
-            (row.provider === CLAUDE_CONFIG.type &&
+            (requiresConfirmedQuotaLifecycle(row.provider) &&
               typeof effectiveUsedPercent === 'number' &&
               effectiveUsedPercent > 0))));
     const degradedForecastDetail = !showDegradedForecast
@@ -14184,10 +14282,20 @@ export function AccountsPage() {
           : targetListDefinitions && targetListDefinitions.length > 0
             ? targetListDefinitions
             : effectiveQuotaWindowDefinitionsByRowKey.get(targetRow.selectionKey);
+      const windowScopeIdentity = window.modelScope
+        ? getQuotaWindowScopeIdentity(window.key, window.modelScope)
+        : null;
       return (
         definitions?.find(
           (definition) => definition.key === window.key || definition.display?.key === window.key
-        ) ?? definitions?.find((definition) => definition.providerWindowId === window.key)
+        ) ??
+        (windowScopeIdentity
+          ? definitions?.find(
+              (definition) =>
+                getQuotaWindowScopeIdentity(definition.providerWindowId, definition.modelScope) ===
+                windowScopeIdentity
+            )
+          : definitions?.find((definition) => definition.providerWindowId === window.key))
       );
     };
     const quotaCooldown = quotaCooldownsByRowKey.get(row.selectionKey)?.[0] ?? null;

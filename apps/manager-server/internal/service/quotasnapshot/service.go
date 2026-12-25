@@ -1258,6 +1258,7 @@ func quotaCycleResponse(cycle *model.AccountQuotaCycle, current bool) *Cycle {
 	}
 	reliableBoundary := cycle.BoundaryAccuracy == "exact" || cycle.BoundaryAccuracy == "derived"
 	forecastEligible := reliableBoundary &&
+		!cycle.CounterDiscontinuous &&
 		((current && cycle.State == "active" && cycle.ScheduledEndMS != nil) ||
 			(!current && cycle.EndReason == "scheduled"))
 	return &Cycle{

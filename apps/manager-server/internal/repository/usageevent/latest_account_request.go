@@ -3,6 +3,8 @@ package usageevent
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"slices"
 	"sort"
 	"strings"
 
@@ -10,8 +12,9 @@ import (
 )
 
 const (
-	latestRequestAuthFileIndex = "idx_usage_events_latest_request_auth_file"
-	latestRequestSourceIndex   = "idx_usage_events_latest_request_source"
+	latestRequestAuthFileIndex   = "idx_usage_events_latest_request_auth_file"
+	latestRequestSourceIndex     = "idx_usage_events_latest_request_source"
+	latestRequestTargetBatchSize = 100
 )
 
 // snapshotLatestRequestByFileAndIndexSQL is the indexed Top-N path for a
@@ -61,6 +64,13 @@ type LatestAccountRequestQuery struct {
 	AuthAccountIDSnapshot string
 	AuthProjectIDSnapshot string
 	AccountSnapshot       string
+	// Timestamp bounds are inclusive; nil means unbounded.
+	MinTimestampMS *int64
+	MaxTimestampMS *int64
+	// MatchProvider restricts a server-resolved file locator to its provider.
+	MatchProvider bool
+	// RequireAuthIndex prevents a lineage locator from matching blank event indices.
+	RequireAuthIndex bool
 }
 
 // LatestAccountRequest contains the safe diagnostics needed by the credential
@@ -132,7 +142,7 @@ func (r *repository) recentAccountRequestsIndexed(
 	targets []LatestAccountRequestQuery,
 	limit int,
 ) ([]LatestAccountRequest, error) {
-	requests := make([]LatestAccountRequest, 0, len(targets)*limit)
+	requests := newLatestRequestGroups()
 	for _, target := range targets {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -148,12 +158,12 @@ func (r *repository) recentAccountRequestsIndexed(
 				ctx,
 				target.RequestIndex,
 				limit,
-				authIndexLatestRequestPredicates(authIndex, provider),
+				withLatestRequestBounds(authIndexLatestRequestPredicates(authIndex, provider), target),
 			)
 			if err != nil {
 				return nil, err
 			}
-			requests = append(requests, mergeRecentAccountRequests(limit, byAuthIndex)...)
+			requests.add(target.RequestIndex, limit, byAuthIndex)
 			continue
 		}
 		snapshot, err := r.recentAccountRequestsByPredicates(
@@ -180,9 +190,9 @@ func (r *repository) recentAccountRequestsIndexed(
 		if err != nil {
 			return nil, err
 		}
-		requests = append(requests, mergeRecentAccountRequests(limit, snapshot, legacy)...)
+		requests.add(target.RequestIndex, limit, snapshot, legacy)
 	}
-	return requests, nil
+	return requests.results(), nil
 }
 
 func withLatestRequestIdentity(
@@ -190,20 +200,41 @@ func withLatestRequestIdentity(
 	target LatestAccountRequestQuery,
 ) []latestRequestPredicate {
 	identitySQL, identityArgs := latestRequestIdentityPredicate(target)
-	if identitySQL == "" {
+	if target.MatchProvider {
+		identitySQL += " and " + NormalizedEventProviderSQL("e.") + " = ?"
+		identityArgs = append(identityArgs, normalizeLatestRequestProvider(target.Provider))
+	}
+	return withLatestRequestBounds(appendLatestRequestPredicate(predicates, identitySQL, identityArgs), target)
+}
+
+// NormalizedEventProviderSQL prefers the credential snapshot to the request provider.
+func NormalizedEventProviderSQL(prefix string) string {
+	return NormalizedProviderCaseSQL("coalesce(nullif(trim(" + prefix + "auth_provider_snapshot), ''), " + prefix + "provider, '')")
+}
+
+func withLatestRequestBounds(predicates []latestRequestPredicate, target LatestAccountRequestQuery) []latestRequestPredicate {
+	var sql string
+	var args []any
+	if target.MinTimestampMS != nil {
+		sql += " and e.timestamp_ms >= ?"
+		args = append(args, *target.MinTimestampMS)
+	}
+	if target.MaxTimestampMS != nil {
+		sql += " and e.timestamp_ms <= ?"
+		args = append(args, *target.MaxTimestampMS)
+	}
+	return appendLatestRequestPredicate(predicates, sql, args)
+}
+
+func appendLatestRequestPredicate(predicates []latestRequestPredicate, sql string, args []any) []latestRequestPredicate {
+	if sql == "" {
 		return predicates
 	}
-	result := make([]latestRequestPredicate, 0, len(predicates))
-	for _, predicate := range predicates {
-		args := make([]any, 0, len(predicate.args)+len(identityArgs))
-		args = append(args, predicate.args...)
-		args = append(args, identityArgs...)
-		result = append(result, latestRequestPredicate{
-			sql:  predicate.sql + identitySQL,
-			args: args,
-		})
+	for i := range predicates {
+		predicates[i].sql += sql
+		predicates[i].args = append(predicates[i].args, args...)
 	}
-	return result
+	return predicates
 }
 
 func latestRequestIdentityPredicate(target LatestAccountRequestQuery) (string, []any) {
@@ -316,7 +347,19 @@ func normalizeLatestRequestProvider(value string) string {
 	}
 }
 
-func normalizedProviderCaseSQL(expr string) string {
+// NormalizeProviderFilterValues normalizes and deduplicates provider selectors.
+func NormalizeProviderFilterValues(values []string) []string {
+	var normalized []string
+	for _, value := range values {
+		if provider := normalizeLatestRequestProvider(value); provider != "" && !slices.Contains(normalized, provider) {
+			normalized = append(normalized, provider)
+		}
+	}
+	return normalized
+}
+
+// NormalizedProviderCaseSQL applies the same provider aliases as NormalizeProviderFilterValues.
+func NormalizedProviderCaseSQL(expr string) string {
 	norm := `lower(replace(trim(` + expr + `), '_', '-'))`
 	return `(case
 		when ` + norm + ` in ('x-ai', 'grok') then 'xai'
@@ -338,7 +381,7 @@ func snapshotLatestRequestPredicates(authFileSnapshot, authIndex string) []lates
 func authIndexLatestRequestPredicates(authIndex, provider string) []latestRequestPredicate {
 	// Keep e.auth_index equality candidates indexable by idx_usage_events_auth_index
 	// while restricting to API-key rows without an auth_file_snapshot or OAuth account identity.
-	providerSQL := ` and ` + normalizedProviderCaseSQL(`coalesce(nullif(trim(e.auth_provider_snapshot), ''), e.provider, '')`) + ` = ?`
+	providerSQL := ` and ` + NormalizedEventProviderSQL("e.") + ` = ?`
 	noFileFilter := ` and (e.auth_file_snapshot is null or e.auth_file_snapshot = '')` +
 		` and coalesce(trim(e.auth_account_id_snapshot), '') = ''`
 	variants := uniqueAuthIndexVariants(authIndex)
@@ -421,19 +464,7 @@ func (r *repository) recentAccountRequestsByPredicate(
 	predicate latestRequestPredicate,
 ) ([]rankedAccountRequest, error) {
 	args := append(append([]any{}, predicate.args...), limit)
-	rows, err := r.db.QueryContext(ctx, `select
-	e.id,
-	e.timestamp_ms,
-	e.failed,
-	e.fail_status_code,
-	coalesce(e.fail_summary, ''),
-	coalesce(e.header_error_kind, ''),
-	coalesce(e.header_error_code, ''),
-	coalesce(e.header_trace_id, '')
-from usage_events e
-where `+predicate.sql+`
-order by e.timestamp_ms desc, e.id desc
-limit ?`, args...)
+	rows, err := r.db.QueryContext(ctx, latestRequestByPredicateSQL(predicate), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -462,9 +493,26 @@ limit ?`, args...)
 	return requests, rows.Err()
 }
 
-func buildLatestRequestTargetValues(targets []LatestAccountRequestQuery) (string, []any) {
-	values := make([]string, 0, len(targets))
-	args := make([]any, 0, len(targets)*8)
+func latestRequestByPredicateSQL(predicate latestRequestPredicate) string {
+	return `select
+	e.id,
+	e.timestamp_ms,
+	e.failed,
+	e.fail_status_code,
+	coalesce(e.fail_summary, ''),
+	coalesce(e.header_error_kind, ''),
+	coalesce(e.header_error_code, ''),
+	coalesce(e.header_trace_id, '')
+from usage_events e
+where ` + predicate.sql + `
+order by e.timestamp_ms desc, e.id desc
+limit ?`
+}
+
+// JSON targets keep even a large group of overlapping branches in one SQL
+// query, so that the bucket UNION deduplicates before counting.
+func buildLatestRequestTargetValues(targets []LatestAccountRequestQuery) (string, bool) {
+	values := make([][]any, 0, len(targets))
 	for _, target := range targets {
 		authFileSnapshot := strings.TrimSpace(target.AuthFileSnapshot)
 		authIndex := strings.TrimSpace(target.AuthIndex)
@@ -484,9 +532,7 @@ func buildLatestRequestTargetValues(targets []LatestAccountRequestQuery) (string
 				identityMode = 1
 			}
 		}
-		values = append(values, "(?, ?, ?, ?, ?, ?, ?, ?)")
-		args = append(
-			args,
+		values = append(values, []any{
 			target.RequestIndex,
 			authFileSnapshot,
 			authIndex,
@@ -495,9 +541,32 @@ func buildLatestRequestTargetValues(targets []LatestAccountRequestQuery) (string
 			member,
 			strings.TrimSpace(target.AuthProjectIDSnapshot),
 			identityMode,
-		)
+			target.MinTimestampMS,
+			target.MaxTimestampMS,
+			target.MatchProvider,
+			target.RequireAuthIndex,
+		})
 	}
-	return strings.Join(values, ","), args
+	encoded, _ := json.Marshal(values)
+	return string(encoded), len(values) > 0
+}
+
+const latestRequestTargetsCTE = `with credential_targets as (
+	select json_extract(value, '$[0]') as request_index,
+		json_extract(value, '$[1]') as auth_file_snapshot, json_extract(value, '$[2]') as auth_index,
+		json_extract(value, '$[3]') as provider, json_extract(value, '$[4]') as workspace_id,
+		json_extract(value, '$[5]') as member, json_extract(value, '$[6]') as project_id,
+		json_extract(value, '$[7]') as identity_mode, json_extract(value, '$[8]') as min_timestamp_ms,
+		json_extract(value, '$[9]') as max_timestamp_ms, json_extract(value, '$[10]') as match_provider,
+		json_extract(value, '$[11]') as require_auth_index
+	from json_each(?)
+)`
+
+const latestRequestBatchedBounds = `(t.min_timestamp_ms is null or e.timestamp_ms >= t.min_timestamp_ms)
+	and (t.max_timestamp_ms is null or e.timestamp_ms <= t.max_timestamp_ms)`
+
+func latestRequestBatchedFileFilters() string {
+	return latestRequestBatchedBounds + " and (t.match_provider = 0 or " + NormalizedEventProviderSQL("e.") + " = t.provider) and " + latestRequestBatchedIdentityPredicate("t", "e")
 }
 
 func (r *repository) recentAccountRequestsBatched(
@@ -505,18 +574,31 @@ func (r *repository) recentAccountRequestsBatched(
 	targets []LatestAccountRequestQuery,
 	limit int,
 ) ([]LatestAccountRequest, error) {
-	valuesSQL, targetArgs := buildLatestRequestTargetValues(targets)
-	if valuesSQL == "" {
-		return []LatestAccountRequest{}, nil
+	requests := newLatestRequestGroups()
+	for batch := range slices.Chunk(targets, latestRequestTargetBatchSize) {
+		rows, err := r.recentAccountRequestsBatch(ctx, batch, limit)
+		if err != nil {
+			return nil, err
+		}
+		for len(rows) > 0 {
+			index := rows[0].RequestIndex
+			end := 1
+			for end < len(rows) && rows[end].RequestIndex == index {
+				end++
+			}
+			requests.add(index, limit, rows[:end])
+			rows = rows[end:]
+		}
 	}
-	args := make([]any, 0, len(targetArgs)+1)
-	args = append(args, targetArgs...)
-	args = append(args, limit)
-	rows, err := r.db.QueryContext(ctx, `with credential_targets(
-	request_index, auth_file_snapshot, auth_index, provider, workspace_id, member, project_id, identity_mode
-) as (
-	values `+valuesSQL+`
-), snapshot_candidates as (
+	return requests.results(), nil
+}
+
+func (r *repository) recentAccountRequestsBatch(ctx context.Context, targets []LatestAccountRequestQuery, limit int) ([]rankedAccountRequest, error) {
+	encoded, ok := buildLatestRequestTargetValues(targets)
+	if !ok {
+		return nil, nil
+	}
+	rows, err := r.db.QueryContext(ctx, latestRequestTargetsCTE+`, snapshot_candidates as (
 	select
 		t.request_index,
 		e.id,
@@ -532,7 +614,7 @@ func (r *repository) recentAccountRequestsBatched(
 		on t.auth_file_snapshot <> ''
 		and e.auth_file_snapshot collate nocase = t.auth_file_snapshot
 		and coalesce(e.auth_index, '') collate nocase = t.auth_index
-		and `+latestRequestBatchedIdentityPredicate("t", "e")+`
+		and `+latestRequestBatchedFileFilters()+`
 ), legacy_source_candidates as (
 	select
 		t.request_index,
@@ -550,7 +632,7 @@ func (r *repository) recentAccountRequestsBatched(
 		and coalesce(e.auth_file_snapshot, '') = ''
 		and e.source collate nocase = t.auth_file_snapshot
 		and coalesce(e.auth_index, '') collate nocase = t.auth_index
-		and `+latestRequestBatchedIdentityPredicate("t", "e")+`
+		and `+latestRequestBatchedFileFilters()+`
 ), auth_index_candidates as (
 	select
 		t.request_index,
@@ -569,16 +651,18 @@ func (r *repository) recentAccountRequestsBatched(
 		and coalesce(e.auth_file_snapshot, '') = ''
 		and coalesce(trim(e.auth_account_id_snapshot), '') = ''
 		and e.auth_index collate nocase = t.auth_index
-		and ` + normalizedProviderCaseSQL(`coalesce(nullif(trim(e.auth_provider_snapshot), ''), e.provider, '')`) + ` = t.provider
+		and `+NormalizedEventProviderSQL("e.")+` = t.provider
+		and `+latestRequestBatchedBounds+`
  ), candidates as (
 	select * from snapshot_candidates
-	union all
+	union
 	select * from legacy_source_candidates
-	union all
+	union
 	select * from auth_index_candidates
 ), ranked as (
 	select
 		request_index,
+		id,
 		timestamp_ms,
 		failed,
 		fail_status_code,
@@ -594,6 +678,7 @@ func (r *repository) recentAccountRequestsBatched(
 )
 select
 	request_index,
+	id,
 	timestamp_ms,
 	failed,
 	fail_status_code,
@@ -603,18 +688,19 @@ select
 	header_trace_id
 from ranked
 where row_number <= ?
-order by request_index, row_number`, args...)
+order by request_index, row_number`, encoded, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	requests := make([]LatestAccountRequest, 0, (len(targetArgs)/8)*limit)
+	requests := make([]rankedAccountRequest, 0, len(targets)*limit)
 	for rows.Next() {
-		var request LatestAccountRequest
+		var request rankedAccountRequest
 		var failed int
 		if err := rows.Scan(
 			&request.RequestIndex,
+			&request.id,
 			&request.TimestampMS,
 			&failed,
 			&request.FailStatusCode,
@@ -631,16 +717,32 @@ order by request_index, row_number`, args...)
 	return requests, rows.Err()
 }
 
-func mergeRecentAccountRequests(limit int, parts ...[]rankedAccountRequest) []LatestAccountRequest {
-	merged := mergeRankedAccountRequests(limit, parts...)
-	if len(merged) == 0 {
-		return nil
+type latestRequestGroups struct {
+	byIndex map[int][]rankedAccountRequest
+	order   []int
+}
+
+func newLatestRequestGroups() *latestRequestGroups {
+	return &latestRequestGroups{byIndex: make(map[int][]rankedAccountRequest)}
+}
+
+func (g *latestRequestGroups) add(index, limit int, parts ...[]rankedAccountRequest) {
+	if current, ok := g.byIndex[index]; ok {
+		parts = append(parts, current)
+	} else {
+		g.order = append(g.order, index)
 	}
-	requests := make([]LatestAccountRequest, len(merged))
-	for i, request := range merged {
-		requests[i] = request.LatestAccountRequest
+	g.byIndex[index] = mergeRankedAccountRequests(limit, parts...)
+}
+
+func (g *latestRequestGroups) results() []LatestAccountRequest {
+	var out []LatestAccountRequest
+	for _, index := range g.order {
+		for _, row := range g.byIndex[index] {
+			out = append(out, row.LatestAccountRequest)
+		}
 	}
-	return requests
+	return out
 }
 
 func mergeRankedAccountRequests(limit int, parts ...[]rankedAccountRequest) []rankedAccountRequest {
@@ -661,10 +763,18 @@ func mergeRankedAccountRequests(limit int, parts ...[]rankedAccountRequest) []ra
 		}
 		return merged[i].id > merged[j].id
 	})
-	if len(merged) > limit {
-		merged = merged[:limit]
+	// An event has one timestamp, so duplicate IDs are adjacent after sorting.
+	kept := merged[:0]
+	for _, row := range merged {
+		if len(kept) > 0 && kept[len(kept)-1].id == row.id {
+			continue
+		}
+		kept = append(kept, row)
+		if len(kept) == limit {
+			break
+		}
 	}
-	return merged
+	return kept
 }
 
 func (r *repository) RecentAccountRequestBuckets(
@@ -675,21 +785,41 @@ func (r *repository) RecentAccountRequestBuckets(
 	if len(targets) == 0 || bucketMS <= 0 || toMS <= fromMS {
 		return []AccountRecentBucketRow{}, nil
 	}
-	const targetBatchSize = 100
-	result := make([]AccountRecentBucketRow, 0, len(targets)*4)
-	for start := 0; start < len(targets); start += targetBatchSize {
-		if err := ctx.Err(); err != nil {
+	// Never split a logical request across batches: an event can match several
+	// of its branches and must be counted once, even for oversized groups.
+	groups := make(map[int][]LatestAccountRequestQuery)
+	var order []int
+	for _, target := range targets {
+		if (target.MaxTimestampMS != nil && *target.MaxTimestampMS < fromMS) ||
+			(target.MinTimestampMS != nil && *target.MinTimestampMS >= toMS) {
+			continue
+		}
+		if _, exists := groups[target.RequestIndex]; !exists {
+			order = append(order, target.RequestIndex)
+		}
+		groups[target.RequestIndex] = append(groups[target.RequestIndex], target)
+	}
+	result := make([]AccountRecentBucketRow, 0, len(order)*4)
+	batch := make([]LatestAccountRequestQuery, 0, latestRequestTargetBatchSize)
+	flush := func() error {
+		rows, err := r.recentAccountRequestBucketsBatch(ctx, batch, fromMS, toMS, bucketMS)
+		result = append(result, rows...)
+		batch = batch[:0]
+		return err
+	}
+	for _, index := range order {
+		group := groups[index]
+		if len(batch) > 0 && len(batch)+len(group) > latestRequestTargetBatchSize {
+			if err := flush(); err != nil {
+				return nil, err
+			}
+		}
+		batch = append(batch, group...)
+	}
+	if len(batch) > 0 {
+		if err := flush(); err != nil {
 			return nil, err
 		}
-		end := start + targetBatchSize
-		if end > len(targets) {
-			end = len(targets)
-		}
-		batchRows, err := r.recentAccountRequestBucketsBatch(ctx, targets[start:end], fromMS, toMS, bucketMS)
-		if err != nil {
-			return nil, err
-		}
-		result = append(result, batchRows...)
 	}
 	return result, nil
 }
@@ -699,15 +829,12 @@ func (r *repository) recentAccountRequestBucketsBatch(
 	targets []LatestAccountRequestQuery,
 	fromMS, toMS, bucketMS int64,
 ) ([]AccountRecentBucketRow, error) {
-	valuesSQL, targetArgs := buildLatestRequestTargetValues(targets)
-	if valuesSQL == "" {
-		return []AccountRecentBucketRow{}, nil
+	encoded, ok := buildLatestRequestTargetValues(targets)
+	if !ok {
+		return nil, nil
 	}
-	identityPredicate := latestRequestBatchedIdentityPredicate("t", "e")
-	query := `
-with credential_targets(request_index, auth_file_snapshot, auth_index, provider, workspace_id, member, project_id, identity_mode) as (
-	values ` + valuesSQL + `
-), snapshot_candidates as (
+	fileFilters := latestRequestBatchedFileFilters()
+	query := latestRequestTargetsCTE + `, snapshot_candidates as (
 	select
 		t.request_index,
 		e.id,
@@ -721,10 +848,10 @@ with credential_targets(request_index, auth_file_snapshot, auth_index, provider,
 		and e.auth_file_snapshot collate nocase = t.auth_file_snapshot
 		and (
 			t.auth_index = ''
-			or coalesce(e.auth_index, '') = ''
+			or (t.require_auth_index = 0 and coalesce(e.auth_index, '') = '')
 			or e.auth_index collate nocase = t.auth_index
 		)
-		and ` + identityPredicate + `
+		and ` + fileFilters + `
 ), legacy_source_candidates as (
 	select
 		t.request_index,
@@ -742,10 +869,10 @@ with credential_targets(request_index, auth_file_snapshot, auth_index, provider,
 		and (e.auth_label_snapshot is null or lower(trim(e.source)) <> lower(trim(e.auth_label_snapshot)))
 		and (
 			t.auth_index = ''
-			or coalesce(e.auth_index, '') = ''
+			or (t.require_auth_index = 0 and coalesce(e.auth_index, '') = '')
 			or e.auth_index collate nocase = t.auth_index
 		)
-		and ` + identityPredicate + `
+		and ` + fileFilters + `
 ), auth_index_candidates as (
 	select
 		t.request_index,
@@ -761,7 +888,8 @@ with credential_targets(request_index, auth_file_snapshot, auth_index, provider,
 		and coalesce(e.auth_file_snapshot, '') = ''
 		and coalesce(trim(e.auth_account_id_snapshot), '') = ''
 		and e.auth_index collate nocase = t.auth_index
-		and ` + normalizedProviderCaseSQL(`coalesce(nullif(trim(e.auth_provider_snapshot), ''), e.provider, '')`) + ` = t.provider
+		and ` + NormalizedEventProviderSQL("e.") + ` = t.provider
+		and ` + latestRequestBatchedBounds + `
 ), deduped as (
 	select request_index, id, timestamp_ms, failed from snapshot_candidates
 	union
@@ -778,10 +906,7 @@ from deduped
 group by request_index, bucket_id
 order by request_index asc, bucket_id asc`
 
-	args := make([]any, 0, len(targetArgs)+7)
-	args = append(args, targetArgs...)
-	args = append(args, fromMS, toMS, fromMS, toMS, fromMS, toMS, bucketMS)
-	rows, err := r.db.QueryContext(ctx, query, args...)
+	rows, err := r.db.QueryContext(ctx, query, encoded, fromMS, toMS, fromMS, toMS, fromMS, toMS, bucketMS)
 	if err != nil {
 		return nil, err
 	}

@@ -41,7 +41,18 @@ type InspectionOptions struct {
 	// under ManagerLock. It never grants writable startup authority and is
 	// ignored on ReadOnlySnapshot or unlocked inspections.
 	AllowInPlaceWALRead bool
+	// ValidatedWALWitness carries an optional opaque WAL witness minted earlier
+	// under the same ManagerLock. It is consulted only when AllowInPlaceWALRead
+	// is enabled on a locked, non-snapshot inspection, and fails closed to full
+	// WAL validation whenever the live database or WAL files drift or lack
+	// reliable change stamps.
+	ValidatedWALWitness *ValidatedWALWitness
+	// ExpectedVersion optionally binds an authorized in-place WAL inspection to
+	// an earlier provenance probe so any DB/WAL replacement between provenance
+	// verification and inspection fails closed before WAL validation or sql.Open.
+	ExpectedVersion *ObservedSourceVersion
 }
+
 type InspectionFile struct {
 	Role           string `json:"role"`
 	State          string `json:"state"`
@@ -81,6 +92,23 @@ type LegacyInspection struct {
 	// Presence only: this blocks historical startup, never grants Fresh authority.
 	FreshOwnershipCheckpointPresent bool     `json:"freshOwnershipCheckpointPresent"`
 	Issues                          []string `json:"issues"`
+	validatedWALWitness             *ValidatedWALWitness
+}
+
+// ValidatedWALWitness returns the opaque WAL witness verified during an
+// authorized locked in-place WAL inspection, or nil when none was established.
+func (l LegacyInspection) ValidatedWALWitness() *ValidatedWALWitness {
+	return l.validatedWALWitness
+}
+
+// ClearValidatedWALWitness removes any cached WAL witness from the inspection
+// snapshot after ownership of the witness has been transferred to a lifecycle-
+// managed Admission handle.
+func (l *LegacyInspection) ClearValidatedWALWitness() {
+	if l == nil {
+		return
+	}
+	l.validatedWALWitness = nil
 }
 
 // BootstrapStateInspection contains only the administrator/product facts
@@ -159,6 +187,11 @@ func inspectLegacySource(ctx context.Context, paths InspectionPaths, options Ins
 		result.Issues = append(result.Issues, "inventory-failed")
 		return result, errors.New("source inventory failed")
 	}
+	if options.ExpectedVersion != nil && !options.ExpectedVersion.matchesCurrent(paths.Database, paths.DataKey, result.Files) {
+		result.Consistency = "changed"
+		result.Issues = append(result.Issues, "source-changed")
+		return result, ErrSourceVersionChanged
+	}
 	// Deferred after db.Close: every accepted Phase4-01 read snapshot is
 	// rollback-mode, so the complete source inventory must remain stable.
 	var inPlaceWAL bool
@@ -166,14 +199,20 @@ func inspectLegacySource(ctx context.Context, paths InspectionPaths, options Ins
 		after, checkErr := inspectFiles(paths)
 		var stable bool
 		if inPlaceWAL {
-			stable = checkErr == nil && sameInspectionFilesAllowingSHM(result.Files, after)
+			stable = checkErr == nil && sameInPlaceWALInspectionFiles(result.Files, after, paths.Database, result.validatedWALWitness)
 		} else {
 			stable = checkErr == nil && sameInspectionFiles(result.Files, after)
 		}
+		if stable && options.ExpectedVersion != nil {
+			stable = options.ExpectedVersion.matchesCurrent(paths.Database, paths.DataKey, after)
+		}
 		if !stable {
+			result.validatedWALWitness = nil
 			result.Consistency = "changed"
 			result.Issues = append(result.Issues, "source-changed")
 			err = errors.Join(err, errors.New("source changed during inspection"))
+		} else if err != nil {
+			result.validatedWALWitness = nil
 		}
 	}()
 	if err := ctx.Err(); err != nil {
@@ -226,16 +265,32 @@ func inspectLegacySource(ctx context.Context, paths InspectionPaths, options Ins
 		if _, err := processlock.InspectDatabaseFile(paths.Database); err != nil {
 			return result, errors.New("inspection source unavailable")
 		}
-		if err := validateInspectionWALHeader(paths.Database); err != nil {
-			result.Issues = append(result.Issues, "wal-header-invalid")
-			return result, nil
-		}
 		if options.AllowInPlaceWALRead && !options.ReadOnlySnapshot {
+			var activeWitness *ValidatedWALWitness
+			if options.ValidatedWALWitness.matches(paths.Database, result.Files[0], result.Files[1]) &&
+				options.ValidatedWALWitness.MatchesPaths(paths.Database) {
+				activeWitness = options.ValidatedWALWitness
+			} else {
+				minted, walErr := ValidateWALHeaderWithWitness(paths.Database)
+				if walErr != nil {
+					result.Issues = append(result.Issues, "wal-header-invalid")
+					return result, nil
+				}
+				if minted != nil && !minted.matches(paths.Database, result.Files[0], result.Files[1]) {
+					return result, errors.New("source changed during WAL validation")
+				}
+				activeWitness = minted
+			}
 			databasePath = paths.Database
 			immutable = false
 			inPlaceWAL = true
+			result.validatedWALWitness = activeWitness
 			result.Consistency = "manager-fenced-wal-inplace"
 		} else {
+			if err := validateInspectionWALHeader(paths.Database); err != nil {
+				result.Issues = append(result.Issues, "wal-header-invalid")
+				return result, nil
+			}
 			// Existing single-Manager authority establishes quiescence. Matching
 			// copied hashes alone would not establish a consistent live snapshot.
 			staging, copyErr := copyInspectionSnapshot(ctx, paths, result.Files, "cpamp-native-inspection-", "-wal")
@@ -343,27 +398,37 @@ func inspectLegacySource(ctx context.Context, paths InspectionPaths, options Ins
 	// record locks held by any still-open SQLite connection on those inodes.
 	if inPlaceWAL {
 		if closeErr := closeDB(); closeErr != nil {
+			result.validatedWALWitness = nil
 			return result, errors.New("SQLite inspection close failed")
+		}
+		if fn := beforeLegacyInPlaceCloseCheck.Load(); fn != nil && *fn != nil {
+			(*fn)(paths.Database)
 		}
 	}
 	during, checkErr := inspectFiles(paths)
 	var duringStable bool
 	if inPlaceWAL {
-		duringStable = checkErr == nil && sameInspectionFilesAllowingSHM(result.Files, during)
+		duringStable = checkErr == nil && sameInPlaceWALInspectionFiles(result.Files, during, paths.Database, result.validatedWALWitness)
 	} else {
 		duringStable = checkErr == nil && sameInspectionFiles(result.Files, during)
 	}
+	if duringStable && options.ExpectedVersion != nil {
+		duringStable = options.ExpectedVersion.matchesCurrent(paths.Database, paths.DataKey, during)
+	}
 	if !duringStable {
+		result.validatedWALWitness = nil
 		return result, errors.New("source changed while SQLite was open")
 	}
 	if readTx != nil {
 		if commitErr := readTx.Commit(); commitErr != nil {
+			result.validatedWALWitness = nil
 			return result, errors.New("SQLite read transaction could not finish")
 		}
 		readTx = nil
 	}
 	if locked {
 		if err := options.ManagerLock.Validate(); err != nil {
+			result.validatedWALWitness = nil
 			return result, errors.New("manager ownership fence changed")
 		}
 	}
@@ -730,6 +795,23 @@ func sameInspectionFilesAllowingSHM(before, after []InspectionFile) bool {
 	return true
 }
 
+// sameInPlaceWALInspectionFiles enforces strict change-stamp and descriptor-bound
+// witness stability on owned in-place WAL reads whenever a witness is active or
+// platform change stamps are available, falling back to non-stamp metadata
+// stability only when neither a witness nor change stamps exist.
+func sameInPlaceWALInspectionFiles(before, after []InspectionFile, databasePath string, witness *ValidatedWALWitness) bool {
+	if witness != nil {
+		if len(after) < 2 || !witness.matches(databasePath, after[0], after[1]) || !witness.MatchesPaths(databasePath) {
+			return false
+		}
+		return sameInspectionFilesStrictAllowingSHM(before, after)
+	}
+	if hasRequiredChangeStamps(before, true) {
+		return sameInspectionFilesStrictAllowingSHM(before, after)
+	}
+	return sameInspectionFilesAllowingSHM(before, after)
+}
+
 // Only ownership metadata may differ between provisional and fenced reads.
 // This comparison inherits the metadata witness limits above; it is not a
 // content-consistency proof for a later backup or an arbitrary live writer.
@@ -929,12 +1011,12 @@ func openRegularSingleLinkReadOnly(path string) (*os.File, error) {
 // read. A malformed, truncated, or corrupted active WAL header or frame must
 // fail closed rather than silently falling back to pre-WAL main-database pages.
 func ValidateWALHeader(databasePath string) error {
-	_, err := ValidateWALHeaderWithWitness(databasePath)
+	_, err := validateWALHeader(databasePath, false)
 	return err
 }
 
-// Unexported test seam invoked inside ValidateWALHeaderWithWitness after
-// reading the database header and WAL frames and before post-read Stat and
+// Unexported test seam invoked inside ValidateWALHeader / ValidateWALHeaderWithWitness
+// after reading the database header and WAL frames and before post-read Stat and
 // change-stamp verification. Production leaves it nil.
 var beforeWALValidationPostStat func(databasePath string)
 
@@ -943,6 +1025,11 @@ var beforeWALValidationPostStat func(databasePath string)
 // directly from the validated database and WAL file descriptors when both
 // descriptors stay stable across the read with reliable change stamps.
 func ValidateWALHeaderWithWitness(databasePath string) (*ValidatedWALWitness, error) {
+	return validateWALHeader(databasePath, true)
+}
+
+func validateWALHeader(databasePath string, mintWitness bool) (*ValidatedWALWitness, error) {
+	invokeWALHeaderValidationObserver()
 	wal, err := openRegularSingleLinkReadOnly(databasePath + "-wal")
 	if err != nil {
 		return nil, err
@@ -1086,6 +1173,9 @@ func ValidateWALHeaderWithWitness(databasePath string) (*ValidatedWALWitness, er
 	walAfterStamp, walAfterOK := resolveFileChangeStampForFile(wal, walAfterInfo)
 	if !sameOpenFileSnapshot(walBeforeInfo, walBeforeStamp, walBeforeOK, walAfterInfo, walAfterStamp, walAfterOK) {
 		return nil, errors.New("WAL changed during validation")
+	}
+	if !mintWitness {
+		return nil, nil
 	}
 	if !dbBeforeOK || !dbAfterOK || dbAfterStamp == "" || !walBeforeOK || !walAfterOK || walAfterStamp == "" {
 		return nil, nil

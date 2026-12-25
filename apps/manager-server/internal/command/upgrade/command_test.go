@@ -2594,3 +2594,69 @@ func TestWriteStatusSummaryRendersHistoricalBackfillWithoutOperation(t *testing.
 		}
 	}
 }
+
+func TestWriteCPAImportOutputRendersRuntimeRebindSummary(t *testing.T) {
+	var out bytes.Buffer
+	emptyResult := upgradeservice.CPAImportResult{
+		Stage:         "cpa_import",
+		DomainsDone:   []string{"source_copy", "cpa_config"},
+		LineageStatus: "skipped_no_source_inventory",
+	}
+	writeCPAImportOutput(&out, false, cpaImportOutput{Result: &emptyResult})
+	if strings.Contains(out.String(), "runtime rebind:") || strings.Contains(out.String(), "runtime rebind warning:") {
+		t.Fatalf("empty RuntimeRebindStatus/RuntimeRebindWarning unexpectedly rendered:\n%s", out.String())
+	}
+	out.Reset()
+	writeCPAImportOutput(&out, true, cpaImportOutput{Result: &emptyResult})
+	var decodedEmpty map[string]any
+	if err := json.Unmarshal(out.Bytes(), &decodedEmpty); err != nil {
+		t.Fatalf("unmarshal empty result JSON: %v", err)
+	}
+	resEmpty := decodedEmpty["result"].(map[string]any)
+	for _, key := range []string{"runtimeRebindStatus", "runtimeReboundCount", "runtimeMergedCount", "runtimeSkippedCount", "runtimeRebindWarning"} {
+		if _, ok := resEmpty[key]; ok {
+			t.Fatalf("expected %q omitted when empty, got: %s", key, out.String())
+		}
+	}
+
+	populated := upgradeservice.CPAImportResult{
+		Stage:                "cpa_import",
+		DomainsDone:          []string{"source_copy", "cpa_config"},
+		LineageStatus:        "reconciled",
+		LineageLinkedCount:   2,
+		RuntimeRebindStatus:  "rebound_with_skips",
+		RuntimeReboundCount:  2,
+		RuntimeMergedCount:   1,
+		RuntimeSkippedCount:  3,
+		RuntimeRebindWarning: "runtime_rebind_failure_not_recorded",
+		ManualItems:          []upgradeservice.CPAImportManualItem{},
+		AlreadyComplete:      false,
+	}
+	out.Reset()
+	writeCPAImportOutput(&out, false, cpaImportOutput{Result: &populated})
+	text := out.String()
+	if !strings.Contains(text, "lineage: reconciled (linked=2, unchanged=0, unresolved=0, preserved_revoked=0)") {
+		t.Fatalf("missing lineage summary line:\n%s", text)
+	}
+	if !strings.Contains(text, "runtime rebind: rebound_with_skips (rebound=2, merged=1, skipped=3)") {
+		t.Fatalf("missing runtime rebind summary line:\n%s", text)
+	}
+	if !strings.Contains(text, "runtime rebind warning: runtime_rebind_failure_not_recorded") {
+		t.Fatalf("missing runtime rebind warning line:\n%s", text)
+	}
+
+	out.Reset()
+	writeCPAImportOutput(&out, true, cpaImportOutput{Result: &populated})
+	var decodedPop map[string]any
+	if err := json.Unmarshal(out.Bytes(), &decodedPop); err != nil {
+		t.Fatalf("unmarshal populated result JSON: %v", err)
+	}
+	resPop := decodedPop["result"].(map[string]any)
+	if resPop["runtimeRebindStatus"] != "rebound_with_skips" ||
+		resPop["runtimeReboundCount"] != float64(2) ||
+		resPop["runtimeMergedCount"] != float64(1) ||
+		resPop["runtimeSkippedCount"] != float64(3) ||
+		resPop["runtimeRebindWarning"] != "runtime_rebind_failure_not_recorded" {
+		t.Fatalf("unexpected runtime rebind JSON fields: %s", out.String())
+	}
+}

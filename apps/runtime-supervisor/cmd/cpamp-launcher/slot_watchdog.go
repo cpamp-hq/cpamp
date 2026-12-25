@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -160,6 +161,70 @@ func releaseManagerTrialHold(parentCtx context.Context, managerAddr, launcherTok
 	}
 }
 
+var rollbackLogWriteBudget = 250 * time.Millisecond
+
+// boundedRollbackLogWriter bounds every rollback log write so a stalled stderr
+// consumer can never block snapshot restoration or durable rollback state
+// persistence. Once a write exceeds its budget (or the caller marks the writer
+// stalled because an earlier log sink could not relinquish ownership), all
+// subsequent writes are dropped without touching the underlying writer again.
+type boundedRollbackLogWriter struct {
+	mu      sync.Mutex
+	w       io.Writer
+	budget  time.Duration
+	stalled bool
+}
+
+func newBoundedRollbackLogWriter(w io.Writer, budget time.Duration) *boundedRollbackLogWriter {
+	if existing, ok := w.(*boundedRollbackLogWriter); ok {
+		if existing != nil {
+			return existing
+		}
+		w = nil
+	}
+	if w == nil {
+		w = os.Stderr
+	}
+	if budget <= 0 {
+		budget = rollbackLogWriteBudget
+	}
+	return &boundedRollbackLogWriter{w: w, budget: budget}
+}
+
+func (b *boundedRollbackLogWriter) markStalled() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.stalled = true
+	b.mu.Unlock()
+}
+
+func (b *boundedRollbackLogWriter) Write(p []byte) (int, error) {
+	if b == nil || len(p) == 0 {
+		return len(p), nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.w == nil || b.stalled {
+		return len(p), nil
+	}
+	buf := append([]byte(nil), p...)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = b.w.Write(buf)
+	}()
+	timer := time.NewTimer(b.budget)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		b.stalled = true
+	}
+	return len(p), nil
+}
+
 // ExecuteTrialRollback re-verifies the rollback target (previous slot or base binaries),
 // restores the required pre-slot database snapshot via manager-data-snapshot restore,
 // updates slot-state.json to rolled_back, and returns the ExecTransition back to the rollback target.
@@ -171,9 +236,7 @@ func ExecuteTrialRollback(
 	failureCode string,
 	logOut io.Writer,
 ) (*ExecTransition, SlotState, error) {
-	if logOut == nil {
-		logOut = os.Stderr
-	}
+	logOut = newBoundedRollbackLogWriter(logOut, rollbackLogWriteBudget)
 	if cfg.Store == nil {
 		return nil, SlotState{}, errors.New("slot store is required for trial rollback")
 	}

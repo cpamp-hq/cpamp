@@ -34,7 +34,10 @@ import {
   translateDetailEnum,
 } from '@/features/accounts/model/accountsPagePresentation';
 import { formatCompactNumber } from '@/utils/usage';
-import { extractAntigravityActionLinkFromText } from '@/utils/antigravityErrorLinks';
+import {
+  extractAntigravityActionLinkFromText,
+  formatAntigravityErrorForDisplay,
+} from '@/utils/antigravityErrorLinks';
 import { maskSensitiveText } from '@/utils/format';
 import { CopyableText } from '../CopyableText';
 import { AccountDetailFieldList } from './AccountDetailFieldList';
@@ -84,6 +87,8 @@ export function AccountDiagnosticsTab({
   const activity = detailView.strategy.activity;
   const monitoringParams = new URLSearchParams({ auth_file: row.fileName });
   if (row.authIndex) monitoringParams.set('auth_index', row.authIndex);
+  const provider = row.provider?.trim();
+  if (provider && provider !== 'unknown') monitoringParams.set('provider', provider);
 
   const hasInspectionEvidence = detailView.strategy.inspectionFields.length > 0;
   const hasCodexEvidence = detailView.strategy.codexBadges.length > 0;
@@ -91,14 +96,34 @@ export function AccountDiagnosticsTab({
     detailView.strategy.actionCandidates.length > 0 || Boolean(candidatesError);
   const hasDiagnosticEvidence = hasInspectionEvidence || hasCodexEvidence || hasCandidateEvidence;
   const activityTotalCalls = activity.totalCalls ?? eventsTotalCount;
-  const recentFailureMeta = activity.recentFailure
+  const recentFailureRecovered = Boolean(
+    activity.recentFailure &&
+      ((activity.latestSuccessAtMs !== null &&
+        activity.recentFailure.timestampMs !== null &&
+        activity.latestSuccessAtMs > activity.recentFailure.timestampMs) ||
+        (activity.latestHealthDirection === 'positive' &&
+          activity.latestHealthEvidenceAtMs !== null &&
+          activity.recentFailure.timestampMs !== null &&
+          activity.latestHealthEvidenceAtMs > activity.recentFailure.timestampMs))
+  );
+  const topEventDuplicatesRecentFailure = Boolean(
+    activity.recentFailure &&
+      events.length > 0 &&
+      events[0].failed &&
+      activity.recentFailure.timestampMs !== null &&
+      events[0].timestamp_ms === activity.recentFailure.timestampMs
+  );
+  const activeRecentFailure =
+    activity.recentFailure && !recentFailureRecovered && !topEventDuplicatesRecentFailure
+      ? activity.recentFailure
+      : null;
+  const recentFailureMeta = activeRecentFailure
     ? [
-        formatTimestamp(activity.recentFailure.timestampMs, i18n.language, true),
-        activity.recentFailure.model,
-        activity.recentFailure.statusCode ? `HTTP ${activity.recentFailure.statusCode}` : '',
+        formatTimestamp(activeRecentFailure.timestampMs, i18n.language, true),
+        activeRecentFailure.model,
+        activeRecentFailure.statusCode ? `HTTP ${activeRecentFailure.statusCode}` : '',
       ].filter(Boolean)
     : [];
-
   return (
     <div className={styles.diagnosticDetailStack} data-diagnostic-layout="prototype">
       <DrawerSectionCard
@@ -230,16 +255,27 @@ export function AccountDiagnosticsTab({
               </article>
             </div>
 
-            {activity.recentFailure ? (() => {
+            {activeRecentFailure ? (() => {
+              const rawRecentFailureReason = activeRecentFailure.reason || '';
               const recentFailureActionLink = extractAntigravityActionLinkFromText(
-                maskSensitiveText(activity.recentFailure.reason || ''),
+                maskSensitiveText(rawRecentFailureReason),
                 { provider: row.provider }
+              );
+              const displayRecentFailureReason = formatAntigravityErrorForDisplay(
+                rawRecentFailureReason,
+                Boolean(recentFailureActionLink)
               );
               return (
                 <div className={styles.diagnosticRecentFailure}>
                   <span>{t('accounts.detail_activity_latest_failure')}</span>
-                  <strong>
-                    {activity.recentFailure.reason || t('accounts.detail_event_failed_reason_empty')}
+                  <strong
+                    title={
+                      displayRecentFailureReason !== rawRecentFailureReason
+                        ? rawRecentFailureReason
+                        : undefined
+                    }
+                  >
+                    {displayRecentFailureReason || t('accounts.detail_event_failed_reason_empty')}
                   </strong>
                   {recentFailureActionLink ? (
                     <div className={styles.diagnosticRecentFailureAction}>
@@ -315,14 +351,27 @@ export function AccountDiagnosticsTab({
                           </span>
                         </div>
                         {event.failed ? (() => {
+                          const rawEventFailure = event.fail_summary || failureReason || '';
                           const failureActionLink = extractAntigravityActionLinkFromText(
-                            maskSensitiveText(event.fail_summary || failureReason || ''),
+                            maskSensitiveText(rawEventFailure),
                             { provider: row.provider }
+                          );
+                          const displayEventFailure = formatAntigravityErrorForDisplay(
+                            failureReason || rawEventFailure,
+                            Boolean(failureActionLink)
                           );
                           return (
                             <div className={styles.diagnosticRequestFailureBlock}>
-                              <p className={styles.diagnosticRequestFailure}>
-                                {failureReason || t('accounts.detail_event_failed_reason_empty')}
+                              <p
+                                className={styles.diagnosticRequestFailure}
+                                title={
+                                  displayEventFailure !== (failureReason || rawEventFailure)
+                                    ? failureReason || rawEventFailure
+                                    : undefined
+                                }
+                              >
+                                {displayEventFailure ||
+                                  t('accounts.detail_event_failed_reason_empty')}
                               </p>
                               {failureActionLink ? (
                                 <ErrorActionLink link={failureActionLink} variant="inline" />

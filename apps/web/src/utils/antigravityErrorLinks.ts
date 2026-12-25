@@ -266,6 +266,35 @@ const extractActionLinkFromStructuredObject = (value: unknown): StructuredExtrac
     errorObj && typeof errorObj.message === 'string' && errorObj.message.trim()
       ? errorObj.message.trim()
       : null;
+  if (errorObj) {
+    if (
+      hasOwnNonEmptyString(errorObj, STRUCTURED_VALIDATION_KEYS) ||
+      hasOwnNonEmptyString(errorObj, STRUCTURED_APPEAL_KEYS)
+    ) {
+      sawStructuredUrlField = true;
+    }
+    const errorValidation =
+      googleAccountsUrl(errorObj.validation_url) ?? googleAccountsUrl(errorObj.validationUrl);
+    if (errorValidation) {
+      return {
+        link: { url: errorValidation, kind: 'validation' },
+        sawStructuredUrlField: true,
+        decodedErrorMessage,
+      };
+    }
+    const errorAppeal =
+      parseTrustedAntigravityActionUrl(errorObj.tos_appeal_url, 'appeal') ??
+      parseTrustedAntigravityActionUrl(errorObj.tosAppealUrl, 'appeal') ??
+      parseTrustedAntigravityActionUrl(errorObj.appeal_url, 'appeal') ??
+      parseTrustedAntigravityActionUrl(errorObj.appealUrl, 'appeal');
+    if (errorAppeal) {
+      return {
+        link: { url: errorAppeal, kind: 'appeal' },
+        sawStructuredUrlField: true,
+        decodedErrorMessage,
+      };
+    }
+  }
   const details = errorObj && Array.isArray(errorObj.details) ? errorObj.details : null;
   if (details) {
     let appealFallback: AntigravityErrorActionLink | null = null;
@@ -514,6 +543,52 @@ export function stripTrustedAntigravityActionUrls(text: string): string {
     .replace(/:\s*$/g, '')
     .replace(/\s{2,}/g, ' ')
     .trim();
+}
+
+const TRAILING_ACTION_URL_LEADIN_RE =
+  /(?:[,;:\-–—]?\s*(?:please\s+)?(?:submit\s+(?:an?\s+)?appeal|appeal|verify(?:\s+your\s+account)?|complete\s+verification|visit|open|see|go\s+to)\s+(?:at|via|here|in)?|[,;:\-–—]?\s*(?:at|via))\s*$/i;
+
+/**
+ * Formats an upstream error string for UI display:
+ * - Extracts readable `error.message` / `message` from raw JSON error payloads.
+ * - When an action link button is rendered separately, strips redundant inline
+ *   Antigravity action URLs and any dangling trailing lead-in phrase (e.g.
+ *   ", submit appeal at").
+ */
+export function formatAntigravityErrorForDisplay(
+  rawText: string | null | undefined,
+  hasActionLink: boolean
+): string {
+  const trimmed = typeof rawText === 'string' ? rawText.trim() : '';
+  if (!trimmed) return '';
+
+  let text = trimmed;
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (isRecord(parsed)) {
+        const errObj = isRecord(parsed.error) ? parsed.error : null;
+        if (errObj && typeof errObj.message === 'string' && errObj.message.trim()) {
+          text = errObj.message.trim();
+        } else if (typeof parsed.message === 'string' && parsed.message.trim()) {
+          text = parsed.message.trim();
+        }
+      }
+    } catch {
+      // Keep original text when payload is truncated or non-JSON.
+    }
+  }
+
+  if (!hasActionLink) return text;
+
+  const stripped = stripTrustedAntigravityActionUrls(text);
+  if (stripped === text) return text;
+
+  const cleaned = stripped
+    .replace(TRAILING_ACTION_URL_LEADIN_RE, '')
+    .replace(/[,;:\-–—]\s*$/, '')
+    .trim();
+  return cleaned || stripped || text;
 }
 
 export function resolveAntigravityActionLink(input: {

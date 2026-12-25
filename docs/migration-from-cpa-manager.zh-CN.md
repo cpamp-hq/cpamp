@@ -4,6 +4,14 @@
 
 下文至「管理员密钥丢失」描述的是 1.x 过渡步骤，因此保留原来的镜像名、服务名、密钥环境变量和数据路径。若已经运行 CPAMP 1.x，请跳过这些步骤，按 [1.x → v2 迁移指南](https://cpamp-docs.seakee.dev/next/migration/from-cpa-manager.html) 确认来源版本并升级。v2 目标使用 `cpamp` 及 `seakee/cpamp` 或 `ghcr.io/cpamp-hq/cpamp` 镜像。
 
+## macOS / Windows 原生版：CPAMP 1.x → v2
+
+将 v2 包解压到独立目录，再从该目录运行迁移预检。macOS 使用 `./cpampctl migrate-from-v1 --from-home PATH --dry-run`，且 `PATH` 环境变量中需有可用的 `python3`；Windows 使用 `.\cpampctl.ps1 migrate-from-v1 --from-dir PATH --dry-run`。目录含空格时请加引号。检查预检结果后，停止 1.x Manager，将 `--dry-run` 替换为 `--confirm` 再运行。
+
+确认迁移只复制和核对 Manager 数据，不会启动 v2。备份保存在 v2 安装目录的 `upgrade-backups/upgrade-bundle`，迁移状态单独保存在 `upgrade-state/migrate-from-v1-state.json`。如果状态为 `reconcile-pending`，请先检查差异，逐个确认受影响的 UTC 日期。
+
+按脚本输出依次运行 `upgrade external-connect` 和 `upgrade verify --control-base-path /console`，再启动 v2。验证使用的 External CPA v8 地址和管理密钥必须与 Manager 已保存的 CPA 连接一致。旧版 Managed CPA 导入仅受 Linux 支持。
+
 ## 关键变化
 
 - 镜像名从 `seakee/cpa-manager` 变为 `seakee/cpa-manager-plus`。

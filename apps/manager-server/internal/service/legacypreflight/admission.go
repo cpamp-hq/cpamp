@@ -226,12 +226,12 @@ func (a DatabaseUpgradeAdmission) Admitted(ctx context.Context) (UpgradeStage, e
 // shared source-file policy first: a linked, special or multi-linked member,
 // an unreadable sidecar or a non-empty rollback journal fails closed. When a
 // non-empty WAL is pending and the caller holds a valid process lock with
-// existing persisted v2 ownership evidence (FreshReceipt or durable
-// upgraded-legacy copy-in provenance in the main DB file), SQLite opens the
-// database in place with mode=ro + query_only(1) after ValidateWALHeader so
-// large databases avoid full-file temp copies while still evaluating WAL-aware
-// current state. Sources without persisted v2 ownership evidence keep the
-// private-copy path and never touch the source tree.
+// existing durable upgraded-legacy copy-in provenance in the main DB file,
+// SQLite opens the database in place with mode=ro + query_only(1) after
+// ValidateWALHeaderWithWitness so large databases avoid full-file temp copies
+// while still evaluating WAL-aware current state. Sources without durable
+// upgraded-legacy provenance keep the private-copy path and never touch the
+// source tree.
 type upgradeReadEvidence struct {
 	inPlaceOwned  bool
 	walWitness    *sqlite.ValidatedWALWitness
@@ -495,10 +495,11 @@ func readRecordedUpgradeWithOptions(ctx context.Context, a DatabaseUpgradeAdmiss
 // allowInPlaceWALReadForUpgrade decides Tier-1 permission ONLY: whether SQLite
 // may open a locked WAL database in place with mode=ro + query_only(1) (which
 // creates/maintains -shm while keeping database and -wal byte-for-byte
-// untouched). It requires a valid held process lock plus existing persisted v2
-// ownership evidence (FreshReceipt or durable upgraded-legacy provenance in
-// the main database file). It never grants Manager run authority and never
-// substitutes main-DB state for WAL-aware state.
+// untouched). It requires a valid held process lock plus durable
+// upgraded-legacy provenance in the main database file. A Fresh receipt on
+// .manager.lock alone never authorizes in-place WAL opens on the Upgrade path.
+// It never grants Manager run authority and never substitutes main-DB state
+// for WAL-aware state.
 func allowInPlaceWALReadForUpgrade(ctx context.Context, path string, baseline operationEvidenceState, lock *processlock.Lock) (bool, bool, error) {
 	if !lockMatchesDatabasePath(lock, path) {
 		return false, false, nil
@@ -506,13 +507,9 @@ func allowInPlaceWALReadForUpgrade(ctx context.Context, path string, baseline op
 	if err := lock.Validate(); err != nil {
 		return false, false, err
 	}
-	if hasValidFreshReceipt(lock) {
-		return true, false, nil
-	}
 	proven, err := hasDurableUpgradedLegacyProvenance(ctx, path, baseline)
 	return proven, proven, err
 }
-
 func lockMatchesDatabasePath(lock *processlock.Lock, path string) bool {
 	if lock == nil {
 		return false
@@ -540,14 +537,6 @@ func canonicalAdmissionDatabasePath(path string) (string, error) {
 		return "", err
 	}
 	return cleaned, nil
-}
-
-func hasValidFreshReceipt(lock *processlock.Lock) bool {
-	if lock == nil {
-		return false
-	}
-	id, err := lock.FreshIdentity()
-	return err == nil && id != nil && id.Valid()
 }
 
 // hasDurableUpgradedLegacyProvenance probes the main database file with an

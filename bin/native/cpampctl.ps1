@@ -1288,8 +1288,58 @@ function Test-ProcessBelongsToDir {
   return $normBin.StartsWith($dirPrefix, [System.StringComparison]::OrdinalIgnoreCase)
 }
 
+function Format-PowerShellSingleQuoted {
+  param([string]$Value)
+  return "'" + ($Value -replace "'", "''") + "'"
+}
+
+function Invoke-CaptureNativeCommand {
+  param(
+    [string]$Executable,
+    [string[]]$Arguments
+  )
+
+  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $Executable
+  $psi.UseShellExecute = $false
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $psi.StandardOutputEncoding = $utf8NoBom
+  $psi.StandardErrorEncoding = $utf8NoBom
+  $psi.CreateNoWindow = $true
+  if ($psi.PSObject.Properties['ArgumentList']) {
+    foreach ($arg in $Arguments) {
+      [void]$psi.ArgumentList.Add($arg)
+    }
+  } else {
+    $escaped = foreach ($arg in $Arguments) {
+      if ($arg -match '[\s"]') {
+        '"' + ($arg -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
+      } else {
+        $arg
+      }
+    }
+    $psi.Arguments = $escaped -join ' '
+  }
+  $proc = [System.Diagnostics.Process]::Start($psi)
+  try {
+    $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+    $stderrTask = $proc.StandardError.ReadToEndAsync()
+    $proc.WaitForExit()
+    return [pscustomobject]@{
+      ExitCode = $proc.ExitCode
+      StdOut   = $stdoutTask.GetAwaiter().GetResult()
+      StdErr   = $stderrTask.GetAwaiter().GetResult()
+    }
+  } finally {
+    $proc.Dispose()
+  }
+}
+
 function Write-MigrateEvidence {
   param(
+    [string]$StateDir,
     [string]$BundleDir,
     [string]$Status,
     [string]$FromDir,
@@ -1298,20 +1348,53 @@ function Write-MigrateEvidence {
     [string]$ErrorMessage = ''
   )
 
-  Ensure-PrivateDirectory -Path $BundleDir -ManageExisting:$true
-  $evidencePath = Join-Path $BundleDir 'migrate-from-v1-state.json'
+  Assert-NoReparsePointAncestors -Path $StateDir
+  Ensure-PrivateDirectory -Path $StateDir -ManageExisting:$true
+  $evidencePath = Join-Path $StateDir 'migrate-from-v1-state.json'
+  if (Test-Path -LiteralPath $evidencePath) {
+    if (Test-ReparsePoint -Path $evidencePath) {
+      throw "Refusing reparse-point migration state file: $evidencePath"
+    }
+    $existing = Get-Item -LiteralPath $evidencePath -Force
+    if ($existing.PSIsContainer) {
+      throw "Refusing directory at migration state file path: $evidencePath"
+    }
+  }
   $payload = [ordered]@{
     status        = $Status
     fromDir       = $FromDir
     legacyDataDir = $LegacyDataDir
     targetDataDir = $TargetDataDir
     bundleDir     = $BundleDir
+    stateDir      = $StateDir
     updatedAtUtc  = (Get-Date).ToUniversalTime().ToString('o')
   }
   if ($ErrorMessage) {
     $payload.error = $ErrorMessage
   }
-  ($payload | ConvertTo-Json -Depth 4) | Set-Content -LiteralPath $evidencePath -Encoding UTF8
+  $jsonText = ($payload | ConvertTo-Json -Depth 4) + "`n"
+  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+  $tmpPath = Join-Path $StateDir ('.migrate-from-v1-state.tmp.' + [System.IO.Path]::GetRandomFileName())
+  $fs = $null
+  try {
+    $fs = [System.IO.File]::Open($tmpPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    $bytes = $utf8NoBom.GetBytes($jsonText)
+    $fs.Write($bytes, 0, $bytes.Length)
+    $fs.Flush()
+    $fs.Dispose()
+    $fs = $null
+    Set-PrivateAcl -Path $tmpPath
+    if (Test-Path -LiteralPath $evidencePath) {
+      [System.IO.File]::Replace($tmpPath, $evidencePath, [System.Management.Automation.Language.NullString]::Value, $false)
+    } else {
+      [System.IO.File]::Move($tmpPath, $evidencePath)
+    }
+    Set-PrivateAcl -Path $evidencePath
+  } catch {
+    if ($null -ne $fs) { $fs.Dispose() }
+    if (Test-Path -LiteralPath $tmpPath) { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue }
+    throw
+  }
 }
 
 function Invoke-MigrateFromV1 {
@@ -1415,37 +1498,81 @@ function Invoke-MigrateFromV1 {
     $legacyDataDir = $normFromDir
   }
   $targetDataDir = Resolve-NormalizedPath $DataDir
-  $bundleDir = Join-Path $normHomeDir 'upgrade-bundle'
+  $bundleParent = Join-Path $normHomeDir 'upgrade-backups'
+  $bundleDir = Join-Path $bundleParent 'upgrade-bundle'
+  $stateDir = Join-Path $normHomeDir 'upgrade-state'
+  $normScratchDir = if ($scratchDir) { Resolve-NormalizedPath $scratchDir } else { '' }
 
-  if ((Test-PathsOverlap -PathA $normFromDir -PathB $normHomeDir) -or
-      (Test-PathsOverlap -PathA $legacyDataDir -PathB $targetDataDir) -or
-      (Test-PathsOverlap -PathA $normFromDir -PathB $targetDataDir) -or
-      (Test-PathsOverlap -PathA $legacyDataDir -PathB $normHomeDir)) {
-    throw "Refusing overlapping source ($normFromDir) and target ($normHomeDir / $targetDataDir) paths."
+  foreach ($checkedPath in @($normFromDir, $legacyDataDir, $normHomeDir, $targetDataDir, $bundleParent, $bundleDir, $stateDir)) {
+    Assert-NoReparsePointAncestors -Path $checkedPath
+  }
+  if ($normScratchDir) {
+    Assert-NoReparsePointAncestors -Path $normScratchDir
   }
 
-  $scratchArgs = @()
-  if ($scratchDir) {
-    $scratchArgs += @('--scratch-dir', $scratchDir)
+  $sourceRoots = @($normFromDir, $legacyDataDir)
+  $targetRoots = @($normHomeDir, $targetDataDir, $bundleParent, $bundleDir, $stateDir)
+  if ($normScratchDir) {
+    $targetRoots += $normScratchDir
   }
-
-  $invokeUpgrade = {
-    param([string[]]$StepArgs)
-    & $V2ManagerBin @StepArgs
-    if ($LASTEXITCODE -ne 0) {
-      throw "Upgrade step failed (exit $LASTEXITCODE): $($StepArgs -join ' ')"
+  foreach ($srcRoot in $sourceRoots) {
+    foreach ($dstRoot in $targetRoots) {
+      if (Test-PathsOverlap -PathA $srcRoot -PathB $dstRoot) {
+        throw "Refusing overlapping source ($srcRoot) and target ($dstRoot) paths."
+      }
+    }
+  }
+  if ((Test-PathsOverlap -PathA $stateDir -PathB $bundleParent) -or
+      (Test-PathsOverlap -PathA $stateDir -PathB $bundleDir) -or
+      (Test-PathsOverlap -PathA $stateDir -PathB $targetDataDir) -or
+      (Test-PathsOverlap -PathA $bundleParent -PathB $targetDataDir) -or
+      (Test-PathsOverlap -PathA $bundleDir -PathB $targetDataDir)) {
+    throw "Refusing overlapping target migration paths (data=$targetDataDir, backup=$bundleDir, state=$stateDir)."
+  }
+  if ($normScratchDir) {
+    foreach ($dstRoot in @($targetDataDir, $bundleParent, $bundleDir, $stateDir)) {
+      if (Test-PathsOverlap -PathA $normScratchDir -PathB $dstRoot) {
+        throw "Refusing overlapping scratch directory ($normScratchDir) and target migration path ($dstRoot)."
+      }
     }
   }
 
+  $scratchArgs = @()
+  $scratchHint = ''
+  if ($normScratchDir) {
+    $scratchArgs += @('--scratch-dir', $normScratchDir)
+    $scratchHint = ' --scratch-dir ' + (Format-PowerShellSingleQuoted $normScratchDir)
+  }
+
   if ($dryRun) {
-    & $invokeUpgrade (@('upgrade', 'preflight', '--legacy', $legacyDataDir, '--target-dir', $targetDataDir, '--bundle', $bundleDir) + $scratchArgs)
+    $dryRes = Invoke-CaptureNativeCommand -Executable $V2ManagerBin -Arguments (@('upgrade', 'preflight', '--legacy', $legacyDataDir, '--target-dir', $targetDataDir, '--bundle', $bundleDir) + $scratchArgs)
+    if ($dryRes.StdOut) { Write-Host $dryRes.StdOut.TrimEnd() }
+    if ($dryRes.StdErr) { [Console]::Error.WriteLine($dryRes.StdErr.TrimEnd()) }
+    if ($dryRes.ExitCode -ne 0) {
+      throw "Upgrade dry-run preflight failed (exit $($dryRes.ExitCode))."
+    }
     Write-Host 'Dry-run preflight completed.'
     return
   }
 
-  Prepare-RuntimePaths
-  Write-MigrateEvidence -BundleDir $bundleDir -Status 'stopping_v1' -FromDir $normFromDir -LegacyDataDir $legacyDataDir -TargetDataDir $targetDataDir
+  $qMgr = Format-PowerShellSingleQuoted $V2ManagerBin
+  $qLegacy = Format-PowerShellSingleQuoted $legacyDataDir
+  $qTarget = Format-PowerShellSingleQuoted $targetDataDir
+  $qBundle = Format-PowerShellSingleQuoted $bundleDir
+  $qCtl = Format-PowerShellSingleQuoted (Join-Path $normHomeDir 'cpampctl.ps1')
 
+  $manageTargetData = Should-ManageExistingDirectory -Path $targetDataDir
+  if (Test-Path -LiteralPath $targetDataDir) {
+    Assert-SafeRuntimeDirectory -Path $targetDataDir -ManageExisting:$manageTargetData
+  }
+  foreach ($managedDir in @($bundleParent, $stateDir)) {
+    if (Test-Path -LiteralPath $managedDir) {
+      Assert-SafeRuntimeDirectory -Path $managedDir -ManageExisting:$true
+    }
+  }
+
+  Write-MigrateEvidence -StateDir $stateDir -BundleDir $bundleDir -Status 'stopping_v1' -FromDir $normFromDir -LegacyDataDir $legacyDataDir -TargetDataDir $targetDataDir
+  $stoppedLegacyV1 = $false
   foreach ($legacyName in @('cpa-manager-plus', 'cpamp')) {
     $legacyPidFile = Join-Path (Join-Path $normFromDir 'run') "$legacyName.pid"
     if (-not (Test-Path -LiteralPath $legacyPidFile)) {
@@ -1475,6 +1602,7 @@ function Invoke-MigrateFromV1 {
         if ($idStatus -ne 'absent' -and $idStatus -ne 'mismatch') {
           throw "Failed to confirm 1.x ${legacyName} (PID $($legacyState.Record.Pid)) stopped (status: $idStatus); refusing to proceed with migration."
         }
+        $stoppedLegacyV1 = $true
       }
       'conflict' {
         throw "Refusing to stop 1.x ${legacyName}: PID file $legacyPidFile points to a running process that could not be strongly verified."
@@ -1485,18 +1613,96 @@ function Invoke-MigrateFromV1 {
     }
   }
 
-  Write-MigrateEvidence -BundleDir $bundleDir -Status 'running' -FromDir $normFromDir -LegacyDataDir $legacyDataDir -TargetDataDir $targetDataDir
+  $createdTargetDataDir = -not (Test-Path -LiteralPath $targetDataDir)
+  Ensure-PrivateDirectory -Path $targetDataDir -ManageExisting:$manageTargetData
+  $createdBundleParent = -not (Test-Path -LiteralPath $bundleParent)
+  Ensure-PrivateDirectory -Path $bundleParent -ManageExisting:$true
+  Write-MigrateEvidence -StateDir $stateDir -BundleDir $bundleDir -Status 'running' -FromDir $normFromDir -LegacyDataDir $legacyDataDir -TargetDataDir $targetDataDir
+  $reconcilePending = $false
+  $reconcilePendingStdOut = ''
+  $reconcilePendingStdErr = ''
   try {
-    & $invokeUpgrade (@('upgrade', 'preflight', '--legacy', $legacyDataDir, '--target-dir', $targetDataDir, '--bundle', $bundleDir) + $scratchArgs)
-    & $invokeUpgrade (@('upgrade', 'run', '--legacy', $legacyDataDir, '--target', $targetDataDir, '--bundle', $bundleDir) + $scratchArgs)
-    & $invokeUpgrade (@('upgrade', 'reconcile', '--legacy', $legacyDataDir, '--target', $targetDataDir, '--bundle', $bundleDir, '--json') + $scratchArgs)
-    & $invokeUpgrade (@('upgrade', 'verify', '--legacy', $legacyDataDir, '--target', $targetDataDir, '--bundle', $bundleDir) + $scratchArgs)
-    Write-MigrateEvidence -BundleDir $bundleDir -Status 'completed' -FromDir $normFromDir -LegacyDataDir $legacyDataDir -TargetDataDir $targetDataDir
+    $preflightArgs = @('upgrade', 'preflight', '--legacy', $legacyDataDir, '--target-dir', $targetDataDir, '--bundle', $bundleDir) + $scratchArgs + @('--json')
+    $preflightRes = Invoke-CaptureNativeCommand -Executable $V2ManagerBin -Arguments $preflightArgs
+    $preflightObj = $null
+    try { $preflightObj = $preflightRes.StdOut | ConvertFrom-Json } catch {}
+    $preflightReady = ($null -ne $preflightObj -and ($preflightObj.ready -is [bool]) -and $preflightObj.ready)
+    if ($preflightRes.ExitCode -ne 0 -or -not $preflightReady) {
+      if ($preflightRes.StdOut) { [Console]::Error.WriteLine($preflightRes.StdOut.TrimEnd()) }
+      if ($preflightRes.StdErr) { [Console]::Error.WriteLine($preflightRes.StdErr.TrimEnd()) }
+      if ($createdTargetDataDir -and (Test-Path -LiteralPath $targetDataDir) -and (@(Get-ChildItem -LiteralPath $targetDataDir -Force).Count -eq 0)) {
+        Remove-Item -LiteralPath $targetDataDir -Force -ErrorAction SilentlyContinue
+      }
+      if ($createdBundleParent -and (Test-Path -LiteralPath $bundleParent) -and (@(Get-ChildItem -LiteralPath $bundleParent -Force).Count -eq 0)) {
+        Remove-Item -LiteralPath $bundleParent -Force -ErrorAction SilentlyContinue
+      }
+      throw "Upgrade preflight failed or blocked migration (exit $($preflightRes.ExitCode))."
+    }
+
+    $runArgs = @('upgrade', 'run', '--legacy', $legacyDataDir, '--target', $targetDataDir, '--bundle', $bundleDir) + $scratchArgs
+    $runRes = Invoke-CaptureNativeCommand -Executable $V2ManagerBin -Arguments $runArgs
+    if ($runRes.StdOut) { Write-Host $runRes.StdOut.TrimEnd() }
+    if ($runRes.StdErr) { [Console]::Error.WriteLine($runRes.StdErr.TrimEnd()) }
+    if ($runRes.ExitCode -ne 0) {
+      throw "Upgrade run failed (exit $($runRes.ExitCode))."
+    }
+
+    $reconcileArgs = @('upgrade', 'reconcile', '--legacy', $legacyDataDir, '--target', $targetDataDir, '--bundle', $bundleDir, '--json') + $scratchArgs
+    $reconcileRes = Invoke-CaptureNativeCommand -Executable $V2ManagerBin -Arguments $reconcileArgs
+    $reconcileObj = $null
+    try { $reconcileObj = $reconcileRes.StdOut | ConvertFrom-Json } catch {}
+    $reconcileErrCode = if ($null -ne $reconcileObj -and $reconcileObj.PSObject.Properties['errorCode'] -and ($reconcileObj.errorCode -is [string])) { $reconcileObj.errorCode } else { '' }
+    $reconcilePreflightReady = ($null -ne $reconcileObj -and $null -ne $reconcileObj.preflight -and ($reconcileObj.preflight.ready -is [bool]) -and $reconcileObj.preflight.ready)
+    $reconcileRecordedTrue = ($null -ne $reconcileObj -and $null -ne $reconcileObj.report -and ($reconcileObj.report.recorded -is [bool]) -and $reconcileObj.report.recorded)
+    $reconcileRecordedFalse = ($null -ne $reconcileObj -and $null -ne $reconcileObj.report -and ($reconcileObj.report.recorded -is [bool]) -and (-not $reconcileObj.report.recorded))
+    if ($reconcileRes.ExitCode -eq 0) {
+      if (-not $reconcilePreflightReady -or -not $reconcileRecordedTrue -or $reconcileErrCode) {
+        if ($reconcileRes.StdOut) { [Console]::Error.WriteLine($reconcileRes.StdOut.TrimEnd()) }
+        if ($reconcileRes.StdErr) { [Console]::Error.WriteLine($reconcileRes.StdErr.TrimEnd()) }
+        throw 'Reconcile returned exit 0 without a recorded ready report.'
+      }
+      Write-MigrateEvidence -StateDir $stateDir -BundleDir $bundleDir -Status 'reconciled' -FromDir $normFromDir -LegacyDataDir $legacyDataDir -TargetDataDir $targetDataDir
+    } elseif ($reconcileRes.ExitCode -eq 1 -and $reconcileErrCode -eq 'upgrade_reconcile_mismatch' -and $reconcilePreflightReady -and $reconcileRecordedFalse) {
+      Write-MigrateEvidence -StateDir $stateDir -BundleDir $bundleDir -Status 'reconcile-pending' -FromDir $normFromDir -LegacyDataDir $legacyDataDir -TargetDataDir $targetDataDir -ErrorMessage 'upgrade_reconcile_mismatch'
+      $reconcilePending = $true
+      $reconcilePendingStdOut = $reconcileRes.StdOut
+      $reconcilePendingStdErr = $reconcileRes.StdErr
+    } else {
+      if ($reconcileRes.StdOut) { [Console]::Error.WriteLine($reconcileRes.StdOut.TrimEnd()) }
+      if ($reconcileRes.StdErr) { [Console]::Error.WriteLine($reconcileRes.StdErr.TrimEnd()) }
+      throw "Reconcile refused ($(if ($reconcileErrCode) { $reconcileErrCode } else { "exit $($reconcileRes.ExitCode)" }))."
+    }
   } catch {
-    Write-MigrateEvidence -BundleDir $bundleDir -Status 'failed' -FromDir $normFromDir -LegacyDataDir $legacyDataDir -TargetDataDir $targetDataDir -ErrorMessage $_.Exception.Message
+    if ($stoppedLegacyV1) {
+      [Console]::Error.WriteLine("Note: the 1.x Manager process was stopped; 1.x data at $legacyDataDir was left untouched.")
+    }
+    Write-MigrateEvidence -StateDir $stateDir -BundleDir $bundleDir -Status 'failed' -FromDir $normFromDir -LegacyDataDir $legacyDataDir -TargetDataDir $targetDataDir -ErrorMessage $_.Exception.Message
     throw
   }
-  Write-Host 'Migration from 1.x to v2 completed and verified.'
+  if ($reconcilePending) {
+    if ($reconcilePendingStdOut) { [Console]::Error.WriteLine($reconcilePendingStdOut.TrimEnd()) }
+    if ($reconcilePendingStdErr) { [Console]::Error.WriteLine($reconcilePendingStdErr.TrimEnd()) }
+    [Console]::Error.WriteLine('Reconciliation requires an explicit operator decision (upgrade_reconcile_mismatch); no discrepancies were silently accepted.')
+    [Console]::Error.WriteLine('Review the mismatch report above, then acknowledge each affected UTC day (replace YYYY-MM-DD and repeat --acknowledge per affected day) before connecting CPA and running verify:')
+    [Console]::Error.WriteLine("  & $qMgr upgrade reconcile --legacy $qLegacy --target $qTarget --bundle $qBundle$scratchHint --acknowledge 'YYYY-MM-DD'")
+    exit 1
+  }
+  $qTargetDb = Format-PowerShellSingleQuoted (Join-Path $targetDataDir 'usage.sqlite')
+  Write-Host 'Manager data copy-in and reconciliation from 1.x to v2 completed.'
+  Write-Host "Backup bundle: $bundleDir"
+  Write-Host "Migration state: $(Join-Path $stateDir 'migrate-from-v1-state.json')"
+  Write-Host 'Next steps to finish v2 activation (External CPA; legacy Managed CPA import is Linux-only):'
+  Write-Host '  1. Connect your External CPA v8 instance (replace the URL and management key file path with your values):'
+  Write-Host "     & $qMgr upgrade external-connect --cpa-base-url 'http://127.0.0.1:8317' --management-key-file 'C:\path\to\cpa-management.key' --legacy $qLegacy --target $qTarget --bundle $qBundle$scratchHint"
+  Write-Host '  2. Verify and commit the v2 management route:'
+  Write-Host "     & $qMgr upgrade verify --legacy $qLegacy --target $qTarget --bundle $qBundle$scratchHint --control-base-path /console"
+  Write-Host '  3. Start v2 and inspect routes:'
+  if (-not $DataDirIsDefault) {
+    Write-Host "     `$env:USAGE_DATA_DIR = $qTarget; & $qCtl start"
+  } else {
+    Write-Host "     & $qCtl start"
+  }
+  Write-Host "     & $qMgr access show --db-path $qTargetDb"
 }
 
 function Start-App {

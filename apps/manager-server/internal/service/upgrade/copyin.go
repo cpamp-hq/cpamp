@@ -1926,7 +1926,7 @@ func migrateAndRecord(ctx context.Context, databasePath string, result Result) (
 	if err := validateStagedDatabase(paths, databasePath, true); err != nil {
 		return model.UpgradeOperation{}, false, err
 	}
-	file, err := os.Open(databasePath)
+	file, err := os.OpenFile(databasePath, os.O_RDWR, 0)
 	if err != nil {
 		return model.UpgradeOperation{}, false, err
 	}

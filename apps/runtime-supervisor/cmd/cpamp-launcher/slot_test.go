@@ -3295,6 +3295,22 @@ func TestProcPIDListensOnTCPAddrAndNativePortPreflight(t *testing.T) {
 	if procPIDListensOnTCPAddr(procRoot, pid, "127.0.0.1:18318") {
 		t.Fatal("expected foreign [::]:18318 listener alongside child 127.0.0.1:18318 to fail closed")
 	}
+	for _, tc := range []struct {
+		pid            int
+		addr, category string
+	}{
+		{0, "127.0.0.1:18318", "proc_pid_invalid"},
+		{pid, "invalid", "proc_addr_invalid"},
+		{pid + 1, "127.0.0.1:18318", "proc_fd_unreadable"},
+		{pid, "127.0.0.1:19999", "proc_listen_missing"},
+		{pid, "127.0.0.1:18318", "proc_foreign_listener"},
+	} {
+		var detail *probeError
+		err := procPIDListensOnTCPAddrErr(procRoot, tc.pid, tc.addr)
+		if !errors.As(err, &detail) || detail.Category != tc.category {
+			t.Fatalf("proc probe(%d, %q) = %v, want %s", tc.pid, tc.addr, err, tc.category)
+		}
+	}
 
 	// Native preflight port check rejects pre-existing listener and passes once closed.
 	occupiedLn, err := net.Listen("tcp", "127.0.0.1:0")
@@ -3320,55 +3336,78 @@ func TestProcPIDListensOnTCPAddrAndNativePortPreflight(t *testing.T) {
 		t.Fatalf("expected checkNativePortsAvailable to pass once listener closed, got %v", preflightErr)
 	}
 
-	// Runtime supervisor HTTP readiness probe checks Bearer auth on /v1/runtime/status and /health fallback on 404.
 	const wantToken = "rt-secret-token-0123456789abcdef"
-	var mode atomic.Int32 // 0 = 200 status, 1 = 404 status + 200 health, 2 = 401 status
-	var healthSawAuth atomic.Bool
-	supSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/v1/runtime/status":
-			if r.Header.Get("Authorization") != "Bearer "+wantToken {
-				w.WriteHeader(http.StatusUnauthorized)
-				return
+	for _, tc := range []struct {
+		name                      string
+		handshake, status, health int
+		wantPath, wantCategory    string
+		wantHTTPStatus            int
+	}{
+		{name: "handshake_ok", handshake: 200},
+		{name: "handshake_unauthorized", handshake: 401, wantPath: runtimeHandshakeProbePath, wantCategory: "auth_rejected", wantHTTPStatus: 401},
+		{name: "handshake_unavailable", handshake: 503, wantPath: runtimeHandshakeProbePath, wantCategory: "http_status", wantHTTPStatus: 503},
+		{name: "status_fallback", handshake: 404, status: 200},
+		{name: "status_forbidden", handshake: 404, status: 403, wantPath: runtimeStatusProbePath, wantCategory: "auth_rejected", wantHTTPStatus: 403},
+		{name: "status_unavailable", handshake: 404, status: 503, wantPath: runtimeStatusProbePath, wantCategory: "http_status", wantHTTPStatus: 503},
+		{name: "unauthenticated_health_fallback", handshake: 404, status: 404, health: 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var handshakes, statuses, healths atomic.Int32
+			supSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				code := 0
+				switch r.URL.Path {
+				case runtimeHandshakeProbePath:
+					handshakes.Add(1)
+					code = tc.handshake
+				case runtimeStatusProbePath:
+					statuses.Add(1)
+					code = tc.status
+					if r.Header.Get("X-CPAMP-Runtime-Features") != "active-gateway-artifact-v1" {
+						t.Error("missing status fallback feature header")
+					}
+				case healthProbePath:
+					healths.Add(1)
+					code = tc.health
+				}
+				wantAuth := "Bearer " + wantToken
+				if r.URL.Path == healthProbePath {
+					wantAuth = ""
+				}
+				if r.Header.Get("Authorization") != wantAuth {
+					t.Errorf("incorrect authorization for %s", r.URL.Path)
+				}
+				if code == 0 {
+					t.Errorf("unexpected fallback to %s", r.URL.Path)
+					code = http.StatusInternalServerError
+				}
+				w.WriteHeader(code)
+				// Flush headers but stall the body. A hard status must neither
+				// become a timeout nor be delayed by an irrelevant body drain.
+				if code == tc.wantHTTPStatus {
+					w.(http.Flusher).Flush()
+					<-r.Context().Done()
+				}
+			}))
+			defer supSrv.Close()
+			probeClient := newLoopbackNoProxyHTTPClient(time.Second)
+			err := probeRuntimeSupervisorHTTPReadyErr(t.Context(), probeClient, strings.TrimPrefix(supSrv.URL, "http://"), wantToken)
+			if tc.wantCategory == "" {
+				if err != nil {
+					t.Fatalf("expected successful liveness probe, got %v", err)
+				}
+			} else {
+				var detail *probeError
+				if !errors.As(err, &detail) || detail.Category != tc.wantCategory || detail.Path != tc.wantPath || detail.StatusCode != tc.wantHTTPStatus || isProbeTimeout(err) {
+					t.Fatalf("probe detail: %+v, want %s %s %d", detail, tc.wantCategory, tc.wantPath, tc.wantHTTPStatus)
+				}
 			}
-			switch mode.Load() {
-			case 0:
-				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write([]byte(`{"state":"running"}`))
-			case 1:
-				w.WriteHeader(http.StatusNotFound)
-			default:
-				w.WriteHeader(http.StatusServiceUnavailable)
+			if handshakes.Load() != 1 || (statuses.Load() == 1) != (tc.status != 0) || (healths.Load() == 1) != (tc.health != 0) {
+				t.Fatalf("unexpected path sequence counts: handshake=%d status=%d health=%d", handshakes.Load(), statuses.Load(), healths.Load())
 			}
-		case "/health":
-			if r.Header.Get("Authorization") != "" {
-				healthSawAuth.Store(true)
+			if gotBool := probeRuntimeSupervisorHTTPReady(t.Context(), probeClient, strings.TrimPrefix(supSrv.URL, "http://"), wantToken); gotBool != (tc.wantCategory == "") {
+				t.Fatalf("probeRuntimeSupervisorHTTPReady = %t, want %t", gotBool, tc.wantCategory == "")
 			}
-			w.WriteHeader(http.StatusOK)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer supSrv.Close()
-	supAddr := strings.TrimPrefix(supSrv.URL, "http://")
-	probeClient := newLoopbackNoProxyHTTPClient(time.Second)
-
-	if !probeRuntimeSupervisorHTTPReady(context.Background(), probeClient, supAddr, wantToken) {
-		t.Fatal("expected /v1/runtime/status 200 with valid Bearer token to succeed")
-	}
-	if probeRuntimeSupervisorHTTPReady(context.Background(), probeClient, supAddr, "wrong-token") {
-		t.Fatal("expected wrong Bearer token to fail readiness")
-	}
-	mode.Store(1)
-	if !probeRuntimeSupervisorHTTPReady(context.Background(), probeClient, supAddr, wantToken) {
-		t.Fatal("expected 404 on /v1/runtime/status to fall back to /health 200")
-	}
-	if healthSawAuth.Load() {
-		t.Fatal("expected /health fallback probe not to forward Authorization bearer token")
-	}
-	mode.Store(2)
-	if probeRuntimeSupervisorHTTPReady(context.Background(), probeClient, supAddr, wantToken) {
-		t.Fatal("expected 503 on /v1/runtime/status to fail readiness")
+		})
 	}
 }
 
@@ -3730,6 +3769,111 @@ func TestTrialCommitDirSyncFailureAfterRenameRestoresOriginalSnapshotAndKeepsHol
 		finalSt.SchemaGeneration != 1 ||
 		finalSt.ActiveSlot != "" {
 		t.Fatalf("unexpected final rolled_back state after commit fsync failure: %+v", finalSt)
+	}
+
+	holdLogRaw, err := os.ReadFile(holdLogFile)
+	if err != nil || len(strings.TrimSpace(string(holdLogRaw))) == 0 {
+		t.Fatalf("expected manager hold log entries, got %q err=%v", string(holdLogRaw), err)
+	}
+	for line := range strings.SplitSeq(strings.TrimSpace(string(holdLogRaw)), "\n") {
+		if !strings.HasSuffix(line, "hold=1") {
+			t.Fatalf("expected every manager child launch to keep CPAMP_TRIAL_HOLD=1, got %q", line)
+		}
+	}
+}
+
+func TestTrialCommitDirSyncFailureAfterRenameWithConcurrentCancelRollsBack(t *testing.T) {
+	fx := setupSubprocessNativeFixture(t, "v2.0.0-beta.1")
+	store := newTestNativeSlotStore(fx)
+
+	slotArchive, slotDigest := buildRealBinarySlotArchive(t, fx.TestSelfExe, "v2.0.0-beta.2", slotSubprocessBehavior{})
+	if _, _, err := store.StageSlotArchive(bytes.NewReader(slotArchive), "v2.0.0-beta.2", slotDigest, int64(len(slotArchive)), nil); err != nil {
+		t.Fatalf("StageSlotArchive failed: %v", err)
+	}
+
+	dbPath := filepath.Join(fx.DataDir, "manager.db")
+	keyPath := filepath.Join(fx.DataDir, "secret.bin")
+	if err := os.WriteFile(dbPath, []byte("mutated-trial-db"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, []byte("mutated-trial-key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snapDir := writeVerifiedSnapshotDir(t, fx.DataDir, "pre-slot-sync-fail-cancel", []byte("clean-pre-trial-db"), []byte("clean-pre-trial-key"))
+
+	const wantAttempt = "attempt-feedfacecafecafe"
+	if err := store.WriteSlotState(SlotState{
+		SchemaVersion:            1,
+		State:                    SlotStateTrial,
+		ActiveSlot:               "v2.0.0-beta.2",
+		PreviousSlot:             "",
+		BaseVersionAtSwitch:      "v2.0.0-beta.1",
+		TrialID:                  "trial-sync-fail-cancel",
+		TrialBootCount:           1,
+		ActiveAttemptID:          wantAttempt,
+		LastAttemptID:            wantAttempt,
+		SnapshotDir:              snapDir,
+		SchemaGeneration:         2,
+		PreviousSchemaGeneration: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var failedOnce atomic.Bool
+	var sawRenamedEmptySnapshot atomic.Bool
+	store.afterRenameSyncHook = func() error {
+		if failedOnce.CompareAndSwap(false, true) {
+			onDisk, exists, rErr := store.ReadSlotStateIfExists()
+			if rErr == nil && exists && onDisk.State == SlotStateCommitted && onDisk.SnapshotDir == "" {
+				sawRenamedEmptySnapshot.Store(true)
+			}
+			return errors.New("simulated cpamp directory fsync EIO after rename")
+		}
+		return nil
+	}
+
+	holdLogFile := filepath.Join(t.TempDir(), "mgr-hold.log")
+	logs := &lockedBufferWriter{buf: &bytes.Buffer{}}
+	cfg := buildTrialSupervisorTestConfig(t, fx, store, "v2.0.0-beta.2", holdLogFile, logs)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	var cancelFired atomic.Bool
+	cfg.beforeTrialFailurePublish = func() {
+		cancelFired.Store(true)
+		cancel()
+	}
+
+	tr, err := RunSupervisorWithSlotTransition(ctx, cfg)
+	if err != nil {
+		t.Fatalf("expected rollback ExecTransition even with concurrent cancel after commit write error, got err=%v\nlogs:\n%s", err, logs.String())
+	}
+	if !sawRenamedEmptySnapshot.Load() || !cancelFired.Load() {
+		t.Fatalf("expected both rename-sync failure and concurrent cancel hook to fire (sawRenamed=%t cancelFired=%t)", sawRenamedEmptySnapshot.Load(), cancelFired.Load())
+	}
+	if tr == nil || !strings.HasSuffix(tr.Path, filepath.Join("bin", "cpamp-launcher")) {
+		t.Fatalf("expected rollback transition to base launcher, got %+v", tr)
+	}
+
+	gotDB, err := os.ReadFile(dbPath)
+	if err != nil || string(gotDB) != "clean-pre-trial-db" {
+		t.Fatalf("expected rollback to restore manager.db, got %q err=%v", string(gotDB), err)
+	}
+	gotKey, err := os.ReadFile(keyPath)
+	if err != nil || string(gotKey) != "clean-pre-trial-key" {
+		t.Fatalf("expected rollback to restore secret.bin, got %q err=%v", string(gotKey), err)
+	}
+
+	finalSt, exists, err := store.ReadSlotStateIfExists()
+	if err != nil || !exists {
+		t.Fatalf("read final slot-state: exists=%t err=%v", exists, err)
+	}
+	if finalSt.State != SlotStateRolledBack ||
+		finalSt.LastFailureCode != SlotCodeInternalError ||
+		finalSt.LastAttemptID != wantAttempt ||
+		finalSt.SchemaGeneration != 1 ||
+		finalSt.ActiveSlot != "" {
+		t.Fatalf("unexpected final rolled_back state after commit fsync failure + cancel: %+v", finalSt)
 	}
 
 	holdLogRaw, err := os.ReadFile(holdLogFile)

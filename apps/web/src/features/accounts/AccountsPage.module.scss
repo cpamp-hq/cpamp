@@ -7068,19 +7068,19 @@
 }
 
 .configurationModelAliasList {
-  border-top: 1px solid var(--border-subtle);
-  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
 .configurationModelAliasRow {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 12px 0;
-
-  & + & {
-    border-top: 1px solid var(--border-subtle);
-  }
+  padding: 12px 14px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--app-radius-md);
+  background: var(--surface-subtle);
 
   :global(.form-group) {
     min-width: 0;
@@ -7136,13 +7136,8 @@
 
 .configurationModelAliasMeta {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
-  align-items: end;
-  gap: 10px 14px;
-
-  @include mobile {
-    grid-template-columns: minmax(0, 1fr);
-  }
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
 }
 
 .configurationModelAliasTitle {
@@ -7153,9 +7148,14 @@
 }
 
 .configurationModelAliasOptions {
-  display: flex;
-  min-height: var(--control-height-sm);
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   align-items: center;
-  gap: 12px;
+  gap: 8px 16px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+
+  @include mobile {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }

@@ -1598,4 +1598,63 @@ describe('UsageAnalyticsPage', () => {
     expect(latencyChart.props.option.series[0].connectNulls).toBe(false);
     expect(latencyChart.props.option.series[1].connectNulls).toBe(false);
   });
+
+  it('switches ranking card sort order via SegmentedTabs group buttons', () => {
+    const baseState = createUsageState();
+    mocks.usageState = createUsageState({
+      rankings: {
+        ...baseState.rankings,
+        models: [
+          createCubeEntity({
+            id: 'high-cost-model',
+            rawKey: 'high-cost-model',
+            filterValue: 'high-cost-model',
+            label: 'high-cost-model',
+            calls: 2,
+            successCalls: 2,
+            failedCalls: 0,
+            successRate: 1,
+            costUsd: 5,
+            costUsdRaw: 5,
+            costShare: 0.8,
+            share: 0.8,
+          }),
+          createCubeEntity({
+            id: 'high-calls-low-sr-model',
+            rawKey: 'high-calls-low-sr-model',
+            filterValue: 'high-calls-low-sr-model',
+            label: 'high-calls-low-sr-model',
+            calls: 20,
+            successCalls: 10,
+            failedCalls: 10,
+            successRate: 0.5,
+            costUsd: 1,
+            costUsdRaw: 1,
+            costShare: 0.2,
+            share: 0.2,
+          }),
+        ],
+      },
+    });
+    const renderer = renderPage();
+    const modelCard = renderer.root.findByProps({ 'data-testid': 'ranking-card-model' });
+    const sortGroup = modelCard.findByProps({ role: 'group' });
+    const buttons = sortGroup.findAllByType('button');
+    expect(buttons.map((btn) => btn.props['aria-pressed'])).toEqual([true, false, false]);
+
+    act(() => {
+      buttons[1].props.onClick();
+    });
+    expect(sortGroup.findAllByType('button').map((btn) => btn.props['aria-pressed'])).toEqual([
+      false,
+      true,
+      false,
+    ]);
+    const cardDump = JSON.stringify(renderer.toJSON());
+    expect(cardDump.indexOf('high-calls-low-sr-model')).toBeGreaterThan(-1);
+    expect(cardDump.indexOf('high-cost-model')).toBeGreaterThan(-1);
+    expect(cardDump.indexOf('high-calls-low-sr-model')).toBeLessThan(
+      cardDump.indexOf('high-cost-model')
+    );
+  });
 });

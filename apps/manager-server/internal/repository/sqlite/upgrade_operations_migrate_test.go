@@ -353,3 +353,83 @@ func TestUpgradeHistoricalBackfillTableCreatedWithoutGenerationBump(t *testing.T
 		t.Fatalf("ops-only upgrade_historical_backfill table count = %d, want 1", count)
 	}
 }
+
+func TestUpgradeCredentialLineageTablesCreatedIdempotentlyWithoutGenerationBump(t *testing.T) {
+	if CurrentSchemaGeneration != 1 {
+		t.Fatalf("CurrentSchemaGeneration = %d, want 1", CurrentSchemaGeneration)
+	}
+	path := filepath.Join(t.TempDir(), "usage.sqlite")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	if err := Migrate(db); err != nil {
+		t.Fatalf("second Migrate(db): %v", err)
+	}
+
+	for _, table := range []string{"upgrade_source_credential_captures", "upgrade_source_credential_inventory", "upgrade_credential_lineage_links"} {
+		var count int
+		if err := db.QueryRow(`select count(*) from sqlite_master where type = 'table' and name = ?`, table).Scan(&count); err != nil {
+			t.Fatalf("query table %s: %v", table, err)
+		}
+		if count != 1 {
+			t.Fatalf("table %s count = %d, want 1", table, count)
+		}
+	}
+	for _, idx := range []string{
+		"idx_upgrade_source_cred_inv_capture",
+		"idx_upgrade_source_cred_inv_lookup",
+		"idx_upgrade_source_cred_inv_latest",
+		"idx_upgrade_source_cred_captures_latest",
+		"idx_upgrade_cred_lineage_active_old",
+		"idx_upgrade_cred_lineage_active_new",
+		"idx_upgrade_cred_lineage_status",
+	} {
+		var count int
+		if err := db.QueryRow(`select count(*) from sqlite_master where type = 'index' and name = ?`, idx).Scan(&count); err != nil {
+			t.Fatalf("query index %s: %v", idx, err)
+		}
+		if count != 1 {
+			t.Fatalf("index %s count = %d, want 1", idx, count)
+		}
+	}
+
+	// OpenUpgradeOperations must also create both credential lineage tables and indexes.
+	opPath := filepath.Join(t.TempDir(), "ops-only.sqlite")
+	opDB, err := OpenUpgradeOperations(opPath)
+	if err != nil {
+		t.Fatalf("OpenUpgradeOperations: %v", err)
+	}
+	defer func() { _ = opDB.Close() }()
+	for _, table := range []string{"upgrade_source_credential_captures", "upgrade_source_credential_inventory", "upgrade_credential_lineage_links"} {
+		var count int
+		if err := opDB.QueryRow(`select count(*) from sqlite_master where type = 'table' and name = ?`, table).Scan(&count); err != nil {
+			t.Fatalf("query ops-only table %s: %v", table, err)
+		}
+		if count != 1 {
+			t.Fatalf("ops-only table %s count = %d, want 1", table, count)
+		}
+	}
+	for _, handle := range []*sql.DB{db, opDB} {
+		// These rows differ only by exact case; the last identical node must conflict.
+		const insert = `insert into upgrade_credential_lineage_links (
+			lineage_key, provider, credential_kind, old_auth_index, old_file_name, new_auth_index,
+			new_file_name, member_discriminator, provenance_kind, created_at_ms, updated_at_ms
+		) values (?, 'codex', 'oauth_file', 'abcd', ?, 'ef01', ?, ?, 'operator_confirmed', 1, 1)`
+		for _, row := range [][3]string{{"first", "Team.json", "Member"}, {"case-file", "team.json", "Member"}, {"case-member", "Team.json", "member"}} {
+			if _, err := handle.Exec(insert, row[0], row[1], row[1], row[2]); err != nil {
+				t.Fatalf("case-distinct graph node %v: %v", row, err)
+			}
+		}
+		if _, err := handle.Exec(insert, "duplicate", "Team.json", "Team.json", "Member"); err == nil {
+			t.Fatal("exact duplicate active old graph node was accepted")
+		}
+		var columns string
+		if err := handle.QueryRow(`select group_concat(name || ':' || coll || ':' || "desc", ',')
+			from (select * from pragma_index_xinfo('idx_upgrade_source_cred_inv_latest') where key = 1 order by seqno)`).Scan(&columns); err != nil || columns != "upgrade_operation_id:BINARY:0,captured_at_ms:BINARY:1,id:BINARY:1" {
+			t.Fatalf("latest inventory index has unexpected columns: %q (%v)", columns, err)
+		}
+	}
+}

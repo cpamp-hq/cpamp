@@ -4,7 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageevent"
@@ -32,31 +32,24 @@ func (r *repository) LoadAccountWindowStats(ctx context.Context, windows []Accou
 	if err != nil {
 		return nil, state, false, err
 	}
-	grouped := make(map[accountWindowStatKey]*AccountWindowModelStat)
-	if dailyAvailable {
-		if err := mergeStoredAccountWindowStats(ctx, tx, revision, windows, grouped); err != nil {
+	grouped := make(usageevent.AccountWindowStatsAccumulator)
+	for batch := range slices.Chunk(usageevent.CoalesceLineageAccountWindows(windows), usageevent.AccountWindowTargetBatchSize) {
+		if dailyAvailable {
+			if err := mergeStoredAccountWindowStats(ctx, tx, revision, batch, grouped); err != nil {
+				return nil, state, false, err
+			}
+		}
+		if err := mergeProjectedAccountWindowStats(ctx, tx, batch, state.CoverageEventID, projectionComplete, statsState.CoverageEventID, dailyAvailable, grouped); err != nil {
 			return nil, state, false, err
 		}
-	}
-	if err := mergeProjectedAccountWindowStats(ctx, tx, windows, state.CoverageEventID, projectionComplete, statsState.CoverageEventID, dailyAvailable, grouped); err != nil {
-		return nil, state, false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, state, false, err
 	}
-	return sortedAccountWindowStats(grouped), state, true, nil
+	return grouped.Rows(), state, true, nil
 }
 
-type accountWindowStatKey struct {
-	requestIndex     int
-	model            string
-	billingModel     string
-	pricingModel     string
-	contextThreshold int64
-	serviceTier      string
-}
-
-func mergeProjectedAccountWindowStats(ctx context.Context, tx *sql.Tx, windows []AccountWindowUsageQuery, projectionCoverageEventID int64, projectionComplete bool, statsCoverageEventID int64, dailyAvailable bool, grouped map[accountWindowStatKey]*AccountWindowModelStat) error {
+func mergeProjectedAccountWindowStats(ctx context.Context, tx *sql.Tx, windows []AccountWindowUsageQuery, projectionCoverageEventID int64, projectionComplete bool, statsCoverageEventID int64, dailyAvailable bool, grouped usageevent.AccountWindowStatsAccumulator) error {
 	source, args := accountWindowEventSourceSQL(windows, projectionCoverageEventID, projectionComplete, statsCoverageEventID, dailyAvailable)
 	query := fmt.Sprintf(`%s
 		select request_index, analytics_model, billing_model_value, pricing_model_value,
@@ -72,7 +65,7 @@ func mergeProjectedAccountWindowStats(ctx context.Context, tx *sql.Tx, windows [
 		coalesce(sum(case when normalized_total_input_tokens > ? then compatible_cached_tokens_value else 0 end), 0),
 		coalesce(sum(case when normalized_total_input_tokens > ? then cache_read_tokens else 0 end), 0),
 		coalesce(sum(case when normalized_total_input_tokens > ? then cache_creation_tokens else 0 end), 0),
-		coalesce(sum(total_tokens), 0), max(timestamp_ms)
+		coalesce(sum(total_tokens), 0), 0, max(timestamp_ms)
 	from banded_events
 	group by request_index, analytics_model, billing_model_value, pricing_model_value,
 		context_threshold_tokens_value, coalesce(service_tier, '')`, monitoringBandedProjectedEventsCTE(source))
@@ -82,10 +75,10 @@ func mergeProjectedAccountWindowStats(ctx context.Context, tx *sql.Tx, windows [
 		return err
 	}
 	defer rows.Close()
-	return mergeAccountWindowStatRows(rows, grouped)
+	return grouped.Scan(rows)
 }
 
-func mergeStoredAccountWindowStats(ctx context.Context, tx *sql.Tx, revision string, windows []AccountWindowUsageQuery, grouped map[accountWindowStatKey]*AccountWindowModelStat) error {
+func mergeStoredAccountWindowStats(ctx context.Context, tx *sql.Tx, revision string, windows []AccountWindowUsageQuery, grouped usageevent.AccountWindowStatsAccumulator) error {
 	values := make([]string, 0, len(windows))
 	args := make([]any, 0, len(windows)*8+1)
 	for _, window := range windows {
@@ -97,10 +90,7 @@ func mergeStoredAccountWindowStats(ctx context.Context, tx *sql.Tx, revision str
 		if fullStartMS >= fullEndMS {
 			continue
 		}
-		codexMember := ""
-		if normalizeWindowProvider(window.AuthProviderSnapshot) == "codex" {
-			codexMember, _ = usageidentity.NormalizeCodexMemberSnapshot(window.AccountSnapshot)
-		}
+		matchByKey := window.Lineage || normalizeWindowProvider(window.AuthProviderSnapshot) == "codex"
 		accountKey, legacyAccountKey := accountWindowKeys(window)
 		values = append(values, "(?, ?, ?, ?, ?, ?, ?, ?)")
 		args = append(args,
@@ -111,7 +101,7 @@ func mergeStoredAccountWindowStats(ctx context.Context, tx *sql.Tx, revision str
 			strings.TrimSpace(window.AuthIndex),
 			accountKey,
 			legacyAccountKey,
-			codexMember,
+			matchByKey,
 		)
 	}
 	if len(values) == 0 {
@@ -120,7 +110,7 @@ func mergeStoredAccountWindowStats(ctx context.Context, tx *sql.Tx, revision str
 	args = append(args, revision)
 	rows, err := tx.QueryContext(ctx, `with window_targets(
 	request_index, full_start_ms, full_end_ms, auth_file_snapshot, auth_index,
-	account_key, legacy_account_key, codex_member
+	account_key, legacy_account_key, match_by_key
 ) as (values `+strings.Join(values, ",")+`)
 	select w.request_index, d.model, d.billing_model, d.pricing_model, d.context_threshold_tokens,
 		coalesce(d.service_tier, ''), coalesce(sum(d.calls), 0),
@@ -130,17 +120,17 @@ func mergeStoredAccountWindowStats(ctx context.Context, tx *sql.Tx, revision str
 		coalesce(sum(d.cache_read_tokens), 0), coalesce(sum(d.cache_creation_tokens), 0),
 		coalesce(sum(d.long_input_tokens), 0), coalesce(sum(d.long_output_tokens), 0),
 		coalesce(sum(d.long_cached_tokens), 0), coalesce(sum(d.long_cache_read_tokens), 0),
-		coalesce(sum(d.long_cache_creation_tokens), 0), coalesce(sum(d.total_tokens), 0), max(d.last_seen_ms)
+		coalesce(sum(d.long_cache_creation_tokens), 0), coalesce(sum(d.total_tokens), 0), 0, max(d.last_seen_ms)
 	from window_targets w
 	join usage_monitoring_account_daily_rollups_v1 d on d.structure_revision = ?
 		and d.bucket_ms >= w.full_start_ms and d.bucket_ms < w.full_end_ms
 		and (
 			(
-				w.codex_member <> ''
+				w.match_by_key = 1
 				and `+usageidentity.SQLAccountKeyExpressionWithoutProject("d")+` in (w.account_key, w.legacy_account_key)
 			)
 			or (
-				w.codex_member = ''
+				w.match_by_key = 0
 				and trim(d.auth_index) = w.auth_index
 				and (
 					trim(d.auth_file_snapshot) = w.auth_file_snapshot
@@ -158,69 +148,7 @@ func mergeStoredAccountWindowStats(ctx context.Context, tx *sql.Tx, revision str
 		return err
 	}
 	defer rows.Close()
-	return mergeAccountWindowStatRows(rows, grouped)
-}
-
-func mergeAccountWindowStatRows(rows *sql.Rows, grouped map[accountWindowStatKey]*AccountWindowModelStat) error {
-	for rows.Next() {
-		var stat AccountWindowModelStat
-		if err := rows.Scan(&stat.RequestIndex, &stat.Model, &stat.BillingModel, &stat.PricingModel, &stat.ContextThresholdTokens, &stat.ServiceTier, &stat.Calls, &stat.SuccessCalls, &stat.FailureCalls, &stat.InputTokens, &stat.OutputTokens, &stat.ReasoningTokens, &stat.CachedTokens, &stat.CacheReadTokens, &stat.CacheCreationTokens, &stat.LongInputTokens, &stat.LongOutputTokens, &stat.LongCachedTokens, &stat.LongCacheReadTokens, &stat.LongCacheCreationTokens, &stat.TotalTokens, &stat.LastSeenMS); err != nil {
-			return err
-		}
-		key := accountWindowStatKey{requestIndex: stat.RequestIndex, model: stat.Model, billingModel: stat.BillingModel, pricingModel: stat.PricingModel, contextThreshold: stat.ContextThresholdTokens, serviceTier: stat.ServiceTier}
-		current := grouped[key]
-		if current == nil {
-			copy := stat
-			grouped[key] = &copy
-			continue
-		}
-		current.Calls += stat.Calls
-		current.SuccessCalls += stat.SuccessCalls
-		current.FailureCalls += stat.FailureCalls
-		current.InputTokens += stat.InputTokens
-		current.OutputTokens += stat.OutputTokens
-		current.ReasoningTokens += stat.ReasoningTokens
-		current.CachedTokens += stat.CachedTokens
-		current.CacheReadTokens += stat.CacheReadTokens
-		current.CacheCreationTokens += stat.CacheCreationTokens
-		current.LongInputTokens += stat.LongInputTokens
-		current.LongOutputTokens += stat.LongOutputTokens
-		current.LongCachedTokens += stat.LongCachedTokens
-		current.LongCacheReadTokens += stat.LongCacheReadTokens
-		current.LongCacheCreationTokens += stat.LongCacheCreationTokens
-		current.TotalTokens += stat.TotalTokens
-		current.LastSeenMS = max(current.LastSeenMS, stat.LastSeenMS)
-	}
-	return rows.Err()
-}
-
-func sortedAccountWindowStats(grouped map[accountWindowStatKey]*AccountWindowModelStat) []AccountWindowModelStat {
-	stats := make([]AccountWindowModelStat, 0, len(grouped))
-	for _, stat := range grouped {
-		stats = append(stats, *stat)
-	}
-	sort.Slice(stats, func(i, j int) bool {
-		if stats[i].RequestIndex != stats[j].RequestIndex {
-			return stats[i].RequestIndex < stats[j].RequestIndex
-		}
-		if stats[i].LastSeenMS != stats[j].LastSeenMS {
-			return stats[i].LastSeenMS > stats[j].LastSeenMS
-		}
-		if stats[i].Model != stats[j].Model {
-			return stats[i].Model < stats[j].Model
-		}
-		if stats[i].BillingModel != stats[j].BillingModel {
-			return stats[i].BillingModel < stats[j].BillingModel
-		}
-		if stats[i].PricingModel != stats[j].PricingModel {
-			return stats[i].PricingModel < stats[j].PricingModel
-		}
-		if stats[i].ContextThresholdTokens != stats[j].ContextThresholdTokens {
-			return stats[i].ContextThresholdTokens < stats[j].ContextThresholdTokens
-		}
-		return stats[i].ServiceTier < stats[j].ServiceTier
-	})
-	return stats
+	return grouped.Scan(rows)
 }
 
 func accountWindowEventSourceSQL(windows []AccountWindowUsageQuery, coverageEventID int64, projectionComplete bool, statsCoverageEventID int64, dailyAvailable bool) (string, []any) {
@@ -255,6 +183,9 @@ func accountWindowEventSourceSQL(windows []AccountWindowUsageQuery, coverageEven
 }
 
 func accountWindowCanUseDaily(window AccountWindowUsageQuery) bool {
+	if window.Lineage {
+		return accountWindowKey(window) != ""
+	}
 	authFile := strings.TrimSpace(window.AuthFileSnapshot)
 	authIndex := strings.TrimSpace(window.AuthIndex)
 	if authFile == "" || authIndex == "" {

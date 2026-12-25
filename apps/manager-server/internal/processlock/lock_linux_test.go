@@ -146,3 +146,63 @@ func TestAcquireProtectedRegularCrossUIDStickyDir(t *testing.T) {
 			after.Ino, after.Uid, after.Gid, after.Mode&0o777)
 	}
 }
+
+func TestFinalizeFreshAdmissionPreservesLivePOSIXRecordLocksOnDatabase(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "usage.sqlite")
+	lock, err := AcquireNew(dbPath)
+	if err != nil {
+		t.Fatalf("AcquireNew: %v", err)
+	}
+	defer func() { _ = lock.Close() }()
+	receipt, err := lock.BeginFreshAdmission()
+	if err != nil {
+		t.Fatalf("BeginFreshAdmission: %v", err)
+	}
+	if err := os.WriteFile(dbPath, []byte("SQLite format 3\x00"), 0o600); err != nil {
+		t.Fatalf("seed database file: %v", err)
+	}
+	// Simulate a live SQLite connection holding a POSIX fcntl SHARED record lock
+	// on the database inode while FinalizeFreshAdmission runs.
+	dbFD, err := unix.Open(dbPath, unix.O_RDWR|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("open database for fcntl lock: %v", err)
+	}
+	defer func() { _ = unix.Close(dbFD) }()
+	rdLock := unix.Flock_t{
+		Type:   unix.F_RDLCK,
+		Whence: 0,
+		Start:  0,
+		Len:    1,
+	}
+	if err := unix.FcntlFlock(uintptr(dbFD), unix.F_SETLK, &rdLock); err != nil {
+		t.Fatalf("acquire POSIX F_RDLCK: %v", err)
+	}
+
+	if err := lock.FinalizeFreshAdmission(receipt.Identity); err != nil {
+		t.Fatalf("FinalizeFreshAdmission: %v", err)
+	}
+
+	// Verify from a separate child process (or F_OFD_GETLK against this PID)
+	// that this process's POSIX F_RDLCK on dbPath was NOT dropped by an
+	// incidental open()/close() of dbPath inside FinalizeFreshAdmission.
+	probeFD, err := unix.Open(dbPath, unix.O_RDWR|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("open probe fd: %v", err)
+	}
+	// Note: closing probeFD happens ONLY after our F_OFD_GETLK probe completes!
+	probe := unix.Flock_t{
+		Type:   unix.F_WRLCK,
+		Whence: 0,
+		Start:  0,
+		Len:    1,
+	}
+	ofdErr := unix.FcntlFlock(uintptr(probeFD), unix.F_OFD_GETLK, &probe)
+	_ = unix.Close(probeFD)
+	if ofdErr != nil {
+		t.Skipf("F_OFD_GETLK unsupported on this kernel: %v", ofdErr)
+	}
+	if probe.Type != unix.F_RDLCK || int(probe.Pid) != os.Getpid() {
+		t.Fatalf("FinalizeFreshAdmission dropped live POSIX fcntl F_RDLCK on database (probe=%+v, want F_RDLCK pid=%d)", probe, os.Getpid())
+	}
+}

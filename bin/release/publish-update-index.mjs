@@ -398,17 +398,41 @@ export async function publishUpdateIndex({
   const token = env.GITHUB_TOKEN;
   if (!token) throw new Error('Missing GitHub token');
   const apiBase = 'https://api.github.com/repos/cpamp-hq/cpamp';
+  const fetchWithRetry = async (url, buildInit, { retryOnError = false, retries = 3 } = {}) => {
+    let lastError;
+    for (let attempt = 1; attempt <= (retryOnError ? retries : 1); attempt += 1) {
+      try {
+        const res = await fetchImpl(url, buildInit());
+        if (retryOnError && [502, 503, 504].includes(res.status) && attempt < retries) {
+          await res.body?.cancel?.().catch(() => {});
+          await new Promise((resolve) => setTimeout(resolve, 250 * attempt));
+          continue;
+        }
+        return res;
+      } catch (err) {
+        lastError = err;
+        if (!retryOnError || attempt >= retries) throw err;
+        await new Promise((resolve) => setTimeout(resolve, 250 * attempt));
+      }
+    }
+    throw lastError;
+  };
   const api = async (path, method = 'GET', body, allow404 = false) => {
-    const res = await fetchImpl(apiBase + path, {
-      method,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: 'application/vnd.github+json',
-        'Content-Type': 'application/json',
-      },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(30_000),
-    });
+    const res = await fetchWithRetry(
+      apiBase + path,
+      () => ({
+        method,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/vnd.github+json',
+          'Content-Type': 'application/json',
+          Connection: 'close',
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(30_000),
+      }),
+      { retryOnError: method === 'GET' }
+    );
     if (allow404 && res.status === 404) return null;
     if (!res.ok) throw new Error(`GitHub ${method} ${path}: ${res.status}`);
     return res.json();
@@ -485,9 +509,13 @@ export async function publishUpdateIndex({
     if (!info || catalog[tag].digest !== asset.digest) {
       if (!Number.isSafeInteger(asset.size) || asset.size < 1 || asset.size > 256 * 1024)
         throw new Error('Invalid release info asset size: ' + tag);
-      const res = await fetchImpl(
+      const res = await fetchWithRetry(
         repository + '/releases/download/' + encodeURIComponent(tag) + '/release-info.json',
-        { signal: AbortSignal.timeout(30_000) }
+        () => ({
+          headers: { Connection: 'close' },
+          signal: AbortSignal.timeout(30_000),
+        }),
+        { retryOnError: true }
       );
       if (!res.ok) throw new Error('Release info download failed: ' + tag);
       info = await readReleaseInfo(res, asset);
@@ -746,7 +774,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     })
       .then((index) => process.stdout.write(JSON.stringify(index, null, 2) + '\n'))
       .catch((err) => {
-        console.error(err.message);
+        const cause = err?.cause?.code || err?.cause?.message;
+        console.error(cause ? `${err.message} (${cause})` : err.message);
         process.exitCode = 1;
       });
   } catch (err) {

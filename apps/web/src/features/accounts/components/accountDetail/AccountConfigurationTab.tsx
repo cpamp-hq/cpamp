@@ -4,7 +4,6 @@ import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { SegmentedTabs } from '@/components/ui/SegmentedTabs';
 import { Select } from '@/components/ui/Select';
-import { SelectionCheckbox } from '@/components/ui/SelectionCheckbox';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import { CoolingPolicySelect } from '@/components/providers/CoolingPolicySelect';
 import {
@@ -148,22 +147,24 @@ function ModelAliasEditor({
                   disabled={disabled}
                   onChange={(event) => onChange(index, 'displayName', event.target.value)}
                 />
-                <div className={styles.configurationModelAliasOptions}>
-                  <SelectionCheckbox
-                    checked={entry.fork}
-                    disabled={disabled}
-                    label={t('accounts.config_model_alias_fork_label')}
-                    ariaLabel={`${t('accounts.config_model_alias_fork_label')} ${index + 1}`}
-                    onChange={(checked) => onChange(index, 'fork', checked)}
-                  />
-                  <SelectionCheckbox
-                    checked={entry.forceMapping}
-                    disabled={disabled}
-                    label={t('accounts.config_model_alias_force_mapping_label')}
-                    ariaLabel={`${t('accounts.config_model_alias_force_mapping_label')} ${index + 1}`}
-                    onChange={(checked) => onChange(index, 'forceMapping', checked)}
-                  />
-                </div>
+              </div>
+              <div className={styles.configurationModelAliasOptions}>
+                <ToggleSwitch
+                  size="sm"
+                  checked={entry.fork}
+                  disabled={disabled}
+                  label={t('accounts.config_model_alias_fork_label')}
+                  ariaLabel={`${t('accounts.config_model_alias_fork_label')} ${index + 1}`}
+                  onChange={(checked) => onChange(index, 'fork', checked)}
+                />
+                <ToggleSwitch
+                  size="sm"
+                  checked={entry.forceMapping}
+                  disabled={disabled}
+                  label={t('accounts.config_model_alias_force_mapping_label')}
+                  ariaLabel={`${t('accounts.config_model_alias_force_mapping_label')} ${index + 1}`}
+                  onChange={(checked) => onChange(index, 'forceMapping', checked)}
+                />
               </div>
             </div>
           ))}

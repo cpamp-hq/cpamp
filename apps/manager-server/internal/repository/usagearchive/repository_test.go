@@ -4753,3 +4753,190 @@ func TestDeleteBatchAllowsVerifiedLegacyArchiveGapOnResumedLegacyRunAndRejectsTa
 		t.Fatalf("DeleteBatch on verified resumed legacy run = %+v, err = %v", res, err)
 	}
 }
+
+func TestRepositoryCreateRunComputesAuthoritativeScopeAndValidatesSchema(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("insert eligible row after estimate", func(t *testing.T) {
+		db := openArchiveTestDB(t)
+		repo := New(db)
+		if err := repo.ValidateDataPlaneSchema(ctx); err != nil {
+			t.Fatalf("ValidateDataPlaneSchema: %v", err)
+		}
+		events := archiveTestEvents()
+		if _, err := usageevent.New(db).InsertBatch(ctx, events[:1]); err != nil {
+			t.Fatalf("insert initial event: %v", err)
+		}
+		run, err := repo.createRunWithHook(ctx, "scope-insert", RunModeManual, 2_500, 10_000, func() error {
+			_, err := usageevent.New(db).InsertBatch(ctx, events[1:2])
+			return err
+		})
+		if err != nil {
+			t.Fatalf("createRunWithHook: %v", err)
+		}
+		if run.TargetEventID != 2 || run.EventCount != 2 {
+			t.Fatalf("CreateRun scope = (target=%d, count=%d), want (2, 2)", run.TargetEventID, run.EventCount)
+		}
+		if run.EstimatedBytes <= 0 {
+			t.Fatalf("CreateRun EstimatedBytes = %d, want > 0", run.EstimatedBytes)
+		}
+		if _, err := repo.CreateRun(ctx, "scope-locked", 3_500, 10_001); !errors.Is(err, ErrMaintenanceLocked) {
+			t.Fatalf("locked CreateRun error = %v, want ErrMaintenanceLocked", err)
+		}
+	})
+
+	t.Run("delete last eligible row after estimate", func(t *testing.T) {
+		db := openArchiveTestDB(t)
+		repo := New(db)
+		events := archiveTestEvents()
+		if _, err := usageevent.New(db).InsertBatch(ctx, events[:1]); err != nil {
+			t.Fatalf("insert initial event: %v", err)
+		}
+		_, err := repo.createRunWithHook(ctx, "scope-empty", RunModeManual, 1_500, 10_000, func() error {
+			_, err := db.ExecContext(ctx, `delete from usage_events where id = 1`)
+			return err
+		})
+		if !errors.Is(err, ErrNoEvents) {
+			t.Fatalf("createRunWithHook error = %v, want ErrNoEvents", err)
+		}
+	})
+
+	t.Run("archive ref added after estimate", func(t *testing.T) {
+		db := openArchiveTestDB(t)
+		repo := New(db)
+		events := archiveTestEvents()
+		if _, err := usageevent.New(db).InsertBatch(ctx, events[:2]); err != nil {
+			t.Fatalf("insert events: %v", err)
+		}
+		run, err := repo.createRunWithHook(ctx, "scope-ref-excluded", RunModeManual, 2_500, 10_000, func() error {
+			if _, err := db.ExecContext(ctx, `insert into usage_archive_runs (
+				id, mode, schema_version, format, status, cutoff_timestamp_ms, target_event_id,
+				event_count, estimated_bytes, created_at_ms, updated_at_ms
+			) values ('prior-done', 'manual', 1, 'gzip-jsonl-v1', 'completed', 1500, 1, 1, 0, 1000, 1000)`); err != nil {
+				return err
+			}
+			if _, err := db.ExecContext(ctx, `insert into usage_archive_segments (
+				run_id, sequence, status, file_name, first_event_id, last_event_id,
+				min_timestamp_ms, max_timestamp_ms, event_count, uncompressed_bytes, compressed_bytes,
+				content_sha256, event_hash_digest, created_at_ms
+			) values ('prior-done', 1, 'verified', 'prior/seg.gz', 1, 1, 1000, 1000, 1, 10, 10, ?, ?, 1000)`,
+				strings.Repeat("a", 64), strings.Repeat("b", 64)); err != nil {
+				return err
+			}
+			_, err := db.ExecContext(ctx, `insert into usage_archive_event_refs (
+				event_hash, run_id, segment_sequence, raw_event_id, timestamp_ms, archived_at_ms
+			) values (?, 'prior-done', 1, 1, 1000, 1000)`, events[0].EventHash)
+			return err
+		})
+		if err != nil {
+			t.Fatalf("createRunWithHook: %v", err)
+		}
+		if run.TargetEventID != 2 || run.EventCount != 1 {
+			t.Fatalf("CreateRun scope = (target=%d, count=%d), want (2, 1)", run.TargetEventID, run.EventCount)
+		}
+	})
+
+	t.Run("noncanonical hash inserted after estimate", func(t *testing.T) {
+		db := openArchiveTestDB(t)
+		repo := New(db)
+		events := archiveTestEvents()
+		if _, err := usageevent.New(db).InsertBatch(ctx, events[:1]); err != nil {
+			t.Fatalf("insert event: %v", err)
+		}
+		_, err := repo.createRunWithHook(ctx, "scope-noncanonical", RunModeManual, 2_500, 10_000, func() error {
+			bad := events[1]
+			_, err := db.ExecContext(ctx, `insert into usage_events (
+				id, request_id, event_hash, timestamp_ms, timestamp, provider, executor_type, model,
+				cache_input_mode, input_tokens, output_tokens, total_tokens, raw_json, created_at_ms
+			) values (?, ?, 'not-a-canonical-sha256', ?, ?, ?, ?, ?, 'included_in_input', 1, 1, 2, '{}', ?)`,
+				2, bad.RequestID, bad.TimestampMS, bad.Timestamp, bad.Provider, bad.ExecutorType, bad.Model, bad.CreatedAtMS)
+			return err
+		})
+		if !errors.Is(err, ErrUnrestorableEventHash) {
+			t.Fatalf("createRunWithHook error = %v, want ErrUnrestorableEventHash", err)
+		}
+	})
+}
+
+func TestRepositoryCreateRunWaitsForConcurrentBackfillCompletion(t *testing.T) {
+	ctx := context.Background()
+	db := openArchiveTestDB(t)
+	db.SetMaxOpenConns(4)
+	if _, err := usageevent.New(db).InsertBatch(ctx, archiveTestEvents()); err != nil {
+		t.Fatalf("insert usage events: %v", err)
+	}
+	repo := New(db)
+	backfillRepo := upgradebackfill.New(db)
+
+	// Seed pending backfill as committed state.
+	seedTx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin seed tx: %v", err)
+	}
+	rec := model.UpgradeHistoricalBackfill{
+		Status:               model.UpgradeBackfillStatusRunning,
+		SourcePath:           "/legacy/usage.sqlite",
+		SourceDBSHA256:       strings.Repeat("a", 64),
+		SourceFingerprint:    strings.Repeat("b", 64),
+		HotWindowMS:          7 * 24 * 60 * 60 * 1000,
+		HotCutoffTimestampMS: 1_500,
+		SourceMinEventID:     1,
+		SourceMaxEventID:     2,
+		TotalSourceEvents:    2,
+		HotCopiedEvents:      1,
+		UpdatedAtMS:          5_000,
+	}
+	if err := backfillRepo.InitTx(ctx, seedTx, rec); err != nil {
+		_ = seedTx.Rollback()
+		t.Fatalf("seed running backfill: %v", err)
+	}
+	if err := seedTx.Commit(); err != nil {
+		t.Fatalf("commit seed backfill: %v", err)
+	}
+
+	// Hold the SQLite writer lock with an uncommitted MarkCompleted transition.
+	writerTx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin writer tx: %v", err)
+	}
+	completedAt := int64(6_000)
+	verifiedAt := int64(5_900)
+	rec.Status = model.UpgradeBackfillStatusCompleted
+	rec.CompletedAtMS = &completedAt
+	rec.VerifiedAtMS = &verifiedAt
+	if err := backfillRepo.InitTx(ctx, writerTx, rec); err != nil {
+		_ = writerTx.Rollback()
+		t.Fatalf("update backfill to completed: %v", err)
+	}
+
+	// Start CreateRun concurrently while WAL readers still see status=running.
+	// Synchronize via afterEstimate so writerTx commits only after the read-side
+	// probe ran against the pending backfill snapshot.
+	type createResult struct {
+		run Run
+		err error
+	}
+	probed := make(chan struct{})
+	done := make(chan createResult, 1)
+	go func() {
+		run, err := repo.createRunWithHook(ctx, "after-concurrent-backfill", RunModeManual, 2_500, 10_000, func() error {
+			close(probed)
+			return nil
+		})
+		done <- createResult{run: run, err: err}
+	}()
+	<-probed
+	if err := writerTx.Commit(); err != nil {
+		t.Fatalf("commit writer tx: %v", err)
+	}
+	res := <-done
+	if res.err != nil {
+		t.Fatalf("CreateRun after concurrent backfill completion = %v, want nil", res.err)
+	}
+	if res.run.TargetEventID != 2 || res.run.EventCount != 2 {
+		t.Fatalf("CreateRun scope = (target=%d, count=%d), want (2, 2)", res.run.TargetEventID, res.run.EventCount)
+	}
+	if res.run.EstimatedBytes != 0 {
+		t.Fatalf("CreateRun EstimatedBytes = %d, want 0 when pre-tx probe skipped payload scan", res.run.EstimatedBytes)
+	}
+}

@@ -16,6 +16,7 @@ import {
   parseQuotaResetLabelMs,
   resolveAbsoluteQuotaReset,
 } from '@/utils/quota/formatters';
+import type { AccountQuotaSnapshotWindow } from '@/services/api/usageService';
 import type { UsageHeaderSnapshot } from '@/services/api/usageService';
 import { getAuthFileSelectionKey } from '@/features/authFiles/model/credentialStatus';
 import {
@@ -87,6 +88,7 @@ export interface AccountQuotaStores {
 export interface AccountQuotaOverrides {
   codexQuotaBySelectionKey?: Map<string, CodexQuotaState>;
   codexHeaderSnapshotBySelectionKey?: Map<string, UsageHeaderSnapshot>;
+  claudeQuotaSnapshotsBySelectionKey?: Map<string, AccountQuotaSnapshotWindow[]>;
 }
 
 export type AccountGroupedQuotaAvailabilityState = 'available' | 'partial' | 'exhausted';
@@ -934,6 +936,145 @@ const loadingQuota = (planType: string | null): AccountQuotaSummary => ({
   source: 'cache',
 });
 
+const CLAUDE_SHARED_SUMMARY_WINDOW_IDS: Record<string, true> = {
+  'five-hour': true,
+  'seven-day': true,
+};
+
+const claudeSnapshotSourcePriority = (source: AccountQuotaSnapshotWindow['source'] | undefined): number => {
+  if (source === 'api_query') return 3;
+  if (source === 'inspection') return 2;
+  if (source === 'response_body') return 1;
+  if (source === 'response_header') return 0;
+  return -1;
+};
+
+const resolveClaudeSummary = (
+  quota: ClaudeQuotaState | undefined,
+  snapshots: readonly AccountQuotaSnapshotWindow[] | undefined,
+  filePlanType: string | null
+): AccountQuotaSummary | null => {
+  const planType = quota?.planType ?? filePlanType;
+  const mergedById = new Map<
+    string,
+    {
+      usedPercent: number | null;
+      resetLabel?: string;
+      resetAtMs?: number | null;
+      resetAccuracy?: QuotaResetAccuracy;
+      observedAtMs: number | null;
+      source: AccountQuotaSnapshotWindow['source'];
+    }
+  >();
+
+  if (quota?.status === 'success' && quota.windows?.length) {
+    const fetchedAtMs =
+      typeof quota.fetchedAtMs === 'number' && Number.isFinite(quota.fetchedAtMs)
+        ? quota.fetchedAtMs
+        : null;
+    for (const window of quota.windows) {
+      const usedPercent =
+        typeof window.usedPercent === 'number' && Number.isFinite(window.usedPercent)
+          ? window.usedPercent
+          : null;
+      if (usedPercent === null) continue;
+      mergedById.set(window.id, {
+        usedPercent,
+        resetLabel: window.resetLabel,
+        resetAtMs: window.resetAtMs,
+        resetAccuracy: window.resetAccuracy,
+        observedAtMs: fetchedAtMs,
+        source: 'api_query',
+      });
+    }
+  }
+
+  if (snapshots?.length) {
+    for (const snapshot of snapshots) {
+      if (snapshot.availability === 'inactive' || snapshot.availability === 'pending_absent') {
+        continue;
+      }
+      if (snapshot.stale) continue;
+      if (CLAUDE_SHARED_SUMMARY_WINDOW_IDS[snapshot.provider_window_id] !== true) continue;
+      const scopeKind = snapshot.model_scope_kind?.trim().toLowerCase() || 'all';
+      if (scopeKind !== 'all') continue;
+      const current = mergedById.get(snapshot.provider_window_id);
+      const resetAtMs = snapshot.current_cycle?.scheduled_end_ms ?? snapshot.cycle_end_ms ?? null;
+      const boundaryObservedAtMs =
+        snapshot.field_sources?.boundary?.observed_at_ms ?? snapshot.observed_at_ms;
+      const differentNewerCycle =
+        typeof current?.resetAtMs === 'number' && typeof resetAtMs === 'number' &&
+        Math.abs(current.resetAtMs - resetAtMs) > 60_000 &&
+        typeof boundaryObservedAtMs === 'number' &&
+        (current.observedAtMs === null || boundaryObservedAtMs > current.observedAtMs);
+      if (differentNewerCycle) mergedById.delete(snapshot.provider_window_id);
+      const usedPercent =
+        typeof snapshot.used_percent === 'number' && Number.isFinite(snapshot.used_percent)
+          ? snapshot.used_percent
+          : typeof snapshot.remaining_percent === 'number' &&
+              Number.isFinite(snapshot.remaining_percent)
+            ? clampPercent(100 - snapshot.remaining_percent)
+            : null;
+      if (usedPercent === null) continue;
+      const observedAtMs =
+        typeof snapshot.field_sources?.quota?.observed_at_ms === 'number' &&
+        Number.isFinite(snapshot.field_sources.quota.observed_at_ms)
+          ? snapshot.field_sources.quota.observed_at_ms
+          : typeof snapshot.observed_at_ms === 'number' && Number.isFinite(snapshot.observed_at_ms)
+            ? snapshot.observed_at_ms
+            : null;
+      const source = snapshot.field_sources?.quota?.source ?? snapshot.source;
+      const shouldReplace =
+        differentNewerCycle || !current ||
+        current.observedAtMs === null ||
+        (observedAtMs !== null && observedAtMs > current.observedAtMs) ||
+        (observedAtMs !== null &&
+          observedAtMs === current.observedAtMs &&
+          claudeSnapshotSourcePriority(source) > claudeSnapshotSourcePriority(current.source));
+      if (!shouldReplace) continue;
+      const resetAccuracy: QuotaResetAccuracy =
+        snapshot.boundary_accuracy === 'exact'
+          ? 'exact'
+          : snapshot.boundary_accuracy === 'derived' ||
+              snapshot.boundary_accuracy === 'estimated'
+            ? 'estimated'
+            : 'unknown';
+      mergedById.set(snapshot.provider_window_id, {
+        usedPercent,
+        resetLabel: '-',
+        resetAtMs,
+        resetAccuracy,
+        observedAtMs,
+        source,
+      });
+    }
+  }
+
+  if (mergedById.size === 0) return null;
+  const entries = Array.from(mergedById.values());
+  const hasHeaderEvidence = entries.some((entry) => entry.source === 'response_header');
+  const allHeaderEvidence = entries.every((entry) => entry.source === 'response_header');
+  const latestObservedAtMs = entries.reduce<number | null>((latest, entry) => {
+    if (entry.observedAtMs === null) return latest;
+    if (latest === null || entry.observedAtMs > latest) return entry.observedAtMs;
+    return latest;
+  }, null);
+  const fetchedAtMs =
+    quota?.status === 'success' &&
+    typeof quota.fetchedAtMs === 'number' &&
+    Number.isFinite(quota.fetchedAtMs)
+      ? quota.fetchedAtMs
+      : undefined;
+  const summary = quotaFromUsedWindows(entries, planType, {
+    source: allHeaderEvidence ? 'observed-header' : 'cache',
+    ...(fetchedAtMs !== undefined ? { fetchedAtMs } : {}),
+    ...(hasHeaderEvidence && latestObservedAtMs !== null
+      ? { observedAtMs: latestObservedAtMs, observedQuotaAtMs: latestObservedAtMs }
+      : {}),
+  });
+  return summary;
+};
+
 export const resolveAccountQuota = (
   file: AuthFileItem,
   stores: AccountQuotaStores,
@@ -942,6 +1083,20 @@ export const resolveAccountQuota = (
   const provider = normalizeAccountProvider(file);
   const filePlanType = readPlanType(file);
   if (file.disabled === true) {
+    if (provider === 'claude') {
+      const selectionKey = getAuthFileSelectionKey(file);
+      const quota = getCredentialScopedQuotaState(stores.claudeQuota, file);
+      const snapshots = overrides?.claudeQuotaSnapshotsBySelectionKey?.get(selectionKey);
+      if (quota?.status !== 'loading' && quota?.status !== 'error') {
+        const disabledSummary = resolveClaudeSummary(quota, snapshots, filePlanType);
+        if (disabledSummary) {
+          return {
+            ...disabledSummary,
+            status: 'disabled',
+          };
+        }
+      }
+    }
     return {
       status: 'disabled',
       remainingPercent: null,
@@ -1028,19 +1183,21 @@ export const resolveAccountQuota = (
   }
 
   if (provider === 'claude') {
+    const selectionKey = getAuthFileSelectionKey(file);
     const quota = getCredentialScopedQuotaState(stores.claudeQuota, file);
-    if (!quota) return emptyQuota(filePlanType);
-    if (quota.status === 'loading') return loadingQuota(quota.planType ?? filePlanType);
-    if (quota.status === 'error')
+    const snapshots = overrides?.claudeQuotaSnapshotsBySelectionKey?.get(selectionKey);
+    if (quota?.status === 'loading') return loadingQuota(quota.planType ?? filePlanType);
+    if (quota?.status === 'error') {
       return quotaFromError(
         quota.error,
         quota.planType ?? filePlanType,
         quota.errorStatus,
         quota.failedAtMs
       );
-    return quotaFromUsedWindows(quota.windows, quota.planType ?? filePlanType, {
-      fetchedAtMs: quota.fetchedAtMs,
-    });
+    }
+    return (
+      resolveClaudeSummary(quota, snapshots, filePlanType) ?? emptyQuota(filePlanType)
+    );
   }
 
   if (provider === 'antigravity') {

@@ -1,7 +1,6 @@
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { describe, expect, it, vi, type Mock } from 'vitest';
 import { Input } from '@/components/ui/Input';
-import { SelectionCheckbox } from '@/components/ui/SelectionCheckbox';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import { DrawerEmptyBox } from '@/components/common/WorkspaceDrawer';
 import { CoolingPolicySelect } from '@/components/providers/CoolingPolicySelect';
@@ -665,11 +664,13 @@ describe('AccountConfigurationTab', () => {
       (input) => input.props.label === 'accounts.config_model_alias_display_name_label'
     );
     expect(displayNameInput?.props.value).toBe('GPT-5');
-    const checkboxes = renderer.root.findAllByType(SelectionCheckbox);
-    expect(checkboxes).toHaveLength(2);
-    expect(checkboxes[1].props.checked).toBe(true);
-    expect(checkboxes[0].props.checked).toBe(true);
-    act(() => checkboxes[0].props.onChange(false));
+    const aliasSwitches = renderer.root
+      .findAllByType(ToggleSwitch)
+      .filter((toggle) => String(toggle.props.ariaLabel ?? '').startsWith('accounts.config_model_alias_'));
+    expect(aliasSwitches).toHaveLength(2);
+    expect(aliasSwitches[1].props.checked).toBe(true);
+    expect(aliasSwitches[0].props.checked).toBe(true);
+    act(() => aliasSwitches[0].props.onChange(false));
     expect(editor.updateField).toHaveBeenCalledWith('modelAliases', [
       { name: 'gpt-5-codex', alias: 'gpt-5', displayName: 'GPT-5', fork: false, forceMapping: true },
     ]);
@@ -728,9 +729,11 @@ describe('AccountConfigurationTab', () => {
       );
       expect(inputs).toHaveLength(3);
       expect(inputs.every((input) => input.props.disabled === disabled)).toBe(true);
-      const checkboxes = renderer.root.findAllByType(SelectionCheckbox);
-      expect(checkboxes).toHaveLength(2);
-      expect(checkboxes.every((checkbox) => checkbox.props.disabled === disabled)).toBe(true);
+      const aliasSwitches = renderer.root
+        .findAllByType(ToggleSwitch)
+        .filter((toggle) => String(toggle.props.ariaLabel ?? '').startsWith('accounts.config_model_alias_'));
+      expect(aliasSwitches).toHaveLength(2);
+      expect(aliasSwitches.every((toggle) => toggle.props.disabled === disabled)).toBe(true);
       for (const label of ['accounts.config_model_alias_add', 'auth_files.model_alias_remove 1']) {
         const button = renderer.root
           .findAllByType('button')

@@ -316,19 +316,134 @@
 
 .maintenanceNotice {
   display: grid;
-  gap: 3px;
+  gap: 6px;
   padding: 10px 12px;
-  border: 1px solid var(--warning-border);
+  border: 1px solid var(--border-color);
   border-radius: var(--app-radius-sm);
-  background: var(--warning-bg);
+  background: var(--surface-subtle);
   color: var(--text-secondary);
   font-size: 12px;
+  font-variant-numeric: tabular-nums;
   line-height: 1.5;
 
   strong {
     color: var(--text-primary);
     font-size: 13px;
-    font-weight: 700;
+    font-weight: 600;
+  }
+}
+
+.maintenanceActive {
+  border-color: var(--data-badge-info-border);
+  background: var(--data-badge-info-bg);
+}
+
+.maintenanceCompleted {
+  border-color: var(--data-badge-success-border);
+  background: var(--data-badge-success-bg);
+}
+
+.maintenanceFailed {
+  border-color: var(--data-badge-danger-border);
+  background: var(--data-badge-danger-bg);
+}
+
+.maintenanceHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
+.maintenanceBadge {
+  padding: 2px 8px;
+  border: 1px solid var(--data-badge-neutral-border);
+  border-radius: var(--app-radius-pill);
+  background: var(--data-badge-neutral-bg);
+  color: var(--data-badge-neutral-text);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.maintenanceBadge_active {
+  border-color: var(--data-badge-info-border);
+  background: var(--data-badge-info-bg);
+  color: var(--data-badge-info-text);
+}
+
+.maintenanceBadge_completed {
+  border-color: var(--data-badge-success-border);
+  background: var(--data-badge-success-bg);
+  color: var(--data-badge-success-text);
+}
+
+.maintenanceBadge_failed {
+  border-color: var(--data-badge-danger-border);
+  background: var(--data-badge-danger-bg);
+  color: var(--data-badge-danger-text);
+}
+
+.maintenanceBadge_warn {
+  border-color: var(--data-badge-warning-border);
+  background: var(--data-badge-warning-bg);
+  color: var(--data-badge-warning-text);
+}
+
+.maintenanceBadge_neutral {
+  border-color: var(--data-badge-neutral-border);
+  background: var(--data-badge-neutral-bg);
+  color: var(--data-badge-neutral-text);
+}
+
+.maintenanceProgress {
+  height: 6px;
+  overflow: hidden;
+  border-radius: var(--app-radius-pill);
+  background: var(--border-subtle);
+
+  > div {
+    height: 100%;
+    border-radius: var(--app-radius-pill);
+    background: var(--status-graphic-info);
+  }
+}
+
+.maintenanceActions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.maintenanceConfirm {
+  display: grid;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.maintenanceError {
+  color: var(--data-badge-danger-text);
+}
+
+.maintenanceDetails {
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+
+  summary {
+    width: fit-content;
+    color: var(--primary-text);
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  summary:focus-visible {
+    outline: 2px solid var(--primary-color);
+    outline-offset: 2px;
+    border-radius: var(--app-radius-xs);
   }
 }
 

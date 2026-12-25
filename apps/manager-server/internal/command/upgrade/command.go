@@ -239,6 +239,8 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return runExternalConnect(ctx, args[1:], stdout, stderr)
 	case "cpa-import":
 		return runCPAImport(ctx, args[1:], stdout, stderr)
+	case "capture-source-inventory":
+		return runCaptureSourceInventory(ctx, args[1:], stdout, stderr)
 	case "verify":
 		return runVerify(ctx, args[1:], stdout, stderr)
 	case "help", "-h", "--help":
@@ -274,9 +276,12 @@ func writeUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "  external-connect --cpa-base-url <url> --management-key-file <path> [--target <dir>] [--scratch-dir DIR] [--cpa-version <v>] [--reprove] [--json]")
 	_, _ = fmt.Fprintln(w, "                                      connect the External CPA and record its identity; a v7 CPA stops,")
 	_, _ = fmt.Fprintln(w, "                                      and --reprove re-proves the recorded URL and build version to seal a rotated key")
+	_, _ = fmt.Fprintln(w, "  capture-source-inventory --source-url <url> --out <path-outside-v2-target> [--source-management-key-file <path>] [--target <dir>] [--json]")
+	_, _ = fmt.Fprintln(w, "                                      capture live 1.x CPA credential inventory before stop for lineage evidence")
+	_, _ = fmt.Fprintln(w, "                                      writes a capture file; a live or uninitialized Manager store is left untouched")
 	_, _ = fmt.Fprintln(w, "  cpa-import --legacy <dir> --plugins <true|false> [--cpa-dir <dir>] [--cpa-version <release>]")
 	_, _ = fmt.Fprintln(w, "             [--cpa-auth-dir <dir>] [--target <dir>] [--scratch-dir DIR] [--destination-url <url>]")
-	_, _ = fmt.Fprintln(w, "             [--destination-management-key-file <file>] [--json]")
+	_, _ = fmt.Fprintln(w, "             [--destination-management-key-file <file>] [--source-inventory <path>] [--json]")
 	_, _ = fmt.Fprintln(w, "                                      import a stopped 1.x stack's managed CPA v8 state into the")
 	_, _ = fmt.Fprintln(w, "                                      v2 destination and prove it; a CPA below v8 stops")
 	_, _ = fmt.Fprintln(w, "  verify --legacy <dir> [--target <dir>] [--scratch-dir DIR] [--control-base-path </prefix>] [--inference-base-path </prefix>] [--shared-entry] [--json]")

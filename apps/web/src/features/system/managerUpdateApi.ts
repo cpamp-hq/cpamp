@@ -198,9 +198,21 @@ function parseSelfUpdateError(error: unknown): ManagerSelfUpdateError {
   if (error instanceof ManagerSelfUpdateError) return error;
   if (axios.isAxiosError(error)) {
     const status = error.response?.status;
-    const data = error.response?.data as
+    let data = error.response?.data as
       | { code?: unknown; message?: unknown; error?: unknown }
+      | string
       | undefined;
+    if (typeof data === 'string') {
+      try {
+        const parsed = JSON.parse(data) as unknown;
+        data =
+          parsed && typeof parsed === 'object'
+            ? (parsed as { code?: unknown; message?: unknown; error?: unknown })
+            : undefined;
+      } catch {
+        data = undefined;
+      }
+    }
     const code = typeof data?.code === 'string' && data.code.trim() ? data.code.trim() : '';
     const message =
       typeof data?.message === 'string' && data.message.trim()

@@ -830,8 +830,9 @@ func (r *repository) ListEligibleClosedCyclesByWindow(ctx context.Context, queri
 			args = append(args, *query.ValidFromMS)
 		}
 		if query.ExcludeProviderCycleKey != "" {
-			where = append(where, `candidate.provider_cycle_key <> ?`)
-			args = append(args, query.ExcludeProviderCycleKey)
+			key := canonicalProviderCycleKey(query.ExcludeProviderCycleKey)
+			where = append(where, `candidate.provider_cycle_key not in (?, ?) and candidate.provider_cycle_key not like ?`)
+			args = append(args, key, key+anchoredZeroCycleKeySuffix, key+observationCycleKeyMarker+"%")
 		}
 		where = append(where, previousCycleModeBarrierSQL(bounded))
 		if bounded {

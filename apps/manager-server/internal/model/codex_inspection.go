@@ -210,6 +210,7 @@ type CodexInspectionQuotaWindow struct {
 	ResetLabel            string                          `json:"resetLabel"`
 	ResetAtMS             int64                           `json:"resetAtMs,omitempty"`
 	ResetAccuracy         string                          `json:"resetAccuracy,omitempty"`
+	ResetAfterSeconds     *float64                        `json:"resetAfterSeconds,omitempty"`
 	LimitWindowSeconds    *float64                        `json:"limitWindowSeconds,omitempty"`
 	ModelScope            *CodexInspectionQuotaModelScope `json:"modelScope,omitempty"`
 	ProviderWindowAliases []string                        `json:"providerWindowAliases,omitempty"`

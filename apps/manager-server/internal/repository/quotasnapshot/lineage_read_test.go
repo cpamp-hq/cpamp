@@ -885,4 +885,32 @@ func TestListEligibleClosedCyclesByWindowOverlapFence(t *testing.T) {
 	if c, ok := rejectedPastBoundary[winID]; !ok || c.ActualStartMS != base {
 		t.Fatalf("expected cycle 2 rejected 1ms past jitter boundary and fall through to cycle 1, got %#v", rejectedPastBoundary)
 	}
+
+	// Give the newest closed cycle an anchored-zero provenance marker. The
+	// equivalent unmarked key must exclude it before picking the older row.
+	const key = "same-provider-cycle"
+	for _, storedKey := range []string{
+		key + ":anchored-zero",
+		key + ":observation:42",
+		key + ":observation:42:anchored-zero",
+	} {
+		if _, err := st.SQLDB().Exec(`update account_quota_cycles set provider_cycle_key = ? where actual_start_ms = ?`,
+			storedKey, base+hour); err != nil {
+			t.Fatalf("set key %q: %v", storedKey, err)
+		}
+		for _, excludeKey := range []string{key, key + ":anchored-zero", key + ":observation:99"} {
+			if !quotasnapshot.SameProviderCycleKey(storedKey, excludeKey) {
+				t.Fatalf("SameProviderCycleKey(%q, %q) = false, want true", storedKey, excludeKey)
+			}
+			got, err := st.QuotaSnapshots.ListEligibleClosedCyclesByWindow(ctx, []quotasnapshot.EligibleClosedCycleQuery{{
+				WindowID: winID, CanonicalCurrentStartMS: base + 5*hour, ExcludeProviderCycleKey: excludeKey,
+			}})
+			if c, ok := got[winID]; err != nil || !ok || c.ActualStartMS != base {
+				t.Fatalf("stored=%q exclude=%q: got %#v err=%v want the older closed cycle", storedKey, excludeKey, got, err)
+			}
+		}
+	}
+	if quotasnapshot.SameProviderCycleKey(key+":reset:100", key) {
+		t.Fatalf("SameProviderCycleKey must distinguish reset fragments")
+	}
 }

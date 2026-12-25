@@ -83,6 +83,7 @@ type WindowInput struct {
 	CycleStartMS          *int64        `json:"cycle_start_ms,omitempty"`
 	CycleEndMS            *int64        `json:"cycle_end_ms,omitempty"`
 	DurationSeconds       *int64        `json:"duration_seconds,omitempty"`
+	ResetAfterSeconds     *int64        `json:"-"`
 	UsedPercent           *float64      `json:"used_percent,omitempty"`
 	RemainingPercent      *float64      `json:"remaining_percent,omitempty"`
 	UsedValue             *float64      `json:"used_value,omitempty"`
@@ -974,7 +975,7 @@ func normalizeWindowInput(accountKey, provider string, input WindowInput, nowMS 
 		ModelIDsJSON: modelIDsJSON, ScopeFingerprint: scopeFingerprint, Source: source,
 		SourceObservationID: sourceObservationID, ObservedAtMS: observedAtMS,
 		BoundaryAccuracy: accuracy, CycleStartMS: cycleStart, CycleEndMS: cycleEnd,
-		DurationSeconds: duration, UsedPercent: input.UsedPercent,
+		DurationSeconds: duration, ResetAfterSeconds: input.ResetAfterSeconds, UsedPercent: input.UsedPercent,
 		RemainingPercent: input.RemainingPercent, UsedValue: input.UsedValue,
 		LimitValue: input.LimitValue, QuotaUnit: strings.TrimSpace(input.QuotaUnit),
 		ResetCreditsAvailable: input.ResetCreditsAvailable,

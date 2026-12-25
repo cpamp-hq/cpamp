@@ -21,6 +21,8 @@ const (
 	quotaResetNearZeroPercent         = 1.0
 	quotaResetMinimumPriorPercent     = 5.0
 	quotaResetLargeDropPercent        = 20.0
+	quotaForecastDiscontinuityDropPercent = 5.0
+	quotaForecastDiscontinuityMinPeak     = 3.0
 )
 
 type logicalWindowRow struct {
@@ -1187,13 +1189,15 @@ func reconcileCycle(
 	// carry the transition. An already expired boundary keeps its usage-drop
 	// evidence but cannot drive the split on its own.
 	counterResetBoundaryCurrent := cycleBoundaryCoversObservation(*snapshot)
+	preserveIncomingBoundary := false
 	if incomingBoundaryConfirmed && counterResetBoundaryCurrent {
-		counterReset, err := quotaCounterResetDetected(ctx, tx, active, *snapshot)
+		counterReset, priorObservedAtMS, sameTimestampBoundaryConflict, err := quotaCounterResetDetected(ctx, tx, active, *snapshot)
 		if err != nil {
 			return 0, 0, false, err
 		}
+		preserveIncomingBoundary = sameTimestampBoundaryConflict
 		if counterReset {
-			transitionMS := confirmedResetTransitionMS(active, *snapshot, cycleMatches)
+			transitionMS := confirmedResetTransitionMS(active, *snapshot, cycleMatches, priorObservedAtMS)
 			if _, err := tx.ExecContext(ctx, `update account_quota_cycles set
 				state = 'closed', actual_end_ms = ?, end_reason = 'early_reset',
 				last_observation_id = ?, updated_at_ms = ? where id = ?`,
@@ -1256,7 +1260,9 @@ func reconcileCycle(
 	// A boundary change before the confirmed scheduled end is not sufficient
 	// evidence of a reset. Preserve the confirmed cycle until a counter reset,
 	// scheduled rollover, or stronger boundary correction proves otherwise.
-	applyActiveCycleBoundary(snapshot, active)
+	if !preserveIncomingBoundary {
+		applyActiveCycleBoundary(snapshot, active)
+	}
 	if _, err := tx.ExecContext(ctx, `update account_quota_cycles set
 		last_observation_id = ?, updated_at_ms = ? where id = ?`,
 		observationID, snapshot.CreatedAtMS, active.ID); err != nil {
@@ -1286,9 +1292,21 @@ func isProvisionalZeroAPIBoundary(snapshot model.AccountQuotaSnapshot) bool {
 		absInt64(*snapshot.CycleStartMS-snapshot.ObservedAtMS) <= quotaProvisionalStartJitterMS
 }
 
-func confirmedResetTransitionMS(cycle model.AccountQuotaCycle, snapshot model.AccountQuotaSnapshot, sameBoundary bool) int64 {
+func providerResetStartIsDerivedOnly(provider string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(provider))
+	return normalized == "claude" || normalized == "antigravity"
+}
+
+func confirmedResetTransitionMS(
+	cycle model.AccountQuotaCycle,
+	snapshot model.AccountQuotaSnapshot,
+	sameBoundary bool,
+	priorObservedAtMS int64,
+) int64 {
 	transitionMS := *snapshot.CycleStartMS
-	if sameBoundary {
+	if sameBoundary ||
+		providerResetStartIsDerivedOnly(snapshot.Provider) ||
+		(priorObservedAtMS > 0 && transitionMS <= priorObservedAtMS) {
 		transitionMS = snapshot.ObservedAtMS
 	}
 	if transitionMS > snapshot.ObservedAtMS {
@@ -1445,27 +1463,83 @@ func quotaCounterResetDetected(
 	tx *sql.Tx,
 	cycle model.AccountQuotaCycle,
 	snapshot model.AccountQuotaSnapshot,
-) (bool, error) {
+) (bool, int64, bool, error) {
 	if snapshot.UsedPercent == nil || snapshot.ObservedAtMS <= cycle.ActualStartMS {
-		return false, nil
+		return false, 0, false, nil
 	}
+	// Check both attached cycle snapshots and unattached (cycle_id IS NULL)
+	// same-window snapshots at the exact same timestamp. Deterministic tie-break
+	// ordering at the same millisecond is not proof of chronological order, so do
+	// not manufacture or backdate a split when another counter already exists at
+	// snapshot.ObservedAtMS; material same-ms conflicts suppress forecast
+	// eligibility on read instead.
+	sameTimestampRows, err := tx.QueryContext(ctx, `select used_percent
+		from account_quota_snapshots
+		where used_percent is not null
+			and observed_at_ms = ?
+			and (
+				cycle_id = ?
+				or (
+					cycle_id is null
+					and account_key = ?
+					and provider = ?
+					and provider_window_id = ?
+					and scope_fingerprint = ?
+				)
+			)`,
+		snapshot.ObservedAtMS,
+		cycle.ID,
+		snapshot.AccountKey,
+		snapshot.Provider,
+		snapshot.ProviderWindowID,
+		snapshot.ScopeFingerprint,
+	)
+	if err != nil {
+		return false, 0, false, err
+	}
+	sameTimestampExists := false
+	sameTimestampBoundaryConflict := false
+	current := *snapshot.UsedPercent
+	for sameTimestampRows.Next() {
+		var existingUsed float64
+		if scanErr := sameTimestampRows.Scan(&existingUsed); scanErr != nil {
+			_ = sameTimestampRows.Close()
+			return false, 0, false, scanErr
+		}
+		sameTimestampExists = true
+		if quotaLowUsageBoundaryResetForSnapshot(cycle, snapshot, existingUsed, current) {
+			sameTimestampBoundaryConflict = true
+		}
+	}
+	if rowsErr := sameTimestampRows.Err(); rowsErr != nil {
+		_ = sameTimestampRows.Close()
+		return false, 0, false, rowsErr
+	}
+	if closeErr := sameTimestampRows.Close(); closeErr != nil {
+		return false, 0, false, closeErr
+	}
+	if sameTimestampExists {
+		return false, 0, sameTimestampBoundaryConflict, nil
+	}
+
 	var previous float64
-	err := tx.QueryRowContext(ctx, `select used_percent
+	var priorObservedAtMS int64
+	err = tx.QueryRowContext(ctx, `select used_percent, observed_at_ms
 		from account_quota_snapshots
 		where cycle_id = ? and used_percent is not null and observed_at_ms < ?
 		order by observed_at_ms desc, id desc limit 1`,
 		cycle.ID,
 		snapshot.ObservedAtMS,
-	).Scan(&previous)
+	).Scan(&previous, &priorObservedAtMS)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+		return false, 0, false, nil
 	}
 	if err != nil {
-		return false, err
+		return false, 0, false, err
 	}
-	current := *snapshot.UsedPercent
-	return quotaCounterResetValues(previous, current) ||
-		quotaLowUsageBoundaryResetForSnapshot(cycle, snapshot, previous, current), nil
+	detected := quotaCounterResetValues(previous, current) ||
+		quotaLowUsageBoundaryResetForSnapshot(cycle, snapshot, previous, current)
+	return detected, priorObservedAtMS, false, nil
 }
 
 func quotaCounterResetValues(previous, current float64) bool {
@@ -1475,6 +1549,19 @@ func quotaCounterResetValues(previous, current float64) bool {
 	drop := previous - current
 	return current <= quotaResetNearZeroPercent ||
 		(drop >= quotaResetLargeDropPercent && current <= previous/2)
+}
+
+// quotaCounterDiscontinuity reports whether an intra-cycle used_percent drop is
+// large enough to indicate an unsplit reset or counter discontinuity that makes
+// ratio forecasting unreliable, while tolerating small benign corrections (such
+// as 40 -> 38).
+func quotaCounterDiscontinuity(peak, current float64) bool {
+	if current >= peak {
+		return false
+	}
+	drop := peak - current
+	return drop >= quotaForecastDiscontinuityDropPercent ||
+		(peak >= quotaForecastDiscontinuityMinPeak && current <= peak/2)
 }
 
 func quotaLowUsageBoundaryResetForSnapshot(
@@ -2204,7 +2291,7 @@ func (r *repository) listWindowStates(
 				return nil, currentErr
 			}
 			if currentErr == nil {
-				normalizedCurrent, normalizedPrevious, aliases, normalizeErr := normalizeCycleView(ctx, r.db, activationID, current)
+				normalizedCurrent, normalizedPrevious, aliases, normalizeErr := normalizeCycleView(ctx, r.db, *state, activationID, current)
 				if normalizeErr != nil {
 					return nil, normalizeErr
 				}
@@ -2305,6 +2392,7 @@ type quotaCycleEvidence struct {
 func normalizeCycleView(
 	ctx context.Context,
 	db *sql.DB,
+	state model.AccountQuotaWindowState,
 	activationID int64,
 	current model.AccountQuotaCycle,
 ) (model.AccountQuotaCycle, *model.AccountQuotaCycle, map[int64]int64, error) {
@@ -2321,6 +2409,7 @@ func normalizeCycleView(
 	lookupStartMS := current.ActualStartMS
 	collapsed := false
 	collapsedCycleIDs := []int64{current.ID}
+	collapsedCycles := []model.AccountQuotaCycle{current}
 	var previousResult *model.AccountQuotaCycle
 	for {
 		previous, previousErr := adjacentPreviousCycle(ctx, db, activationID, lookupStartMS)
@@ -2353,6 +2442,7 @@ func normalizeCycleView(
 		}
 		collapsed = true
 		collapsedCycleIDs = append(collapsedCycleIDs, previous.ID)
+		collapsedCycles = append(collapsedCycles, previous)
 		if quotaCycleEvidencePreferred(previous, previousEvidence, canonical, canonicalEvidence) {
 			canonical = previous
 			canonicalEvidence = previousEvidence
@@ -2401,6 +2491,33 @@ func normalizeCycleView(
 			previousResult = &fallback
 		}
 	}
+	currentDiscontinuous, err := cycleHasCounterDiscontinuity(ctx, db, state, collapsedCycles)
+	if err != nil {
+		return model.AccountQuotaCycle{}, nil, nil, err
+	}
+	current.CounterDiscontinuous = currentDiscontinuous
+	if previousResult != nil && previousResult.EndReason == "scheduled" {
+		previousDiscontinuous, prevErr := cycleHasCounterDiscontinuity(
+			ctx,
+			db,
+			state,
+			[]model.AccountQuotaCycle{*previousResult},
+		)
+		if prevErr != nil {
+			return model.AccountQuotaCycle{}, nil, nil, prevErr
+		}
+		if !previousDiscontinuous && providerResetStartIsDerivedOnly(state.Provider) {
+			priorBeforePrevious, priorErr := adjacentPreviousCycle(ctx, db, activationID, previousResult.ActualStartMS)
+			if priorErr != nil && !errors.Is(priorErr, sql.ErrNoRows) {
+				return model.AccountQuotaCycle{}, nil, nil, priorErr
+			}
+			if priorErr == nil &&
+				(priorBeforePrevious.EndReason == "early_reset" || priorBeforePrevious.EndReason == "provider_reset") {
+				previousDiscontinuous = true
+			}
+		}
+		previousResult.CounterDiscontinuous = previousDiscontinuous
+	}
 	aliases := make(map[int64]int64)
 	if collapsed {
 		for _, cycleID := range collapsedCycleIDs {
@@ -2442,6 +2559,239 @@ func cycleHasOnlyProvisionalZeroAPIBoundaries(ctx context.Context, db *sql.DB, c
 		return false, err
 	}
 	return hasSnapshots != 0 && hasNonProvisional == 0 && hasScheduledPredecessor == 0, nil
+}
+
+type cycleCounterSample struct {
+	observedAtMS     int64
+	id               int64
+	usedPercent      float64
+	cycleStartMS     *int64
+	cycleEndMS       *int64
+	durationSeconds  *int64
+	boundaryAccuracy string
+}
+
+func cycleHasCounterDiscontinuity(
+	ctx context.Context,
+	db *sql.DB,
+	state model.AccountQuotaWindowState,
+	cycles []model.AccountQuotaCycle,
+) (bool, error) {
+	if len(cycles) == 0 {
+		return false, nil
+	}
+	seenIDs := make(map[int64]struct{})
+	samples := make([]cycleCounterSample, 0)
+
+	for _, frag := range cycles {
+		attachedQuery := `select observed_at_ms, id, used_percent,
+				cycle_start_ms, cycle_end_ms, duration_seconds, coalesce(boundary_accuracy, '')
+			from account_quota_snapshots
+			where cycle_id = ? and used_percent is not null`
+		attachedArgs := []any{frag.ID}
+		if frag.ScheduledEndMS != nil {
+			upperBoundMS := *frag.ScheduledEndMS
+			if frag.ActualEndMS != nil && *frag.ActualEndMS < upperBoundMS {
+				upperBoundMS = *frag.ActualEndMS
+			}
+			attachedQuery += ` and observed_at_ms <= ?`
+			attachedArgs = append(attachedArgs, upperBoundMS)
+		}
+		attachedQuery += ` order by observed_at_ms asc, id asc`
+		rows, err := db.QueryContext(ctx, attachedQuery, attachedArgs...)
+		if err != nil {
+			return false, err
+		}
+		for rows.Next() {
+			var sample cycleCounterSample
+			var startMS, endMS, durationSec sql.NullInt64
+			if scanErr := rows.Scan(
+				&sample.observedAtMS,
+				&sample.id,
+				&sample.usedPercent,
+				&startMS,
+				&endMS,
+				&durationSec,
+				&sample.boundaryAccuracy,
+			); scanErr != nil {
+				_ = rows.Close()
+				return false, scanErr
+			}
+			sample.cycleStartMS = int64Pointer(startMS)
+			sample.cycleEndMS = int64Pointer(endMS)
+			sample.durationSeconds = int64Pointer(durationSec)
+			if _, exists := seenIDs[sample.id]; !exists {
+				seenIDs[sample.id] = struct{}{}
+				samples = append(samples, sample)
+			}
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			_ = rows.Close()
+			return false, rowsErr
+		}
+		if closeErr := rows.Close(); closeErr != nil {
+			return false, closeErr
+		}
+
+		// Include late out-of-order observations persisted with cycle_id = NULL when
+		// identity, observation time, and confirmed boundary prove they belong to
+		// this constituent fragment. They remain historical for lifecycle mutations.
+		if frag.ScheduledEndMS != nil {
+			upperBoundMS := *frag.ScheduledEndMS
+			if frag.ActualEndMS != nil && *frag.ActualEndMS < upperBoundMS {
+				upperBoundMS = *frag.ActualEndMS
+			}
+			lateQuery := `select observed_at_ms, id, used_percent,
+					cycle_start_ms, cycle_end_ms, duration_seconds, coalesce(boundary_accuracy, '')
+				from account_quota_snapshots
+				where cycle_id is null
+					and account_key = ?
+					and provider = ?
+					and provider_window_id = ?
+					and scope_fingerprint = ?
+					and used_percent is not null
+					and observed_at_ms >= ?
+					and observed_at_ms <= ?
+					and boundary_accuracy in ('exact', 'derived')
+					and cycle_end_ms is not null
+					and (
+						abs(cycle_end_ms - ?) <= ?
+						or (
+							cycle_start_ms is not null
+							and cycle_end_ms > ? + ?
+							and cycle_start_ms < ? - ?
+						)
+					)`
+			lateArgs := []any{
+				state.AccountKey,
+				state.Provider,
+				state.ProviderWindowID,
+				state.ScopeFingerprint,
+				frag.ActualStartMS,
+				upperBoundMS,
+				*frag.ScheduledEndMS,
+				quotaBoundaryJitterMS,
+				*frag.ScheduledEndMS,
+				quotaBoundaryJitterMS,
+				*frag.ScheduledEndMS,
+				quotaBoundaryJitterMS,
+			}
+			if frag.DurationSeconds != nil {
+				lateQuery += ` and (duration_seconds is null or duration_seconds = ?)`
+				lateArgs = append(lateArgs, *frag.DurationSeconds)
+			}
+			lateQuery += ` order by observed_at_ms asc, id asc`
+			lateRows, lateErr := db.QueryContext(ctx, lateQuery, lateArgs...)
+			if lateErr != nil {
+				return false, lateErr
+			}
+			for lateRows.Next() {
+				var sample cycleCounterSample
+				var startMS, endMS, durationSec sql.NullInt64
+				if scanErr := lateRows.Scan(
+					&sample.observedAtMS,
+					&sample.id,
+					&sample.usedPercent,
+					&startMS,
+					&endMS,
+					&durationSec,
+					&sample.boundaryAccuracy,
+				); scanErr != nil {
+					_ = lateRows.Close()
+					return false, scanErr
+				}
+				sample.cycleStartMS = int64Pointer(startMS)
+				sample.cycleEndMS = int64Pointer(endMS)
+				sample.durationSeconds = int64Pointer(durationSec)
+				if _, exists := seenIDs[sample.id]; !exists {
+					seenIDs[sample.id] = struct{}{}
+					samples = append(samples, sample)
+				}
+			}
+			if rowsErr := lateRows.Err(); rowsErr != nil {
+				_ = lateRows.Close()
+				return false, rowsErr
+			}
+			if closeErr := lateRows.Close(); closeErr != nil {
+				return false, closeErr
+			}
+		}
+	}
+	if len(samples) < 2 {
+		return false, nil
+	}
+	sort.Slice(samples, func(i, j int) bool {
+		if samples[i].observedAtMS != samples[j].observedAtMS {
+			return samples[i].observedAtMS < samples[j].observedAtMS
+		}
+		return samples[i].id < samples[j].id
+	})
+
+	hasBoundaryAssistedReset := func(prior, next cycleCounterSample) bool {
+		return quotaLowUsageBoundaryResetValues(
+			prior.usedPercent,
+			next.usedPercent,
+			prior.cycleStartMS,
+			prior.cycleEndMS,
+			prior.durationSeconds,
+			prior.boundaryAccuracy,
+			next.cycleStartMS,
+			next.cycleEndMS,
+			next.durationSeconds,
+			next.boundaryAccuracy,
+		)
+	}
+
+	var peak float64
+	hasPeak := false
+	priorSamples := make([]cycleCounterSample, 0, len(samples))
+	for i := 0; i < len(samples); {
+		ts := samples[i].observedAtMS
+		minAtTS := samples[i].usedPercent
+		maxAtTS := samples[i].usedPercent
+		j := i + 1
+		for j < len(samples) && samples[j].observedAtMS == ts {
+			if samples[j].usedPercent < minAtTS {
+				minAtTS = samples[j].usedPercent
+			}
+			if samples[j].usedPercent > maxAtTS {
+				maxAtTS = samples[j].usedPercent
+			}
+			j++
+		}
+		if quotaCounterDiscontinuity(maxAtTS, minAtTS) {
+			return true, nil
+		}
+		// Check unresolved boundary-assisted low-usage resets within same-ms ties
+		// (e.g. 2.9% and 1.0% with shifted boundary at the same millisecond).
+		for a := i; a < j; a++ {
+			for b := i; b < j; b++ {
+				if a != b && hasBoundaryAssistedReset(samples[a], samples[b]) {
+					return true, nil
+				}
+			}
+		}
+		if hasPeak && quotaCounterDiscontinuity(peak, minAtTS) {
+			return true, nil
+		}
+		for b := i; b < j; b++ {
+			if samples[b].usedPercent > quotaResetNearZeroPercent {
+				continue
+			}
+			for _, prior := range priorSamples {
+				if hasBoundaryAssistedReset(prior, samples[b]) {
+					return true, nil
+				}
+			}
+		}
+		if !hasPeak || maxAtTS > peak {
+			peak = maxAtTS
+			hasPeak = true
+		}
+		priorSamples = append(priorSamples, samples[i:j]...)
+		i = j
+	}
+	return false, nil
 }
 
 func loadQuotaCycleEvidence(ctx context.Context, db *sql.DB, cycleID int64) (quotaCycleEvidence, error) {

@@ -1158,6 +1158,25 @@ export const resolveGenericQuotaSnapshotLabel = (
   return scopeKey || snapshot.provider_window_id || fallbackLabel;
 };
 
+const resolveAntigravitySnapshotGroupLabel = (
+  snapshot: AccountQuotaSnapshotWindow,
+  modelScope: QuotaModelScope
+): string | undefined => {
+  if (modelScope.kind === 'family') {
+    const normalizedKey = modelScope.key?.trim().toLowerCase() ?? '';
+    if (normalizedKey === 'gemini') return 'Gemini';
+    if (normalizedKey === 'claude_gpt') return 'Claude';
+  }
+  const prefix = snapshot.provider_window_id.split(':')[0]?.trim().toLowerCase() ?? '';
+  if (!prefix) return undefined;
+  if (prefix.includes('argon')) return 'Argon';
+  if (prefix.includes('claude') || prefix.includes('gpt') || prefix.includes('external')) {
+    return 'Claude';
+  }
+  if (prefix.includes('gemini')) return 'Gemini';
+  return undefined;
+};
+
 export const extractPlanTypeFromQuotaSnapshots = (
   snapshots: readonly AccountQuotaSnapshotWindow[] | undefined
 ): string | null => {
@@ -1223,7 +1242,9 @@ const snapshotDefinition = (
   const groupLabel =
     provider === 'generic' && modelScope.kind === 'family' && modelScope.key
       ? modelScope.key
-      : undefined;
+      : provider === 'antigravity'
+        ? resolveAntigravitySnapshotGroupLabel(snapshot, modelScope)
+        : undefined;
   const amountLabel = formatSnapshotMetricAmountLabel(
     snapshot.used_value,
     snapshot.limit_value,

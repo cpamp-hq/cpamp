@@ -86,6 +86,11 @@ const isReliableLifecycleAccuracy = (accuracy: string | undefined): boolean =>
 const isEarlyResetTransition = (endReason: string | undefined): boolean =>
   endReason === 'early_reset' || endReason === 'provider_reset';
 
+const QUOTA_BOUNDARY_JITTER_MS = 60_000;
+
+export const requiresConfirmedQuotaLifecycle = (provider: string | undefined): boolean =>
+  provider === 'claude' || provider === 'antigravity';
+
 const isUsableActual = (
   actual: { requests: number; tokens: number; cost: number } | null
 ): actual is { requests: number; tokens: number; cost: number } =>
@@ -151,10 +156,10 @@ export const resolveAccountQuotaWindowUsageAndForecast = (
   const currentCycle = window.currentCycle ?? null;
   const previousCycle = window.previousCycle ?? null;
   const snapshotUnavailable = window.snapshotUnavailable === true;
-  // Claude windows can be reset by a provider grant while the natural reset
-  // timestamp stays unchanged, so a percentage projection needs a confirmed
-  // current lifecycle generation; other providers keep the previous behavior.
-  const requiresLifecycleEvidence = row.provider === 'claude';
+  // Claude and Antigravity windows can reset quota counters mid-cycle while the
+  // natural reset timestamp stays unchanged, so percentage projection requires
+  // a confirmed current lifecycle generation from Manager Server.
+  const requiresLifecycleEvidence = requiresConfirmedQuotaLifecycle(row.provider);
   const hasConfirmedCurrentCycle =
     currentCycle !== null &&
     currentCycle.state === 'active' &&
@@ -175,18 +180,19 @@ export const resolveAccountQuotaWindowUsageAndForecast = (
     ) {
       return false;
     }
-    // On Claude, an early_reset creates a truncated successor cycle whose
-    // natural expiry is later recorded as endReason='scheduled'. Codex
-    // response_header windows can start after scheduledStartMs during normal
-    // idle rollovers, so only enforce full scheduled coverage on Claude.
-    if (row.provider === 'claude') {
+    // On Claude and Antigravity, an early_reset creates a truncated successor
+    // cycle whose natural expiry is later recorded as endReason='scheduled'.
+    // Tolerate <= 60s near-scheduled-rollover boundary jitter while rejecting
+    // genuinely truncated post-reset cycles; Codex response_header windows can
+    // start after scheduledStartMs during normal idle rollovers.
+    if (requiresLifecycleEvidence) {
       if (
         cycle.scheduledStartMs === null ||
         cycle.scheduledEndMs === null ||
         cycle.actualEndMs === null ||
         cycle.scheduledEndMs <= cycle.scheduledStartMs ||
-        cycle.actualStartMs !== cycle.scheduledStartMs ||
-        cycle.actualEndMs < cycle.scheduledEndMs
+        Math.abs(cycle.actualStartMs - cycle.scheduledStartMs) > QUOTA_BOUNDARY_JITTER_MS ||
+        cycle.actualEndMs < cycle.scheduledEndMs - QUOTA_BOUNDARY_JITTER_MS
       ) {
         return false;
       }
@@ -230,18 +236,19 @@ export const resolveAccountQuotaWindowUsageAndForecast = (
     currentCycle === null ||
     currentCycle.scheduledStartMs === null ||
     currentCycle.actualStartMs !== currentCycle.scheduledStartMs;
-  // When an early/provider reset happens without an exact provider-anchored
-  // start time, actualStartMs is only the detection timestamp. Split usage from
-  // that point is partial and cannot be projected by dividing by cumulative
-  // percentage; stay in recalibrating until the next scheduled cycle.
+  // When an early/provider reset happens without an independently reported
+  // provider reset-start timestamp (including Claude/Antigravity where
+  // scheduledStartMs is derived from resetTime - duration), split usage from
+  // the detection point is partial and cannot be projected by dividing by
+  // cumulative percentage; stay in recalibrating until the next scheduled cycle.
   const earlyResetRecalibrating =
     hasLifecycleEvidence &&
     isEarlyResetTransition(previousCycle?.endReason) &&
-    (progressAtBoundary ||
+    (requiresLifecycleEvidence ||
+      progressAtBoundary ||
       resetStartNotProviderScheduled ||
       currentCycle?.boundaryAccuracy === 'estimated' ||
       currentCycle?.boundaryAccuracy === 'unknown');
-
   const lifecycleAllowsForecast = requiresLifecycleEvidence
     ? hasConfirmedCurrentCycle && currentForecastEligible && !snapshotUnavailable
     : !snapshotUnavailable &&

@@ -6737,3 +6737,1236 @@ func TestCustomPluginWindowLabelRoundTripIndependentOfProviderWindowID(t *testin
 		t.Fatalf("window = %#v, want id=generic:bucket:id=grp%%3A1:id=bkt%%231 label=%q", got, "Monthly Fast Lane")
 	}
 }
+
+func TestAntigravityCounterDiscontinuitySuppressesForecastWithoutSplittingCycle(t *testing.T) {
+	weekDuration := int64(7 * 24 * 60 * 60)
+	weekDurationMS := weekDuration * 1000
+	cycleStartMS := int64(1_774_000_000_000)
+	cycleEndMS := cycleStartMS + weekDurationMS
+	nextCycleEndMS := cycleEndMS + weekDurationMS
+
+	writeAntigravityWeekly := func(
+		t *testing.T,
+		service *Service,
+		account AccountTarget,
+		obsID string,
+		observedAtMS int64,
+		startMS, endMS int64,
+		used float64,
+	) {
+		t.Helper()
+		rem := 100.0 - used
+		if _, err := service.Write(context.Background(), WriteRequest{
+			Entries: []WriteEntry{{
+				RowKey:   "row-ag",
+				Provider: "antigravity",
+				Account:  account,
+				Observation: &ObservationInput{
+					Source:              "api_query",
+					SourceObservationID: obsID,
+					ObservedAtMS:        observedAtMS,
+					InventoryScopeKey:   "antigravity:quota-windows",
+					InventoryMode:       "complete",
+				},
+				Windows: []WindowInput{{
+					ProviderWindowID: "gemini-models:gemini-models-weekly",
+					WindowKind:       "weekly",
+					WindowMode:       "fixed",
+					ModelScopeKind:   "family",
+					ModelScopeKey:    "gemini",
+					Source:           "api_query",
+					ObservedAtMS:     observedAtMS,
+					BoundaryAccuracy: "exact",
+					CycleStartMS:     &startMS,
+					CycleEndMS:       &endMS,
+					DurationSeconds:  &weekDuration,
+					UsedPercent:      &used,
+					RemainingPercent: &rem,
+				}},
+			}},
+		}); err != nil {
+			t.Fatalf("Write(%s): %v", obsID, err)
+		}
+	}
+
+	queryAntigravityWeekly := func(t *testing.T, service *Service, account AccountTarget, nowMS int64) Window {
+		t.Helper()
+		res, err := service.Query(context.Background(), QueryRequest{
+			NowMS: nowMS,
+			Accounts: []QueryAccount{{
+				RowKey:   "row-ag",
+				Provider: "antigravity",
+				Account:  account,
+			}},
+		})
+		if err != nil {
+			t.Fatalf("Query: %v", err)
+		}
+		if len(res.Items) != 1 || len(res.Items[0].Windows) != 1 {
+			t.Fatalf("Query items = %#v, want 1 window", res.Items)
+		}
+		return res.Items[0].Windows[0]
+	}
+
+	t.Run("15_to_2_and_subsequent_4_disables_forecast_without_splitting_cycle", func(t *testing.T) {
+		service := newQuotaSnapshotTestService(t, cycleEndMS+60*1000)
+		account := AccountTarget{
+			AuthFileSnapshot:     "ag-15-to-2.json",
+			AuthProviderSnapshot: "antigravity",
+			AuthIndex:            "auth-ag-15-to-2",
+			AccountSnapshot:      "ag15@example.com",
+		}
+		t1 := cycleStartMS + 2*24*3600*1000
+		t2 := cycleStartMS + 3*24*3600*1000
+		t3 := cycleStartMS + 4*24*3600*1000
+		writeAntigravityWeekly(t, service, account, "ag-1", t1, cycleStartMS, cycleEndMS, 15)
+		w1 := queryAntigravityWeekly(t, service, account, t1)
+		if w1.CurrentCycle == nil || !w1.CurrentCycle.ForecastEligible {
+			t.Fatalf("initial cycle = %#v, want ForecastEligible=true", w1.CurrentCycle)
+		}
+		initialCycleID := w1.CurrentCycle.ID
+
+		writeAntigravityWeekly(t, service, account, "ag-2", t2, cycleStartMS, cycleEndMS, 2)
+		w2 := queryAntigravityWeekly(t, service, account, t2)
+		if w2.CurrentCycle == nil || w2.CurrentCycle.ID != initialCycleID {
+			t.Fatalf("15->2 cycle = %#v, want same cycle ID %d (no split)", w2.CurrentCycle, initialCycleID)
+		}
+		if w2.CurrentCycle.ForecastEligible {
+			t.Fatalf("15->2 cycle ForecastEligible = true, want false")
+		}
+		if w2.PreviousCycle != nil {
+			t.Fatalf("15->2 PreviousCycle = %#v, want nil", w2.PreviousCycle)
+		}
+
+		// Subsequent increase within the same cycle must keep ForecastEligible=false.
+		writeAntigravityWeekly(t, service, account, "ag-3", t3, cycleStartMS, cycleEndMS, 4)
+		w3 := queryAntigravityWeekly(t, service, account, t3)
+		if w3.CurrentCycle == nil || w3.CurrentCycle.ID != initialCycleID || w3.CurrentCycle.ForecastEligible {
+			t.Fatalf("15->2->4 cycle = %#v, want same cycle ID %d with ForecastEligible=false", w3.CurrentCycle, initialCycleID)
+		}
+
+		// After scheduled rollover, the discontinuous previous cycle must not be forecast-eligible for fallback.
+		t4 := cycleEndMS + 60*1000
+		writeAntigravityWeekly(t, service, account, "ag-4", t4, cycleEndMS, nextCycleEndMS, 0.5)
+		w4 := queryAntigravityWeekly(t, service, account, t4)
+		if w4.CurrentCycle == nil || !w4.CurrentCycle.ForecastEligible {
+			t.Fatalf("rolled-over current cycle = %#v, want ForecastEligible=true", w4.CurrentCycle)
+		}
+		if w4.PreviousCycle == nil || w4.PreviousCycle.EndReason != "scheduled" || w4.PreviousCycle.ForecastEligible {
+			t.Fatalf("rolled-over previous cycle = %#v, want scheduled with ForecastEligible=false", w4.PreviousCycle)
+		}
+	})
+
+	t.Run("100_to_55_disables_forecast_without_splitting_cycle", func(t *testing.T) {
+		service := newQuotaSnapshotTestService(t, cycleStartMS+4*24*3600*1000)
+		account := AccountTarget{
+			AuthFileSnapshot:     "ag-100-to-55.json",
+			AuthProviderSnapshot: "antigravity",
+			AuthIndex:            "auth-ag-100-to-55",
+			AccountSnapshot:      "ag100@example.com",
+		}
+		t1 := cycleStartMS + 2*24*3600*1000
+		t2 := cycleStartMS + 3*24*3600*1000
+		t3 := cycleStartMS + 4*24*3600*1000
+		writeAntigravityWeekly(t, service, account, "ag-1", t1, cycleStartMS, cycleEndMS, 100)
+		w1 := queryAntigravityWeekly(t, service, account, t1)
+		initialCycleID := w1.CurrentCycle.ID
+
+		writeAntigravityWeekly(t, service, account, "ag-2", t2, cycleStartMS, cycleEndMS, 55)
+		writeAntigravityWeekly(t, service, account, "ag-3", t3, cycleStartMS, cycleEndMS, 60)
+		w3 := queryAntigravityWeekly(t, service, account, t3)
+		if w3.CurrentCycle == nil || w3.CurrentCycle.ID != initialCycleID || w3.CurrentCycle.ForecastEligible {
+			t.Fatalf("100->55->60 cycle = %#v, want same cycle ID %d with ForecastEligible=false", w3.CurrentCycle, initialCycleID)
+		}
+	})
+
+	t.Run("40_to_38_benign_correction_preserves_cycle_and_forecast_eligibility", func(t *testing.T) {
+		service := newQuotaSnapshotTestService(t, cycleStartMS+3*24*3600*1000)
+		account := AccountTarget{
+			AuthFileSnapshot:     "ag-40-to-38.json",
+			AuthProviderSnapshot: "antigravity",
+			AuthIndex:            "auth-ag-40-to-38",
+			AccountSnapshot:      "ag40@example.com",
+		}
+		t1 := cycleStartMS + 2*24*3600*1000
+		t2 := cycleStartMS + 3*24*3600*1000
+		writeAntigravityWeekly(t, service, account, "ag-1", t1, cycleStartMS, cycleEndMS, 40)
+		w1 := queryAntigravityWeekly(t, service, account, t1)
+		initialCycleID := w1.CurrentCycle.ID
+
+		writeAntigravityWeekly(t, service, account, "ag-2", t2, cycleStartMS, cycleEndMS, 38)
+		w2 := queryAntigravityWeekly(t, service, account, t2)
+		if w2.CurrentCycle == nil || w2.CurrentCycle.ID != initialCycleID {
+			t.Fatalf("40->38 cycle = %#v, want same cycle ID %d", w2.CurrentCycle, initialCycleID)
+		}
+		if !w2.CurrentCycle.ForecastEligible {
+			t.Fatalf("40->38 ForecastEligible = false, want true")
+		}
+		if w2.PreviousCycle != nil {
+			t.Fatalf("40->38 PreviousCycle = %#v, want nil", w2.PreviousCycle)
+		}
+	})
+}
+
+func TestAntigravityResetWithDriftedResetTimeDoesNotRewindBeforePriorObservation(t *testing.T) {
+	weekDuration := int64(7 * 24 * 60 * 60)
+	weekDurationMS := weekDuration * 1000
+	mondayMS := int64(1_774_000_000_000)
+	initialEndMS := mondayMS + weekDurationMS
+	// Reset time drifts forward by 2 minutes (> 60s jitter tolerance), so
+	// resetTime - 7d is Monday 00:02 — still before Thursday's pre-reset poll.
+	driftedStartMS := mondayMS + 2*60*1000
+	driftedEndMS := initialEndMS + 2*60*1000
+	thursdayPollMS := mondayMS + 3*24*3600*1000
+	fridayPollMS := mondayMS + 4*24*3600*1000
+
+	service := newQuotaSnapshotTestService(t, fridayPollMS)
+	account := AccountTarget{
+		AuthFileSnapshot:     "ag-drift.json",
+		AuthProviderSnapshot: "antigravity",
+		AuthIndex:            "auth-ag-drift",
+		AccountSnapshot:      "drift@example.com",
+	}
+
+	usedBefore, remBefore := 100.0, 0.0
+	if _, err := service.Write(context.Background(), WriteRequest{
+		Entries: []WriteEntry{{
+			RowKey:   "row-drift",
+			Provider: "antigravity",
+			Account:  account,
+			Observation: &ObservationInput{
+				Source:              "api_query",
+				SourceObservationID: "ag-drift-1",
+				ObservedAtMS:        thursdayPollMS,
+				InventoryScopeKey:   "antigravity:quota-windows",
+				InventoryMode:       "complete",
+			},
+			Windows: []WindowInput{{
+				ProviderWindowID: "gemini-models:gemini-models-weekly",
+				WindowKind:       "weekly",
+				WindowMode:       "fixed",
+				ModelScopeKind:   "family",
+				ModelScopeKey:    "gemini",
+				Source:           "api_query",
+				ObservedAtMS:     thursdayPollMS,
+				BoundaryAccuracy: "exact",
+				CycleStartMS:     &mondayMS,
+				CycleEndMS:       &initialEndMS,
+				DurationSeconds:  &weekDuration,
+				UsedPercent:      &usedBefore,
+				RemainingPercent: &remBefore,
+			}},
+		}},
+	}); err != nil {
+		t.Fatalf("Write pre-reset: %v", err)
+	}
+
+	usedAfter, remAfter := 2.0, 98.0
+	if _, err := service.Write(context.Background(), WriteRequest{
+		Entries: []WriteEntry{{
+			RowKey:   "row-drift",
+			Provider: "antigravity",
+			Account:  account,
+			Observation: &ObservationInput{
+				Source:              "api_query",
+				SourceObservationID: "ag-drift-2",
+				ObservedAtMS:        fridayPollMS,
+				InventoryScopeKey:   "antigravity:quota-windows",
+				InventoryMode:       "complete",
+			},
+			Windows: []WindowInput{{
+				ProviderWindowID: "gemini-models:gemini-models-weekly",
+				WindowKind:       "weekly",
+				WindowMode:       "fixed",
+				ModelScopeKind:   "family",
+				ModelScopeKey:    "gemini",
+				Source:           "api_query",
+				ObservedAtMS:     fridayPollMS,
+				BoundaryAccuracy: "exact",
+				CycleStartMS:     &driftedStartMS,
+				CycleEndMS:       &driftedEndMS,
+				DurationSeconds:  &weekDuration,
+				UsedPercent:      &usedAfter,
+				RemainingPercent: &remAfter,
+			}},
+		}},
+	}); err != nil {
+		t.Fatalf("Write post-reset: %v", err)
+	}
+
+	res, err := service.Query(context.Background(), QueryRequest{
+		NowMS: fridayPollMS,
+		Accounts: []QueryAccount{{
+			RowKey:   "row-drift",
+			Provider: "antigravity",
+			Account:  account,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(res.Items) != 1 || len(res.Items[0].Windows) != 1 {
+		t.Fatalf("Query items = %#v, want 1 window", res.Items)
+	}
+	win := res.Items[0].Windows[0]
+	if win.PreviousCycle == nil || win.PreviousCycle.EndReason != "early_reset" || win.PreviousCycle.ActualEndMS == nil || *win.PreviousCycle.ActualEndMS != fridayPollMS {
+		t.Fatalf("PreviousCycle = %#v, want early_reset ending at fridayPollMS=%d", win.PreviousCycle, fridayPollMS)
+	}
+	if win.CurrentCycle == nil || win.CurrentCycle.ActualStartMS != fridayPollMS {
+		t.Fatalf("CurrentCycle = %#v, want ActualStartMS=%d (not rewound to driftedStartMS=%d)", win.CurrentCycle, fridayPollMS, driftedStartMS)
+	}
+	if win.CurrentCycle.ScheduledStartMS == nil || *win.CurrentCycle.ScheduledStartMS != driftedStartMS {
+		t.Fatalf("CurrentCycle.ScheduledStartMS = %#v, want %d", win.CurrentCycle.ScheduledStartMS, driftedStartMS)
+	}
+}
+
+func TestAntigravityPartialModelsFallbackPreservesWeeklyContinuityAndIndependentFiveHour(t *testing.T) {
+	weekDuration := int64(7 * 24 * 60 * 60)
+	fiveHourDuration := int64(5 * 60 * 60)
+	mondayMS := int64(1_774_100_000_000)
+	weekEndMS := mondayMS + weekDuration*1000
+	fiveHourStartMS := mondayMS + 2*24*3600*1000
+	fiveHourEndMS := fiveHourStartMS + fiveHourDuration*1000
+	t1 := fiveHourStartMS + 3600*1000
+	t2 := t1 + 10*60*1000
+	t3 := t2 + 10*60*1000
+	t4 := t3 + 10*60*1000
+
+	service := newQuotaSnapshotTestService(t, t4)
+	account := AccountTarget{
+		AuthFileSnapshot:     "ag-partial.json",
+		AuthProviderSnapshot: "antigravity",
+		AuthIndex:            "auth-ag-partial",
+		AccountSnapshot:      "partial@example.com",
+	}
+
+	writeSummary := func(obsID string, observedAtMS int64, geminiWeeklyUsed, claudeWeeklyUsed, gemini5hUsed float64) {
+		t.Helper()
+		gWeekRem, cWeekRem, g5hRem := 100-geminiWeeklyUsed, 100-claudeWeeklyUsed, 100-gemini5hUsed
+		if _, err := service.Write(context.Background(), WriteRequest{
+			Entries: []WriteEntry{{
+				RowKey:   "row-partial",
+				Provider: "antigravity",
+				Account:  account,
+				Observation: &ObservationInput{
+					Source:              "api_query",
+					SourceObservationID: obsID,
+					ObservedAtMS:        observedAtMS,
+					InventoryScopeKey:   "antigravity:quota-windows",
+					InventoryMode:       "complete",
+				},
+				Windows: []WindowInput{
+					{
+						ProviderWindowID: "gemini-models:gemini-models-weekly",
+						WindowKind:       "weekly",
+						WindowMode:       "fixed",
+						ModelScopeKind:   "family",
+						ModelScopeKey:    "gemini",
+						Source:           "api_query",
+						ObservedAtMS:     observedAtMS,
+						BoundaryAccuracy: "exact",
+						CycleStartMS:     &mondayMS,
+						CycleEndMS:       &weekEndMS,
+						DurationSeconds:  &weekDuration,
+						UsedPercent:      &geminiWeeklyUsed,
+						RemainingPercent: &gWeekRem,
+					},
+					{
+						ProviderWindowID: "claude-and-gpt-models:claude-and-gpt-models-weekly",
+						WindowKind:       "weekly",
+						WindowMode:       "fixed",
+						ModelScopeKind:   "family",
+						ModelScopeKey:    "claude_gpt",
+						Source:           "api_query",
+						ObservedAtMS:     observedAtMS,
+						BoundaryAccuracy: "exact",
+						CycleStartMS:     &mondayMS,
+						CycleEndMS:       &weekEndMS,
+						DurationSeconds:  &weekDuration,
+						UsedPercent:      &claudeWeeklyUsed,
+						RemainingPercent: &cWeekRem,
+					},
+					{
+						ProviderWindowID: "gemini-models:gemini-models-5h",
+						WindowKind:       "five_hour",
+						WindowMode:       "fixed",
+						ModelScopeKind:   "family",
+						ModelScopeKey:    "gemini",
+						Source:           "api_query",
+						ObservedAtMS:     observedAtMS,
+						BoundaryAccuracy: "exact",
+						CycleStartMS:     &fiveHourStartMS,
+						CycleEndMS:       &fiveHourEndMS,
+						DurationSeconds:  &fiveHourDuration,
+						UsedPercent:      &gemini5hUsed,
+						RemainingPercent: &g5hRem,
+					},
+				},
+			}},
+		}); err != nil {
+			t.Fatalf("Write(%s): %v", obsID, err)
+		}
+	}
+
+	writePartialModelsFallback := func(obsID string, observedAtMS int64) {
+		t.Helper()
+		used, rem := 50.0, 50.0
+		if _, err := service.Write(context.Background(), WriteRequest{
+			Entries: []WriteEntry{{
+				RowKey:   "row-partial",
+				Provider: "antigravity",
+				Account:  account,
+				Observation: &ObservationInput{
+					Source:              "api_query",
+					SourceObservationID: obsID,
+					ObservedAtMS:        observedAtMS,
+					InventoryScopeKey:   "antigravity:quota-windows",
+					InventoryMode:       "partial",
+				},
+				Windows: []WindowInput{{
+					ProviderWindowID: "gemini:gemini-shared",
+					WindowKind:       "unknown",
+					WindowMode:       "unknown",
+					ModelScopeKind:   "models",
+					ModelIDs:         []string{"gemini-2.5-pro"},
+					Source:           "api_query",
+					ObservedAtMS:     observedAtMS,
+					BoundaryAccuracy: "unknown",
+					UsedPercent:      &used,
+					RemainingPercent: &rem,
+				}},
+			}},
+		}); err != nil {
+			t.Fatalf("Write partial(%s): %v", obsID, err)
+		}
+	}
+
+	// 1. Summary establishes active weekly + 5h windows at high weekly usage.
+	writeSummary("sum-1", t1, 100, 90, 20)
+	// 2. Two consecutive models-only fallback responses marked partial must NOT deactivate real weekly/5h windows.
+	writePartialModelsFallback("models-2", t2)
+	writePartialModelsFallback("models-3", t3)
+	// 3. Summary returns after BOTH weekly buckets reset mid-cycle while 5h kept advancing normally.
+	writeSummary("sum-4", t4, 2, 1, 25)
+
+	res, err := service.Query(context.Background(), QueryRequest{
+		NowMS:           t4,
+		IncludeInactive: true,
+		Accounts: []QueryAccount{{
+			RowKey:   "row-partial",
+			Provider: "antigravity",
+			Account:  account,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	windowsByID := make(map[string]Window)
+	for _, win := range res.Items[0].Windows {
+		windowsByID[win.ProviderWindowID] = win
+	}
+	geminiWeekly := windowsByID["gemini-models:gemini-models-weekly"]
+	claudeWeekly := windowsByID["claude-and-gpt-models:claude-and-gpt-models-weekly"]
+	gemini5h := windowsByID["gemini-models:gemini-models-5h"]
+
+	if geminiWeekly.Availability != "active" || geminiWeekly.ActivationGeneration != 1 {
+		t.Fatalf("geminiWeekly availability/gen = %s/%d, want active/1", geminiWeekly.Availability, geminiWeekly.ActivationGeneration)
+	}
+	if geminiWeekly.PreviousCycle == nil || geminiWeekly.PreviousCycle.EndReason != "provider_reset" || geminiWeekly.CurrentCycle == nil || geminiWeekly.CurrentCycle.ActualStartMS != t4 {
+		t.Fatalf("geminiWeekly lifecycle = prev:%#v curr:%#v, want provider_reset -> actualStart=%d", geminiWeekly.PreviousCycle, geminiWeekly.CurrentCycle, t4)
+	}
+	if claudeWeekly.Availability != "active" || claudeWeekly.ActivationGeneration != 1 {
+		t.Fatalf("claudeWeekly availability/gen = %s/%d, want active/1", claudeWeekly.Availability, claudeWeekly.ActivationGeneration)
+	}
+	if claudeWeekly.PreviousCycle == nil || claudeWeekly.PreviousCycle.EndReason != "provider_reset" || claudeWeekly.CurrentCycle == nil || claudeWeekly.CurrentCycle.ActualStartMS != t4 {
+		t.Fatalf("claudeWeekly lifecycle = prev:%#v curr:%#v, want provider_reset -> actualStart=%d", claudeWeekly.PreviousCycle, claudeWeekly.CurrentCycle, t4)
+	}
+	if gemini5h.Availability != "active" || gemini5h.PreviousCycle != nil || gemini5h.CurrentCycle == nil || gemini5h.CurrentCycle.ActualStartMS != fiveHourStartMS || !gemini5h.CurrentCycle.ForecastEligible {
+		t.Fatalf("gemini5h lifecycle = prev:%#v curr:%#v, want untouched active 5h cycle", gemini5h.PreviousCycle, gemini5h.CurrentCycle)
+	}
+}
+
+func TestAntigravityLateOutOfOrderObservationTriggersDiscontinuity(t *testing.T) {
+	weekDuration := int64(7 * 24 * 60 * 60)
+	weekDurationMS := weekDuration * 1000
+	mondayMS := int64(1_774_200_000_000)
+	weekEndMS := mondayMS + weekDurationMS
+	nextWeekEndMS := weekEndMS + weekDurationMS
+	t1 := mondayMS + 24*3600*1000
+	t2 := mondayMS + 2*24*3600*1000
+	t3 := mondayMS + 3*24*3600*1000
+	t4 := weekEndMS + 60*1000
+
+	service := newQuotaSnapshotTestService(t, t4)
+	account := AccountTarget{
+		AuthFileSnapshot:     "ag-late.json",
+		AuthProviderSnapshot: "antigravity",
+		AuthIndex:            "auth-ag-late",
+		AccountSnapshot:      "late@example.com",
+	}
+
+	writeSample := func(obsID string, observedAtMS, startMS, endMS int64, used float64) {
+		t.Helper()
+		rem := 100 - used
+		if _, err := service.Write(context.Background(), WriteRequest{
+			Entries: []WriteEntry{{
+				RowKey:   "row-late",
+				Provider: "antigravity",
+				Account:  account,
+				Observation: &ObservationInput{
+					Source:              "api_query",
+					SourceObservationID: obsID,
+					ObservedAtMS:        observedAtMS,
+					InventoryScopeKey:   "antigravity:quota-windows",
+					InventoryMode:       "complete",
+				},
+				Windows: []WindowInput{{
+					ProviderWindowID: "gemini-models:gemini-models-weekly",
+					WindowKind:       "weekly",
+					WindowMode:       "fixed",
+					ModelScopeKind:   "family",
+					ModelScopeKey:    "gemini",
+					Source:           "api_query",
+					ObservedAtMS:     observedAtMS,
+					BoundaryAccuracy: "exact",
+					CycleStartMS:     &startMS,
+					CycleEndMS:       &endMS,
+					DurationSeconds:  &weekDuration,
+					UsedPercent:      &used,
+					RemainingPercent: &rem,
+				}},
+			}},
+		}); err != nil {
+			t.Fatalf("Write(%s): %v", obsID, err)
+		}
+	}
+
+	// Out-of-order writes: 2%@t2 arrives first, then late 15%@t1 (persisted with cycle_id=NULL), then 4%@t3.
+	writeSample("late-t2", t2, mondayMS, weekEndMS, 2)
+	writeSample("late-t1", t1, mondayMS, weekEndMS, 15)
+	writeSample("late-t3", t3, mondayMS, weekEndMS, 4)
+
+	res, err := service.Query(context.Background(), QueryRequest{
+		NowMS: t3,
+		Accounts: []QueryAccount{{
+			RowKey:   "row-late",
+			Provider: "antigravity",
+			Account:  account,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Query(t3): %v", err)
+	}
+	win := res.Items[0].Windows[0]
+	if win.CurrentCycle == nil || win.CurrentCycle.ForecastEligible {
+		t.Fatalf("out-of-order 15@t1 -> 2@t2 -> 4@t3 cycle = %#v, want ForecastEligible=false", win.CurrentCycle)
+	}
+
+	// After natural scheduled rollover, the discontinuous previous cycle must remain ineligible for fallback.
+	writeSample("late-t4", t4, weekEndMS, nextWeekEndMS, 1)
+	resAfter, err := service.Query(context.Background(), QueryRequest{
+		NowMS: t4,
+		Accounts: []QueryAccount{{
+			RowKey:   "row-late",
+			Provider: "antigravity",
+			Account:  account,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Query(t4): %v", err)
+	}
+	winAfter := resAfter.Items[0].Windows[0]
+	if winAfter.PreviousCycle == nil || winAfter.PreviousCycle.EndReason != "scheduled" || winAfter.PreviousCycle.ForecastEligible {
+		t.Fatalf("rolled-over previous cycle = %#v, want scheduled with ForecastEligible=false", winAfter.PreviousCycle)
+	}
+}
+
+func TestAntigravitySameTimestampConflictSuppressesForecastWithoutBackdatedSplit(t *testing.T) {
+	weekDuration := int64(7 * 24 * 60 * 60)
+	weekDurationMS := weekDuration * 1000
+	mondayMS := int64(1_774_300_000_000)
+	weekEndMS := mondayMS + weekDurationMS
+	t1 := mondayMS + 24*3600*1000
+	t2 := mondayMS + 4*24*3600*1000
+	// Derived start strictly between t1 and t2.
+	shiftedStartMS := mondayMS + 2*24*3600*1000
+	shiftedEndMS := shiftedStartMS + weekDurationMS
+
+	service := newQuotaSnapshotTestService(t, t2)
+	account := AccountTarget{
+		AuthFileSnapshot:     "ag-same-ms.json",
+		AuthProviderSnapshot: "antigravity",
+		AuthIndex:            "auth-ag-same-ms",
+		AccountSnapshot:      "samems@example.com",
+	}
+
+	writeObs := func(obsID, invMode string, observedAtMS, startMS, endMS int64, used float64) {
+		t.Helper()
+		rem := 100 - used
+		if _, err := service.Write(context.Background(), WriteRequest{
+			Entries: []WriteEntry{{
+				RowKey:   "row-samems",
+				Provider: "antigravity",
+				Account:  account,
+				Observation: &ObservationInput{
+					Source:              "api_query",
+					SourceObservationID: obsID,
+					ObservedAtMS:        observedAtMS,
+					InventoryScopeKey:   "antigravity:quota-windows",
+					InventoryMode:       invMode,
+				},
+				Windows: []WindowInput{{
+					ProviderWindowID: "gemini-models:gemini-models-weekly",
+					WindowKind:       "weekly",
+					WindowMode:       "fixed",
+					ModelScopeKind:   "family",
+					ModelScopeKey:    "gemini",
+					Source:           "api_query",
+					ObservedAtMS:     observedAtMS,
+					BoundaryAccuracy: "exact",
+					CycleStartMS:     &startMS,
+					CycleEndMS:       &endMS,
+					DurationSeconds:  &weekDuration,
+					UsedPercent:      &used,
+					RemainingPercent: &rem,
+				}},
+			}},
+		}); err != nil {
+			t.Fatalf("Write(%s): %v", obsID, err)
+		}
+	}
+
+	writeObs("obs-a", "complete", t1, mondayMS, weekEndMS, 60)
+	// Lower-authority partial observation at t2 reports 100%, then higher-authority
+	// complete observation at exact same t2 reports 2% with a shifted derived start.
+	writeObs("obs-b", "partial", t2, mondayMS, weekEndMS, 100)
+	writeObs("obs-c", "complete", t2, shiftedStartMS, shiftedEndMS, 2)
+
+	res, err := service.Query(context.Background(), QueryRequest{
+		NowMS: t2,
+		Accounts: []QueryAccount{{
+			RowKey:   "row-samems",
+			Provider: "antigravity",
+			Account:  account,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	win := res.Items[0].Windows[0]
+	if win.PreviousCycle != nil {
+		t.Fatalf("same-ms conflict manufactured PreviousCycle = %#v, want nil (no backdated split)", win.PreviousCycle)
+	}
+	if win.CurrentCycle == nil || win.CurrentCycle.ForecastEligible {
+		t.Fatalf("same-ms conflict CurrentCycle = %#v, want ForecastEligible=false", win.CurrentCycle)
+	}
+	if win.CurrentCycle.ActualStartMS == shiftedStartMS {
+		t.Fatalf("same-ms conflict backdated ActualStartMS to shiftedStartMS=%d", shiftedStartMS)
+	}
+}
+
+func TestClaudeAndAntigravityResetWithForwardShiftedResetTimeAnchorsAtDetectionCutoff(t *testing.T) {
+	weekDuration := int64(7 * 24 * 60 * 60)
+	weekDurationMS := weekDuration * 1000
+	mondayMS := int64(1_774_400_000_000)
+	weekEndMS := mondayMS + weekDurationMS
+	t1 := mondayMS + 24*3600*1000
+	t2 := mondayMS + 4*24*3600*1000
+	// Derived start strictly AFTER t1 and BEFORE t2 (resetTime shifted +2 days).
+	shiftedStartMS := mondayMS + 2*24*3600*1000
+	shiftedEndMS := shiftedStartMS + weekDurationMS
+
+	for _, tc := range []struct {
+		provider string
+		windowID string
+		scope    string
+		invKey   string
+	}{
+		{provider: "antigravity", windowID: "gemini-models:gemini-models-weekly", scope: "family", invKey: "antigravity:quota-windows"},
+		{provider: "claude", windowID: "seven-day", scope: "all", invKey: "claude:quota-windows"},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			service := newQuotaSnapshotTestService(t, t2)
+			account := AccountTarget{
+				AuthFileSnapshot:     tc.provider + "-shift.json",
+				AuthProviderSnapshot: tc.provider,
+				AuthIndex:            "auth-" + tc.provider + "-shift",
+				AccountSnapshot:      tc.provider + "@example.com",
+			}
+			writeOne := func(obsID string, observedAtMS, startMS, endMS int64, used float64) {
+				t.Helper()
+				rem := 100 - used
+				scopeKey := ""
+				if tc.scope == "family" {
+					scopeKey = "gemini"
+				}
+				if _, err := service.Write(context.Background(), WriteRequest{
+					Entries: []WriteEntry{{
+						RowKey:   "row-" + tc.provider,
+						Provider: tc.provider,
+						Account:  account,
+						Observation: &ObservationInput{
+							Source:              "api_query",
+							SourceObservationID: obsID,
+							ObservedAtMS:        observedAtMS,
+							InventoryScopeKey:   tc.invKey,
+							InventoryMode:       "complete",
+						},
+						Windows: []WindowInput{{
+							ProviderWindowID: tc.windowID,
+							WindowKind:       "weekly",
+							WindowMode:       "fixed",
+							ModelScopeKind:   tc.scope,
+							ModelScopeKey:    scopeKey,
+							Source:           "api_query",
+							ObservedAtMS:     observedAtMS,
+							BoundaryAccuracy: "exact",
+							CycleStartMS:     &startMS,
+							CycleEndMS:       &endMS,
+							DurationSeconds:  &weekDuration,
+							UsedPercent:      &used,
+							RemainingPercent: &rem,
+						}},
+					}},
+				}); err != nil {
+					t.Fatalf("Write(%s): %v", obsID, err)
+				}
+			}
+
+			writeOne("shift-1", t1, mondayMS, weekEndMS, 100)
+			writeOne("shift-2", t2, shiftedStartMS, shiftedEndMS, 2)
+
+			res, err := service.Query(context.Background(), QueryRequest{
+				NowMS: t2,
+				Accounts: []QueryAccount{{
+					RowKey:   "row-" + tc.provider,
+					Provider: tc.provider,
+					Account:  account,
+				}},
+			})
+			if err != nil {
+				t.Fatalf("Query: %v", err)
+			}
+			win := res.Items[0].Windows[0]
+			if win.PreviousCycle == nil || win.PreviousCycle.EndReason != "early_reset" {
+				t.Fatalf("PreviousCycle = %#v, want early_reset", win.PreviousCycle)
+			}
+			if win.CurrentCycle == nil || win.CurrentCycle.ActualStartMS != t2 {
+				t.Fatalf("CurrentCycle = %#v, want ActualStartMS=%d (detection cutoff, not derived %d)", win.CurrentCycle, t2, shiftedStartMS)
+			}
+		})
+	}
+}
+
+func TestAntigravityUnattachedSameTimestampConflictPreventsSplitAndSuppressesForecast(t *testing.T) {
+	weekDuration := int64(7 * 24 * 60 * 60)
+	weekDurationMS := weekDuration * 1000
+	mondayMS := int64(1_774_500_000_000)
+	weekEndMS := mondayMS + weekDurationMS
+	t1 := mondayMS + 24*3600*1000
+	t2 := mondayMS + 4*24*3600*1000
+
+	service := newQuotaSnapshotTestService(t, t2)
+	account := AccountTarget{
+		AuthFileSnapshot:     "ag-unattached-samems.json",
+		AuthProviderSnapshot: "antigravity",
+		AuthIndex:            "auth-ag-unattached-samems",
+		AccountSnapshot:      "unattached@example.com",
+	}
+
+	writeObs := func(obsID, source, invMode string, observedAtMS int64, used *float64) {
+		t.Helper()
+		var rem *float64
+		if used != nil {
+			v := 100 - *used
+			rem = &v
+		}
+		if _, err := service.Write(context.Background(), WriteRequest{
+			Entries: []WriteEntry{{
+				RowKey:   "row-unattached",
+				Provider: "antigravity",
+				Account:  account,
+				Observation: &ObservationInput{
+					Source:              source,
+					SourceObservationID: obsID,
+					ObservedAtMS:        observedAtMS,
+					InventoryScopeKey:   "antigravity:quota-windows",
+					InventoryMode:       invMode,
+				},
+				Windows: []WindowInput{{
+					ProviderWindowID: "gemini-models:gemini-models-weekly",
+					WindowKind:       "weekly",
+					WindowMode:       "fixed",
+					ModelScopeKind:   "family",
+					ModelScopeKey:    "gemini",
+					Source:           source,
+					ObservedAtMS:     observedAtMS,
+					BoundaryAccuracy: "exact",
+					CycleStartMS:     &mondayMS,
+					CycleEndMS:       &weekEndMS,
+					DurationSeconds:  &weekDuration,
+					UsedPercent:      used,
+					RemainingPercent: rem,
+				}},
+			}},
+		}); err != nil {
+			t.Fatalf("Write(%s): %v", obsID, err)
+		}
+	}
+
+	u60 := 60.0
+	u2 := 2.0
+	// 1. 60%@t1 establishes the active cycle.
+	writeObs("obs-1", "api_query", "complete", t1, &u60)
+	// 2. Boundary-only complete observation at t2 advances the watermark without writing used_percent.
+	writeObs("obs-2", "api_query", "complete", t2, nil)
+	// 3. Lower-authority partial observation at exact same t2 reports 60% and is stored unattached (cycle_id=NULL).
+	writeObs("obs-3", "api_query", "partial", t2, &u60)
+	// 4. Higher-authority complete observation at exact same t2 reports 2%.
+	// Must see the unattached 60%@t2 tie and suppress forecast without splitting.
+	writeObs("obs-4", "inspection", "complete", t2, &u2)
+
+	res, err := service.Query(context.Background(), QueryRequest{
+		NowMS: t2,
+		Accounts: []QueryAccount{{
+			RowKey:   "row-unattached",
+			Provider: "antigravity",
+			Account:  account,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	win := res.Items[0].Windows[0]
+	if win.PreviousCycle != nil {
+		t.Fatalf("unattached same-ms conflict created PreviousCycle = %#v, want nil", win.PreviousCycle)
+	}
+	if win.CurrentCycle == nil || win.CurrentCycle.ForecastEligible {
+		t.Fatalf("unattached same-ms conflict CurrentCycle = %#v, want ForecastEligible=false", win.CurrentCycle)
+	}
+}
+
+func TestAntigravityEarlyResetDetectedWithin60sRemainsIneligibleAsScheduledPreviousCycle(t *testing.T) {
+	weekDuration := int64(7 * 24 * 60 * 60)
+	weekDurationMS := weekDuration * 1000
+	mondayMS := int64(1_774_600_000_000)
+	weekEndMS := mondayMS + weekDurationMS
+	// Reset detected only 30s after drifted scheduledStartMS (within 60s jitter tolerance).
+	driftedStartMS := mondayMS + 3*24*3600*1000
+	driftedEndMS := driftedStartMS + weekDurationMS
+	nextEndMS := driftedEndMS + weekDurationMS
+	t1 := mondayMS + 2*24*3600*1000
+	t2 := driftedStartMS + 30*1000
+	t3 := driftedEndMS + 60*1000
+
+	service := newQuotaSnapshotTestService(t, t3)
+	account := AccountTarget{
+		AuthFileSnapshot:     "ag-30s-reset.json",
+		AuthProviderSnapshot: "antigravity",
+		AuthIndex:            "auth-ag-30s-reset",
+		AccountSnapshot:      "reset30s@example.com",
+	}
+	writeOne := func(obsID string, observedAtMS, startMS, endMS int64, used float64) {
+		t.Helper()
+		rem := 100 - used
+		if _, err := service.Write(context.Background(), WriteRequest{
+			Entries: []WriteEntry{{
+				RowKey:   "row-30s",
+				Provider: "antigravity",
+				Account:  account,
+				Observation: &ObservationInput{
+					Source:              "api_query",
+					SourceObservationID: obsID,
+					ObservedAtMS:        observedAtMS,
+					InventoryScopeKey:   "antigravity:quota-windows",
+					InventoryMode:       "complete",
+				},
+				Windows: []WindowInput{{
+					ProviderWindowID: "gemini-models:gemini-models-weekly",
+					WindowKind:       "weekly",
+					WindowMode:       "fixed",
+					ModelScopeKind:   "family",
+					ModelScopeKey:    "gemini",
+					Source:           "api_query",
+					ObservedAtMS:     observedAtMS,
+					BoundaryAccuracy: "exact",
+					CycleStartMS:     &startMS,
+					CycleEndMS:       &endMS,
+					DurationSeconds:  &weekDuration,
+					UsedPercent:      &used,
+					RemainingPercent: &rem,
+				}},
+			}},
+		}); err != nil {
+			t.Fatalf("Write(%s): %v", obsID, err)
+		}
+	}
+
+	writeOne("r1", t1, mondayMS, weekEndMS, 95)
+	writeOne("r2", t2, driftedStartMS, driftedEndMS, 2)
+	writeOne("r3", t3, driftedEndMS, nextEndMS, 1)
+
+	res, err := service.Query(context.Background(), QueryRequest{
+		NowMS: t3,
+		Accounts: []QueryAccount{{
+			RowKey:   "row-30s",
+			Provider: "antigravity",
+			Account:  account,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	win := res.Items[0].Windows[0]
+	if win.PreviousCycle == nil || win.PreviousCycle.EndReason != "scheduled" || win.PreviousCycle.ForecastEligible {
+		t.Fatalf("early-reset successor closed as scheduled = %#v, want ForecastEligible=false", win.PreviousCycle)
+	}
+}
+
+func TestAntigravityPostExpiryAttachedSampleDoesNotDisqualifyCleanScheduledPreviousCycle(t *testing.T) {
+	weekDuration := int64(7 * 24 * 60 * 60)
+	weekDurationMS := weekDuration * 1000
+	mondayMS := int64(1_774_700_000_000)
+	weekEndMS := mondayMS + weekDurationMS
+	nextEndMS := weekEndMS + weekDurationMS
+	t1 := mondayMS + 3*24*3600*1000
+	tExpired := weekEndMS + 2*60*1000
+	tRollover := weekEndMS + 5*60*1000
+
+	service := newQuotaSnapshotTestService(t, tRollover)
+	account := AccountTarget{
+		AuthFileSnapshot:     "ag-post-expiry.json",
+		AuthProviderSnapshot: "antigravity",
+		AuthIndex:            "auth-ag-post-expiry",
+		AccountSnapshot:      "postexpiry@example.com",
+	}
+	writeOne := func(obsID string, observedAtMS, startMS, endMS int64, used float64) {
+		t.Helper()
+		rem := 100 - used
+		if _, err := service.Write(context.Background(), WriteRequest{
+			Entries: []WriteEntry{{
+				RowKey:   "row-post-expiry",
+				Provider: "antigravity",
+				Account:  account,
+				Observation: &ObservationInput{
+					Source:              "api_query",
+					SourceObservationID: obsID,
+					ObservedAtMS:        observedAtMS,
+					InventoryScopeKey:   "antigravity:quota-windows",
+					InventoryMode:       "complete",
+				},
+				Windows: []WindowInput{{
+					ProviderWindowID: "gemini-models:gemini-models-weekly",
+					WindowKind:       "weekly",
+					WindowMode:       "fixed",
+					ModelScopeKind:   "family",
+					ModelScopeKey:    "gemini",
+					Source:           "api_query",
+					ObservedAtMS:     observedAtMS,
+					BoundaryAccuracy: "exact",
+					CycleStartMS:     &startMS,
+					CycleEndMS:       &endMS,
+					DurationSeconds:  &weekDuration,
+					UsedPercent:      &used,
+					RemainingPercent: &rem,
+				}},
+			}},
+		}); err != nil {
+			t.Fatalf("Write(%s): %v", obsID, err)
+		}
+	}
+
+	writeOne("pe-1", t1, mondayMS, weekEndMS, 80)
+	// Stale pre-rollover response arrives 2m after scheduled end reporting 2% with the old boundary.
+	writeOne("pe-2", tExpired, mondayMS, weekEndMS, 2)
+	// Real scheduled rollover arrives 5m after scheduled end.
+	writeOne("pe-3", tRollover, weekEndMS, nextEndMS, 1)
+
+	res, err := service.Query(context.Background(), QueryRequest{
+		NowMS: tRollover,
+		Accounts: []QueryAccount{{
+			RowKey:   "row-post-expiry",
+			Provider: "antigravity",
+			Account:  account,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	win := res.Items[0].Windows[0]
+	if win.PreviousCycle == nil || win.PreviousCycle.EndReason != "scheduled" || !win.PreviousCycle.ForecastEligible {
+		t.Fatalf("clean scheduled previous cycle with post-expiry attached sample = %#v, want scheduled with ForecastEligible=true", win.PreviousCycle)
+	}
+}
+
+func TestAntigravitySameTimestampLowUsageBoundaryTieSuppressesForecast(t *testing.T) {
+	weekDuration := int64(7 * 24 * 60 * 60)
+	weekDurationMS := weekDuration * 1000
+	mondayMS := int64(1_774_800_000_000)
+	weekEndMS := mondayMS + weekDurationMS
+	// Qualifying forward boundary shift (> 60s, < previousEnd - 60s).
+	shiftedStartMS := mondayMS + 2*24*3600*1000
+	shiftedEndMS := shiftedStartMS + weekDurationMS
+	t1 := mondayMS + 24*3600*1000
+	t2 := mondayMS + 4*24*3600*1000
+
+	service := newQuotaSnapshotTestService(t, t2)
+	account := AccountTarget{
+		AuthFileSnapshot:     "ag-low-usage-tie.json",
+		AuthProviderSnapshot: "antigravity",
+		AuthIndex:            "auth-ag-low-usage-tie",
+		AccountSnapshot:      "lowtie@example.com",
+	}
+
+	writeObs := func(obsID, source, invMode string, observedAtMS, startMS, endMS int64, used *float64) {
+		t.Helper()
+		var rem *float64
+		if used != nil {
+			v := 100 - *used
+			rem = &v
+		}
+		if _, err := service.Write(context.Background(), WriteRequest{
+			Entries: []WriteEntry{{
+				RowKey:   "row-low-tie",
+				Provider: "antigravity",
+				Account:  account,
+				Observation: &ObservationInput{
+					Source:              source,
+					SourceObservationID: obsID,
+					ObservedAtMS:        observedAtMS,
+					InventoryScopeKey:   "antigravity:quota-windows",
+					InventoryMode:       invMode,
+				},
+				Windows: []WindowInput{{
+					ProviderWindowID: "gemini-models:gemini-models-weekly",
+					WindowKind:       "weekly",
+					WindowMode:       "fixed",
+					ModelScopeKind:   "family",
+					ModelScopeKey:    "gemini",
+					Source:           source,
+					ObservedAtMS:     observedAtMS,
+					BoundaryAccuracy: "exact",
+					CycleStartMS:     &startMS,
+					CycleEndMS:       &endMS,
+					DurationSeconds:  &weekDuration,
+					UsedPercent:      used,
+					RemainingPercent: rem,
+				}},
+			}},
+		}); err != nil {
+			t.Fatalf("Write(%s): %v", obsID, err)
+		}
+	}
+
+	u29 := 2.9
+	u10 := 1.0
+	writeObs("lt-1", "api_query", "complete", t1, mondayMS, weekEndMS, &u29)
+	writeObs("lt-2", "api_query", "complete", t2, mondayMS, weekEndMS, nil)
+	writeObs("lt-3", "api_query", "partial", t2, mondayMS, weekEndMS, &u29)
+	writeObs("lt-4", "inspection", "complete", t2, shiftedStartMS, shiftedEndMS, &u10)
+
+	res, err := service.Query(context.Background(), QueryRequest{
+		NowMS: t2,
+		Accounts: []QueryAccount{{
+			RowKey:   "row-low-tie",
+			Provider: "antigravity",
+			Account:  account,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	win := res.Items[0].Windows[0]
+	if win.PreviousCycle != nil {
+		t.Fatalf("low-usage same-ms tie created PreviousCycle = %#v, want nil", win.PreviousCycle)
+	}
+	if win.CurrentCycle == nil || win.CurrentCycle.ForecastEligible {
+		t.Fatalf("low-usage same-ms tie CurrentCycle = %#v, want ForecastEligible=false", win.CurrentCycle)
+	}
+}
+
+func TestCollapsedNoncanonicalFragmentLateEvidenceTriggersDiscontinuity(t *testing.T) {
+	const durationSeconds = int64(24 * 60 * 60)
+	service, path := newQuotaSnapshotTestServiceWithPath(t, quotaLifecycleBaseMS+3*quotaLifecycleDayMS)
+	initial := quotaLifecycleFixedWindow("weekly", "weekly", quotaLifecycleBaseMS, durationSeconds, 70)
+	writeQuotaLifecycleObservation(t, service, "complete", quotaLifecycleBaseMS+quotaLifecycleHourMS, []WindowInput{initial})
+
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open collapsed-fragment database: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	var activationID, originalCycleID, originalSnapshotID int64
+	if err := db.QueryRow(`select activation_id, cycle_id, id
+		from account_quota_snapshots order by id limit 1`).Scan(
+		&activationID, &originalCycleID, &originalSnapshotID,
+	); err != nil {
+		t.Fatalf("read initial collapsed-fragment lifecycle: %v", err)
+	}
+
+	firstEndMS := quotaLifecycleBaseMS + durationSeconds*1000
+	fragmentStartMS := firstEndMS + 5*quotaLifecycleHourMS
+	// Second collapsed fragment's scheduled boundary is shifted by +2m (> 60s jitter),
+	// while observation shift matches (+2m) so collapsibleEarlyResetFragment collapses them
+	// into fragmentCycleID (canonical), leaving currentCycleID as noncanonical fragment.
+	currentStartMS := fragmentStartMS + 2*60*1000
+	if _, err := db.Exec(`update account_quota_cycles set
+		state = 'closed', actual_end_ms = ?, end_reason = 'scheduled' where id = ?`,
+		firstEndMS, originalCycleID); err != nil {
+		t.Fatalf("close initial cycle: %v", err)
+	}
+
+	insertCycle := func(key, state string, startMS int64, endMS *int64, endReason string) int64 {
+		t.Helper()
+		result, insertErr := db.Exec(`insert into account_quota_cycles (
+			activation_id, provider_cycle_key, state, scheduled_start_ms, scheduled_end_ms,
+			actual_start_ms, actual_end_ms, duration_seconds, boundary_accuracy, end_reason,
+			created_at_ms, updated_at_ms
+		) values (?, ?, ?, ?, ?, ?, ?, ?, 'exact', ?, ?, ?)`,
+			activationID, key, state, startMS, startMS+durationSeconds*1000,
+			startMS, endMS, durationSeconds, endReason, startMS, startMS,
+		)
+		if insertErr != nil {
+			t.Fatalf("insert cycle %s: %v", key, insertErr)
+		}
+		id, insertErr := result.LastInsertId()
+		if insertErr != nil {
+			t.Fatalf("read cycle %s ID: %v", key, insertErr)
+		}
+		return id
+	}
+	fragmentEnd := currentStartMS
+	fragmentCycleID := insertCycle("weekly:fragment", "closed", fragmentStartMS, &fragmentEnd, "early_reset")
+	currentCycleID := insertCycle("weekly:current", "active", currentStartMS, nil, "")
+
+	insertSnapshot := func(cycleID *int64, sourceID string, observedAtMS, startMS int64, usedPercent float64) {
+		t.Helper()
+		_, insertErr := db.Exec(`insert into account_quota_snapshots (
+			observation_id, logical_window_id, activation_id, cycle_id, account_key, provider,
+			provider_window_id, window_kind, window_mode, model_scope_kind, model_scope_key,
+			model_ids_json, scope_fingerprint, content_hash, source, source_observation_id,
+			observed_at_ms, boundary_accuracy, cycle_start_ms, cycle_end_ms,
+			duration_seconds, used_percent, created_at_ms
+		) select observation_id, logical_window_id, activation_id, ?, account_key, provider,
+			provider_window_id, window_kind, window_mode, model_scope_kind, model_scope_key,
+			model_ids_json, scope_fingerprint, ?, 'api_query', ?, ?, 'exact', ?, ?, ?, ?, ?
+			from account_quota_snapshots where id = ?`,
+			cycleID, sourceID, sourceID, observedAtMS,
+			startMS, startMS+durationSeconds*1000, durationSeconds, usedPercent, observedAtMS,
+			originalSnapshotID,
+		)
+		if insertErr != nil {
+			t.Fatalf("insert snapshot %s: %v", sourceID, insertErr)
+		}
+	}
+	insertSnapshot(&fragmentCycleID, "frag-obs", fragmentStartMS+1_000, fragmentStartMS, 2)
+	insertSnapshot(&currentCycleID, "curr-obs", currentStartMS+1_000, currentStartMS, 2)
+	// Late unattached (cycle_id=NULL) 15% observation matching ONLY the noncanonical
+	// fragment's boundary (currentStartMS + duration, >60s away from canonical fragmentCycleID).
+	insertSnapshot(nil, "late-noncanonical", currentStartMS+500, currentStartMS, 15)
+
+	window := queryQuotaLifecycleWindows(t, service, false)["weekly"]
+	if window.CurrentCycle == nil || window.CurrentCycle.ID != fragmentCycleID {
+		t.Fatalf("collapsed current cycle = %#v, want canonical fragmentCycleID=%d", window.CurrentCycle, fragmentCycleID)
+	}
+	if window.CurrentCycle.ForecastEligible {
+		t.Fatalf("collapsed cycle with late 15%% matching only noncanonical fragment = %#v, want ForecastEligible=false", window.CurrentCycle)
+	}
+}
+
+func TestAntigravityLowerAuthoritySameTimestampShiftedLowUsageTieSuppressesForecast(t *testing.T) {
+	weekDuration := int64(7 * 24 * 60 * 60)
+	weekDurationMS := weekDuration * 1000
+	mondayMS := int64(1_774_850_000_000)
+	weekEndMS := mondayMS + weekDurationMS
+	// Qualifying forward boundary shift (> 60s, < weekEndMS - 60s).
+	shiftedStartMS := mondayMS + 2*24*3600*1000
+	shiftedEndMS := shiftedStartMS + weekDurationMS
+	t1 := mondayMS + 24*3600*1000
+	t2 := mondayMS + 4*24*3600*1000
+	t3 := t2 + 10*60*1000
+
+	for _, tc := range []struct {
+		name      string
+		priorUsed float64
+		tieUsed   float64
+		laterUsed float64
+	}{
+		{name: "2.9_to_1.0_boundary_assisted", priorUsed: 2.9, tieUsed: 1.0, laterUsed: 1.1},
+		{name: "3.1_to_1.1_discontinuity", priorUsed: 3.1, tieUsed: 1.1, laterUsed: 1.6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service := newQuotaSnapshotTestService(t, t3)
+			account := AccountTarget{
+				AuthFileSnapshot:     "ag-low-auth-tie-" + tc.name + ".json",
+				AuthProviderSnapshot: "antigravity",
+				AuthIndex:            "auth-ag-low-auth-tie-" + tc.name,
+				AccountSnapshot:      tc.name + "@example.com",
+			}
+
+			writeObs := func(obsID, source, invMode string, observedAtMS, startMS, endMS int64, used float64) {
+				t.Helper()
+				rem := 100 - used
+				if _, err := service.Write(context.Background(), WriteRequest{
+					Entries: []WriteEntry{{
+						RowKey:   "row-" + tc.name,
+						Provider: "antigravity",
+						Account:  account,
+						Observation: &ObservationInput{
+							Source:              source,
+							SourceObservationID: obsID,
+							ObservedAtMS:        observedAtMS,
+							InventoryScopeKey:   "antigravity:quota-windows",
+							InventoryMode:       invMode,
+						},
+						Windows: []WindowInput{{
+							ProviderWindowID: "gemini-models:gemini-models-weekly",
+							WindowKind:       "weekly",
+							WindowMode:       "fixed",
+							ModelScopeKind:   "family",
+							ModelScopeKey:    "gemini",
+							Source:           source,
+							ObservedAtMS:     observedAtMS,
+							BoundaryAccuracy: "exact",
+							CycleStartMS:     &startMS,
+							CycleEndMS:       &endMS,
+							DurationSeconds:  &weekDuration,
+							UsedPercent:      &used,
+							RemainingPercent: &rem,
+						}},
+					}},
+				}); err != nil {
+					t.Fatalf("Write(%s): %v", obsID, err)
+				}
+			}
+
+			// 1. Prior and higher-authority observations advance lifecycle on the original boundary.
+			writeObs("lat-1", "api_query", "complete", t1, mondayMS, weekEndMS, tc.priorUsed)
+			writeObs("lat-2", "inspection", "complete", t2, mondayMS, weekEndMS, tc.priorUsed)
+			// 2. Lower-authority observation with forward-shifted boundary arrives at the exact same t2
+			// and is stored unattached (cycle_id=NULL).
+			writeObs("lat-3", "api_query", "partial", t2, shiftedStartMS, shiftedEndMS, tc.tieUsed)
+			// 3. Subsequent reading on original boundary must still see ForecastEligible=false without splitting.
+			writeObs("lat-4", "api_query", "complete", t3, mondayMS, weekEndMS, tc.laterUsed)
+
+			res, err := service.Query(context.Background(), QueryRequest{
+				NowMS: t3,
+				Accounts: []QueryAccount{{
+					RowKey:   "row-" + tc.name,
+					Provider: "antigravity",
+					Account:  account,
+				}},
+			})
+			if err != nil {
+				t.Fatalf("Query: %v", err)
+			}
+			win := res.Items[0].Windows[0]
+			if win.PreviousCycle != nil {
+				t.Fatalf("lower-authority same-ms shifted tie created PreviousCycle = %#v, want nil", win.PreviousCycle)
+			}
+			if win.CurrentCycle == nil || win.CurrentCycle.ForecastEligible {
+				t.Fatalf("lower-authority same-ms shifted tie CurrentCycle = %#v, want ForecastEligible=false", win.CurrentCycle)
+			}
+		})
+	}
+}

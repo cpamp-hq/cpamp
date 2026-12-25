@@ -124,6 +124,9 @@ type Manager struct {
 	cancel                     context.CancelFunc
 	status                     Status
 	runtimeCfg                 RuntimeConfig
+	maintenanceLowWaterAt      time.Time
+	maintenanceDrainChanged    chan struct{}
+	maintenancePromotionRunID  uint64
 	// authRejected reports that the CPA refused the management credential this
 	// Collector is running with. The Collector stops itself first: resending a
 	// refused credential is what turns a rotation into an IP ban.
@@ -138,26 +141,26 @@ type Manager struct {
 	// starts counts how many runs this Manager has opened. It is the identity of
 	// the running Collector: every Start supersedes the previous run, so a caller
 	// that must not restart one can prove it did not by seeing this unchanged.
-	starts                 uint64
-	inFlight               map[uint64]chan struct{}
-	runRetention           map[uint64]runRetentionState
-	activePollMu           sync.Mutex
-	activePollCond         *sync.Cond
-	activePolls            int
-	nowFn                  func() int64
-	httpClient             *http.Client
-	preObserveSeqFn        func(ctx context.Context) (int64, bool)
-	onObserved             func(ctx context.Context, ev ObservationEvent) error
-	onUnreplayedDisconnect func(ctx context.Context, runID uint64, transport string)
-	runtimeIncarnationFn     func(context.Context) (string, bool)
-	subscribeRetryDelays     []time.Duration
-	promoteSchedule          []time.Duration
-	stableSubscribeReset     time.Duration
-	promoteProbeTimeout      time.Duration
-	subscribeDrainMaxBatches int
+	starts                    uint64
+	inFlight                  map[uint64]chan struct{}
+	runRetention              map[uint64]runRetentionState
+	activePollMu              sync.Mutex
+	activePollCond            *sync.Cond
+	activePolls               int
+	nowFn                     func() int64
+	httpClient                *http.Client
+	preObserveSeqFn           func(ctx context.Context) (int64, bool)
+	onObserved                func(ctx context.Context, ev ObservationEvent) error
+	onUnreplayedDisconnect    func(ctx context.Context, runID uint64, transport string)
+	runtimeIncarnationFn      func(context.Context) (string, bool)
+	subscribeRetryDelays      []time.Duration
+	promoteSchedule           []time.Duration
+	stableSubscribeReset      time.Duration
+	promoteProbeTimeout       time.Duration
+	subscribeDrainMaxBatches  int
 	subscribeDrainMaxDuration time.Duration
-	lastSubscribeRun         lastSubscribeRunState
-	onFirstPollError         func(ctx context.Context, runID uint64, transport string, err error)
+	lastSubscribeRun          lastSubscribeRunState
+	onFirstPollError          func(ctx context.Context, runID uint64, transport string, err error)
 }
 
 type lastSubscribeRunState struct {
@@ -261,6 +264,7 @@ func subscribePingCadence(budgetMS int64, verified bool) (pingInterval, readWind
 	}
 	return pingInterval, readWindow
 }
+
 var errPreObserveSeqUnavailable = errors.New("usage monitoring disable sequence unavailable")
 
 // VerifiedRetentionBudgetMS computes the conservative retained-queue outage
@@ -377,6 +381,7 @@ type pollRunObservationState struct {
 	incarnation           string
 	hasIncarnation        bool
 }
+
 func (s *pollRunObservationState) resetDrain() {
 	s.drainingInitial = false
 	s.drainPreSeq = 0
@@ -499,6 +504,7 @@ func (m *Manager) Start(ctx context.Context, cfg RuntimeConfig) {
 	m.runningAckZero = false
 	m.runningAttemptRunID = 0
 	m.runningLastAttempt = time.Time{}
+	m.maintenanceLowWaterAt = time.Time{}
 	handler := m.usageEventHandler
 	m.status.Collector = "starting"
 	m.status.Upstream = cfg.CPAUpstreamURL
@@ -731,6 +737,106 @@ func (m *Manager) Status() Status {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.status
+}
+
+type MaintenanceSafetyInfo struct {
+	Mode              string
+	Running           bool
+	RetentionVerified bool
+	RetentionBudgetMS int64
+	PendingReceipts   int
+	LowWaterAt        time.Time
+}
+
+// MaintenanceSafetyInfo reads the current run, including auto promotion, without changing it.
+func (m *Manager) MaintenanceSafetyInfo() MaintenanceSafetyInfo {
+	if m == nil {
+		return MaintenanceSafetyInfo{Mode: "none"}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.maintenanceSafetyInfoLocked()
+}
+
+func (m *Manager) maintenanceSafetyInfoLocked() MaintenanceSafetyInfo {
+	mode := m.status.Mode
+	if mode == "auto" && m.maintenancePromotionRunID != 0 && m.maintenancePromotionRunID == m.starts {
+		mode = "subscribe"
+	} else if mode == "auto" && m.status.Transport != "" {
+		mode = m.status.Transport
+	}
+	retention := m.runRetention[m.starts]
+	return MaintenanceSafetyInfo{
+		Mode: mode, Running: m.cancel != nil && m.status.Collector != "stopped" && mode != "none",
+		RetentionVerified: retention.verified, RetentionBudgetMS: retention.budgetMS,
+		PendingReceipts: m.maintenancePendingReceiptsLocked(),
+		LowWaterAt:      m.maintenanceLowWaterAt,
+	}
+}
+
+func (m *Manager) maintenancePendingReceiptsLocked() int {
+	if m.hasPendingUsage() || m.status.PendingItems > 0 {
+		return 1 // At most one retained batch.
+	}
+	return 0
+}
+
+func (m *Manager) markMaintenanceLowWater(runID uint64, pollStarted time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.starts == runID && m.cancel != nil && m.maintenancePendingReceiptsLocked() == 0 {
+		m.maintenanceLowWaterAt = pollStarted
+		if m.maintenanceDrainChanged != nil {
+			close(m.maintenanceDrainChanged)
+			m.maintenanceDrainChanged = nil
+		}
+	}
+}
+
+// WaitPostHoldDrain waits for a persisted short batch (or completed subscribe
+// reconnect drain) from this run that began after the maintenance hold ended.
+func (m *Manager) WaitPostHoldDrain(ctx context.Context) error {
+	if m == nil {
+		return nil
+	}
+	releasedAt := middleware.DatabaseMaintenanceReleasedAt()
+	if releasedAt.IsZero() {
+		releasedAt = time.Now()
+	}
+	return m.waitLowWaterAfter(ctx, releasedAt)
+}
+
+// WaitFreshLowWater waits for a persisted short batch whose poll started after now.
+func (m *Manager) WaitFreshLowWater(ctx context.Context) error {
+	if m == nil {
+		return nil
+	}
+	return m.waitLowWaterAfter(ctx, time.Now())
+}
+
+func (m *Manager) waitLowWaterAfter(ctx context.Context, anchor time.Time) error {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		m.mu.Lock()
+		info := m.maintenanceSafetyInfoLocked()
+		drained := m.maintenanceLowWaterAt.After(anchor) && info.PendingReceipts == 0
+		if !info.Running || drained {
+			m.mu.Unlock()
+			return nil
+		}
+		if m.maintenanceDrainChanged == nil {
+			m.maintenanceDrainChanged = make(chan struct{})
+		}
+		changed := m.maintenanceDrainChanged
+		m.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-changed:
+		case <-ticker.C: // Also observe a Collector stop without requiring another poll.
+		}
+	}
 }
 
 // ActiveRuntimeConfig reports the configuration of the currently active
@@ -988,6 +1094,7 @@ func (m *Manager) priorSubscribeRunState() lastSubscribeRunState {
 	m.mu.Unlock()
 	return prev
 }
+
 // SetRunRetentionBudget binds the verified retained-queue outage budget for
 // runID after CPA management config inspection finishes.
 func (m *Manager) SetRunRetentionBudget(runID uint64, budgetMS int64) {
@@ -1977,6 +2084,7 @@ func (m *Manager) runSubscribe(
 				}
 				continue
 			}
+			drainStarted := time.Now()
 			if err := m.ensureReceiptCapacity(ctx); err != nil {
 				failClosedSubscribedUnread(true, true)
 				endObsPoll()
@@ -2122,6 +2230,9 @@ func (m *Manager) runSubscribe(
 				obs.hasIncarnation = hasIncarnation
 				obs.resetDrain()
 				m.recordSubscribeRunState(subSourceID, targetID, incarnation, false)
+				if !drainTruncated && !persistenceRetried {
+					m.markMaintenanceLowWater(runID, drainStarted)
+				}
 			} else if !m.needsRunningProof(runID) {
 				obs.unreplayedLoss = true
 				obs.continuityRiskLatched = true
@@ -2731,9 +2842,16 @@ func (m *Manager) tryPromoteToSubscribe(
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	if promote == nil || m.nowMS() < promote.nextProbeAtMS || m.hasPendingUsage() || middleware.IsProcessTrialHoldActive() {
+	if promote == nil || m.nowMS() < promote.nextProbeAtMS || m.hasPendingUsage() || middleware.IsProcessTrialHoldActive() || middleware.DatabaseMaintenanceOwnsWriteAuthority() {
 		return nil, nil
 	}
+	defer func() {
+		m.mu.Lock()
+		if m.maintenancePromotionRunID == runID {
+			m.maintenancePromotionRunID = 0
+		}
+		m.mu.Unlock()
+	}()
 	// Pre-Subscribe gate under a short-lived poll slot so TrialHold quiesce
 	// never blocks on Dial/Auth/Subscribe and pre-observe/capacity errors abort
 	// before SUBSCRIBE routes events exclusively to probeClient.
@@ -2844,6 +2962,15 @@ func (m *Manager) tryPromoteToSubscribe(
 			return nil, nil
 		}
 		promote.onProbeFailure(m.nowMS(), isStructuralSubscribeUnsupported(err))
+		return nil, nil
+	}
+	m.mu.Lock()
+	if m.starts == runID {
+		m.maintenancePromotionRunID = runID
+	}
+	m.mu.Unlock()
+	if middleware.DatabaseMaintenanceOwnsWriteAuthority() || probeCtx.Err() != nil {
+		stopProbeClose()
 		return nil, nil
 	}
 	if err := probeClient.Subscribe(channel); err != nil {
@@ -3094,6 +3221,7 @@ func (m *Manager) consumeHTTPWithPromote(
 			cadenceElapsed = true
 			continue
 		}
+		pollStarted := time.Now()
 		if err := m.ensureReceiptCapacity(ctx); err != nil {
 			endPoll()
 			return nil, err
@@ -3172,6 +3300,9 @@ func (m *Manager) consumeHTTPWithPromote(
 		}
 		m.recordRetainedPollSuccess(ctx, runID, "http", cfg, sourceID, obs, popStartedAtMS, preSeq, preSeqOK)
 		m.markRunningPoll(ctx, runID, cfg, "http", cadenceElapsed)
+		if len(items) < batchSize {
+			m.markMaintenanceLowWater(runID, pollStarted)
+		}
 		endPoll()
 		if len(items) < batchSize {
 			if mode == "auto" && promote != nil && !obs.drainingInitial && !obs.unreplayedLoss && !obs.hadPollError &&
@@ -3224,6 +3355,7 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 			cadenceElapsed = true
 			continue
 		}
+		pollStarted := time.Now()
 		if err := m.ensureReceiptCapacity(ctx); err != nil {
 			endPoll()
 			return err
@@ -3301,6 +3433,9 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 		}
 		m.recordRetainedPollSuccess(ctx, runID, "resp", cfg, sourceID, obs, popStartedAtMS, preSeq, preSeqOK)
 		m.markRunningPoll(ctx, runID, cfg, "resp", cadenceElapsed)
+		if len(items) < batchSize {
+			m.markMaintenanceLowWater(runID, pollStarted)
+		}
 		endPoll()
 		if len(items) < batchSize {
 			if !cadenceElapsed {

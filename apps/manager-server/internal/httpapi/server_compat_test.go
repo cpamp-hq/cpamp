@@ -19,9 +19,11 @@ import (
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageaggregate"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagearchive"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/derivedmaintenance"
 	usagesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/usage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/testutil"
@@ -535,6 +537,71 @@ func TestServerCompatStatusIncludesSanitizedDerivedMaintenanceState(t *testing.T
 		if _, found := boundedPayload[forbidden]; found {
 			t.Fatalf("bounded maintenance payload includes %q: %s", forbidden, boundedRR.Body.String())
 		}
+	}
+}
+
+func TestServerCompatDatabaseMaintenanceControlsDuringHold(t *testing.T) {
+	cfg := testutil.NewConfig(t)
+	db := testutil.NewStore(t, cfg)
+	if err := db.RunDerivedStartupMaintenance(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SQLDB().Exec(`drop index idx_usage_events_request_id`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.InsertEvents(t.Context(), []usage.Event{compatEvent("online-maintenance", 2)}); err != nil {
+		t.Fatal(err)
+	}
+	app := New(cfg, db, collector.NewManager(cfg, db))
+	service := derivedmaintenance.New(t.Context(), derivedmaintenance.Options{DB: db.SQLDB(), DBPath: cfg.DBPath})
+	app.AppContext().DerivedMaintenance = service
+	gate := middleware.NewTrialHoldGate(false, "")
+	middleware.SetProcessTrialHoldGate(gate)
+	t.Cleanup(func() {
+		service.Close()
+		middleware.SetProcessTrialHoldGate(nil)
+	})
+	app.WrapHandler(gate.Wrap)
+	done, blocked := middleware.BeginBackgroundMutation()
+	if blocked {
+		t.Fatal("could not admit fixture writer")
+	}
+	defer done()
+
+	run := middleware.DatabaseMaintenanceRunPath
+	cancel := middleware.DatabaseMaintenanceCancelPath
+	for _, path := range []string{run, cancel} {
+		testutil.RequireStatus(t, testutil.Request(t, app.Handler(), http.MethodPost, path, `{}`, "upstream-management-key"), http.StatusUnauthorized)
+	}
+	w := testutil.Request(t, app.Handler(), http.MethodPost, run, "", testutil.AdminKey)
+	testutil.RequireStatus(t, w, http.StatusAccepted)
+	var start struct {
+		Maintenance derivedmaintenance.Status `json:"databaseMaintenance"`
+	}
+	testutil.DecodeJSON(t, w, &start)
+	id := start.Maintenance.Execution.OperationID
+	deadline := time.Now().Add(3 * time.Second)
+	for !middleware.IsProcessWriteHoldActive() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !middleware.IsProcessWriteHoldActive() || id == "" {
+		t.Fatal("expected maintenance to be draining earlier writes")
+	}
+	req := httptest.NewRequest(http.MethodPost, cancel, strings.NewReader(`{"operationId":"`+id+`"}`))
+	req.Header.Set("Authorization", "Bearer "+testutil.AdminKey)
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	crossSite := httptest.NewRecorder()
+	app.Handler().ServeHTTP(crossSite, req)
+	testutil.RequireStatus(t, crossSite, http.StatusForbidden)
+	duplicate := testutil.Request(t, app.Handler(), http.MethodPost, run, `{}`, testutil.AdminKey)
+	testutil.RequireStatus(t, duplicate, http.StatusAccepted)
+	if !strings.Contains(duplicate.Body.String(), id) {
+		t.Fatalf("idempotent start changed the operation: %s", duplicate.Body)
+	}
+	paused := testutil.Request(t, app.Handler(), http.MethodPost, cancel, `{"operationId":"`+id+`"}`, testutil.AdminKey)
+	testutil.RequireStatus(t, paused, http.StatusAccepted)
+	if !strings.Contains(paused.Body.String(), `"state":"pausing"`) || !strings.Contains(paused.Body.String(), `"cancelRequested":true`) {
+		t.Fatalf("cancel response: %s", paused.Body)
 	}
 }
 

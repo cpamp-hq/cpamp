@@ -73,6 +73,8 @@ func New(appCtx *app.Context) http.Handler {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("/status", middleware.WithCORS(appCtx.Config, systemHandler.Status))
+	mux.HandleFunc(middleware.DatabaseMaintenanceRunPath, middleware.WithCORS(appCtx.Config, systemHandler.RunDatabaseMaintenance))
+	mux.HandleFunc(middleware.DatabaseMaintenanceCancelPath, middleware.WithCORS(appCtx.Config, systemHandler.CancelDatabaseMaintenance))
 	mux.HandleFunc("/usage-service/info", middleware.WithCORS(appCtx.Config, systemHandler.Info))
 	mux.HandleFunc("/usage-service/config", middleware.WithCORS(appCtx.Config, managerConfigHandler.Handle))
 	mux.HandleFunc("/usage-service/account-processing-policy", middleware.WithCORS(appCtx.Config, automationHandler.Handle))

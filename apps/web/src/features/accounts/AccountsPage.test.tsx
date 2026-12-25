@@ -25788,7 +25788,14 @@ describe('AccountsPage replacement flows', () => {
         groups: [
           {
             displayName: 'Chat',
-            buckets: [{ window: '5h', remainingFraction: 0.6, resetTime: '2026-12-08T15:00:00Z' }],
+            buckets: [
+              {
+                window: '5h',
+                remainingFraction: 0.6,
+                resetTime: '2026-12-08T15:00:00Z',
+                description: '745 / 838 积分',
+              },
+            ],
           },
         ],
       });
@@ -25826,9 +25833,89 @@ describe('AccountsPage replacement flows', () => {
               inventory_scope_key: 'generic-plugin:acme-quota',
               inventory_mode: 'complete',
             }),
+            windows: expect.arrayContaining([
+              expect.objectContaining({
+                provider_window_id: 'generic:bucket:Chat:5h',
+                description: '745 / 838 积分',
+              }),
+            ]),
           }),
         ])
       );
+    });
+
+    it('renders persisted generic bucket description after page reload without live generic quota state', async () => {
+      const pluginFile: AuthFileItem = {
+        name: 'workbuddy-cn.json',
+        type: 'workbuddy-cn',
+        provider: 'workbuddy-cn',
+        auth_index: 'auth-wb-persisted',
+        email: 'wb@example.com',
+        supports_quota: true,
+        quota_provider: 'workbuddy-cn',
+        quota_plugin_id: 'workbuddy-quota',
+      };
+      const selectionKey = getAuthFileSelectionKey(pluginFile);
+      const observedAtMs = Date.now() - 60_000;
+      mocks.files = [pluginFile];
+      mocks.authFilesList.mockResolvedValue({ files: [pluginFile] });
+      mocks.location = {
+        pathname: '/accounts',
+        search: `?account=${encodeURIComponent(selectionKey)}&tab=quota`,
+      };
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: 'http://manager.local:18317',
+        requestMonitoringAvailable: true,
+        serverCodexInspectionAvailable: false,
+      };
+      mocks.quotaState.genericQuota = {};
+      vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue({
+        generated_at_ms: Date.now(),
+        items: [
+          {
+            row_key: selectionKey,
+            account_key: 'workbuddy-cn:auth-wb-persisted',
+            provider: 'workbuddy-cn',
+            windows: [
+              {
+                provider_window_id: 'generic:bucket:default:%E6%80%BB%E7%A7%AF%E5%88%86',
+                window_label: '总积分',
+                description: '745 / 838 积分',
+                window_kind: 'unknown',
+                window_mode: 'unknown',
+                model_scope_kind: 'all',
+                source: 'api_query',
+                observed_at_ms: observedAtMs,
+                boundary_accuracy: 'unknown',
+                used_percent: 11.42,
+                remaining_percent: 88.58,
+                stale: false,
+                availability: 'active',
+              },
+            ],
+          },
+        ],
+      });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      await flushPromises();
+
+      const pluginCard = findAccountCardByKey(renderer, selectionKey);
+      const bucketWindow = pluginCard.findByProps({
+        'data-account-quota-window': 'generic:bucket:default:%E6%80%BB%E7%A7%AF%E5%88%86',
+      });
+      expect(readText(bucketWindow)).toContain('总积分');
+      expect(readText(bucketWindow)).toContain('745 / 838 积分');
+      expect(String(bucketWindow.props.title ?? '')).toContain('745 / 838 积分');
+
+      const quotaTab = renderer.root.findByProps({ 'data-detail-tab': 'quota' });
+      expect(readText(quotaTab)).toContain('745 / 838 积分');
+
+      await act(async () => {
+        renderer.unmount();
+      });
     });
   });
 

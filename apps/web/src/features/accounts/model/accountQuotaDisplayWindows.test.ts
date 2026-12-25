@@ -29,6 +29,7 @@ import {
   buildQuotaCredentialIdentity,
   getQuotaCredentialStoreKey,
 } from '@/utils/quota/credentialScope';
+import { parseGenericQuotaResponse } from '@/utils/quota';
 import { buildAccountDetailViewModel } from './accountDetailViewModel';
 import { buildAccountListItem } from './accountListPresentation';
 import { buildAccountRecommendation } from './quotaRecommendations';
@@ -1732,12 +1733,122 @@ describe('accountQuotaDisplayWindows', () => {
 
     const forwardByDesc = new Map(forward.map((w) => [w.description ?? w.amountLabel, w.key]));
     const reversedByDesc = new Map(reversed.map((w) => [w.description ?? w.amountLabel, w.key]));
+    expect(forwardByDesc.get('Fast tier')).toBe('generic:bucket:Chat:5h');
+    expect(forwardByDesc.get('Slow tier')).toBe('generic:bucket:Chat:5h#2');
     expect(forwardByDesc.get('Fast tier')).toBe(reversedByDesc.get('Fast tier'));
     expect(forwardByDesc.get('Slow tier')).toBe(reversedByDesc.get('Slow tier'));
     expect(forwardByDesc.get('Fast tier')).not.toBe(forwardByDesc.get('Slow tier'));
     expect(forwardByDesc.get('$10.00')).toBe(reversedByDesc.get('$10.00'));
     expect(forwardByDesc.get('€25.00')).toBe(reversedByDesc.get('€25.00'));
     expect(forwardByDesc.get('$10.00')).not.toBe(forwardByDesc.get('€25.00'));
+    expect(forward.every((w) => w.ambiguousIdentity === true)).toBe(true);
+  });
+
+  it('keeps order-independent UI keys for tied-percentage duplicate buckets and marks only colliding entries ambiguous', () => {
+    const resetIso = '2026-12-08T15:00:00Z';
+    const tiedA = {
+      window: '5h',
+      remainingFraction: 0.5,
+      resetTime: resetIso,
+      description: 'Alpha tier',
+    };
+    const tiedB = {
+      window: '5h',
+      remainingFraction: 0.5,
+      resetTime: resetIso,
+      description: 'Beta tier',
+    };
+    const stableA = {
+      id: 'pool-a',
+      window: '5h',
+      remainingFraction: 0.5,
+      resetTime: resetIso,
+      description: 'A: 100 / 200',
+    };
+    const stableB = {
+      id: 'pool-b',
+      window: '5h',
+      remainingFraction: 0.5,
+      resetTime: resetIso,
+      description: 'M: 100 / 200',
+    };
+
+    const forward = buildGenericQuotaDisplayWindows(
+      {
+        status: 'success',
+        pluginId: 'acme-quota',
+        provider: 'acme-ai',
+        fetchedAtMs: 1_773_000_000_000,
+        groups: [{ displayName: 'Chat', buckets: [tiedA, tiedB, stableA, stableB] }],
+        summary: [],
+      },
+      { locale: 'en-US', t }
+    );
+    const reversed = buildGenericQuotaDisplayWindows(
+      {
+        status: 'success',
+        pluginId: 'acme-quota',
+        provider: 'acme-ai',
+        fetchedAtMs: 1_773_000_000_000,
+        groups: [
+          {
+            displayName: 'Chat',
+            buckets: [tiedB, tiedA, { ...stableA, description: 'Z: 99 / 200' }, stableB],
+          },
+        ],
+        summary: [],
+      },
+      { locale: 'en-US', t }
+    );
+
+    const forwardByDesc = new Map(forward.map((w) => [w.description, w]));
+    const reversedByDesc = new Map(reversed.map((w) => [w.description, w]));
+    expect(forwardByDesc.get('Alpha tier')?.key).toBe('generic:bucket:Chat:5h');
+    expect(forwardByDesc.get('Beta tier')?.key).toBe('generic:bucket:Chat:5h#2');
+    expect(reversedByDesc.get('Alpha tier')?.key).toBe('generic:bucket:Chat:5h');
+    expect(reversedByDesc.get('Beta tier')?.key).toBe('generic:bucket:Chat:5h#2');
+    expect(forwardByDesc.get('Alpha tier')?.ambiguousIdentity).toBe(true);
+    expect(forwardByDesc.get('Beta tier')?.ambiguousIdentity).toBe(true);
+
+    // Explicit stable IDs are unambiguous and keep exact key when description changes.
+    const stableForwardA = forward.find((w) => w.key === 'generic:bucket:Chat:id=pool-a');
+    const stableReversedA = reversed.find((w) => w.key === 'generic:bucket:Chat:id=pool-a');
+    expect(stableForwardA?.ambiguousIdentity).toBeUndefined();
+    expect(stableReversedA?.ambiguousIdentity).toBeUndefined();
+    expect(stableForwardA?.description).toBe('A: 100 / 200');
+    expect(stableReversedA?.description).toBe('Z: 99 / 200');
+  });
+
+  it('preserves HEAD duplicate key ranking through parseGenericQuotaResponse while sanitizing displayed descriptions', () => {
+    const resetIso = '2026-12-08T15:00:00Z';
+    const parsed = parseGenericQuotaResponse({
+      groups: [
+        {
+          displayName: 'Chat',
+          buckets: [
+            { window: '5h', remainingFraction: 0.5, resetTime: resetIso, description: 'A\nB' },
+            { window: '5h', remainingFraction: 0.5, resetTime: resetIso, description: 'A Z' },
+          ],
+        },
+      ],
+    });
+    expect(parsed.ok).toBe(true);
+    const windows = buildGenericQuotaDisplayWindows(
+      {
+        status: 'success',
+        pluginId: 'acme-quota',
+        provider: 'acme-ai',
+        fetchedAtMs: 1_773_000_000_000,
+        groups: parsed.data.groups,
+        summary: parsed.data.summary,
+      },
+      { locale: 'en-US', t }
+    );
+    const byDesc = new Map(windows.map((w) => [w.description, w]));
+    // At HEAD JSON.stringify("A Z") < JSON.stringify("A\\nB"), so "A Z" owns the base key.
+    expect(byDesc.get('A Z')?.key).toBe('generic:bucket:Chat:5h');
+    expect(byDesc.get('A B')?.key).toBe('generic:bucket:Chat:5h#2');
+    expect(windows.every((w) => w.ambiguousIdentity === true)).toBe(true);
   });
 
   it('renders passive Claude snapshot windows when manual claudeQuota store is absent or idle, preserving 0% and billing separation', () => {

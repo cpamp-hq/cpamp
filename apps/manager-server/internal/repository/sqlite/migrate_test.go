@@ -1071,6 +1071,7 @@ func TestMigrateCreatesAccountQuotaSnapshotSchema(t *testing.T) {
 		"reset_credits_json",
 		"plan_type",
 		"window_label",
+		"description",
 		"created_at_ms",
 	} {
 		if !columns[column] {
@@ -6068,6 +6069,91 @@ func TestMigratePhase0UsageAnalyticsCubeColumnsUpgradeIdempotent(t *testing.T) {
 		}
 		if err := upgraded.Close(); err != nil {
 			t.Fatalf("close upgraded attempt %d: %v", attempt, err)
+		}
+	}
+}
+
+func TestMigrateAccountQuotaSnapshotsAddsDescriptionColumnIdempotently(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "quota-snapshots-no-description.sqlite")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open legacy sqlite: %v", err)
+	}
+	if _, err := db.Exec(`create table account_quota_snapshots (
+		id integer primary key autoincrement,
+		observation_id integer,
+		logical_window_id integer,
+		activation_id integer,
+		cycle_id integer,
+		account_key text not null,
+		provider text not null,
+		provider_window_id text not null,
+		window_kind text not null,
+		window_mode text not null,
+		model_scope_kind text not null,
+		model_scope_key text,
+		model_ids_json text,
+		scope_fingerprint text not null default '',
+		content_hash text not null default '',
+		source text not null,
+		source_observation_id text,
+		observed_at_ms integer not null,
+		boundary_accuracy text not null,
+		cycle_start_ms integer,
+		cycle_end_ms integer,
+		duration_seconds integer,
+		used_percent real,
+		remaining_percent real,
+		used_value real,
+		limit_value real,
+		quota_unit text,
+		reset_credits_available integer,
+		reset_credits_json text,
+		plan_type text,
+		window_label text,
+		created_at_ms integer not null
+	)`); err != nil {
+		_ = db.Close()
+		t.Fatalf("create pre-description account_quota_snapshots: %v", err)
+	}
+	if _, err := db.Exec(`insert into account_quota_snapshots (
+		account_key, provider, provider_window_id, window_kind, window_mode,
+		model_scope_kind, scope_fingerprint, content_hash, source, observed_at_ms,
+		boundary_accuracy, remaining_percent, window_label, created_at_ms
+	) values (
+		'wb-account', 'workbuddy-cn', 'generic:bucket:default:%E6%80%BB%E7%A7%AF%E5%88%86',
+		'unknown', 'unknown', 'all', 'fp-1', 'hash-1', 'api_query', 1000,
+		'unknown', 88.58, '总积分', 1000
+	)`); err != nil {
+		_ = db.Close()
+		t.Fatalf("seed pre-description row: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close seeded db: %v", err)
+	}
+
+	for attempt := range 2 {
+		upgraded, err := Open(path)
+		if err != nil {
+			t.Fatalf("attempt %d: open upgraded db: %v", attempt, err)
+		}
+		cols := migrationTableColumns(t, upgraded, "account_quota_snapshots")
+		if !cols["description"] {
+			_ = upgraded.Close()
+			t.Fatalf("attempt %d: account_quota_snapshots missing description column", attempt)
+		}
+		var windowLabel string
+		var description sql.NullString
+		if err := upgraded.QueryRow(`select window_label, description from account_quota_snapshots where account_key = 'wb-account'`).Scan(&windowLabel, &description); err != nil {
+			_ = upgraded.Close()
+			t.Fatalf("attempt %d: read preserved row: %v", attempt, err)
+		}
+		if windowLabel != "总积分" || description.Valid {
+			_ = upgraded.Close()
+			t.Fatalf("attempt %d: got label=%q description=%#v, want label=总积分 description=NULL", attempt, windowLabel, description)
+		}
+		if err := upgraded.Close(); err != nil {
+			t.Fatalf("attempt %d: close upgraded db: %v", attempt, err)
 		}
 	}
 }

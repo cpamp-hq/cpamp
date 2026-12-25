@@ -2,6 +2,7 @@ package quotasnapshot
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/codexquota"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
@@ -6751,6 +6753,250 @@ func TestCustomPluginWindowLabelRoundTripIndependentOfProviderWindowID(t *testin
 	got := res.Items[0].Windows[0]
 	if got.ProviderWindowID != "generic:bucket:id=grp%3A1:id=bkt%231" || got.WindowLabel != "Monthly Fast Lane" {
 		t.Fatalf("window = %#v, want id=generic:bucket:id=grp%%3A1:id=bkt%%231 label=%q", got, "Monthly Fast Lane")
+	}
+}
+
+func TestCustomPluginDescriptionRoundTripUpdatesSameWindowAndContentHash(t *testing.T) {
+	baseMS := int64(1_773_500_000_000)
+	service := newQuotaSnapshotTestService(t, baseMS)
+	ctx := context.Background()
+
+	account := AccountTarget{
+		AuthFileSnapshot:     "workbuddy-cn.json",
+		AuthProviderSnapshot: "workbuddy-cn",
+		AuthIndex:            "auth-workbuddy-desc",
+		AccountSnapshot:      "wb-desc@example.com",
+	}
+	cycleStart := baseMS - int64(24*60*60*1000)
+	cycleEnd := baseMS + int64(6*24*60*60*1000)
+	duration := int64(7 * 24 * 60 * 60)
+	used := 10.85
+	remaining := 89.15
+	providerWindowID := "generic:bucket:default:%E6%80%BB%E7%A7%AF%E5%88%86"
+
+	writeDescription := func(obsID string, observedAtMS int64, description string) WriteResponse {
+		t.Helper()
+		resp, err := service.Write(ctx, WriteRequest{
+			Entries: []WriteEntry{{
+				RowKey:   "row-wb",
+				Provider: "workbuddy-cn",
+				Account:  account,
+				Observation: &ObservationInput{
+					Source:              "api_query",
+					SourceObservationID: obsID,
+					ObservedAtMS:        observedAtMS,
+					InventoryScopeKey:   "generic-plugin:workbuddy-quota",
+					InventoryMode:       "complete",
+				},
+				Windows: []WindowInput{{
+					ProviderWindowID: providerWindowID,
+					WindowLabel:      "总积分",
+					Description:      description,
+					WindowKind:       "weekly",
+					WindowMode:       "fixed",
+					ModelScopeKind:   "all",
+					Source:           "api_query",
+					ObservedAtMS:     observedAtMS,
+					BoundaryAccuracy: "exact",
+					CycleStartMS:     &cycleStart,
+					CycleEndMS:       &cycleEnd,
+					DurationSeconds:  &duration,
+					UsedPercent:      &used,
+					RemainingPercent: &remaining,
+				}},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("Write(%s): %v", obsID, err)
+		}
+		return resp
+	}
+
+	first := writeDescription("", baseMS, "  838 / 940 积分  ")
+	if len(first.Items) != 1 || first.Items[0].InsertedCount != 1 {
+		t.Fatalf("first write = %#v, want 1 inserted", first)
+	}
+
+	// Idempotent duplicate with identical description must not insert another row.
+	duplicate := writeDescription("", baseMS, "838 / 940 积分")
+	if len(duplicate.Items) != 1 || duplicate.Items[0].InsertedCount != 0 {
+		t.Fatalf("duplicate write = %#v, want 0 inserted", duplicate)
+	}
+
+	// Same remaining_percent (89.15) and same empty source_observation_id with updated
+	// description must persist a new snapshot on the exact same logical window and active
+	// cycle without creating a second window.
+	second := writeDescription("", baseMS+60_000, "837 / 940 积分")
+	if len(second.Items) != 1 || second.Items[0].InsertedCount != 1 {
+		t.Fatalf("second write = %#v, want 1 inserted", second)
+	}
+	queryResp, err := service.Query(ctx, QueryRequest{
+		Accounts: []QueryAccount{{
+			RowKey:   "row-wb",
+			Provider: "workbuddy-cn",
+			Account:  account,
+		}},
+		NowMS: baseMS + 120_000,
+	})
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(queryResp.Items) != 1 || len(queryResp.Items[0].Windows) != 1 {
+		t.Fatalf("Query items = %#v, want 1 window", queryResp.Items)
+	}
+	got := queryResp.Items[0].Windows[0]
+	if got.ProviderWindowID != providerWindowID || got.WindowLabel != "总积分" || got.Description != "837 / 940 积分" {
+		t.Fatalf("window = %#v, want updated description %q", got, "837 / 940 积分")
+	}
+	if got.CurrentCycle == nil || got.PreviousCycle != nil {
+		t.Fatalf("cycle state = current:%#v previous:%#v, want single active cycle without split", got.CurrentCycle, got.PreviousCycle)
+	}
+
+	var logicalWindows, snapshotRows, distinctHashes int
+	if err := service.store.SQLDB().QueryRow(`select count(*) from account_quota_windows`).Scan(&logicalWindows); err != nil {
+		t.Fatalf("count logical windows: %v", err)
+	}
+	if err := service.store.SQLDB().QueryRow(`select count(*), count(distinct content_hash) from account_quota_snapshots`).Scan(&snapshotRows, &distinctHashes); err != nil {
+		t.Fatalf("count snapshots: %v", err)
+	}
+	if logicalWindows != 1 || snapshotRows != 2 || distinctHashes != 2 {
+		t.Fatalf("logicalWindows=%d snapshotRows=%d distinctHashes=%d, want 1/2/2", logicalWindows, snapshotRows, distinctHashes)
+	}
+
+	// Clearing description in a subsequent observation updates query result back to empty
+	// while keeping all three snapshots on the exact same logical window and active cycle.
+	cleared := writeDescription("", baseMS+120_000, "   ")
+	if len(cleared.Items) != 1 || cleared.Items[0].InsertedCount != 1 {
+		t.Fatalf("cleared write = %#v, want 1 inserted", cleared)
+	}
+	afterClear, err := service.Query(ctx, QueryRequest{
+		Accounts: []QueryAccount{{
+			RowKey:   "row-wb",
+			Provider: "workbuddy-cn",
+			Account:  account,
+		}},
+		NowMS: baseMS + 180_000,
+	})
+	if err != nil {
+		t.Fatalf("Query after clear: %v", err)
+	}
+	if len(afterClear.Items) != 1 || len(afterClear.Items[0].Windows) != 1 {
+		t.Fatalf("afterClear items = %#v, want 1 window", afterClear.Items)
+	}
+	if afterClear.Items[0].Windows[0].Description != "" {
+		t.Fatalf("description after clear = %q, want empty", afterClear.Items[0].Windows[0].Description)
+	}
+
+	var totalRows, distinctFinalHashes, nonNullLogicalWindows, nonNullCycles, distinctLogicalWindows, distinctCycles int
+	var minLogicalWindowID, minCycleID sql.NullInt64
+	if err := service.store.SQLDB().QueryRow(`select
+		count(*), count(distinct content_hash),
+		count(logical_window_id), count(cycle_id),
+		count(distinct logical_window_id), count(distinct cycle_id),
+		min(logical_window_id), min(cycle_id)
+		from account_quota_snapshots`).Scan(
+		&totalRows,
+		&distinctFinalHashes,
+		&nonNullLogicalWindows,
+		&nonNullCycles,
+		&distinctLogicalWindows,
+		&distinctCycles,
+		&minLogicalWindowID,
+		&minCycleID,
+	); err != nil {
+		t.Fatalf("inspect lifecycle invariants after clear: %v", err)
+	}
+	if totalRows != 3 || distinctFinalHashes != 3 || nonNullLogicalWindows != 3 || nonNullCycles != 3 ||
+		distinctLogicalWindows != 1 || distinctCycles != 1 ||
+		!minLogicalWindowID.Valid || minLogicalWindowID.Int64 <= 0 || !minCycleID.Valid || minCycleID.Int64 <= 0 {
+		t.Fatalf(
+			"lifecycle invariants = rows:%d hashes:%d nonNullWin:%d nonNullCyc:%d windows:%d cycles:%d minWindow:%#v minCycle:%#v, want 3/3/3/3/1/1/>0/>0",
+			totalRows, distinctFinalHashes, nonNullLogicalWindows, nonNullCycles, distinctLogicalWindows, distinctCycles, minLogicalWindowID, minCycleID,
+		)
+	}
+}
+
+func TestWindowDescriptionSanitizationAndContentHashParity(t *testing.T) {
+	got := normalizeWindowDescription("\uFEFF\x00   745\n/\t838\x1b 积分\r\n\x7f\uFEFF")
+	if got != "745 / 838 积分" {
+		t.Fatalf("normalizeWindowDescription control/BOM chars = %q, want %q", got, "745 / 838 积分")
+	}
+	longCJK := "\x00" + strings.Repeat(" ", 40) + strings.Repeat("积", maxWindowDescriptionRunes+25)
+	truncated := normalizeWindowDescription(longCJK)
+	if !utf8.ValidString(truncated) || utf8.RuneCountInString(truncated) != maxWindowDescriptionRunes {
+		t.Fatalf("truncated rune count = %d valid=%v, want %d", utf8.RuneCountInString(truncated), utf8.ValidString(truncated), maxWindowDescriptionRunes)
+	}
+
+	base := model.AccountQuotaSnapshot{
+		ProviderWindowID: "five-hour",
+		WindowKind:       "five_hour",
+		WindowMode:       "fixed",
+		ModelScopeKind:   "all",
+		ScopeFingerprint: "all",
+		Source:           "api_query",
+		BoundaryAccuracy: "exact",
+	}
+	withDesc := base
+	withDesc.Description = "745 / 838 积分"
+	if snapshotContentHash(base) == snapshotContentHash(withDesc) {
+		t.Fatalf("non-empty description must alter snapshotContentHash")
+	}
+	legacyPayload, err := json.Marshal(struct {
+		ProviderWindowID      string
+		WindowKind            string
+		WindowMode            string
+		ModelScopeKind        string
+		ModelScopeKey         string
+		ModelIDsJSON          string
+		ScopeFingerprint      string
+		InventoryScopeKey     string
+		RelationshipKind      string
+		ContainerWindowID     string
+		Source                string
+		SourceObservationID   string
+		BoundaryAccuracy      string
+		CycleStartMS          *int64
+		CycleEndMS            *int64
+		DurationSeconds       *int64
+		UsedPercent           *float64
+		RemainingPercent      *float64
+		UsedValue             *float64
+		LimitValue            *float64
+		QuotaUnit             string
+		ResetCreditsAvailable *int64
+		ResetCreditsJSON      string
+		PlanType              string
+		WindowLabel           string `json:"WindowLabel,omitempty"`
+	}{
+		ProviderWindowID: base.ProviderWindowID,
+		WindowKind:       base.WindowKind,
+		WindowMode:       base.WindowMode,
+		ModelScopeKind:   base.ModelScopeKind,
+		ScopeFingerprint: base.ScopeFingerprint,
+		Source:           base.Source,
+		BoundaryAccuracy: base.BoundaryAccuracy,
+	})
+	if err != nil {
+		t.Fatalf("marshal legacy baseline payload: %v", err)
+	}
+	legacyHash := fmt.Sprintf("%x", sha256.Sum256(legacyPayload))
+	if gotHash := snapshotContentHash(base); gotHash != legacyHash {
+		t.Fatalf("empty-description content hash = %s, want legacy baseline %s", gotHash, legacyHash)
+	}
+	rawJSON, err := json.Marshal(Window{
+		ProviderWindowID: "five-hour",
+		WindowKind:       "five_hour",
+		WindowMode:       "fixed",
+		ModelScopeKind:   "all",
+		Source:           "api_query",
+		ObservedAtMS:     1000,
+		BoundaryAccuracy: "exact",
+	})
+	if err != nil {
+		t.Fatalf("marshal Window without description: %v", err)
+	}
+	if strings.Contains(string(rawJSON), `"description"`) {
+		t.Fatalf("empty description must be omitted from JSON: %s", string(rawJSON))
 	}
 }
 

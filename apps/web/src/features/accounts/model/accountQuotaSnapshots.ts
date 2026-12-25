@@ -39,6 +39,7 @@ import {
   resolveCodexResetCreditsCountEvidenceAtMs,
   resolveCodexResetCreditsDetailEvidenceAtMs,
   resolveGenericQuotaPlanType,
+  sanitizeQuotaDescription,
 } from '@/utils/quota';
 
 const INCOMPLETE_MODEL_SCOPE_KIND = 'feature';
@@ -483,11 +484,16 @@ const toSnapshotWindow = (
 
   const windowLabel =
     definition.provider === 'generic' ? definition.display.label?.trim() || undefined : undefined;
+  const description =
+    definition.provider === 'generic'
+      ? sanitizeQuotaDescription(definition.display.description)
+      : undefined;
 
   return {
     provider_window_id: definition.providerWindowId,
     provider_window_aliases: definition.providerWindowAliases,
     ...(windowLabel ? { window_label: windowLabel } : {}),
+    ...(description ? { description } : {}),
     window_kind: definition.kind,
     window_mode: windowMode,
     model_scope_kind: persistedScopeKind,
@@ -615,21 +621,29 @@ export const buildAccountQuotaSnapshotWriteEntries = (
   const nowMs = options.nowMs ?? Date.now();
   const observationProviderConfigured = typeof options.getObservation === 'function';
   return rows.flatMap((row) => {
-    const definitions = (definitionsByRowKey.get(row.selectionKey) ?? []).filter(
+    const rawDefinitions = (definitionsByRowKey.get(row.selectionKey) ?? []).filter(
       (definition) => definition.provider !== 'summary'
     );
+    const definitions = rawDefinitions.filter(
+      (definition) => definition.display.ambiguousIdentity !== true
+    );
+    const droppedAmbiguousDefinitions = definitions.length < rawDefinitions.length;
     const target = targets.get(row.selectionKey);
     if (!target || !isValidQuotaSnapshotProvider(row.provider)) return [];
     const observation = options.getObservation?.(row);
     if (observationProviderConfigured && !isUsableObservation(observation)) return [];
-    if (definitions.length === 0 && !observation) return [];
-    if (definitions.length === 0 && observation?.inventory_mode === 'partial') return [];
+    const effectiveObservation =
+      observation && droppedAmbiguousDefinitions
+        ? { ...observation, inventory_mode: 'partial' as const }
+        : observation;
+    if (definitions.length === 0 && !effectiveObservation) return [];
+    if (definitions.length === 0 && effectiveObservation?.inventory_mode === 'partial') return [];
     const windows = definitions.map((definition) =>
       toSnapshotWindow(
         definition,
         nowMs,
         options.getCodexQuota?.(row),
-        observation,
+        effectiveObservation,
         options.getGenericQuota?.(row)
       )
     );
@@ -639,7 +653,7 @@ export const buildAccountQuotaSnapshotWriteEntries = (
         row_key: row.selectionKey,
         provider: row.provider,
         account: toSnapshotTarget(row, target),
-        observation,
+        observation: effectiveObservation,
         windows,
       },
     ];
@@ -914,8 +928,24 @@ export const mergeAccountQuotaSnapshotWindows = (
     }
   });
   const matchedSnapshotKeys = new Set<string>();
+  const ambiguousGenericBaseKeys = new Set<string>();
+  compatibleDefinitions.forEach((definition) => {
+    if (definition.provider === 'generic' && definition.display.ambiguousIdentity === true) {
+      ambiguousGenericBaseKeys.add(definition.providerWindowId.replace(/#\d+$/, ''));
+    }
+  });
   const merged = compatibleDefinitions.map((definition) => {
     if (definition.modelScope.kind === 'all' && definition.modelScope.complete === false) {
+      return definition;
+    }
+    if (definition.display.ambiguousIdentity === true) {
+      const ambiguousKey = snapshotScopeKey({
+        provider_window_id: definition.providerWindowId,
+        model_scope_kind: definition.modelScope.kind,
+        model_scope_key: definition.modelScope.key,
+        model_ids: definition.modelScope.models,
+      });
+      matchedSnapshotKeys.add(ambiguousKey);
       return definition;
     }
     const key = snapshotScopeKey({
@@ -1091,6 +1121,23 @@ export const mergeAccountQuotaSnapshotWindows = (
                   }
                 : {}),
               ...(snapshot.plan_type?.trim() ? { planType: snapshot.plan_type.trim() } : {}),
+              ...(definition.provider === 'generic'
+                ? (() => {
+                    const snapshotDescription = sanitizeQuotaDescription(snapshot.description);
+                    if (snapshotDescription) {
+                      return { description: snapshotDescription };
+                    }
+                    const snapshotStrictlyNewer =
+                      snapshotCanSupersedeDifferentCycle ||
+                      definition.observedAtMs === null ||
+                      !Number.isFinite(definition.observedAtMs) ||
+                      snapshot.observed_at_ms > definition.observedAtMs ||
+                      (snapshot.observed_at_ms === definition.observedAtMs &&
+                        snapshotSourcePriority(snapshot.source) >
+                          snapshotSourcePriority(definition.observationSource));
+                    return snapshotStrictlyNewer ? { description: undefined } : {};
+                  })()
+                : {}),
               ...(definition.provider === 'generic' &&
               mergedModelScope.kind === 'family' &&
               mergedModelScope.key
@@ -1107,6 +1154,12 @@ export const mergeAccountQuotaSnapshotWindows = (
   const unmatchedSnapshots = Array.from(snapshotsByKey.entries())
     .filter(([key, snapshot]) => {
       if (matchedSnapshotKeys.has(key)) return false;
+      if (
+        ambiguousGenericBaseKeys.size > 0 &&
+        ambiguousGenericBaseKeys.has(snapshot.provider_window_id.replace(/#\d+$/, ''))
+      ) {
+        return false;
+      }
       if (
         options.provider === 'claude' &&
         (snapshot.availability === 'inactive' || snapshot.availability === 'pending_absent')
@@ -1403,6 +1456,8 @@ const snapshotDefinition = (
     snapshot.quota_unit,
     options.locale
   );
+  const description =
+    provider === 'generic' ? sanitizeQuotaDescription(snapshot.description) : undefined;
   const display: AccountQuotaDisplayWindow = {
     key,
     label: options.getLabel?.(snapshot) ?? defaultLabel,
@@ -1424,6 +1479,7 @@ const snapshotDefinition = (
       : {}),
     ...(snapshot.quota_unit?.trim() ? { quotaUnit: snapshot.quota_unit.trim() } : {}),
     ...(snapshot.plan_type?.trim() ? { planType: snapshot.plan_type.trim() } : {}),
+    ...(description ? { description } : {}),
     ...(groupLabel ? { groupLabel } : {}),
     source: provider,
     observationSource: snapshot.source,

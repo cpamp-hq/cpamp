@@ -115,6 +115,31 @@ type File struct {
 	Raw                    map[string]any
 }
 
+func (file File) HasNonAnthropicBaseURL() bool {
+	return usageidentity.HasNonAnthropicBaseURL(file.Raw)
+}
+
+// IsNativeClaudeOAuth requires affirmative evidence from the live inventory.
+func (file File) IsNativeClaudeOAuth() bool {
+	if normalizeAuthProvider(file.Provider) != "claude" || file.HasNonAnthropicBaseURL() || file.AccountSnapshotInvalid {
+		return false
+	}
+	present, compatible := usageidentity.ClaudeOAuthEvidence(file.Raw)
+	return present && compatible
+}
+
+// ClaudeCredentialChangedAtMS reads revision timestamps exposed by CPA.
+func (file File) ClaudeCredentialChangedAtMS() int64 {
+	var latest int64
+	for _, key := range []string{"modtime", "last_refresh", "lastRefresh", "created_at"} {
+		value, _ := file.Raw[key].(string)
+		if stamp, err := time.Parse(time.RFC3339Nano, value); err == nil && stamp.UnixMilli() > latest {
+			latest = stamp.UnixMilli()
+		}
+	}
+	return latest
+}
+
 type StatusMutationTarget struct {
 	Selector      string
 	File          File
@@ -1604,10 +1629,21 @@ func verifyFileIdentity(file File, identity Identity) error {
 				return fmt.Errorf("%w: account_snapshot mismatch (expected %q, got %q)", ErrIdentityMismatch, expectedMember, file.AccountSnapshot)
 			}
 		}
-	} else if identity.AccountIDSnapshot != "" && file.AccountID != strings.TrimSpace(identity.AccountIDSnapshot) {
+	} else if provider == "claude" {
+		if file.AccountSnapshotInvalid {
+			return fmt.Errorf("%w: Claude account snapshot is invalid or conflicting", ErrIdentityMismatch)
+		}
+		if identity.AccountSnapshot != "" {
+			expected, ok := usageidentity.NormalizeClaudeAccountSnapshot(identity.AccountSnapshot)
+			if !ok || expected != file.AccountSnapshot {
+				return fmt.Errorf("%w: Claude account snapshot mismatch", ErrIdentityMismatch)
+			}
+		}
+	}
+	if provider != "codex" && identity.AccountIDSnapshot != "" && file.AccountID != strings.TrimSpace(identity.AccountIDSnapshot) {
 		return fmt.Errorf("%w: account_id mismatch (expected %q, got %q)", ErrIdentityMismatch, strings.TrimSpace(identity.AccountIDSnapshot), file.AccountID)
 	}
-	if provider != "codex" && identity.AccountIDSnapshot == "" && identity.AccountSnapshot != "" && file.AccountSnapshot != strings.TrimSpace(identity.AccountSnapshot) {
+	if provider != "codex" && provider != "claude" && identity.AccountIDSnapshot == "" && identity.AccountSnapshot != "" && file.AccountSnapshot != strings.TrimSpace(identity.AccountSnapshot) {
 		return fmt.Errorf("%w: account_snapshot mismatch (expected %q, got %q)", ErrIdentityMismatch, strings.TrimSpace(identity.AccountSnapshot), file.AccountSnapshot)
 	}
 	return nil
@@ -1945,6 +1981,22 @@ var codexAccountIDFieldNames = []string{
 }
 
 func accountSnapshotField(file map[string]any, provider string) (string, bool) {
+	if provider == "claude" {
+		var snapshot string
+		for _, key := range []string{"account_snapshot", "accountSnapshot", "account", "email"} {
+			raw, exists := file[key]
+			if !exists || raw == nil || raw == "" {
+				continue
+			}
+			value, ok := raw.(string)
+			normalized, valid := usageidentity.NormalizeClaudeAccountSnapshot(value)
+			if !ok || !valid || (snapshot != "" && snapshot != normalized) {
+				return "", true
+			}
+			snapshot = normalized
+		}
+		return snapshot, false
+	}
 	if provider != "codex" {
 		return stringField(file, "account", "email", "display_account", "displayAccount"), false
 	}

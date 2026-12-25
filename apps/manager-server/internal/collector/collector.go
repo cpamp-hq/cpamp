@@ -4499,17 +4499,54 @@ func (m *Manager) enrichAccountSnapshots(ctx context.Context, cfg RuntimeConfig,
 	if len(authIndices) == 0 {
 		return
 	}
-	snapshots := m.snapshotResolver.lookup(ctx, cfg, authIndices)
-	if len(snapshots) == 0 {
-		return
-	}
+	snapshots, ambiguous := m.snapshotResolver.lookup(ctx, cfg, authIndices)
 	for i := range events {
 		if events[i].AuthIndex == "" || !needsAccountSnapshotEnrichment(events[i]) {
 			continue
 		}
+		if _, conflict := ambiguous[events[i].AuthIndex]; conflict && strings.EqualFold(strings.TrimSpace(events[i].Provider), "claude") {
+			events[i].ClaudeCredentialMismatch = true
+			continue
+		}
 		snapshot, ok := snapshots[events[i].AuthIndex]
 		if !ok {
+			if strings.EqualFold(strings.TrimSpace(events[i].Provider), "claude") {
+				events[i].ClaudeCredentialMismatch = true
+			}
 			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(events[i].Provider), "claude") {
+			// Separate native Claude OAuth quota-attribution proof from ordinary
+			// usage-event snapshot enrichment. CPA's raw source is captured before
+			// NormalizeRaw masks emails; masked values ("***") never prove identity.
+			eventAccount := firstNonEmpty(events[i].AccountSnapshot, events[i].ClaudeSourceAccount)
+			if eventAccount == "" && !strings.Contains(events[i].Source, "***") {
+				eventAccount = events[i].Source
+			}
+			if strings.Contains(eventAccount, "***") {
+				eventAccount = ""
+			}
+			normalized, valid := usageidentity.NormalizeClaudeAccountSnapshot(eventAccount)
+			if snapshot.Provider != "claude" || snapshot.ClaudeCredentialMismatch ||
+				!valid || snapshot.ClaudeAccount == "" || normalized != snapshot.ClaudeAccount ||
+				(snapshot.CredentialChangedAtMS > 0 && snapshot.CredentialChangedAtMS > events[i].TimestampMS) ||
+				(events[i].AuthFileSnapshot != "" && snapshot.FileName != "" && events[i].AuthFileSnapshot != snapshot.FileName) {
+				events[i].ClaudeCredentialMismatch = true
+			}
+			// Skip generic usage-event enrichment only on an actual cross-credential
+			// identity conflict so API-key, custom-base_url, and token-refreshed
+			// Claude credentials keep their standard usage attribution.
+			explicitAccountConflict := false
+			if events[i].AccountSnapshot != "" && snapshot.ClaudeAccount != "" {
+				if existingNorm, ok := usageidentity.NormalizeClaudeAccountSnapshot(events[i].AccountSnapshot); ok && existingNorm != snapshot.ClaudeAccount {
+					explicitAccountConflict = true
+				}
+			}
+			if snapshot.Provider != "claude" ||
+				(events[i].AuthFileSnapshot != "" && snapshot.FileName != "" && events[i].AuthFileSnapshot != snapshot.FileName) ||
+				explicitAccountConflict {
+				continue
+			}
 		}
 		if (isCodexEvent(events[i]) || isCodexSnapshot(snapshot)) && !codexSnapshotCanEnrichEvent(events[i], snapshot) {
 			// An auth-index lookup is only a credential locator. If the raw event
@@ -4524,9 +4561,15 @@ func (m *Manager) enrichAccountSnapshots(ctx context.Context, cfg RuntimeConfig,
 			_, strongMember := usageidentity.NormalizeCodexMemberSnapshot(events[i].AccountSnapshot)
 			accountSnapshotMissing = !strongMember
 		}
-		if accountSnapshotMissing && snapshot.Account != "" {
-			events[i].AccountSnapshot = snapshot.Account
-			updated = true
+		if accountSnapshotMissing {
+			enrichedAccount := snapshot.Account
+			if strings.EqualFold(strings.TrimSpace(events[i].Provider), "claude") && !events[i].ClaudeCredentialMismatch && snapshot.ClaudeAccount != "" {
+				enrichedAccount = snapshot.ClaudeAccount
+			}
+			if enrichedAccount != "" {
+				events[i].AccountSnapshot = enrichedAccount
+				updated = true
+			}
 		}
 		if events[i].AuthLabelSnapshot == "" && snapshot.Label != "" {
 			events[i].AuthLabelSnapshot = snapshot.Label
@@ -4556,6 +4599,7 @@ func (m *Manager) enrichAccountSnapshots(ctx context.Context, cfg RuntimeConfig,
 
 func needsAccountSnapshotEnrichment(event usage.Event) bool {
 	return accountSnapshotNeedsEnrichment(event) ||
+		(strings.EqualFold(strings.TrimSpace(event.Provider), "claude") && event.ResponseMetadata != nil && event.ResponseMetadata.ClaudeQuota != nil) ||
 		(isCodexEvent(event) && event.AuthAccountIDSnapshot == "") ||
 		event.AuthProjectIDSnapshot == ""
 }

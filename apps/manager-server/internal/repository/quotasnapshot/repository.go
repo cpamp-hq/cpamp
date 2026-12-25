@@ -604,7 +604,10 @@ func (r *repository) listCandidates(
 				'legacy:' || provider_window_id || char(0) || model_scope_kind ||
 				char(0) || coalesce(model_scope_key, '') || char(0) ||
 				coalesce(model_ids_json, '')
-			), source
+			), source,
+			case when provider = 'claude' and model_scope_kind = 'all' and provider_window_id in ('five-hour', 'seven-day')
+				then 2 * (cycle_end_ms is not null) + (used_percent is not null or remaining_percent is not null or used_value is not null or limit_value is not null)
+				else 0 end
 			order by observed_at_ms desc, id desc
 		) as source_rank
 		from account_quota_snapshots

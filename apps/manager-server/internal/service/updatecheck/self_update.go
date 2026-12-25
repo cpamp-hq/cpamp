@@ -77,11 +77,33 @@ func (s *Service) WithLauncherClient(client *LauncherClient) *Service {
 	return s
 }
 
+type slotCapabilityConfig struct {
+	launcher         *LauncherClient
+	baseImageVersion string
+	currentSchemaGen int
+	hostPlatform     string
+}
+
+func (s *Service) publishSlotCapConfigLocked() {
+	schemaGen := s.currentSchemaGen
+	if schemaGen < 1 {
+		schemaGen = 1
+	}
+	cfg := &slotCapabilityConfig{
+		launcher:         s.launcher,
+		baseImageVersion: s.baseImageVersion,
+		currentSchemaGen: schemaGen,
+		hostPlatform:     s.hostPlatformLocked(),
+	}
+	s.slotCapConfig.Store(cfg)
+}
+
 // SetLauncherClient attaches or replaces the Launcher control client.
 func (s *Service) SetLauncherClient(client *LauncherClient) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.launcher = client
+	s.publishSlotCapConfigLocked()
 }
 
 // WithPreSlotSnapshot configures the online SQLite snapshot callback invoked
@@ -130,6 +152,7 @@ func (s *Service) SetCurrentSchemaGeneration(gen int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.currentSchemaGen = gen
+	s.publishSlotCapConfigLocked()
 }
 
 // WithHostPlatform overrides the reported host OS/architecture (intended for tests
@@ -149,6 +172,7 @@ func (s *Service) SetHostPlatform(goos, goarch string) {
 	if trimmed := strings.TrimSpace(goarch); trimmed != "" {
 		s.slotArch = trimmed
 	}
+	s.publishSlotCapConfigLocked()
 }
 
 func (s *Service) slotActivateTimeout() time.Duration {
@@ -321,6 +345,45 @@ func resolveSlotPlatform(hostPlatform string) (string, error) {
 			HTTPStatus: http.StatusUnprocessableEntity,
 		}
 	}
+}
+
+// SlotUpdateCapability reports whether slot self-update is supported by this
+// running instance using a bounded, strictly observation-only query to the
+// configured Launcher client (including Docker Slot Control) without calling
+// reconciliation or inferring capability from build metadata alone.
+func (s *Service) SlotUpdateCapability(ctx context.Context) (bool, string) {
+	if s == nil {
+		return false, "slot_update_unconfigured"
+	}
+	// Read the lock-free atomic snapshot so an in-flight 20s update discovery
+	// holding s.mu cannot block or blow the status endpoint's deadline.
+	cfg := s.slotCapConfig.Load()
+	if cfg == nil {
+		return false, "slot_update_unconfigured"
+	}
+	if cfg.launcher == nil {
+		if _, err := resolveSlotPlatform(cfg.hostPlatform); err != nil {
+			return false, "platform_not_supported"
+		}
+		return false, "launcher_not_configured"
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	ls, err := cfg.launcher.Status(probeCtx)
+	if err != nil {
+		return false, "launcher_unavailable"
+	}
+	su := buildSelfUpdateStatus(ls, cfg.baseImageVersion, cfg.currentSchemaGen)
+	if !su.Supported {
+		return false, "launcher_slot_unsupported"
+	}
+	if _, err := resolveSlotPlatform(cfg.hostPlatform); err != nil {
+		return false, "platform_not_supported"
+	}
+	return true, "available"
 }
 
 func (s *Service) PrepareSlot(ctx context.Context, input PrepareSlotInput) (SelfUpdateStatus, error) {

@@ -1893,6 +1893,8 @@ func legacyBridgePathAllowed(resource, method string) bool {
 		return allowed(http.MethodPost)
 	case "usage-service/runtime/updates/operations/prepare", "usage-service/runtime/updates/operations/activate":
 		return allowed(http.MethodGet)
+	case "usage-service/background-service":
+		return allowed(http.MethodGet)
 	case "v0/management/logs":
 		return allowed(http.MethodGet, http.MethodDelete)
 	case "v0/management/request-error-logs":

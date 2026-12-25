@@ -12,6 +12,11 @@ import { Select } from '../components/ui/Select';
 import { ConfigSectionSkeleton, Skeleton } from '../components/ui/Skeleton';
 import { ToggleSwitch } from '../components/ui/ToggleSwitch';
 import { AccountProcessingPolicySection } from '../features/config/components/AccountProcessingPolicySection';
+import {
+  backgroundServiceApi,
+  type BackgroundServiceStatus,
+} from '../features/system/backgroundServiceApi';
+import { BackgroundServiceCard } from '../features/system/components/BackgroundServiceCard';
 import { usePanelFeatureAvailability } from '../hooks/usePanelFeatureAvailability';
 import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { useRequestMonitoringSwitch } from '../hooks/useRequestMonitoringSwitch';
@@ -44,6 +49,7 @@ type SystemConfigTab = 'monitoring' | 'storage';
 
 const MANAGER_CONFIG_SWR_QUERY_KEY = ['system-manager-config'] as const;
 const MAINTENANCE_STATUS_SWR_QUERY_KEY = ['system-maintenance-status'] as const;
+const BACKGROUND_SERVICE_SWR_QUERY_KEY = ['system-background-service'] as const;
 
 function parseManagerConfigFields(res: ManagerConfigResponse) {
   const col = res.config.collector;
@@ -136,6 +142,13 @@ export function FreshSystemWorkspace({
         MAINTENANCE_STATUS_SWR_QUERY_KEY
       )
     : null;
+  const initialBackgroundServiceSnapshot =
+    managerEditable && !__PANEL_LITE__
+      ? readSwrSnapshot<BackgroundServiceStatus>(
+          managerSwrScopeKey,
+          BACKGROUND_SERVICE_SWR_QUERY_KEY
+        )
+      : null;
   const initialConfigFields = initialConfigSnapshot
     ? parseManagerConfigFields(initialConfigSnapshot.data)
     : null;
@@ -224,6 +237,13 @@ export function FreshSystemWorkspace({
   const [maintenanceLoading, setMaintenanceLoading] = useState(
     () => managerEditable && !initialMaintenanceSnapshot
   );
+  const [backgroundServiceStatus, setBackgroundServiceStatus] =
+    useState<BackgroundServiceStatus | null>(() => initialBackgroundServiceSnapshot?.data ?? null);
+  const [backgroundServiceLoading, setBackgroundServiceLoading] = useState(
+    () => managerEditable && !__PANEL_LITE__ && !initialBackgroundServiceSnapshot
+  );
+  const [backgroundServiceRefreshing, setBackgroundServiceRefreshing] = useState(false);
+  const [backgroundServiceError, setBackgroundServiceError] = useState('');
   const [reloading, setReloading] = useState(false);
   const reloadingRef = useRef(false);
   const docsLanguage = i18n.resolvedLanguage?.startsWith('zh') ? '' : 'en/';
@@ -304,6 +324,10 @@ export function FreshSystemWorkspace({
   configLoadedRef.current = configLoaded;
   const maintenanceStatusRef = useRef(maintenanceStatus);
   maintenanceStatusRef.current = maintenanceStatus;
+  const backgroundServiceSeqRef = useRef(0);
+  const backgroundServiceAbortRef = useRef<AbortController | null>(null);
+  const backgroundServiceStatusRef = useRef(backgroundServiceStatus);
+  backgroundServiceStatusRef.current = backgroundServiceStatus;
   const copyTimerRef = useRef<number | null>(null);
   const onDirtyChangeRef = useRef(onDirtyChange);
   onDirtyChangeRef.current = onDirtyChange;
@@ -319,6 +343,9 @@ export function FreshSystemWorkspace({
     managerSwrScopeKeyRef.current = managerSwrScopeKey;
     managerConfigSeqRef.current += 1;
     maintenanceSeqRef.current += 1;
+    backgroundServiceSeqRef.current += 1;
+    backgroundServiceAbortRef.current?.abort();
+    backgroundServiceAbortRef.current = null;
     setCollectorSaving(false);
     setRetentionSaving(false);
     setCollectorMessage(null);
@@ -344,6 +371,10 @@ export function FreshSystemWorkspace({
       setRetentionDaysEnvLocked(false);
       setMaintenanceStatus(null);
       setMaintenanceLoading(false);
+      setBackgroundServiceStatus(null);
+      setBackgroundServiceLoading(false);
+      setBackgroundServiceRefreshing(false);
+      setBackgroundServiceError('');
       return;
     }
     const nextConfig = readSwrSnapshot<ManagerConfigResponse>(
@@ -383,6 +414,23 @@ export function FreshSystemWorkspace({
     } else {
       setMaintenanceStatus(null);
       setMaintenanceLoading(true);
+    }
+    const nextBackgroundService = !__PANEL_LITE__
+      ? readSwrSnapshot<BackgroundServiceStatus>(
+          managerSwrScopeKey,
+          BACKGROUND_SERVICE_SWR_QUERY_KEY
+        )
+      : null;
+    if (nextBackgroundService) {
+      setBackgroundServiceStatus(nextBackgroundService.data);
+      setBackgroundServiceLoading(false);
+      setBackgroundServiceRefreshing(false);
+      setBackgroundServiceError('');
+    } else {
+      setBackgroundServiceStatus(null);
+      setBackgroundServiceLoading(!__PANEL_LITE__);
+      setBackgroundServiceRefreshing(false);
+      setBackgroundServiceError('');
     }
   }, [applyManagerResponse, managerEditable, managerSwrScopeKey, scopeIdentity]);
 
@@ -512,14 +560,69 @@ export function FreshSystemWorkspace({
     }
   }, [effectiveKey, handleUsageAuthError, managerServiceBase, managerSwrScopeKey]);
 
+  const refreshBackgroundService = useCallback(async () => {
+    if (__PANEL_LITE__ || !managerServiceBase || !effectiveKey) return;
+    const seq = ++backgroundServiceSeqRef.current;
+    backgroundServiceAbortRef.current?.abort();
+    const controller = new AbortController();
+    backgroundServiceAbortRef.current = controller;
+    const requestScopeKey = managerSwrScopeKey;
+    const cached = readSwrSnapshot<BackgroundServiceStatus>(
+      requestScopeKey,
+      BACKGROUND_SERVICE_SWR_QUERY_KEY
+    );
+    if (!cached && !backgroundServiceStatusRef.current) {
+      setBackgroundServiceLoading(true);
+    }
+    setBackgroundServiceRefreshing(true);
+    setBackgroundServiceError('');
+    const swrWriteToken = captureSwrWriteToken(requestScopeKey, BACKGROUND_SERVICE_SWR_QUERY_KEY);
+    try {
+      const res = await trackSwrActivity(
+        backgroundServiceApi.getStatus(managerServiceBase, effectiveKey, controller.signal)
+      );
+      if (
+        !mountedRef.current ||
+        backgroundServiceSeqRef.current !== seq ||
+        managerSwrScopeKeyRef.current !== requestScopeKey
+      ) {
+        return;
+      }
+      writeSwrSnapshot(requestScopeKey, BACKGROUND_SERVICE_SWR_QUERY_KEY, res, swrWriteToken);
+      setBackgroundServiceStatus(res);
+      setBackgroundServiceLoading(false);
+      setBackgroundServiceRefreshing(false);
+    } catch (error) {
+      if (
+        controller.signal.aborted ||
+        !mountedRef.current ||
+        backgroundServiceSeqRef.current !== seq ||
+        managerSwrScopeKeyRef.current !== requestScopeKey
+      ) {
+        return;
+      }
+      setBackgroundServiceLoading(false);
+      setBackgroundServiceRefreshing(false);
+      if (handleUsageAuthError(error)) {
+        invalidateSwr('system-background-service', requestScopeKey);
+        return;
+      }
+      setBackgroundServiceError(error instanceof Error ? error.message : String(error));
+    }
+  }, [effectiveKey, handleUsageAuthError, managerServiceBase, managerSwrScopeKey]);
+
   useEffect(() => {
     void loadManagerConfig();
     void refreshArchiveData();
+    void refreshBackgroundService();
     return () => {
       managerConfigSeqRef.current += 1;
       maintenanceSeqRef.current += 1;
+      backgroundServiceSeqRef.current += 1;
+      backgroundServiceAbortRef.current?.abort();
+      backgroundServiceAbortRef.current = null;
     };
-  }, [loadManagerConfig, refreshArchiveData]);
+  }, [loadManagerConfig, refreshArchiveData, refreshBackgroundService]);
   const isBusy = reloading || collectorSaving || retentionSaving || requestMonitoring.saving;
 
   const handleReload = useCallback(async () => {
@@ -543,8 +646,9 @@ export function FreshSystemWorkspace({
     setRetentionMessage(null);
     invalidateSwr('system-manager-config', managerSwrScopeKey);
     invalidateSwr('system-maintenance-status', managerSwrScopeKey);
+    invalidateSwr('system-background-service', managerSwrScopeKey);
     try {
-      await Promise.all([loadManagerConfig(), refreshArchiveData()]);
+      await Promise.all([loadManagerConfig(), refreshArchiveData(), refreshBackgroundService()]);
     } finally {
       reloadingRef.current = false;
       if (mountedRef.current) {
@@ -558,6 +662,7 @@ export function FreshSystemWorkspace({
     managerServiceBase,
     managerSwrScopeKey,
     refreshArchiveData,
+    refreshBackgroundService,
     requestMonitoring.saving,
     retentionSaving,
     showExternalUsage,
@@ -1154,6 +1259,20 @@ export function FreshSystemWorkspace({
               </div>
             ) : null}
           </section>
+
+          {managerEditable && !__PANEL_LITE__ ? (
+            <BackgroundServiceCard
+              variant="section"
+              status={backgroundServiceStatus}
+              loading={backgroundServiceLoading}
+              refreshing={backgroundServiceRefreshing}
+              error={backgroundServiceError}
+              onRefresh={() => {
+                invalidateSwr('system-background-service', managerSwrScopeKey);
+                void refreshBackgroundService();
+              }}
+            />
+          ) : null}
 
           <section className="card" data-testid="system-retention-card">
             <div className="system-switch-header">

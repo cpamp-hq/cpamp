@@ -136,14 +136,21 @@ func runNativeLauncher(opts LauncherCLIOptions, args []string, environ []string,
 	envMap := environSliceToMap(environ)
 	getenv := func(k string) string { return envMap[k] }
 
-	slotsEnabled := runtime.GOOS == "linux" || hooks.allowNonLinux
-
-	expectedUID := RootUID
-	checkRootGID := true
-	if !slotsEnabled || (hooks.allowNonRoot && os.Geteuid() != RootUID) {
-		expectedUID = os.Geteuid()
-		checkRootGID = false
+	policy, err := ResolveLauncherRuntimePolicy(LauncherPolicyInput{
+		GOOS:           runtime.GOOS,
+		Mode:           opts.Mode,
+		EffectiveUID:   os.Geteuid(),
+		EnvMap:         envMap,
+		AllowNonLinux:  hooks.allowNonLinux,
+		AllowNonRoot:   hooks.allowNonRoot,
+		PolicyOverride: hooks.policyOverride,
+	})
+	if err != nil {
+		return err
 	}
+
+	expectedUID := policy.Trust.ExpectedOwnerUID
+	checkRootGID := policy.Trust.CheckRootGID
 
 	paths, err := resolveNativePathsAndAddrs(opts.HomeDir, envMap)
 	if err != nil {
@@ -166,8 +173,10 @@ func runNativeLauncher(opts LauncherCLIOptions, args []string, environ []string,
 		store *SlotStore
 		plan  *ArbitratedExecutionPlan
 	)
-	if slotsEnabled {
+	if policy.Slot.AnyEnabled() {
 		store = NewSlotStoreWithOwner(layout.CPAMPRoot, layout.SlotsDir, layout.SlotStatePath, baseInfo.BaseEpoch, expectedUID, checkRootGID)
+	}
+	if policy.Slot.Arbitration {
 		plan, err = ArbitrateColdStart(ColdStartArbitrationInput{
 			Base:       baseInfo,
 			Store:      store,
@@ -187,6 +196,7 @@ func runNativeLauncher(opts LauncherCLIOptions, args []string, environ []string,
 	} else {
 		plan = &ArbitratedExecutionPlan{
 			Base:                    baseInfo,
+			Store:                   store,
 			SupervisorExecutable:    baseInfo.SupervisorExecutable,
 			ManagerExecutable:       baseInfo.ManagerExecutable,
 			IngressExecutable:       baseInfo.IngressExecutable,
@@ -219,8 +229,8 @@ func runNativeLauncher(opts LauncherCLIOptions, args []string, environ []string,
 	}
 
 	var cpaUID, cpaGID int
-	if slotsEnabled {
-		cpaUID, cpaGID, err = resolveNativeCPAIdentity(envMap, hooks.allowNonRoot)
+	if policy.PrivilegeSeparation.ResolveDedicatedCPAIdentity {
+		cpaUID, cpaGID, err = resolveNativeCPAIdentity(envMap, !policy.PrivilegeSeparation.RequireRootLauncher)
 		if err != nil {
 			return rollbackPreSupervision(FailureCodeSupervisorStartupFailed, err, nil)
 		}
@@ -234,13 +244,12 @@ func runNativeLauncher(opts LauncherCLIOptions, args []string, environ []string,
 		return rollbackPreSupervision(FailureCodeSupervisorStartupFailed, err, nil)
 	}
 
-	prepared, err := prepareNativeFilesystem(ctx, paths, layout, plan, cpaUID, cpaGID, slotsEnabled, envMap)
+	prepared, err := prepareNativeFilesystem(ctx, paths, layout, plan, cpaUID, cpaGID, policy, envMap)
 	if err != nil {
 		return rollbackPreSupervision(FailureCodeSupervisorStartupFailed, err, nil)
 	}
-	if !slotsEnabled {
-		prepared.SlotControlDisabled = true
-	}
+	prepared.Policy = policy
+	prepared.SlotControlDisabled = !policy.Slot.ControlIPC
 
 	timings := TimingConfig{
 		TrialWatchdogTimeout:     hooks.trialTimeout,
@@ -248,7 +257,8 @@ func runNativeLauncher(opts LauncherCLIOptions, args []string, environ []string,
 	}.withDefaults(getenv)
 
 	var ctrlSrv *SlotControlServer
-	if slotsEnabled {
+	if policy.Slot.ControlIPC {
+		slotCap := policy.Slot
 		ctrlSrv, err = StartSlotControlServer(SlotControlConfig{
 			ListenAddr:        paths.LauncherControlAddr,
 			Mode:              LauncherModeNative,
@@ -260,6 +270,7 @@ func runNativeLauncher(opts LauncherCLIOptions, args []string, environ []string,
 			TrialHold:         plan.TrialHold,
 			TrialTimeout:      timings.TrialWatchdogTimeout,
 			Store:             store,
+			SlotCapability:    &slotCap,
 			DestinationRoot:   filepath.Join(prepared.SupervisorDir, "destination"),
 			GatewayAuthDir:    prepared.GatewayAuthDir,
 			ArchiveAddrPolicy: hooks.archiveAddrPolicy,
@@ -432,7 +443,7 @@ func runNativeLauncher(opts LauncherCLIOptions, args []string, environ []string,
 		}
 	}
 
-	if slotsEnabled {
+	if policy.Slot.UpgradeWorker {
 		if err := configureUpgradeWorker(ctx, &supCfg); err != nil {
 			stopProvenanceLoop()
 			removeNativeChildStateFiles(paths.RunDir)
@@ -468,7 +479,7 @@ func prepareNativeFilesystem(
 	layout RuntimeLayout,
 	plan *ArbitratedExecutionPlan,
 	cpaUID, cpaGID int,
-	slotsEnabled bool,
+	policy LauncherRuntimePolicy,
 	envMap map[string]string,
 ) (*PreparedRuntime, error) {
 	privateDirs := []string{
@@ -498,18 +509,18 @@ func prepareNativeFilesystem(
 		if err := ensureNativeNonSymlinkDir(slotDir, 0o755); err != nil {
 			return nil, err
 		}
-		if slotsEnabled && os.Geteuid() == RootUID {
+		if policy.ShouldChownSlotDirectories(os.Geteuid()) {
 			_ = os.Chown(slotDir, RootUID, RootGID)
 		}
 		_ = os.Chmod(slotDir, 0o755)
 	}
 
 	explicitToken := strings.TrimSpace(envMap["CPAMP_RUNTIME_TOKEN"])
-	runtimeToken, err := prepareNativeSecretToken(paths.TokenFile, explicitToken, os.Geteuid())
+	runtimeToken, err := prepareNativeSecretToken(paths.TokenFile, explicitToken, policy.Trust.ExpectedOwnerUID, policy.ShouldChownSecretTokens(os.Geteuid()))
 	if err != nil {
 		return nil, err
 	}
-	launcherToken, err := prepareNativeSecretToken(paths.LauncherTokenFile, "", os.Geteuid())
+	launcherToken, err := prepareNativeSecretToken(paths.LauncherTokenFile, "", policy.Trust.ExpectedOwnerUID, policy.ShouldChownSecretTokens(os.Geteuid()))
 	if err != nil {
 		return nil, err
 	}
@@ -520,7 +531,7 @@ func prepareNativeFilesystem(
 
 	// Strip group/other permissions on top-level regular Manager files in DataDir before opening
 	// 0:cpaGID 0710 directory traversal so unprivileged CPA processes cannot read Manager files.
-	enablePrivSep := slotsEnabled && os.Geteuid() == RootUID && cpaUID > 0 && cpaGID > 0
+	enablePrivSep := policy.ShouldEnablePrivilegeSeparation(os.Geteuid(), cpaUID, cpaGID)
 	if err := tightenDataDirTopLevelRegularFiles(paths.DataDir, enablePrivSep); err != nil {
 		return nil, err
 	}
@@ -593,6 +604,8 @@ func prepareNativeFilesystem(
 		BaseVersion:             plan.Base.BaseVersion,
 		RunningSlot:             plan.ActiveSlot,
 		TrialHold:               plan.TrialHold,
+		SlotControlDisabled:     !policy.Slot.ControlIPC,
+		Policy:                  policy,
 	}, nil
 }
 
@@ -697,7 +710,7 @@ func ensureNativeNonSymlinkDir(dir string, mode fs.FileMode) error {
 	return nil
 }
 
-func prepareNativeSecretToken(tokenFile, explicitToken string, expectedOwnerUID int) (string, error) {
+func prepareNativeSecretToken(tokenFile, explicitToken string, expectedOwnerUID int, chownRoot bool) (string, error) {
 	var tok string
 	parentFD, _, dirErr := openNoFollowDirFD(filepath.Dir(tokenFile))
 	if dirErr != nil {
@@ -736,7 +749,7 @@ func prepareNativeSecretToken(tokenFile, explicitToken string, expectedOwnerUID 
 		}
 		tok = candidate
 	}
-	if os.Geteuid() == RootUID {
+	if chownRoot && os.Geteuid() == RootUID {
 		_ = os.Chown(tokenFile, RootUID, RootGID)
 	}
 	_ = os.Chmod(tokenFile, 0o600)

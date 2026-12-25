@@ -179,6 +179,7 @@ type PreparedRuntime struct {
 	RunningSlot             string
 	TrialHold               bool
 	SlotControlDisabled     bool
+	Policy                  LauncherRuntimePolicy
 	SupervisorGOMEMLIMIT    string
 	CPAGOMEMLIMIT           string
 }
@@ -194,7 +195,11 @@ func (p *PreparedRuntime) SupervisorEnv() []string {
 		"CPAMP_RUNTIME_CPA_ADDR=" + p.RuntimeCPAAddr,
 		"CPAMP_RUNTIME_CPA_LISTEN_LOOPBACK=1",
 	}
-	if p.CPAUID > 0 && p.CPAGID > 0 {
+	emitCPACredentials := p.CPAUID > 0 && p.CPAGID > 0
+	if p.Policy.Identity != "" {
+		emitCPACredentials = emitCPACredentials && p.Policy.ShouldEmitCPACredentials()
+	}
+	if emitCPACredentials {
 		env = append(env,
 			"CPAMP_RUNTIME_CPA_UID="+strconv.Itoa(p.CPAUID),
 			"CPAMP_RUNTIME_CPA_GID="+strconv.Itoa(p.CPAGID),

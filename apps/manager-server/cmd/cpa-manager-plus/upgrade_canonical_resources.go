@@ -119,7 +119,7 @@ func (u *upgradeCanonicalServer) initCanonicalResources(
 		runtimeClient = deps.Runtime
 		artifactClient = deps.Artifact
 		if cfg.EmbeddedRuntimeConfigured() {
-			tokenSource := runtimeservice.NewFileRuntimeTokenSource(cfg.RuntimeTokenFile)
+			tokenSource := runtimeservice.NewBoundedFileRuntimeTokenSource(cfg.RuntimeTokenFile)
 			if runtimeClient == nil {
 				runtimeClient = runtimeservice.NewEmbeddedClientWithTokenSource(cfg.RuntimeURL, tokenSource)
 			}
@@ -191,6 +191,8 @@ func (u *upgradeCanonicalServer) initCanonicalResources(
 			u.runtimeModeFor(u.targetMode),
 		).WithModeResolver(func() model.RuntimeMode {
 			return u.effectiveRuntimeMode(context.Background())
+		}).WithModeResolverContext(func(ctx context.Context) model.RuntimeMode {
+			return u.effectiveRuntimeMode(ctx)
 		}).WithProductCompleteProbe(func(ctx context.Context) (bool, error) {
 			op, err := u.loadCurrentOp(ctx)
 			return op.Stage == model.UpgradeStageComplete, err

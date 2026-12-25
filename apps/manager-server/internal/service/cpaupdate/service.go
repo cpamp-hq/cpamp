@@ -87,6 +87,7 @@ type Service struct {
 	artifact               BaselineArtifactClient
 	mode                   model.RuntimeMode
 	modeResolver           func() model.RuntimeMode
+	modeResolverCtx        func(context.Context) model.RuntimeMode
 	isProductComplete      func(context.Context) (bool, error)
 	source                 stableReleaseSource
 	now                    func() time.Time
@@ -110,6 +111,11 @@ func New(store Store, runtimeClient runtimeservice.RuntimeClient, mode model.Run
 
 func (s *Service) WithModeResolver(resolve func() model.RuntimeMode) *Service {
 	s.modeResolver = resolve
+	return s
+}
+
+func (s *Service) WithModeResolverContext(resolve func(context.Context) model.RuntimeMode) *Service {
+	s.modeResolverCtx = resolve
 	return s
 }
 
@@ -152,6 +158,51 @@ func (s *Service) currentMode() model.RuntimeMode {
 		return s.modeResolver()
 	}
 	return s.mode
+}
+
+func (s *Service) currentModeWithContext(ctx context.Context) model.RuntimeMode {
+	if s.modeResolverCtx != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		return s.modeResolverCtx(ctx)
+	}
+	return s.currentMode()
+}
+
+// CapabilitySummary returns the live runtime mode and whether managed CPA
+// prepare+activate updates are supported by the observed runtime supervisor.
+func (s *Service) CapabilitySummary(ctx context.Context) (runtimeMode string, supported bool, reason string) {
+	if s == nil {
+		return "unknown", false, "cpa_update_unconfigured"
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	mode := s.currentModeWithContext(probeCtx)
+	if !mode.IsValid() {
+		return "unknown", false, "runtime_mode_unknown"
+	}
+	if mode == model.RuntimeModeExternal {
+		return string(mode), false, "external_cpa"
+	}
+	if s.runtime == nil {
+		return string(mode), false, "runtime_unavailable"
+	}
+	observed, err := s.runtime.Status(probeCtx)
+	if err != nil {
+		return string(mode), false, "runtime_unavailable"
+	}
+	if !observed.Capabilities.Supports(model.RuntimeCapabilityPrepareUpdate) ||
+		!observed.Capabilities.Supports(model.RuntimeCapabilityActivateUpdate) {
+		return string(mode), false, "runtime_capability_unsupported"
+	}
+	if observed.ActiveGatewayArtifact == nil {
+		return string(mode), false, "active_artifact_unavailable"
+	}
+	return string(mode), true, "available"
 }
 
 func (s *Service) Status(ctx context.Context) (Status, error) {

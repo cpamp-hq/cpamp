@@ -176,6 +176,7 @@ type SlotControlConfig struct {
 	TrialHold         bool
 	TrialTimeout      time.Duration
 	Store             *SlotStore
+	SlotCapability    *SlotCapabilityPolicy
 	DestinationRoot   string
 	GatewayAuthDir    string
 	ArchiveAddrPolicy func(netip.Addr) bool
@@ -211,6 +212,9 @@ type SlotControlServer struct {
 
 // StartSlotControlServer binds the loopback control listener and starts serving in the background.
 func StartSlotControlServer(cfg SlotControlConfig) (*SlotControlServer, error) {
+	if cfg.SlotCapability != nil && !cfg.SlotCapability.ControlIPC {
+		return nil, errors.New("slot control server is disabled by slot capability policy")
+	}
 	if cfg.Store == nil {
 		return nil, errors.New("slot store is required for control server")
 	}

@@ -16,6 +16,7 @@ import (
 	managerconfigcontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/managerconfig"
 	modelpricecontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/modelprice"
 	monitoringcontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/monitoring"
+	nativeservicecontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/nativeservice"
 	panelcontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/panel"
 	proxycontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/proxy"
 	quotacooldowncontroller "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/quotacooldown"
@@ -51,10 +52,12 @@ func New(appCtx *app.Context) http.Handler {
 	mux := http.NewServeMux()
 	updates := &updatecheckcontroller.Handler{App: appCtx}
 	cpaUpdates := &cpaupdatecontroller.Handler{App: appCtx}
+	nativeServiceHandler := &nativeservicecontroller.Handler{App: appCtx}
 	mux.HandleFunc("/usage-service/updates", middleware.WithCORS(appCtx.Config, updates.Handle))
 	mux.HandleFunc("/usage-service/updates/", middleware.WithCORS(appCtx.Config, updates.Handle))
 	mux.HandleFunc("/usage-service/runtime/updates", middleware.WithCORS(appCtx.Config, cpaUpdates.Handle))
 	mux.HandleFunc("/usage-service/runtime/updates/", middleware.WithCORS(appCtx.Config, cpaUpdates.Handle))
+	mux.HandleFunc("/usage-service/background-service", middleware.WithCORS(appCtx.Config, nativeServiceHandler.Handle))
 	mux.HandleFunc("/health", middleware.WithCORS(appCtx.Config, healthHandler.Health))
 	// The legacy application is selected only after startup admission and
 	// initialization. Fresh and pending startup use separate handlers and must

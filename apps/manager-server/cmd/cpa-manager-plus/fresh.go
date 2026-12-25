@@ -581,7 +581,7 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 	alreadyExternal := isCommittedExternalStrategy(opened.Record.Operation.Strategy)
 	a.runtimeExternal = runtimeservice.NewExternalClientWithConnectionSource(externalConnection)
 	if cfg.EmbeddedRuntimeConfigured() && !alreadyExternal {
-		tokenSource := runtimeservice.NewFileRuntimeTokenSource(cfg.RuntimeTokenFile)
+		tokenSource := runtimeservice.NewBoundedFileRuntimeTokenSource(cfg.RuntimeTokenFile)
 		runtime = runtimeservice.NewEmbeddedClientWithTokenSource(cfg.RuntimeURL, tokenSource)
 		a.artifact = runtimeservice.NewArtifactClientWithTokenSource(cfg.RuntimeURL, tokenSource)
 	}
@@ -592,6 +592,8 @@ func newFreshApplication(opened *fresh.Opened, cfg config.Config, driver freshro
 		a.runtimeModeFor(opened.Record.Operation),
 	).WithArtifactClient(freshBaselineArtifactAdapter{app: a}).WithModeResolver(func() model.RuntimeMode {
 		return a.effectiveRuntimeMode(context.Background())
+	}).WithModeResolverContext(func(ctx context.Context) model.RuntimeMode {
+		return a.effectiveRuntimeMode(ctx)
 	}).WithProductCompleteProbe(func(ctx context.Context) (bool, error) {
 		op, err := a.current(ctx)
 		return op.ProductComplete, err

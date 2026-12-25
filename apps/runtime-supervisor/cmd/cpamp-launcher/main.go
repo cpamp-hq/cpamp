@@ -26,6 +26,7 @@ type launcherRuntimeHooks struct {
 	trialStabilizationWindow time.Duration
 	archiveAddrPolicy        func(netip.Addr) bool
 	archiveTLSRootCAs        *x509.CertPool
+	policyOverride           *LauncherRuntimePolicy
 }
 
 func main() {
@@ -39,16 +40,18 @@ func main() {
 }
 
 func checkLauncherExecutionPrivilege(mode string, hooks launcherRuntimeHooks) error {
-	if mode == LauncherModeNative && runtime.GOOS == "darwin" {
-		return nil
+	policy, err := ResolveLauncherRuntimePolicy(LauncherPolicyInput{
+		GOOS:           runtime.GOOS,
+		Mode:           mode,
+		EffectiveUID:   os.Geteuid(),
+		AllowNonLinux:  hooks.allowNonLinux,
+		AllowNonRoot:   hooks.allowNonRoot,
+		PolicyOverride: hooks.policyOverride,
+	})
+	if err != nil {
+		return err
 	}
-	if runtime.GOOS != "linux" && !hooks.allowNonLinux {
-		return errors.New("cpamp-launcher is only supported on linux")
-	}
-	if os.Geteuid() != RootUID && !hooks.allowNonRoot {
-		return fmt.Errorf("cpamp-launcher must run as root (euid 0, got %d)", os.Geteuid())
-	}
-	return nil
+	return policy.CheckExecutionPrivilege(runtime.GOOS, os.Geteuid(), hooks.allowNonLinux)
 }
 
 func runLauncherEntrypoint(args []string, environ []string, hooks launcherRuntimeHooks) error {
@@ -85,12 +88,20 @@ func runDockerLauncher(opts LauncherCLIOptions, args []string, environ []string,
 	envMap := environSliceToMap(environ)
 	getenv := func(k string) string { return envMap[k] }
 
-	expectedUID := RootUID
-	checkRootGID := true
-	if hooks.allowNonRoot && os.Geteuid() != RootUID {
-		expectedUID = os.Geteuid()
-		checkRootGID = false
+	policy, err := ResolveLauncherRuntimePolicy(LauncherPolicyInput{
+		GOOS:           runtime.GOOS,
+		Mode:           opts.Mode,
+		EffectiveUID:   os.Geteuid(),
+		EnvMap:         envMap,
+		AllowNonLinux:  hooks.allowNonLinux,
+		AllowNonRoot:   hooks.allowNonRoot,
+		PolicyOverride: hooks.policyOverride,
+	})
+	if err != nil {
+		return err
 	}
+	expectedUID := policy.Trust.ExpectedOwnerUID
+	checkRootGID := policy.Trust.CheckRootGID
 
 	baseInfo, err := ResolveBaseInstallation(opts, expectedUID, getenv)
 	if err != nil {
@@ -108,22 +119,42 @@ func runDockerLauncher(opts LauncherCLIOptions, args []string, environ []string,
 		return err
 	}
 
-	store := NewSlotStoreWithOwner(layout.CPAMPRoot, layout.SlotsDir, layout.SlotStatePath, baseInfo.BaseEpoch, expectedUID, checkRootGID)
-	plan, err := ArbitrateColdStart(ColdStartArbitrationInput{
-		Base:        baseInfo,
-		Store:       store,
-		DataDir:     layout.DataDir,
-		ManagerUID:  ManagerUID,
-		ManagerGID:  ManagerGID,
-		Args:        args,
-		Environ:     environ,
-		LogOut:      os.Stderr,
-	})
-	if err != nil {
-		return err
+	var (
+		store *SlotStore
+		plan  *ArbitratedExecutionPlan
+	)
+	if policy.Slot.AnyEnabled() {
+		store = NewSlotStoreWithOwner(layout.CPAMPRoot, layout.SlotsDir, layout.SlotStatePath, baseInfo.BaseEpoch, expectedUID, checkRootGID)
 	}
-	if plan.ExecTarget != nil {
-		return ExecuteProcessReplacement(plan.ExecTarget)
+	if policy.Slot.Arbitration {
+		plan, err = ArbitrateColdStart(ColdStartArbitrationInput{
+			Base:       baseInfo,
+			Store:      store,
+			DataDir:    layout.DataDir,
+			ManagerUID: ManagerUID,
+			ManagerGID: ManagerGID,
+			Args:       args,
+			Environ:    environ,
+			LogOut:     os.Stderr,
+		})
+		if err != nil {
+			return err
+		}
+		if plan.ExecTarget != nil {
+			return ExecuteProcessReplacement(plan.ExecTarget)
+		}
+	} else {
+		plan = &ArbitratedExecutionPlan{
+			Base:                    baseInfo,
+			Store:                   store,
+			SupervisorExecutable:    baseInfo.SupervisorExecutable,
+			ManagerExecutable:       baseInfo.ManagerExecutable,
+			IngressExecutable:       baseInfo.IngressExecutable,
+			CPAExecutable:           baseInfo.CPAExecutable,
+			SeedConfigPath:          baseInfo.SeedConfigPath,
+			SeedLineagePath:         baseInfo.SeedLineagePath,
+			CPAArtifactManifestPath: baseInfo.CPAArtifactManifestPath,
+		}
 	}
 
 	rollbackPreSupervision := func(failureCode string, dataDir string, cause error, ctrlSrv *SlotControlServer) error {
@@ -148,8 +179,10 @@ func runDockerLauncher(opts LauncherCLIOptions, args []string, environ []string,
 	}
 
 	controlAddr := envOrDefaultFromMap(envMap, "CPAMP_LAUNCHER_CONTROL_ADDR", DefaultLauncherControlAddr)
-	if _, err := ValidateLoopbackListenAddr(controlAddr); err != nil {
-		return rollbackPreSupervision(FailureCodeSupervisorStartupFailed, layout.DataDir, err, nil)
+	if policy.Slot.ControlIPC {
+		if _, err := ValidateLoopbackListenAddr(controlAddr); err != nil {
+			return rollbackPreSupervision(FailureCodeSupervisorStartupFailed, layout.DataDir, err, nil)
+		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
@@ -174,32 +207,39 @@ func runDockerLauncher(opts LauncherCLIOptions, args []string, environ []string,
 	if err != nil {
 		return rollbackPreSupervision(FailureCodeSupervisorStartupFailed, prepCfg.DataDir, err, nil)
 	}
+	prepared.Policy = policy
+	prepared.SlotControlDisabled = !policy.Slot.ControlIPC
 
 	timings := TimingConfig{
 		TrialWatchdogTimeout:     hooks.trialTimeout,
 		TrialStabilizationWindow: hooks.trialStabilizationWindow,
 	}.withDefaults(getenv)
 
-	ctrlSrv, err := StartSlotControlServer(SlotControlConfig{
-		ListenAddr:        controlAddr,
-		Mode:              LauncherModeDocker,
-		LauncherToken:     prepared.LauncherToken,
-		Base:              plan.Base,
-		RunningSlot:       plan.ActiveSlot,
-		DataDir:           prepared.DataDir,
-		ManagerUID:        prepared.ManagerUID,
-		TrialHold:         plan.TrialHold,
-		TrialTimeout:      timings.TrialWatchdogTimeout,
-		Store:             store,
-		DestinationRoot:   filepath.Join(prepared.SupervisorDir, "destination"),
-		GatewayAuthDir:    prepared.GatewayAuthDir,
-		ArchiveAddrPolicy: hooks.archiveAddrPolicy,
-		ArchiveTLSRootCAs: hooks.archiveTLSRootCAs,
-	})
-	if err != nil {
-		return rollbackPreSupervision(FailureCodeSupervisorStartupFailed, prepared.DataDir, err, nil)
+	var ctrlSrv *SlotControlServer
+	if policy.Slot.ControlIPC {
+		slotCap := policy.Slot
+		ctrlSrv, err = StartSlotControlServer(SlotControlConfig{
+			ListenAddr:        controlAddr,
+			Mode:              LauncherModeDocker,
+			LauncherToken:     prepared.LauncherToken,
+			Base:              plan.Base,
+			RunningSlot:       plan.ActiveSlot,
+			DataDir:           prepared.DataDir,
+			ManagerUID:        prepared.ManagerUID,
+			TrialHold:         plan.TrialHold,
+			TrialTimeout:      timings.TrialWatchdogTimeout,
+			Store:             store,
+			SlotCapability:    &slotCap,
+			DestinationRoot:   filepath.Join(prepared.SupervisorDir, "destination"),
+			GatewayAuthDir:    prepared.GatewayAuthDir,
+			ArchiveAddrPolicy: hooks.archiveAddrPolicy,
+			ArchiveTLSRootCAs: hooks.archiveTLSRootCAs,
+		})
+		if err != nil {
+			return rollbackPreSupervision(FailureCodeSupervisorStartupFailed, prepared.DataDir, err, nil)
+		}
+		prepared.LauncherControlAddr = ctrlSrv.BoundAddr()
 	}
-	prepared.LauncherControlAddr = ctrlSrv.BoundAddr()
 
 	supCfg := NewSupervisorConfig(prepared, environ)
 	supCfg.Timings = timings
@@ -233,8 +273,10 @@ func runDockerLauncher(opts LauncherCLIOptions, args []string, environ []string,
 		}
 	}
 
-	if err := configureUpgradeWorker(ctx, &supCfg); err != nil {
-		return rollbackPreSupervision(FailureCodeManagerStartupFailed, prepared.DataDir, err, ctrlSrv)
+	if policy.Slot.UpgradeWorker {
+		if err := configureUpgradeWorker(ctx, &supCfg); err != nil {
+			return rollbackPreSupervision(FailureCodeManagerStartupFailed, prepared.DataDir, err, ctrlSrv)
+		}
 	}
 	if err := configureBackfillReader(ctx, &supCfg); err != nil {
 		return rollbackPreSupervision(FailureCodeManagerStartupFailed, prepared.DataDir, err, ctrlSrv)

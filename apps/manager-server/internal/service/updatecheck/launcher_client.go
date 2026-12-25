@@ -257,7 +257,7 @@ func (c *LauncherClient) readToken() (string, error) {
 			HTTPStatus: http.StatusServiceUnavailable,
 		}
 	}
-	data, err := os.ReadFile(c.tokenFile)
+	data, err := readBoundedRegularTokenFile(c.tokenFile)
 	if err != nil {
 		return "", &SelfUpdateError{
 			Code:       "launcher_unavailable",

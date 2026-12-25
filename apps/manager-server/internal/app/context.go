@@ -24,6 +24,7 @@ import (
 	managerconfigsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/managerconfig"
 	modelpricesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/modelprice"
 	monitoringsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/monitoring"
+	nativeservicesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/nativeservice"
 	panelsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/panel"
 	proxysvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/proxy"
 	quotasnapshotsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/quotasnapshot"
@@ -56,6 +57,7 @@ var defaultPreActivateFenceTimeout = 15 * time.Second
 type Context struct {
 	UpdateCheckService *updatechecksvc.Service
 	CPAUpdateService   *cpaupdatesvc.Service
+	NativeService      *nativeservicesvc.Service
 	Config             config.Config
 	Store              *store.Store
 	Collector          *collector.Manager
@@ -268,7 +270,7 @@ func fromExisting(
 		authFileMutationCoordinator,
 		st,
 	)
-	return &Context{
+	appCtx := &Context{
 		UpdateCheckService:   updateCheckService,
 		Config:               cfg,
 		Store:                st,
@@ -301,6 +303,23 @@ func fromExisting(
 		PanelService:                   panelsvc.NewWithEdgeAuth(cfg.PanelPath, embeddedPanel, cfg.EdgeAuthSameOriginCookies),
 		AutomationRuntimeService:       runtimeService,
 	}
+	appCtx.NativeService = nativeservicesvc.New(nativeservicesvc.Options{
+		SlotCapability: func(ctx context.Context) nativeservicesvc.SlotCapabilitySnapshot {
+			if appCtx.UpdateCheckService == nil {
+				return nativeservicesvc.SlotCapabilitySnapshot{Supported: false, Reason: "slot_update_unconfigured"}
+			}
+			supported, reason := appCtx.UpdateCheckService.SlotUpdateCapability(ctx)
+			return nativeservicesvc.SlotCapabilitySnapshot{Supported: supported, Reason: reason}
+		},
+		CPACapability: func(ctx context.Context) nativeservicesvc.CPACapabilitySnapshot {
+			if appCtx.CPAUpdateService == nil {
+				return nativeservicesvc.CPACapabilitySnapshot{RuntimeMode: "unknown", Supported: false, Reason: "cpa_update_unconfigured"}
+			}
+			mode, supported, reason := appCtx.CPAUpdateService.CapabilitySummary(ctx)
+			return nativeservicesvc.CPACapabilitySnapshot{RuntimeMode: mode, Supported: supported, Reason: reason}
+		},
+	})
+	return appCtx
 }
 
 func sanitizeSnapshotVersionSegment(raw string) string {

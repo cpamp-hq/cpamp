@@ -125,6 +125,49 @@ func TestConfiguredIdentityRejectsRootAndDefaultManagerRemainsUnconfigured(t *te
 	}
 }
 
+func TestNewManagerWithPolicyDecouplesSameAccountAndPrivilegeSeparation(t *testing.T) {
+	sameAcct, err := NewManagerWithPolicy(nil, IdentityPolicy{Mode: IdentityModeSameAccount})
+	if err != nil {
+		t.Fatalf("NewManagerWithPolicy(same_account) error = %v", err)
+	}
+	if sameAcct == nil || sameAcct.childIdentity != nil {
+		t.Fatalf("same_account manager should have nil childIdentity, got %+v", sameAcct)
+	}
+
+	if mgr, err := NewManagerWithPolicy(nil, IdentityPolicy{
+		Mode:       IdentityModeSameAccount,
+		Credential: &ChildIdentity{UID: 10001, GID: 10001},
+	}); !errors.Is(err, ErrInvalidIdentity) || mgr != nil {
+		t.Fatalf("same_account with credential = %v, %v; want ErrInvalidIdentity", mgr, err)
+	}
+
+	if mgr, err := NewManagerWithPolicy(nil, IdentityPolicy{
+		Mode: IdentityModePrivilegeSeparated,
+	}); !errors.Is(err, ErrInvalidIdentity) || mgr != nil {
+		t.Fatalf("privilege_separated without credential = %v, %v; want ErrInvalidIdentity", mgr, err)
+	}
+
+	privMgr, err := NewManagerWithPolicy(nil, IdentityPolicy{
+		Mode:       IdentityModePrivilegeSeparated,
+		Credential: &ChildIdentity{UID: 10001, GID: 10001},
+	})
+	if runtime.GOOS == "linux" {
+		if !SupportsCredentialSwitching() {
+			t.Fatalf("expected SupportsCredentialSwitching() == true on linux")
+		}
+		if err != nil || privMgr == nil || privMgr.childIdentity == nil || *privMgr.childIdentity != (ChildIdentity{UID: 10001, GID: 10001}) {
+			t.Fatalf("linux privilege_separated manager = %+v, %v", privMgr, err)
+		}
+	} else {
+		if SupportsCredentialSwitching() {
+			t.Fatalf("expected SupportsCredentialSwitching() == false on %s", runtime.GOOS)
+		}
+		if !errors.Is(err, ErrInvalidIdentity) || privMgr != nil {
+			t.Fatalf("non-linux privilege_separated = %v, %v; want ErrInvalidIdentity", privMgr, err)
+		}
+	}
+}
+
 func TestBeforeSpawnRunsOnlyAtEligibleSpawnBoundary(t *testing.T) {
 	var observations int
 	manager := NewManager(func(StartSpec) error { observations++; return nil })

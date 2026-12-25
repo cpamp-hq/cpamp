@@ -47,6 +47,45 @@ func (identity ChildIdentity) validate() error {
 	return nil
 }
 
+// IdentityMode explicitly distinguishes same-account child execution from
+// privilege-separated credential switching so callers do not infer identity
+// policy from platform or unrelated capabilities.
+type IdentityMode string
+
+const (
+	IdentityModeSameAccount        IdentityMode = "same_account"
+	IdentityModePrivilegeSeparated IdentityMode = "privilege_separated"
+)
+
+// IdentityPolicy configures CPA child identity handling explicitly.
+type IdentityPolicy struct {
+	Mode       IdentityMode
+	Credential *ChildIdentity
+}
+
+func (policy IdentityPolicy) validate() error {
+	switch policy.Mode {
+	case IdentityModeSameAccount:
+		if policy.Credential != nil {
+			return fmt.Errorf("%w: same_account policy must not supply credential overrides", ErrInvalidIdentity)
+		}
+		return nil
+	case IdentityModePrivilegeSeparated:
+		if policy.Credential == nil {
+			return fmt.Errorf("%w: privilege_separated policy requires a non-nil credential", ErrInvalidIdentity)
+		}
+		if err := policy.Credential.validate(); err != nil {
+			return err
+		}
+		if !SupportsCredentialSwitching() {
+			return fmt.Errorf("%w: credential switching is unsupported on this platform", ErrInvalidIdentity)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: unsupported identity mode %q", ErrInvalidIdentity, policy.Mode)
+	}
+}
+
 type State string
 
 const (
@@ -114,6 +153,20 @@ func NewManagerWithIdentity(beforeSpawn func(StartSpec) error, identity ChildIde
 		return nil, err
 	}
 	return &Manager{beforeSpawn: beforeSpawn, childIdentity: &identity}, nil
+}
+
+// NewManagerWithPolicy creates a Manager using an explicit IdentityPolicy.
+// Same-account mode runs without credential switching on any OS;
+// privilege-separated mode validates the credential and fails closed when the
+// platform does not support credential switching.
+func NewManagerWithPolicy(beforeSpawn func(StartSpec) error, policy IdentityPolicy) (*Manager, error) {
+	if err := policy.validate(); err != nil {
+		return nil, err
+	}
+	if policy.Mode == IdentityModeSameAccount {
+		return NewManager(beforeSpawn), nil
+	}
+	return NewManagerWithIdentity(beforeSpawn, *policy.Credential)
 }
 
 // StopTarget is an opaque reservation for the exact child owned when Stop was

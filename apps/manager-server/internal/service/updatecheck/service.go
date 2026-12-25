@@ -86,6 +86,7 @@ type Service struct {
 	hostOS                      string
 	slotArch                    string
 	activateTimeout             time.Duration
+	slotCapConfig               atomic.Pointer[slotCapabilityConfig]
 
 	asyncMu                  sync.Mutex
 	activationStatePath      string
@@ -152,6 +153,7 @@ func New(store Store, current, commit string, automatic bool) *Service {
 		}}}
 	defaultNow := time.Now
 	svc.nowFn.Store(&defaultNow)
+	svc.publishSlotCapConfigLocked()
 	return svc
 }
 func (s *Service) load(ctx context.Context) error {

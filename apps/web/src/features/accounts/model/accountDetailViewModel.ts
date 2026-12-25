@@ -43,7 +43,6 @@ import {
 } from './accountQuotaWindowDefinitions';
 import type { WindowUsageForecast } from './estimateWindowUsage';
 import {
-  requiresConfirmedQuotaLifecycle,
   resolveAccountQuotaWindowUsageAndForecast,
   type AccountQuotaForecastState,
 } from './accountQuotaWindowUsagePresentation';
@@ -650,10 +649,7 @@ const buildQuotaWindows = (
       windowUsageByKey
     );
     const trustedCurrentUsage =
-      !usagePresentation.hasTrustedCurrentActual &&
-      (window.snapshotUnavailable === true || requiresConfirmedQuotaLifecycle(row.provider))
-        ? null
-        : usagePresentation.currentUsage;
+      window.snapshotUnavailable === true ? null : usagePresentation.currentUsage;
     return {
       ...window,
       providerWindowId: usagePresentation.providerWindowId,

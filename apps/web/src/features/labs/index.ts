@@ -46,7 +46,12 @@ export {
   setLabEnabled,
 } from './api';
 
-export { useLabsStore, type LabsRequestContext, type LabsStoreState } from './useLabsStore';
+export {
+  useLabsStore,
+  type LabsRequestContext,
+  type LabsSessionIdentity,
+  type LabsStoreState,
+} from './useLabsStore';
 
 export {
   LabsAuthorityContext,

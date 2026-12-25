@@ -550,6 +550,101 @@ describe('useLabsStore authoritative state & CAS conflict recovery', () => {
       expect(configRes.error.refreshed).toBe(false);
     }
   });
+
+  it('prevents a late PUT response from regressing a newer GET revision and orders equal-revision detail GETs', async () => {
+    const rev3Disabled = makeState({
+      id: 'demo-page',
+      enabled: false,
+      effective: false,
+      revision: 3,
+      runtime_state: 'stopped',
+    });
+    const rev4Enabled = makeState({
+      id: 'demo-page',
+      enabled: true,
+      effective: true,
+      revision: 4,
+      runtime_state: 'running',
+    });
+    const rev5Disabled = makeState({
+      id: 'demo-page',
+      enabled: false,
+      effective: false,
+      revision: 5,
+      runtime_state: 'stopped',
+    });
+    const rev5Running = makeState({
+      id: 'demo-page',
+      enabled: false,
+      effective: false,
+      revision: 5,
+      runtime_state: 'degraded',
+    });
+
+    let resolveLatePut!: (value: LabFeatureState) => void;
+    const latePutPromiseInner = new Promise<LabFeatureState>((resolve) => {
+      resolveLatePut = resolve;
+    });
+    let resolveOlderDetail!: (value: LabFeatureState) => void;
+    const olderDetailInner = new Promise<LabFeatureState>((resolve) => {
+      resolveOlderDetail = resolve;
+    });
+    let detailCall = 0;
+    let listCall = 0;
+
+    const get = vi.fn((resource: string) => {
+      if (resource === 'labs') {
+        listCall += 1;
+        return Promise.resolve({ features: [listCall === 1 ? rev3Disabled : rev5Disabled] });
+      }
+      if (resource === 'labs/demo-page') {
+        detailCall += 1;
+        if (detailCall === 1) return olderDetailInner;
+        return Promise.resolve(rev5Running);
+      }
+      return Promise.reject(new PublicApiError('http', 404));
+    });
+    const put = vi.fn(() => latePutPromiseInner);
+
+    const token = useLabsStore.getState().activateScope('/console|1|monotonic-put-test');
+    const ctx: LabsRequestContext = {
+      scopeKey: '/console|1|monotonic-put-test',
+      sessionToken: token,
+      client: {
+        get: get as unknown as PublicApiClient['get'],
+        post: vi.fn(),
+        put: put as unknown as PublicApiClient['put'],
+      },
+      credential: ADMIN_CREDENTIAL,
+    };
+
+    await useLabsStore.getState().loadFeatures(ctx);
+    expect(useLabsStore.getState().featuresById['demo-page']?.revision).toBe(3);
+
+    // Start PUT that commits rev 4 on backend, then stalls in transit
+    const latePutPromise = useLabsStore.getState().setFeatureEnabled(ctx, 'demo-page', true);
+
+    // Another session disables at rev 5; forced GET publishes rev 5 first
+    await useLabsStore.getState().loadFeatures(ctx, { force: true });
+    expect(useLabsStore.getState().featuresById['demo-page']?.revision).toBe(5);
+    expect(useLabsStore.getState().featuresById['demo-page']?.enabled).toBe(false);
+
+    // Late rev-4 PUT response arrives after rev-5 GET: must NOT regress store to rev 4
+    resolveLatePut(rev4Enabled);
+    await latePutPromise;
+    expect(useLabsStore.getState().featuresById['demo-page']?.revision).toBe(5);
+    expect(useLabsStore.getState().featuresById['demo-page']?.enabled).toBe(false);
+    expect(useLabsStore.getState().featuresById['demo-page']?.effective).toBe(false);
+
+    // Equal-revision ordering: older detail GET starts first, newer detail GET resolves first
+    const olderDetailPromise = useLabsStore.getState().refreshFeature(ctx, 'demo-page');
+    await useLabsStore.getState().refreshFeature(ctx, 'demo-page');
+    expect(useLabsStore.getState().featuresById['demo-page']?.runtime_state).toBe('degraded');
+
+    resolveOlderDetail(rev5Disabled);
+    await olderDetailPromise;
+    expect(useLabsStore.getState().featuresById['demo-page']?.runtime_state).toBe('degraded');
+  });
 });
 
 describe('Labs manual feedback template sanitization', () => {

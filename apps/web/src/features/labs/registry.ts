@@ -8,6 +8,7 @@ import type {
   LabSlotRenderProps,
   ResolvedLabSlot,
 } from './types';
+import { PROXY_DIRECTORY_FEATURE, PROXY_DIRECTORY_SLOT } from './proxyDirectorySlot';
 
 /**
  * Matches Manager Server `labsrepo.ValidFeatureID`:
@@ -31,7 +32,7 @@ export function isValidLabSlotId(slotId: string): boolean {
 }
 
 export function buildLabRoutePath(featureId: string): string {
-  return `/labs/${featureId}`;
+  return `/labs/${featureId === PROXY_DIRECTORY_FEATURE ? 'proxy-directory' : featureId}`;
 }
 
 export function buildLabNavId(featureId: string): string {
@@ -137,6 +138,9 @@ export function createLabRegistry(manifests: readonly LabFeatureManifest[] = [])
     ordered.push(manifest);
 
     if (manifest.routePath) {
+      if (byRoute.has(manifest.routePath)) {
+        throw new Error(`Duplicate Lab route: ${manifest.routePath}`);
+      }
       byRoute.set(manifest.routePath, manifest);
     }
 
@@ -201,11 +205,21 @@ export function createLabRegistry(manifests: readonly LabFeatureManifest[] = [])
   });
 }
 
-/**
- * Production compile-time Labs registry.
- * L1 intentionally ships empty (matching Manager Server `DefaultRegistry()`).
- */
-export const DEFAULT_LABS_REGISTRY: LabRegistry = createLabRegistry([]);
+/** Production compile-time Labs registry. Features are inactive until the Manager enables them. */
+export const DEFAULT_LABS_REGISTRY: LabRegistry = createLabRegistry([
+  {
+    id: PROXY_DIRECTORY_FEATURE,
+    lifecycle: 'experimental',
+    kind: 'composite',
+    nameKey: 'labs.proxy_directory.title',
+    shortNameKey: 'labs.proxy_directory.short_title',
+    descriptionKey: 'labs.proxy_directory.description',
+    dataExitNoteKey: 'labs.proxy_directory.data_exit_note',
+    slotId: PROXY_DIRECTORY_SLOT,
+    loadComponent: () => import('./proxyDirectory/ProxyDirectoryPage'),
+    loadSlotComponent: () => import('./proxyDirectory/ProxyUrlCombobox'),
+  },
+]);
 
 /**
  * Projects sidebar navigation entries for page-capable Lab features that are

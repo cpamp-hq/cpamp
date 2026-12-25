@@ -83,6 +83,7 @@ class LabsFeatureErrorBoundary extends Component<
 export interface LabsRouteGateProps {
   readonly featureId: string;
   readonly subpath?: string;
+  readonly unregisteredPath?: boolean;
 }
 
 function resolveGateStatus(featureState: LabFeatureState | undefined) {
@@ -101,7 +102,7 @@ function resolveGateStatus(featureState: LabFeatureState | undefined) {
  * unsupported, unconfigured, unknown, or errored; renders an explicit status
  * surface with a direct action to `/labs/settings`.
  */
-export function LabsRouteGate({ featureId, subpath = '' }: LabsRouteGateProps) {
+export function LabsRouteGate({ featureId, subpath = '', unregisteredPath }: LabsRouteGateProps) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const authority = useLabsAuthority();
@@ -136,8 +137,8 @@ export function LabsRouteGate({ featureId, subpath = '' }: LabsRouteGateProps) {
     );
   }
 
-  const manifest = authority.registry.get(featureId);
-  const featureState = authority.featuresById[featureId];
+  const manifest = unregisteredPath ? undefined : authority.registry.get(featureId);
+  const featureState = unregisteredPath ? undefined : authority.featuresById[featureId];
 
   if ((authority.status === 'idle' || authority.status === 'loading') && !featureState) {
     return (

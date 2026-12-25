@@ -212,9 +212,9 @@ func NewRegistry(defs ...FeatureDefinition) (*Registry, error) {
 }
 
 // DefaultRegistry returns the production compile-time Labs registry.
-// L1 intentionally registers zero default-enabled product experiments.
+// Product experiments, including the proxy directory, are opt-in by default.
 func DefaultRegistry() *Registry {
-	reg, err := NewRegistry()
+	reg, err := NewRegistry(proxyDirectoryDefinition())
 	if err != nil {
 		panic(err)
 	}
@@ -522,6 +522,12 @@ func (s *Service) evaluate(
 		}
 	case supportReason != "":
 		reason = supportReason
+	}
+
+	// The directory has no feature config. Do not echo unexpected data from
+	// this setting, even when a modified record makes the feature ineffective.
+	if def.ID == ProxyDirectoryFeatureID {
+		cfg = json.RawMessage("{}")
 	}
 
 	return FeatureState{

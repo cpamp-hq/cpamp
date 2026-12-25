@@ -1,4 +1,5 @@
 import { Navigate } from 'react-router-dom';
+import { useLabsAuthority } from './LabsAuthorityContext';
 import { LabsRouteGate } from './LabsRouteGate';
 import { LabsSettingsPage } from './LabsSettingsPage';
 import { LABS_ROOT_ROUTE, LABS_SETTINGS_ROUTE } from './registry';
@@ -13,6 +14,7 @@ export interface LabsRouteViewProps {
  * Keeps Labs UI out of Full Web's initial bootstrap bundle and out of Panel Lite.
  */
 export function LabsRouteView({ routePath }: LabsRouteViewProps) {
+  const authority = useLabsAuthority();
   const normalized = routePath.replace(/\/+$/, '') || '/';
 
   if (normalized === LABS_ROOT_ROUTE) {
@@ -28,7 +30,13 @@ export function LabsRouteView({ routePath }: LabsRouteViewProps) {
     const slashIdx = remainder.indexOf('/');
     const featureId = slashIdx === -1 ? remainder : remainder.slice(0, slashIdx);
     const subpath = slashIdx === -1 ? '' : remainder.slice(slashIdx + 1);
-    return <LabsRouteGate featureId={featureId} subpath={subpath} />;
+    const manifest = authority?.registry.getPageFeatureByPath(normalized);
+    // Only the canonical slug (not an alternate spelling of the feature ID)
+    // can resolve to a registered page.
+    if (!manifest && authority?.registry.has(featureId)) {
+      return <LabsRouteGate featureId={featureId} subpath={subpath} unregisteredPath />;
+    }
+    return <LabsRouteGate featureId={manifest?.id ?? featureId} subpath={subpath} />;
   }
 
   return <Navigate to={LABS_SETTINGS_ROUTE} replace />;

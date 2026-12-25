@@ -30,6 +30,7 @@ const (
 type SubRouteHandler func(w http.ResponseWriter, r *http.Request, subpath string)
 
 type registeredSubRoute struct {
+	featureID        string
 	handler          SubRouteHandler
 	requireEffective bool
 }
@@ -55,6 +56,10 @@ func New(service *labssvc.Service) *Handler {
 // by Service.RequireEffective and fail closed with 409 lab_feature_disabled
 // whenever the feature is not effective.
 func (h *Handler) RegisterSubRoute(featureID string, handler SubRouteHandler, requireEffective bool) error {
+	return h.registerSubRoute(featureID, featureID, handler, requireEffective)
+}
+
+func (h *Handler) registerSubRoute(slug, featureID string, handler SubRouteHandler, requireEffective bool) error {
 	if h == nil || h.service == nil {
 		return errors.New("labs controller service is unavailable")
 	}
@@ -66,10 +71,11 @@ func (h *Handler) RegisterSubRoute(featureID string, handler SubRouteHandler, re
 	}
 	h.subMu.Lock()
 	defer h.subMu.Unlock()
-	if _, exists := h.subRoutes[featureID]; exists {
-		return fmt.Errorf("labs sub-route already registered for %q", featureID)
+	if _, exists := h.subRoutes[slug]; exists {
+		return fmt.Errorf("labs sub-route already registered for %q", slug)
 	}
-	h.subRoutes[featureID] = registeredSubRoute{
+	h.subRoutes[slug] = registeredSubRoute{
+		featureID:        featureID,
 		handler:          handler,
 		requireEffective: requireEffective,
 	}
@@ -237,22 +243,21 @@ func (h *Handler) handleSetConfig(w http.ResponseWriter, r *http.Request, id str
 	writeJSON(w, http.StatusOK, state)
 }
 
-func (h *Handler) handleSubRoute(w http.ResponseWriter, r *http.Request, id, subpath string) {
-	if !h.service.HasFeature(id) {
-		closeUnreadBody(w, r)
-		writeError(w, http.StatusNotFound, "lab_feature_not_found", "unknown lab feature")
-		return
-	}
+func (h *Handler) handleSubRoute(w http.ResponseWriter, r *http.Request, slug, subpath string) {
 	h.subMu.RLock()
-	route, ok := h.subRoutes[id]
+	route, ok := h.subRoutes[slug]
 	h.subMu.RUnlock()
 	if !ok || route.handler == nil {
 		closeUnreadBody(w, r)
+		if !h.service.HasFeature(slug) {
+			writeError(w, http.StatusNotFound, "lab_feature_not_found", "unknown lab feature")
+			return
+		}
 		writeError(w, http.StatusNotFound, "not_found", "not found")
 		return
 	}
 	if route.requireEffective {
-		if _, err := h.service.RequireEffective(r.Context(), id); err != nil {
+		if _, err := h.service.RequireEffective(r.Context(), route.featureID); err != nil {
 			closeUnreadBody(w, r)
 			writeServiceError(w, err)
 			return
@@ -561,16 +566,23 @@ func hasUnsupportedContentEncoding(header http.Header) bool {
 // decodeExactJSONObject enforces an exact set of object keys while rejecting
 // duplicate keys, unknown keys, null, non-objects, and trailing tokens.
 func decodeExactJSONObject(body []byte, allowedKeys ...string) (map[string]json.RawMessage, bool) {
+	return decodeJSONObject(body, allowedKeys)
+}
+
+func decodeJSONObject(body []byte, required []string, optional ...string) (map[string]json.RawMessage, bool) {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	tok, err := dec.Token()
 	if err != nil || tok != json.Delim('{') {
 		return nil, false
 	}
-	allowed := make(map[string]struct{}, len(allowedKeys))
-	for _, k := range allowedKeys {
+	allowed := make(map[string]struct{}, len(required)+len(optional))
+	for _, k := range required {
 		allowed[k] = struct{}{}
 	}
-	out := make(map[string]json.RawMessage, len(allowedKeys))
+	for _, k := range optional {
+		allowed[k] = struct{}{}
+	}
+	out := make(map[string]json.RawMessage, len(allowed))
 	for dec.More() {
 		keyTok, err := dec.Token()
 		key, ok := keyTok.(string)
@@ -593,8 +605,10 @@ func decodeExactJSONObject(body []byte, allowedKeys ...string) (map[string]json.
 	if err != nil || endTok != json.Delim('}') {
 		return nil, false
 	}
-	if len(out) != len(allowedKeys) {
-		return nil, false
+	for _, k := range required {
+		if _, found := out[k]; !found {
+			return nil, false
+		}
 	}
 	if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
 		return nil, false

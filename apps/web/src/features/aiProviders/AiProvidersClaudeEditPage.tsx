@@ -14,6 +14,7 @@ import { useEdgeSwipeBack } from '@/hooks/useEdgeSwipeBack';
 import { SecondaryScreenShell } from '@/components/common/SecondaryScreenShell';
 import { usePageTransitionLayer } from '@/components/common/PageTransitionLayer';
 import { apiCallApi, getApiCallErrorMessage } from '@/services/api';
+import { ProxyUrlLabInput } from '@/features/labs/proxyDirectorySlot';
 import { useNotificationStore } from '@/stores';
 import { normalizeAuthIndex } from '@/utils/authIndex';
 import { areStringArraysEqual } from '@/utils/compare';
@@ -44,6 +45,7 @@ export function AiProvidersClaudeEditPage() {
   const { showNotification } = useNotificationStore();
   const {
     hasIndexParam,
+    editIndex,
     invalidIndexParam,
     invalidIndex,
     disableControls,
@@ -389,11 +391,15 @@ export function AiProvidersClaudeEditPage() {
               onChange={(e) => setForm((prev) => ({ ...prev, baseUrl: e.target.value }))}
               disabled={saving || disableControls || isTesting}
             />
-            <Input
+            <ProxyUrlLabInput
+              allowCredentials
+              allowEmptyGlobalFallback
+              instanceKey={String(editIndex ?? 'new')}
+              active={isCurrentLayer}
               label={t('ai_providers.claude_add_modal_proxy_label')}
               value={form.proxyUrl ?? ''}
-              onChange={(e) => setForm((prev) => ({ ...prev, proxyUrl: e.target.value }))}
-              hint={t('ai_providers.model_discovery_proxy_version_hint')}
+              onChange={(value) => setForm((prev) => ({ ...prev, proxyUrl: value }))}
+              helperText={t('ai_providers.model_discovery_proxy_version_hint')}
               disabled={saving || disableControls || isTesting}
             />
             <HeaderInputList

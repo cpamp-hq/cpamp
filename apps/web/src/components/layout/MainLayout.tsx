@@ -925,7 +925,7 @@ function MainLayoutContent({
     const remainder = currentPath.slice('/labs/'.length);
     const featureId = remainder.split('/')[0] ?? '';
     if (!featureId || featureId === 'settings') return null;
-    const manifest = labsAuthority.registry.get(featureId);
+    const manifest = labsAuthority.registry.getPageFeatureByPath(currentPath);
     return manifest ? t(manifest.nameKey, { defaultValue: manifest.id }) : featureId;
   })();
   const standaloneRouteLabel =

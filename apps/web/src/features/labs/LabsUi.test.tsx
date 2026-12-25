@@ -15,7 +15,6 @@ import {
   buildLabNavId,
   buildLabRoutePath,
   createLabRegistry,
-  DEFAULT_LABS_REGISTRY,
 } from './registry';
 import type { LabFeatureState, LabPageProps, LabRegistry, LabSlotRenderProps } from './types';
 import { useLabsStore } from './useLabsStore';
@@ -192,7 +191,7 @@ describe('LabsSettingsPage, LabsRouteGate, LabsRouteView, and LabSlot', () => {
     vi.unstubAllGlobals();
   });
 
-  it('renders restrained empty state with no global master switch when default registry is empty', async () => {
+  it('renders a restrained empty state with no global master switch for an empty registry', async () => {
     const fake = createFakeLabsClient([]);
     await act(async () => {
       renderer = create(
@@ -201,7 +200,7 @@ describe('LabsSettingsPage, LabsRouteGate, LabsRouteView, and LabSlot', () => {
             client={fake.client}
             credential="cmp_admin_secret"
             scopeKey="/console|1|cmp_admin_secret"
-            registry={DEFAULT_LABS_REGISTRY}
+            registry={createLabRegistry()}
           >
             <LabsSettingsPage />
           </LabsAuthorityProvider>

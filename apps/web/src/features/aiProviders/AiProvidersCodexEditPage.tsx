@@ -17,6 +17,7 @@ import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 import { SecondaryScreenShell } from '@/components/common/SecondaryScreenShell';
 import { usePageTransitionLayer } from '@/components/common/PageTransitionLayer';
 import { modelsApi, providersApi, apiCallApi, getApiCallErrorMessage } from '@/services/api';
+import { ProxyUrlLabInput } from '@/features/labs/proxyDirectorySlot';
 import { useAuthStore, useConfigStore, useNotificationStore } from '@/stores';
 import {
   coolingPolicyFromOverride,
@@ -884,11 +885,15 @@ export function AiProvidersCodexEditPage() {
               disabled={disableControls || saving}
               id="codex-page-cooling-policy"
             />
-            <Input
+            <ProxyUrlLabInput
+              allowCredentials
+              allowEmptyGlobalFallback
+              instanceKey={String(editIndex ?? 'new')}
+              active={isCurrentLayer}
               label={t('ai_providers.codex_add_modal_proxy_label')}
               value={form.proxyUrl ?? ''}
-              onChange={(e) => setForm((prev) => ({ ...prev, proxyUrl: e.target.value }))}
-              hint={t('ai_providers.model_discovery_proxy_version_hint')}
+              onChange={(value) => setForm((prev) => ({ ...prev, proxyUrl: value }))}
+              helperText={t('ai_providers.model_discovery_proxy_version_hint')}
               disabled={disableControls || saving}
             />
             <HeaderInputList

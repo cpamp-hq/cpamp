@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, type ReactNode } from 'react';
-import type { FullWebCredential, PublicApiClient } from '@/fullweb/publicApi';
+import { PublicApiError, type FullWebCredential, type PublicApiClient } from '@/fullweb/publicApi';
 import { LabsAuthorityContext, type LabsAuthorityContextValue } from './LabsAuthorityContext';
 import { DEFAULT_LABS_REGISTRY } from './registry';
 import type { LabFeatureState, LabRegistry, LabsMutationError } from './types';
@@ -141,12 +141,37 @@ export function LabsAuthorityProvider({
           .getState()
           .setFeatureConfig(session, featureId, config, expectedRevision);
       },
+      requestForFeature: async <T,>(
+        featureId: string,
+        revision: number,
+        request: (client: PublicApiClient, credential: FullWebCredential) => Promise<T>
+      ): Promise<T> => {
+        const active = () => {
+          const state = useLabsStore.getState();
+          const feature = state.featuresById[featureId];
+          return !!session && state.sessionToken === session.sessionToken &&
+            state.activationId === activationId && feature?.effective === true &&
+            feature.revision === revision;
+        };
+        if (!session || !active()) throw new PublicApiError('routing_unavailable');
+        try {
+          const result = await request(session.client, session.credential);
+          if (!active()) throw new PublicApiError('routing_unavailable');
+          return result;
+        } catch (error) {
+          if (!active()) throw new PublicApiError('routing_unavailable');
+          if (error instanceof PublicApiError && error.kind === 'authentication' && error.status === 401) {
+            session.onUnauthorized?.();
+          }
+          throw error;
+        }
+      },
       clearMutationError: (featureId: string) => {
         if (!session) return;
         useLabsStore.getState().clearMutationError(session, featureId);
       },
     };
-  }, [activeSession]);
+  }, [activationId, activeSession]);
 
   const value = useMemo<LabsAuthorityContextValue | null>(() => {
     if (!available) return null;

@@ -47,7 +47,7 @@ func openServiceRepo(t *testing.T) labsrepo.Repository {
 	return labsrepo.New(db)
 }
 
-func TestDefaultRegistryHasZeroFeaturesAndUnknownFailClosed(t *testing.T) {
+func TestDefaultRegistryIsOptInAndUnknownFailClosed(t *testing.T) {
 	baseRepo := openServiceRepo(t)
 	spy := &spyRepo{Repository: baseRepo}
 	svc := New(spy, DefaultRegistry())
@@ -57,9 +57,11 @@ func TestDefaultRegistryHasZeroFeaturesAndUnknownFailClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
-	if list == nil || len(list) != 0 {
-		t.Fatalf("expected non-nil empty list, got %#v", list)
+	if len(list) != 1 || list[0].ID != ProxyDirectoryFeatureID || list[0].Enabled || list[0].Effective ||
+		!list[0].Configured || list[0].Revision != 0 || list[0].Kind != KindComposite {
+		t.Fatalf("expected the disabled proxy directory, got %#v", list)
 	}
+	spy.calls.Store(0)
 
 	if _, err := svc.Get(ctx, "unknown_feature"); !errors.Is(err, ErrUnknownFeature) {
 		t.Fatalf("Get unknown: want ErrUnknownFeature, got %v", err)
@@ -74,7 +76,7 @@ func TestDefaultRegistryHasZeroFeaturesAndUnknownFailClosed(t *testing.T) {
 		t.Fatalf("RequireEffective unknown: want ErrUnknownFeature, got %v", err)
 	}
 	if spy.calls.Load() != 0 {
-		t.Fatalf("expected zero repository calls for unknown/empty operations, got %d", spy.calls.Load())
+		t.Fatalf("expected zero repository calls for unknown features, got %d", spy.calls.Load())
 	}
 }
 

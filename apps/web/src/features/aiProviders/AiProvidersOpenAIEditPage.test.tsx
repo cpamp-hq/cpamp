@@ -2,6 +2,7 @@ import { createElement, type ReactNode } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { OpenAIFormState } from '@/components/providers/types';
+import { createHostProxySlotFixture, SELECTED_PROXY } from '@/features/labs/hostProxySlotFixture';
 
 const mocks = vi.hoisted(() => ({
   context: null as unknown,
@@ -238,6 +239,34 @@ describe('AiProvidersOpenAIEditPage keyless connectivity', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
   });
+  it('updates only the selected OpenAI key proxy and retains both row drafts across toggles', async () => {
+    const fixture = createHostProxySlotFixture();
+    const context = buildContext([
+      { apiKey: 'first', proxyUrl: 'http://first.example:8080' },
+      { apiKey: 'second', proxyUrl: 'http://second.example:8080' },
+    ]);
+    mocks.context = context;
+    const page = <fixture.Harness><AiProvidersOpenAIEditPage /></fixture.Harness>;
+    let renderer!: ReactTestRenderer;
+    await act(async () => { renderer = create(page); });
+    const proxyInputs = () => renderer.root.findAllByType('input').filter((node) => node.props.placeholder === 'ai_providers.openai_proxy_placeholder');
+    expect(proxyInputs().map((node) => node.props.value)).toEqual(['http://first.example:8080', 'http://second.example:8080']);
+    expect(fixture.load).not.toHaveBeenCalled();
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'proxy-slot-toggle' }).props.onClick());
+    const slots = renderer.root.findAllByProps({ 'data-testid': 'proxy-slot-select' });
+    expect(slots.map((slot) => slot.props['data-value'])).toEqual(['http://first.example:8080', 'http://second.example:8080']);
+    expect(slots[1].props['data-credentials']).toBe('true');
+    expect(slots[1].props['data-empty-fallback']).toBe('true');
+    await act(async () => slots[1].props.onClick());
+    expect(context.form.apiKeyEntries.map((entry) => entry.proxyUrl)).toEqual(['http://first.example:8080', SELECTED_PROXY]);
+    await act(async () => renderer.update(<fixture.Harness><AiProvidersOpenAIEditPage /></fixture.Harness>));
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'proxy-slot-toggle' }).props.onClick());
+    expect(proxyInputs().map((node) => node.props.value)).toEqual(['http://first.example:8080', SELECTED_PROXY]);
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'proxy-slot-toggle' }).props.onClick());
+    expect(renderer.root.findAllByProps({ 'data-testid': 'proxy-slot-select' }).map((slot) => slot.props['data-value'])).toEqual(['http://first.example:8080', SELECTED_PROXY]);
+    await act(async () => renderer.unmount());
+  });
+
 
   it.each([
     'gpt-6.1-terra',

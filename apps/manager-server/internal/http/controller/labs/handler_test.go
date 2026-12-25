@@ -56,7 +56,7 @@ func assertNoStore(t *testing.T, rec *httptest.ResponseRecorder, label string) {
 	}
 }
 
-func TestControllerEmptyDefaultRegistry(t *testing.T) {
+func TestControllerEmptyExplicitRegistry(t *testing.T) {
 	h, _ := newTestHandler(t)
 	rec := doLabsReq(h, http.MethodGet, "/ctrl/api/v2/labs", "labs", "", "")
 	assertNoStore(t, rec, "GET /labs empty")

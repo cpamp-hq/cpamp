@@ -56,10 +56,11 @@ function makePageManifest(id = 'demo-page'): LabFeatureManifest {
 }
 
 describe('Labs compile-time registry', () => {
-  it('ships an empty production default registry', () => {
-    expect(DEFAULT_LABS_REGISTRY.list()).toEqual([]);
-    expect(DEFAULT_LABS_REGISTRY.has('proxy-directory')).toBe(false);
-    expect(DEFAULT_LABS_REGISTRY.get('settings')).toBeUndefined();
+  it('resolves the proxy directory deep link to its authoritative feature and stable nav ID', () => {
+    const manifest = DEFAULT_LABS_REGISTRY.getPageFeatureByPath('/labs/proxy-directory');
+    expect(manifest?.id).toBe('proxy_directory');
+    expect(manifest?.navId).toBe('labs.proxy_directory');
+    expect(DEFAULT_LABS_REGISTRY.getPageFeatureByPath('/labs/proxy_directory')).toBeUndefined();
   });
 
   it('validates feature ids, reserved settings slug, routes, nav ids, and multi-slot bindings', () => {

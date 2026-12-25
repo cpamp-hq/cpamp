@@ -21,8 +21,8 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/upgradeoperation"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/bootstrapdiscovery"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/fresh"
-	labssvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/labs"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeyapply"
+	labssvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/labs"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/legacypreflight"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 )
@@ -415,11 +415,7 @@ func TestFreshCanonicalLabsAllCompletedProfilesAndRestartPersistence(t *testing.
 		t.Run(prof.name, func(t *testing.T) {
 			app, opened, paths := seedFreshLabsApp(t, prof.prefix, prof.strategy, true, true, adminKey)
 
-			// Default production registry exposes zero features.
-			defRec := doCanonicalRequest(app, http.MethodGet, prof.prefix+"/api/v2/labs", adminBearer, "", nil)
-			if defRec.Code != http.StatusOK || strings.TrimSpace(defRec.Body.String()) != `{"features":[]}` {
-				t.Fatalf("default production registry: status=%d body=%s", defRec.Code, defRec.Body.String())
-			}
+			assertDefaultProxyDirectoryDisabled(t, app, prof.prefix, adminBearer)
 
 			// Swap in side-effect-free test fixture registry sharing the real SQLite store.
 			app.setLabsRegistry(newLabsTestFixtureRegistry(t))
@@ -557,11 +553,7 @@ func TestUpgradeCanonicalLabsCompletedManagedAndExternalProfiles(t *testing.T) {
 			canonical, handler, adminKey := newCompletedUpgradeLabsHandler(t, prof.prefix, prof.external)
 			adminBearer := "Bearer " + adminKey
 
-			// Default production registry exposes zero features.
-			defRec := doCanonicalRequest(handler, http.MethodGet, prof.prefix+"/api/v2/labs", adminBearer, "", nil)
-			if defRec.Code != http.StatusOK || strings.TrimSpace(defRec.Body.String()) != `{"features":[]}` {
-				t.Fatalf("default production registry: status=%d body=%s", defRec.Code, defRec.Body.String())
-			}
+			assertDefaultProxyDirectoryDisabled(t, handler, prof.prefix, adminBearer)
 
 			canonical.setLabsRegistry(newLabsTestFixtureRegistry(t))
 			exerciseLabsAdminFlow(t, handler, prof.prefix, adminBearer)
@@ -600,7 +592,7 @@ func TestUpgradeCanonicalLabsPreCompleteFailsClosed(t *testing.T) {
 		t.Fatal("expected attachCompletedUpgradeRouting to fail closed for incomplete upgrade")
 	}
 
-	rec := doCanonicalRequest(serverApp.Handler(), http.MethodGet, "/upg-incomplete/api/v2/labs", "Bearer any", "", nil)
+	rec := doCanonicalRequest(serverApp.Handler(), http.MethodGet, "/upg-incomplete/api/v2/labs/proxy-directory/items", "Bearer any", "", nil)
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("incomplete upgrade /labs status=%d want 503 body=%s", rec.Code, rec.Body.String())
 	}

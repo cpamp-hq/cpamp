@@ -13,6 +13,7 @@ import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 import { SecondaryScreenShell } from '@/components/common/SecondaryScreenShell';
 import { usePageTransitionLayer } from '@/components/common/PageTransitionLayer';
 import { providersApi } from '@/services/api';
+import { ProxyUrlLabInput } from '@/features/labs/proxyDirectorySlot';
 import { useAuthStore, useConfigStore, useNotificationStore } from '@/stores';
 import {
   coolingPolicyFromOverride,
@@ -436,12 +437,16 @@ export function AiProvidersVertexEditPage() {
               onChange={(e) => setForm((prev) => ({ ...prev, baseUrl: e.target.value }))}
               disabled={disableControls || saving}
             />
-            <Input
+            <ProxyUrlLabInput
+              allowCredentials
+              allowEmptyGlobalFallback
+              instanceKey={String(editIndex ?? 'new')}
+              active={isCurrentLayer}
               label={t('ai_providers.vertex_add_modal_proxy_label')}
               placeholder={t('ai_providers.vertex_add_modal_proxy_placeholder')}
               value={form.proxyUrl ?? ''}
-              onChange={(e) => setForm((prev) => ({ ...prev, proxyUrl: e.target.value }))}
-              hint={t('ai_providers.model_discovery_proxy_version_hint')}
+              onChange={(value) => setForm((prev) => ({ ...prev, proxyUrl: value }))}
+              helperText={t('ai_providers.model_discovery_proxy_version_hint')}
               disabled={disableControls || saving}
             />
             <HeaderInputList

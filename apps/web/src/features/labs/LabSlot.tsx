@@ -43,6 +43,8 @@ export interface LabSlotProps<TProps = Record<string, unknown>> {
   readonly featureId?: string;
   /** Host-provided state/callbacks forwarded to the active Lab slot component. */
   readonly slotProps?: TProps;
+  /** Rebind only the experimental control when a host reuses an editor for another item. */
+  readonly instanceKey?: string;
   /** Default host UI rendered verbatim when the slot is inactive, unavailable, or in Panel Lite. */
   readonly fallback: ReactNode;
 }
@@ -58,6 +60,7 @@ export function LabSlot<TProps = Record<string, unknown>>({
   slotId,
   featureId,
   slotProps,
+  instanceKey,
   fallback,
 }: LabSlotProps<TProps>) {
   const authority = useLabsAuthority();
@@ -80,7 +83,7 @@ export function LabSlot<TProps = Record<string, unknown>>({
   const resetKey = `${binding.manifest.id}:${slotId}:${featureState.revision}`;
 
   return (
-    <LabSlotErrorBoundary resetKey={resetKey} fallback={<>{fallback}</>}>
+    <LabSlotErrorBoundary key={instanceKey} resetKey={resetKey} fallback={<>{fallback}</>}>
       <Suspense fallback={<>{fallback}</>}>
         <SlotComponent
           featureId={binding.manifest.id}

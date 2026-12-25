@@ -18,6 +18,7 @@ import { useEdgeSwipeBack } from '@/hooks/useEdgeSwipeBack';
 import type { AxiosRequestConfig } from 'axios';
 import { useAuthStore, useNotificationStore } from '@/stores';
 import { apiCallApi, getApiCallErrorDetails } from '@/services/api';
+import { ProxyUrlLabSlot } from '@/features/labs/proxyDirectorySlot';
 import { apiClient, createScopedApiRequestConfig } from '@/services/api/client';
 import { normalizeAuthIndex } from '@/utils/authIndex';
 import { requestOpenAIConnectivityTest } from '@/utils/openAIConnectivityTest';
@@ -102,6 +103,8 @@ export function AiProvidersOpenAIEditPage() {
   const isCurrentLayer = pageTransitionLayer ? pageTransitionLayer.isCurrentLayer : true;
   const swipeRef = useEdgeSwipeBack({ onBack: handleBack });
   const [isTestingKeys, setIsTestingKeys] = useState(false);
+  // An in-flight selection belongs to the original row, not its former index.
+  const [proxySlotGeneration, setProxySlotGeneration] = useState(0);
   const authApiBase = useAuthStore((state) => state?.apiBase ?? '');
   const authManagementKey = useAuthStore((state) => state?.managementKey ?? '');
   const authConnectionStatus = useAuthStore((state) => state?.connectionStatus ?? 'disconnected');
@@ -546,6 +549,7 @@ export function AiProvidersOpenAIEditPage() {
     };
 
     const removeEntry = (idx: number) => {
+      setProxySlotGeneration((value) => value + 1);
       const next = list.filter((_, i) => i !== idx);
       setForm((prev) => ({
         ...prev,
@@ -650,13 +654,26 @@ export function AiProvidersOpenAIEditPage() {
 
                 {/* Proxy 输入框 */}
                 <div className={styles.keyTableColProxy}>
-                  <input
-                    type="text"
+                  <ProxyUrlLabSlot
+                    instanceKey={`${editIndex ?? 'new'}:${proxySlotGeneration}`}
+                    active={isCurrentLayer}
+                    allowCredentials
+                    allowEmptyGlobalFallback
+                    label={`${t('common.proxy_url')} ${index + 1}`}
                     value={entry.proxyUrl ?? ''}
-                    onChange={(e) => updateEntry(index, 'proxyUrl', e.target.value)}
+                    onChange={(value) => updateEntry(index, 'proxyUrl', value)}
                     disabled={saving || disableControls || isTestingKeys}
-                    className={`input ${styles.keyTableInput}`}
                     placeholder={t('ai_providers.openai_proxy_placeholder')}
+                    fallback={
+                      <input
+                        type="text"
+                        value={entry.proxyUrl ?? ''}
+                        onChange={(e) => updateEntry(index, 'proxyUrl', e.target.value)}
+                        disabled={saving || disableControls || isTestingKeys}
+                        className={`input ${styles.keyTableInput}`}
+                        placeholder={t('ai_providers.openai_proxy_placeholder')}
+                      />
+                    }
                   />
                 </div>
 

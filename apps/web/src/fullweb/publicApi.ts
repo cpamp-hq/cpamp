@@ -170,6 +170,12 @@ const LABS_ERROR_CODES: Record<string, true> = {
   lab_revision_conflict: true,
   lab_feature_disabled: true,
   labs_unavailable: true,
+  invalid_proxy_directory_item: true,
+  proxy_directory_full: true,
+  proxy_directory_item_not_found: true,
+  proxy_directory_item_disabled: true,
+  proxy_directory_credentials_unavailable: true,
+  proxy_directory_test_busy: true,
 };
 
 const isLabsResource = (resource: string) =>
@@ -223,6 +229,7 @@ export interface PublicApiClient {
   get: <T = unknown>(resource: string, credential?: FullWebCredential) => Promise<T>;
   post: <T = unknown>(resource: string, body: unknown, credential: FullWebCredential) => Promise<T>;
   put: <T = unknown>(resource: string, body: unknown, credential: FullWebCredential) => Promise<T>;
+  delete?: <T = unknown>(resource: string, body: unknown, credential: FullWebCredential) => Promise<T>;
   uploadArtifact?: <T = unknown>(body: BodyInit, credential: FullWebCredential) => Promise<T>;
 }
 
@@ -380,6 +387,7 @@ export function createPublicApiClient(
             (response.status === 400 ||
               response.status === 404 ||
               response.status === 409 ||
+              response.status === 429 ||
               response.status === 428 ||
               response.status === 503)) ||
           ((retryResource ||
@@ -406,8 +414,10 @@ export function createPublicApiClient(
                 code = payload.code;
               }
               if (code) {
-                if (typeof payload.message === 'string') detail = payload.message;
-                if (typeof payload.reason === 'string') reason = payload.reason;
+                if (!resource.startsWith('labs/proxy-directory/')) {
+                  if (typeof payload.message === 'string') detail = payload.message;
+                  if (typeof payload.reason === 'string') reason = payload.reason;
+                }
                 if (
                   typeof payload.current_revision === 'number' &&
                   Number.isSafeInteger(payload.current_revision) &&
@@ -547,6 +557,8 @@ export function createPublicApiClient(
       request<T>(resource, credential, body),
     put: <T = unknown>(resource: string, body: unknown, credential: FullWebCredential) =>
       request<T>(resource, credential, body, 'PUT'),
+    delete: <T = unknown>(resource: string, body: unknown, credential: FullWebCredential) =>
+      request<T>(resource, credential, body, 'DELETE'),
     uploadArtifact: <T = unknown>(body: BodyInit, credential: FullWebCredential) =>
       request<T>('runtime/artifact/upload', credential, body, 'PUT'),
   };

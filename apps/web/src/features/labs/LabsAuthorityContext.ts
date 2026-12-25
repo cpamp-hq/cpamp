@@ -1,4 +1,5 @@
 import { createContext, useContext } from 'react';
+import type { FullWebCredential, PublicApiClient } from '@/fullweb/publicApi';
 import type {
   LabFeatureState,
   LabRegistry,
@@ -32,6 +33,12 @@ export interface LabsAuthorityContextValue {
     expectedRevision: number
   ) => Promise<LabsMutationResult>;
   readonly clearMutationError: (featureId: string) => void;
+  /** Run an operation only during the captured, effective feature revision. */
+  readonly requestForFeature?: <T>(
+    featureId: string,
+    revision: number,
+    request: (client: PublicApiClient, credential: FullWebCredential) => Promise<T>
+  ) => Promise<T>;
 }
 
 export const LabsAuthorityContext = createContext<LabsAuthorityContextValue | null>(null);

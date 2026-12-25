@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PluginResourceEntry } from '@/features/plugins/pluginResources';
 import {
   buildCanonicalNavModel,
+  buildLabFeatureNavPinId,
   buildPluginMenuPinId,
   CANONICAL_NAV_IDS,
   findNavSectionByItemId,
@@ -25,6 +26,7 @@ const icons: NavSidebarIconSet = {
   usageAnalytics: 'usageAnalytics',
   monitoring: 'monitoring',
   plugins: 'plugins',
+  labs: 'labs',
   config: 'config',
   logs: 'logs',
   system: 'system',
@@ -316,5 +318,80 @@ describe('navRegistry', () => {
     });
     const externalSystem = externalPanelModel.canonicalSections.find((s) => s.id === 'system')!;
     expect(externalSystem.items.map((item) => item.path)).not.toContain('/usage-maintenance');
+  });
+
+  it('projects the Labs group with fixed Labs Settings and dynamic pinnable page features when labsMenuVisible is true, and omits it otherwise', () => {
+    expect(buildLabFeatureNavPinId('demo-page')).toBe('labs.demo-page');
+    expect(buildLabFeatureNavPinId('settings')).toBeNull();
+    expect(buildLabFeatureNavPinId('../escape')).toBeNull();
+
+    const hiddenModel = buildCanonicalNavModel({
+      t,
+      icons,
+      featureAvailability: { requestMonitoringAvailable: true, modelPricesAvailable: true },
+      hasHostRoutes: false,
+      pluginControlMenuVisible: false,
+      pluginResources: [],
+      apiBase: '',
+      renderPluginIcon: () => 'plugin-icon',
+      labsMenuVisible: false,
+      labsFeatures: [
+        {
+          id: 'labs.demo-page',
+          featureId: 'demo-page',
+          path: '/labs/demo-page',
+          label: 'Demo Page',
+        },
+      ],
+    });
+    expect(hiddenModel.canonicalSections.find((s) => s.id === 'labs')).toBeUndefined();
+
+    const visibleModel = buildCanonicalNavModel({
+      t,
+      icons,
+      featureAvailability: { requestMonitoringAvailable: true, modelPricesAvailable: true },
+      hasHostRoutes: true,
+      pluginControlMenuVisible: false,
+      pluginResources: [],
+      apiBase: '',
+      renderPluginIcon: () => 'plugin-icon',
+      labsMenuVisible: true,
+      labsFeatures: [
+        {
+          id: 'labs.demo-page',
+          featureId: 'demo-page',
+          path: '/labs/demo-page',
+          label: 'Demo Page',
+        },
+        {
+          id: 'labs.invalid',
+          featureId: 'settings',
+          path: '/labs/settings',
+          label: 'Reserved',
+        },
+      ],
+    });
+    const labsSection = visibleModel.canonicalSections.find((s) => s.id === 'labs')!;
+    expect(labsSection).toBeTruthy();
+    expect(labsSection.items.map((item) => item.id)).toEqual([
+      CANONICAL_NAV_IDS.labsSettings,
+      'labs.demo-page',
+    ]);
+    expect(labsSection.items.map((item) => item.path)).toEqual([
+      '/labs/settings',
+      '/labs/demo-page',
+    ]);
+
+    const pinned = projectNavSections({
+      canonicalSections: visibleModel.canonicalSections,
+      pinnedIds: [CANONICAL_NAV_IDS.labsSettings, 'labs.demo-page'],
+      enablePinnedNav: true,
+      pinnedSectionLabel: 'Pinned',
+      pinnedSectionIcon: icons.pinned,
+    });
+    expect(pinned.displaySections[0].items.map((item) => item.id)).toEqual([
+      CANONICAL_NAV_IDS.labsSettings,
+      'labs.demo-page',
+    ]);
   });
 });

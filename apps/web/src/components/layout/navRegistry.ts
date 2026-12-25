@@ -22,6 +22,7 @@ export const CANONICAL_NAV_IDS = {
   updates: 'system.updates',
   logs: 'system.logs',
   pluginsManagement: 'plugins.management',
+  labsSettings: 'labs.settings',
 } as const;
 
 export interface NavItem {
@@ -52,10 +53,20 @@ export interface NavSidebarIconSet {
   usageAnalytics: ReactNode;
   monitoring: ReactNode;
   plugins: ReactNode;
+  labs?: ReactNode;
   config: ReactNode;
   logs: ReactNode;
   system: ReactNode;
   pinned: ReactNode;
+}
+
+export interface LabNavItemDescriptor {
+  id: string;
+  featureId: string;
+  path: string;
+  label: string;
+  shortLabel?: string;
+  icon?: ReactNode;
 }
 
 export interface NavFeatureAvailability {
@@ -88,6 +99,17 @@ export function buildPluginMenuPinId(pluginID: string, rawPath: string): string 
   return isValidNavPinId(candidate) ? candidate : null;
 }
 
+const LAB_FEATURE_PIN_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+export function buildLabFeatureNavPinId(featureId: string): string | null {
+  const trimmed = featureId.trim();
+  if (!trimmed || trimmed === 'settings' || !LAB_FEATURE_PIN_ID_PATTERN.test(trimmed)) {
+    return null;
+  }
+  const candidate = `labs.${trimmed}`;
+  return isValidNavPinId(candidate) ? candidate : null;
+}
+
 export function buildCanonicalNavModel({
   t,
   icons,
@@ -97,6 +119,8 @@ export function buildCanonicalNavModel({
   pluginResources,
   apiBase,
   renderPluginIcon,
+  labsMenuVisible = false,
+  labsFeatures = [],
 }: {
   t: TFunction;
   icons: NavSidebarIconSet;
@@ -106,6 +130,8 @@ export function buildCanonicalNavModel({
   pluginResources: readonly PluginResourceEntry[];
   apiBase: string;
   renderPluginIcon: (src: string) => ReactNode;
+  labsMenuVisible?: boolean;
+  labsFeatures?: readonly LabNavItemDescriptor[];
 }): CanonicalNavModel {
   const navShortLabel = (key: string, fallback: string) => {
     const shortKey = `${key}_short`;
@@ -338,6 +364,46 @@ export function buildCanonicalNavModel({
       label: t('nav.group_plugins'),
       icon: icons.plugins,
       items: [...pluginControlNavItems, ...pluginResourceNavItems],
+    },
+    {
+      id: 'labs',
+      label: t('nav.group_labs', { defaultValue: 'Labs' }),
+      icon: icons.labs ?? icons.plugins,
+      items: labsMenuVisible
+        ? (() => {
+            const labsIcon = icons.labs ?? icons.plugins;
+            const items: NavItem[] = [
+              {
+                id: CANONICAL_NAV_IDS.labsSettings,
+                path: '/labs/settings',
+                label: t('nav.labs_settings', { defaultValue: 'Labs Settings' }),
+                shortLabel: navShortLabel(
+                  'nav.labs_settings',
+                  t('nav.labs_settings', { defaultValue: 'Labs Settings' })
+                ),
+                icon: labsIcon,
+                exact: true,
+                pinnable: true,
+              },
+            ];
+            const seenLabIds = new Set<string>([CANONICAL_NAV_IDS.labsSettings]);
+            for (const entry of labsFeatures) {
+              const pinId = buildLabFeatureNavPinId(entry.featureId);
+              if (!pinId || seenLabIds.has(pinId)) continue;
+              if (entry.path !== `/labs/${entry.featureId}`) continue;
+              seenLabIds.add(pinId);
+              items.push({
+                id: pinId,
+                path: entry.path,
+                label: entry.label,
+                shortLabel: entry.shortLabel ?? entry.label,
+                icon: entry.icon ?? labsIcon,
+                pinnable: true,
+              });
+            }
+            return items;
+          })()
+        : [],
     },
   ].filter((section) => section.items.length > 0);
 

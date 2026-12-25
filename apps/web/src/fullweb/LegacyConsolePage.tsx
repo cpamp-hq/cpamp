@@ -1,5 +1,7 @@
 import {
   createContext,
+  lazy,
+  Suspense,
   useContext,
   useEffect,
   useMemo,
@@ -26,6 +28,10 @@ import { ManagerUpdates } from '../features/system/ManagerUpdates';
 import { SystemPage } from '../features/system/SystemPage';
 import { RuntimeStatusPage } from '@/features/system/RuntimeStatusPage';
 import { LogsAuthorityClientContext } from '@/features/logs/LogsAuthorityContext';
+import { LoadingSpinner } from '../components/ui/LoadingSpinner';
+import { LabsAuthorityProvider } from '../features/labs/LabsAuthorityProvider';
+import { DEFAULT_LABS_REGISTRY } from '../features/labs/registry';
+import type { LabRegistry } from '../features/labs/types';
 import { FreshSystemWorkspace } from './FreshSystemWorkspace';
 import { useAuthStore } from '../stores';
 import { FreshManagedResources } from './FreshManagedResources';
@@ -47,6 +53,12 @@ function LegacyConsoleRoute() {
   return useContext(legacyConsoleContentContext);
 }
 
+const LazyLabsRouteView = lazy(() =>
+  import('../features/labs/LabsRouteView').then((module) => ({
+    default: module.LabsRouteView,
+  }))
+);
+
 // The legacy Console is deliberately a post-installation seam.  This module
 // is loaded only after Fresh has authenticated the administrator and observed
 // ProductComplete, so its auth/config stores cannot become an installation
@@ -57,6 +69,7 @@ export function LegacyConsolePage({
   onUnauthorized,
   client,
   strategy,
+  labsRegistry = DEFAULT_LABS_REGISTRY,
 }: {
   context: RoutingContext;
   credential: string;
@@ -64,6 +77,8 @@ export function LegacyConsolePage({
   client: PublicApiClient;
   /** The committed strategy, so External-only surfaces never mount elsewhere. */
   strategy?: string;
+  /** Optional compile-time Labs registry override (primarily for tests). */
+  labsRegistry?: LabRegistry;
 }) {
   // Keep this hook unconditional: the legacy page can render once while the
   // in-memory credential is being installed, so router context must be read
@@ -151,10 +166,17 @@ export function LegacyConsolePage({
          * MainRoutes in the same coordinate system as the mounted router.
          */}
         <LogsAuthorityClientContext.Provider value={client}>
-          <MainLayout
-            routeBase={context.basePath}
-            navigationBase={context.basePath}
-            enablePinnedNav
+          <LabsAuthorityProvider
+            client={client}
+            credential={credential}
+            scopeKey={JSON.stringify([context.basePath, context.revision, credential])}
+            onUnauthorized={onUnauthorized}
+            registry={labsRegistry}
+          >
+            <MainLayout
+              routeBase={context.basePath}
+              navigationBase={context.basePath}
+              enablePinnedNav
             logoutDisabled={freshPending}
             hasUnsavedChanges={freshDirty || systemDirty}
             onNavItemIntent={(path) => {
@@ -211,9 +233,17 @@ export function LegacyConsolePage({
                   />
                 );
               }
+              if (route === '/labs' || route.startsWith('/labs/')) {
+                return (
+                  <Suspense fallback={<LoadingSpinner />}>
+                    <LazyLabsRouteView routePath={route} />
+                  </Suspense>
+                );
+              }
               return undefined;
             }}
-          />
+            />
+          </LabsAuthorityProvider>
         </LogsAuthorityClientContext.Provider>
       </ManagerUpdates>
     </div>

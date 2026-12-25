@@ -1016,7 +1016,10 @@
     "model_prices": "Model Prices",
     "provider_models": "Provider Models",
     "usage_maintenance": "Usage Maintenance",
-    "usage_maintenance_short": "Maintenance"
+    "usage_maintenance_short": "Maintenance",
+    "group_labs": "Labs",
+    "labs_settings": "Labs Settings",
+    "labs_settings_short": "Settings"
   },
   "account_actions": {
     "eyebrow": "Account issues",
@@ -7052,5 +7055,115 @@
     "end_label": "End",
     "error_required": "Select both start and end times.",
     "error_invalid": "End time must be later than start time."
+  },
+  "labs": {
+    "loading": "Loading Labs state...",
+    "saving": "Saving...",
+    "state_on": "On",
+    "state_off": "Off",
+    "toggle_aria": "Toggle {{name}}",
+    "confirm_enable_title": "Enable {{name}}?",
+    "confirm_enable_message": "This experimental feature is optional and can be turned off at any time from Labs Settings.",
+    "confirm_enable_action": "Enable experiment",
+    "unavailable": {
+      "title": "Labs requires Full Web Console",
+      "description": "Experimental features are managed through the authenticated Full Web Manager Console."
+    },
+    "control_bar": {
+      "status_ready": "Labs ready",
+      "status_error": "Unable to load Labs state",
+      "status_summary": "{{active}} / {{total}} active"
+    },
+    "catalog": {
+      "title": "Built-in Experiments",
+      "subtitle": "Each experiment is controlled independently and evaluated against the Manager Server."
+    },
+    "empty": {
+      "title": "No experimental features available yet",
+      "description": "This build ships with no active Labs experiments. Built-in experiments will appear here once registered, disabled by default until you opt in.",
+      "principle_independent_title": "Independent per-feature controls",
+      "principle_independent_desc": "There is no global master switch. Enable or disable each experiment individually without altering gateway configuration.",
+      "principle_lifecycle_title": "Clear lifecycle stages",
+      "principle_lifecycle_desc": "Experiments carry explicit experimental, beta, stable, or deprecated labels and show server-verified availability reasons.",
+      "principle_exit_title": "Safe opt-out and data boundaries",
+      "principle_exit_desc": "Turning off an experiment immediately removes its sidebar entry and guards direct links without discarding existing gateway data or sending telemetry."
+    },
+    "lifecycle": {
+      "experimental": "Experimental",
+      "beta": "Beta",
+      "stable": "Stable",
+      "deprecated": "Deprecated"
+    },
+    "kind": {
+      "page": "Page",
+      "embedded": "Embedded",
+      "background": "Background",
+      "composite": "Page & Embedded"
+    },
+    "status": {
+      "effective": "Active",
+      "disabled": "Disabled",
+      "needs_config": "Needs setup",
+      "blocked": "Blocked",
+      "unsupported": "Unsupported"
+    },
+    "orthogonal": {
+      "supported": "Supported",
+      "enabled": "Enabled",
+      "effective": "Effective",
+      "runtime": "Runtime",
+      "revision": "Rev #{{revision}}"
+    },
+    "runtime": {
+      "stopped": "Stopped",
+      "running": "Running",
+      "degraded": "Degraded",
+      "unknown": "Unknown"
+    },
+    "actions": {
+      "open_feature": "Open",
+      "submit_feedback": "Submit feedback"
+    },
+    "notifications": {
+      "enabled": "Enabled {{name}}.",
+      "disabled": "Disabled {{name}}."
+    },
+    "errors": {
+      "load_failed": "Could not load Labs feature states from the Manager Server.",
+      "toggle_failed": "Could not update the experiment state. Please retry.",
+      "revision_conflict_refreshed": "This experiment was modified concurrently in another session. Latest server state has been loaded; review it before trying again.",
+      "precondition_required": "Complete Console setup before changing Labs settings."
+    },
+    "feedback": {
+      "modal_title": "Feedback template: {{name}}",
+      "privacy_notice": "Nothing is uploaded automatically. Review this sanitized template before copying it or opening a GitHub Issue.",
+      "copy_template": "Copy template",
+      "copied_short": "Copied",
+      "copied": "Sanitized feedback template copied to clipboard.",
+      "copy_failed": "Unable to copy automatically. Select and copy the text manually.",
+      "open_github": "Open GitHub Issue"
+    },
+    "gate": {
+      "unavailable_title": "Experiment unavailable",
+      "unavailable_description": "This experimental page is not currently active in this Console session.",
+      "load_error_title": "Unable to verify experiment state",
+      "load_error_description": "The Console could not read authoritative Labs status from the Manager Server.",
+      "render_error_title": "Experiment page failed to render",
+      "render_error_description": "The experimental view encountered an error and was isolated from the rest of the Console.",
+      "unknown_title": "Experiment not found",
+      "unknown_description": "This experimental feature is not registered in the current build.",
+      "unsupported_title": "{{name}} is not supported here",
+      "unsupported_description": "The current Manager Server deployment does not support this experiment.",
+      "disabled_title": "{{name}} is currently disabled",
+      "disabled_description": "Enable this experiment in Labs Settings to open its workspace.",
+      "unconfigured_title": "{{name}} requires additional configuration",
+      "unconfigured_description": "Review the experiment requirements in Labs Settings before opening it.",
+      "badge_unknown": "Not registered",
+      "badge_unsupported": "Unsupported",
+      "badge_disabled": "Disabled",
+      "badge_unconfigured": "Unconfigured",
+      "badge_unavailable": "Unavailable",
+      "go_to_settings": "Go to Labs Settings"
+    }
   }
 }

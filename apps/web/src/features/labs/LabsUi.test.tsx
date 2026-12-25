@@ -1,0 +1,604 @@
+import { useState, type ComponentType, type ReactNode } from 'react';
+import type * as ReactDomModule from 'react-dom';
+import { act, create, type ReactTestRenderer } from 'react-test-renderer';
+import { MemoryRouter, useLocation } from 'react-router-dom';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { PublicApiError, type PublicApiClient } from '@/fullweb/publicApi';
+import { LabsAuthorityProvider } from './LabsAuthorityProvider';
+import { LabsRouteGate } from './LabsRouteGate';
+import { LabsRouteView } from './LabsRouteView';
+import { LabsSettingsPage } from './LabsSettingsPage';
+import { LabSlot } from './LabSlot';
+import {
+  buildLabNavId,
+  buildLabRoutePath,
+  createLabRegistry,
+  DEFAULT_LABS_REGISTRY,
+} from './registry';
+import type { LabFeatureState, LabPageProps, LabRegistry, LabSlotRenderProps } from './types';
+import { useLabsStore } from './useLabsStore';
+
+const mocks = vi.hoisted(() => ({
+  showNotification: vi.fn(),
+  showConfirmation: vi.fn(),
+  copyToClipboard: vi.fn().mockResolvedValue(true),
+}));
+
+vi.mock('react-dom', async () => {
+  const actual = await vi.importActual<typeof ReactDomModule>('react-dom');
+  return { ...actual, createPortal: (node: ReactNode) => node };
+});
+
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({
+    t: (key: string, options?: Record<string, unknown>) => {
+      if (options && typeof options.defaultValue === 'string') return options.defaultValue;
+      if (options && typeof options.name === 'string') return `${key}:${options.name}`;
+      return key;
+    },
+    i18n: { language: 'en', resolvedLanguage: 'en' },
+  }),
+}));
+
+vi.mock('@/stores', () => ({
+  useNotificationStore: () => ({
+    showNotification: mocks.showNotification,
+    showConfirmation: mocks.showConfirmation,
+  }),
+}));
+
+vi.mock('@/utils/clipboard', () => ({
+  copyToClipboard: (...args: unknown[]) => mocks.copyToClipboard(...args),
+}));
+
+function LocationEcho() {
+  const location = useLocation();
+  return <span data-testid="current-location">{location.pathname}</span>;
+}
+
+function makeState(overrides: Partial<LabFeatureState> = {}): LabFeatureState {
+  return {
+    id: 'demo-page',
+    lifecycle: 'experimental',
+    kind: 'page',
+    supported: true,
+    enabled: false,
+    configured: true,
+    effective: false,
+    revision: 1,
+    config: {},
+    reason: '',
+    updated_at_ms: 1735000000000,
+    ...overrides,
+  };
+}
+
+function createFakeLabsClient(initialFeatures: LabFeatureState[]) {
+  const states = new Map<string, LabFeatureState>(initialFeatures.map((item) => [item.id, item]));
+  let failNextConflictFor: string | null = null;
+
+  const get = vi.fn(async (resource: string) => {
+    if (resource === 'labs') {
+      return { features: [...states.values()] };
+    }
+    const match = /^labs\/([a-z0-9][a-z0-9_-]*)$/.exec(resource);
+    if (match) {
+      const found = states.get(match[1]);
+      if (found) return found;
+    }
+    throw new PublicApiError('http', 404, undefined, 'lab_feature_not_found');
+  });
+
+  const put = vi.fn(async (resource: string, body: unknown) => {
+    const match = /^labs\/([a-z0-9][a-z0-9_-]*)\/enabled$/.exec(resource);
+    if (!match) throw new PublicApiError('http', 404);
+    const id = match[1];
+    const current = states.get(id);
+    if (!current) throw new PublicApiError('http', 404, undefined, 'lab_feature_not_found');
+    const payload = body as { enabled: boolean; expected_revision: number };
+
+    if (failNextConflictFor === id) {
+      failNextConflictFor = null;
+      const bumped: LabFeatureState = {
+        ...current,
+        enabled: !payload.enabled,
+        effective: !payload.enabled && current.supported && current.configured,
+        revision: current.revision + 4,
+      };
+      states.set(id, bumped);
+      throw new PublicApiError(
+        'http',
+        409,
+        undefined,
+        'lab_revision_conflict',
+        undefined,
+        'concurrent update',
+        undefined,
+        undefined,
+        undefined,
+        false,
+        bumped.revision
+      );
+    }
+
+    if (payload.expected_revision !== current.revision) {
+      throw new PublicApiError(
+        'http',
+        409,
+        undefined,
+        'lab_revision_conflict',
+        undefined,
+        'revision mismatch',
+        undefined,
+        undefined,
+        undefined,
+        false,
+        current.revision
+      );
+    }
+
+    const updated: LabFeatureState = {
+      ...current,
+      enabled: payload.enabled,
+      effective: payload.enabled && current.supported && current.configured,
+      revision: current.revision + 1,
+    };
+    states.set(id, updated);
+    return updated;
+  });
+
+  const client: PublicApiClient = {
+    get: get as unknown as PublicApiClient['get'],
+    post: vi.fn(),
+    put: put as unknown as PublicApiClient['put'],
+  };
+  return {
+    client,
+    states,
+    get,
+    put,
+    triggerConflictOnNextToggle(id: string) {
+      failNextConflictFor = id;
+    },
+  };
+}
+
+let renderer: ReactTestRenderer | undefined;
+
+async function flushMicrotasks() {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
+describe('LabsSettingsPage, LabsRouteGate, LabsRouteView, and LabSlot', () => {
+  beforeEach(() => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    mocks.showNotification.mockReset();
+    mocks.showConfirmation.mockReset();
+    mocks.copyToClipboard.mockClear();
+    useLabsStore.getState().reset();
+  });
+
+  afterEach(() => {
+    if (renderer) {
+      act(() => renderer!.unmount());
+      renderer = undefined;
+    }
+    useLabsStore.getState().reset();
+    vi.unstubAllGlobals();
+  });
+
+  it('renders restrained empty state with no global master switch when default registry is empty', async () => {
+    const fake = createFakeLabsClient([]);
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter initialEntries={['/labs/settings']}>
+          <LabsAuthorityProvider
+            client={fake.client}
+            credential="cmp_admin_secret"
+            scopeKey="/console|1|cmp_admin_secret"
+            registry={DEFAULT_LABS_REGISTRY}
+          >
+            <LabsSettingsPage />
+          </LabsAuthorityProvider>
+        </MemoryRouter>
+      );
+    });
+    await flushMicrotasks();
+
+    expect(renderer!.root.findByProps({ 'data-testid': 'labs-empty-state' })).toBeTruthy();
+    expect(renderer!.root.findAllByType('input')).toHaveLength(0);
+  });
+
+  it('toggles registered features independently, recovers from 409 CAS conflict, and opens sanitized feedback modal', async () => {
+    const pageLoader = vi.fn(async () => ({
+      default: ({ featureId }: LabPageProps) => <div data-testid={`page-${featureId}`} />,
+    }));
+    const registry: LabRegistry = createLabRegistry([
+      {
+        id: 'demo-page',
+        lifecycle: 'experimental',
+        kind: 'page',
+        nameKey: 'fixture.demo.name',
+        descriptionKey: 'fixture.demo.desc',
+        routePath: buildLabRoutePath('demo-page'),
+        navId: buildLabNavId('demo-page'),
+        loadComponent: pageLoader,
+      },
+      {
+        id: 'unsupported-bg',
+        lifecycle: 'beta',
+        kind: 'background',
+        nameKey: 'fixture.bg.name',
+        descriptionKey: 'fixture.bg.desc',
+      },
+    ]);
+
+    const fake = createFakeLabsClient([
+      makeState({ id: 'demo-page', enabled: false, effective: false, revision: 1 }),
+      makeState({
+        id: 'unsupported-bg',
+        lifecycle: 'beta',
+        kind: 'background',
+        supported: false,
+        enabled: false,
+        effective: false,
+        reason: 'External deployment unsupported',
+        runtime_state: 'stopped',
+        revision: 2,
+      }),
+    ]);
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter initialEntries={['/labs/settings']}>
+          <LabsAuthorityProvider
+            client={fake.client}
+            credential="cmp_admin_secret"
+            scopeKey="/console|1|cmp_admin_secret"
+            registry={registry}
+          >
+            <LabsSettingsPage />
+          </LabsAuthorityProvider>
+        </MemoryRouter>
+      );
+    });
+    await flushMicrotasks();
+
+    const demoCard = renderer!.root.findByProps({ 'data-testid': 'labs-feature-card-demo-page' });
+    const bgCard = renderer!.root.findByProps({ 'data-testid': 'labs-feature-card-unsupported-bg' });
+
+    // Unsupported feature toggle stays disabled and shows blocking reason
+    expect(bgCard.findByType('input').props.disabled).toBe(true);
+    expect(
+      bgCard
+        .findByProps({ 'data-testid': 'labs-feature-reason-unsupported-bg' })
+        .findByType('span')
+        .children.join('')
+    ).toContain('External deployment unsupported');
+
+    // Trigger 409 CAS conflict on first toggle attempt
+    fake.triggerConflictOnNextToggle('demo-page');
+    await act(async () => {
+      demoCard.findByType('input').props.onChange({ target: { checked: true } });
+    });
+    await flushMicrotasks();
+
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'labs-feature-error-demo-page' })
+    ).toBeTruthy();
+    expect(mocks.showNotification).toHaveBeenCalledWith(
+      'labs.errors.revision_conflict_refreshed',
+      'warning'
+    );
+    // Server revision refreshed to 5
+    expect(useLabsStore.getState().featuresById['demo-page']?.revision).toBe(5);
+
+    // Retry toggle succeeds using refreshed revision 5 -> 6
+    await act(async () => {
+      demoCard.findByType('input').props.onChange({ target: { checked: true } });
+    });
+    await flushMicrotasks();
+
+    expect(useLabsStore.getState().featuresById['demo-page']?.revision).toBe(6);
+    expect(useLabsStore.getState().featuresById['demo-page']?.effective).toBe(true);
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'labs-open-btn-demo-page' })
+    ).toBeTruthy();
+
+    // Open manual feedback template modal & copy
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'labs-feedback-btn-demo-page' }).props.onClick();
+    });
+    const preview = renderer!.root.findByProps({ 'data-testid': 'labs-feedback-preview' });
+    expect(preview.children.join('')).toContain('Feature ID: `demo-page`');
+
+    const githubLink = renderer!.root.findByProps({ 'data-testid': 'labs-feedback-github-link' });
+    expect(githubLink.props.target).toBe('_blank');
+    expect(githubLink.props.rel).toBe('noopener noreferrer');
+
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'labs-feedback-copy-btn' }).props.onClick();
+    });
+    expect(mocks.copyToClipboard).toHaveBeenCalledTimes(1);
+    expect(pageLoader).not.toHaveBeenCalled();
+  });
+
+  it('redirects /labs to /labs/settings and blocks disabled deep links without executing feature code', async () => {
+    const loadComponent = vi.fn(async () => ({
+      default: ({ featureId, subpath }: LabPageProps) => (
+        <div data-testid="loaded-lab-page">{`${featureId}:${subpath}`}</div>
+      ),
+    }));
+    const registry = createLabRegistry([
+      {
+        id: 'demo-page',
+        lifecycle: 'experimental',
+        kind: 'page',
+        nameKey: 'fixture.demo.name',
+        descriptionKey: 'fixture.demo.desc',
+        loadComponent,
+      },
+    ]);
+    const fake = createFakeLabsClient([
+      makeState({
+        id: 'demo-page',
+        enabled: false,
+        effective: false,
+        reason: 'Disabled by operator',
+      }),
+    ]);
+
+    // 1. /labs redirects to /labs/settings
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter initialEntries={['/labs']}>
+          <LabsAuthorityProvider
+            client={fake.client}
+            credential="cmp_admin_secret"
+            scopeKey="/console|1|cmp_admin_secret"
+            registry={registry}
+          >
+            <LocationEcho />
+            <LabsRouteView routePath="/labs" />
+          </LabsAuthorityProvider>
+        </MemoryRouter>
+      );
+    });
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'current-location' }).children.join('')
+    ).toBe('/labs/settings');
+
+    // 2. Direct deep link to disabled feature renders explicit LabsRouteGate without invoking loader
+    await act(async () => {
+      renderer!.update(
+        <MemoryRouter initialEntries={['/labs/demo-page']}>
+          <LabsAuthorityProvider
+            client={fake.client}
+            credential="cmp_admin_secret"
+            scopeKey="/console|1|cmp_admin_secret"
+            registry={registry}
+          >
+            <LabsRouteGate featureId="demo-page" />
+          </LabsAuthorityProvider>
+        </MemoryRouter>
+      );
+    });
+    await flushMicrotasks();
+
+    const blocked = renderer!.root.findByProps({ 'data-testid': 'labs-route-gate-blocked' });
+    expect(blocked.props['data-gate-status']).toBe('disabled');
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'labs-route-gate-reason' }).children.join('')
+    ).toContain('Disabled by operator');
+    expect(loadComponent).not.toHaveBeenCalled();
+
+    // 3. Once enabled & effective, LabsRouteGate lazily loads the page component and forwards subpath
+    await act(async () => {
+      await useLabsStore.getState().setFeatureEnabled(
+        {
+          scopeKey: '/console|1|cmp_admin_secret',
+          client: fake.client,
+          credential: { kind: 'admin', value: 'cmp_admin_secret' },
+        },
+        'demo-page',
+        true
+      );
+    });
+    await act(async () => {
+      renderer!.update(
+        <MemoryRouter initialEntries={['/labs/demo-page/details']}>
+          <LabsAuthorityProvider
+            client={fake.client}
+            credential="cmp_admin_secret"
+            scopeKey="/console|1|cmp_admin_secret"
+            registry={registry}
+          >
+            <LabsRouteView routePath="/labs/demo-page/details" />
+          </LabsAuthorityProvider>
+        </MemoryRouter>
+      );
+    });
+    await flushMicrotasks();
+
+    expect(loadComponent).toHaveBeenCalledTimes(1);
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'loaded-lab-page' }).children.join('')
+    ).toBe('demo-page:details');
+  });
+
+  it('keeps LabSlot fallback intact with zero requests when disabled and preserves host form drafts across toggles', async () => {
+    let hostMounts = 0;
+    const slotLoader = vi.fn(async () => ({
+      default: ({
+        slotProps,
+      }: LabSlotRenderProps<{ value: string; onChange: (next: string) => void }>) => (
+        <div data-testid="active-lab-slot">
+          <input
+            data-testid="lab-slot-input"
+            value={slotProps.value}
+            onChange={(e) => slotProps.onChange(e.target.value)}
+          />
+        </div>
+      ),
+    }));
+
+    const registry = createLabRegistry([
+      {
+        id: 'proxy-helper',
+        lifecycle: 'experimental',
+        kind: 'embedded',
+        nameKey: 'fixture.proxy.name',
+        descriptionKey: 'fixture.proxy.desc',
+        slotId: 'provider.proxy-url',
+        loadSlotComponent: slotLoader as unknown as () => Promise<{
+          default: ComponentType<LabSlotRenderProps>;
+        }>,
+      },
+    ]);
+
+    const fake = createFakeLabsClient([
+      makeState({
+        id: 'proxy-helper',
+        kind: 'embedded',
+        enabled: false,
+        effective: false,
+      }),
+    ]);
+
+    function HostForm() {
+      const [draft, setDraft] = useState('http://127.0.0.1:7890');
+      const [mounted] = useState(() => {
+        hostMounts += 1;
+        return hostMounts;
+      });
+      return (
+        <form data-testid="host-form" data-mount-count={mounted}>
+          <LabSlot
+            slotId="provider.proxy-url"
+            featureId="proxy-helper"
+            slotProps={{ value: draft, onChange: setDraft }}
+            fallback={
+              <input
+                data-testid="fallback-proxy-input"
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+              />
+            }
+          />
+        </form>
+      );
+    }
+
+    await act(async () => {
+      renderer = create(
+        <LabsAuthorityProvider
+          client={fake.client}
+          credential="cmp_admin_secret"
+          scopeKey="/console|1|cmp_admin_secret"
+          registry={registry}
+        >
+          <HostForm />
+        </LabsAuthorityProvider>
+      );
+    });
+    await flushMicrotasks();
+
+    // Disabled: fallback renders, slot loader never called
+    const fallbackInput = renderer!.root.findByProps({ 'data-testid': 'fallback-proxy-input' });
+    expect(fallbackInput.props.value).toBe('http://127.0.0.1:7890');
+    expect(slotLoader).not.toHaveBeenCalled();
+
+    // User edits host draft
+    await act(async () => {
+      fallbackInput.props.onChange({ target: { value: 'socks5://10.0.0.8:1080' } });
+    });
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'fallback-proxy-input' }).props.value
+    ).toBe('socks5://10.0.0.8:1080');
+
+    // Enable feature -> LabSlot activates with preserved draft and host form never remounts
+    await act(async () => {
+      await useLabsStore.getState().setFeatureEnabled(
+        {
+          scopeKey: '/console|1|cmp_admin_secret',
+          client: fake.client,
+          credential: { kind: 'admin', value: 'cmp_admin_secret' },
+        },
+        'proxy-helper',
+        true
+      );
+    });
+    await flushMicrotasks();
+
+    expect(slotLoader).toHaveBeenCalledTimes(1);
+    const activeInput = renderer!.root.findByProps({ 'data-testid': 'lab-slot-input' });
+    expect(activeInput.props.value).toBe('socks5://10.0.0.8:1080');
+    expect(hostMounts).toBe(1);
+
+    // Edit through slot, then disable feature -> fallback returns with updated draft preserved
+    await act(async () => {
+      activeInput.props.onChange({ target: { value: 'http://proxy.corp:8080' } });
+    });
+    await act(async () => {
+      await useLabsStore.getState().setFeatureEnabled(
+        {
+          scopeKey: '/console|1|cmp_admin_secret',
+          client: fake.client,
+          credential: { kind: 'admin', value: 'cmp_admin_secret' },
+        },
+        'proxy-helper',
+        false
+      );
+    });
+    await flushMicrotasks();
+
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'fallback-proxy-input' }).props.value
+    ).toBe('http://proxy.corp:8080');
+    expect(hostMounts).toBe(1);
+  });
+
+  it('renders LabSlot fallback with zero requests in Panel Lite mode', async () => {
+    vi.stubGlobal('__PANEL_LITE__', true);
+    const slotLoader = vi.fn();
+    const fake = createFakeLabsClient([
+      makeState({ id: 'proxy-helper', kind: 'embedded', enabled: true, effective: true }),
+    ]);
+    const registry = createLabRegistry([
+      {
+        id: 'proxy-helper',
+        lifecycle: 'experimental',
+        kind: 'embedded',
+        nameKey: 'fixture.proxy.name',
+        descriptionKey: 'fixture.proxy.desc',
+        slotId: 'provider.proxy-url',
+        loadSlotComponent: slotLoader,
+      },
+    ]);
+
+    await act(async () => {
+      renderer = create(
+        <LabsAuthorityProvider
+          client={fake.client}
+          credential="cmp_admin_secret"
+          scopeKey="/console|1|cmp_admin_secret"
+          registry={registry}
+        >
+          <LabSlot
+            slotId="provider.proxy-url"
+            featureId="proxy-helper"
+            fallback={<input data-testid="panel-lite-fallback" defaultValue="untouched" />}
+          />
+        </LabsAuthorityProvider>
+      );
+    });
+    await flushMicrotasks();
+
+    expect(renderer!.root.findByProps({ 'data-testid': 'panel-lite-fallback' })).toBeTruthy();
+    expect(fake.get).not.toHaveBeenCalled();
+    expect(slotLoader).not.toHaveBeenCalled();
+  });
+});

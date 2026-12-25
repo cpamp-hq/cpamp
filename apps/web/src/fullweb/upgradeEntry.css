@@ -6,6 +6,8 @@
 }
 
 .upgrade-header {
+  position: relative;
+  z-index: 20;
   min-height: 90px;
   display: flex;
   align-items: center;

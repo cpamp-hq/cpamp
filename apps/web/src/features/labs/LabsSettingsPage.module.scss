@@ -245,17 +245,20 @@
 
 .metaChipPositive {
   background: var(--data-badge-success-bg);
-  color: var(--data-badge-success-text);
+  border: 1px solid var(--data-badge-success-border);
+  color: var(--text-primary);
 }
 
 .metaChipWarning {
   background: var(--data-badge-warning-bg);
-  color: var(--data-badge-warning-text);
+  border: 1px solid var(--data-badge-warning-border);
+  color: var(--text-primary);
 }
 
 .metaChipDanger {
   background: var(--data-badge-danger-bg);
-  color: var(--data-badge-danger-text);
+  border: 1px solid var(--data-badge-danger-border);
+  color: var(--text-primary);
 }
 
 .reasonCallout {

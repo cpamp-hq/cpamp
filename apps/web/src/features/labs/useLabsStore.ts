@@ -18,10 +18,13 @@ import type {
   LabsMutationResult,
 } from './types';
 
-export interface LabsRequestContext {
+export interface LabsSessionIdentity {
   readonly scopeKey: string;
-  /** Provider-owned session epoch returned by `activateScope(scopeKey)`. */
+  /** Unique monotonic activation token returned by `activateScope(scopeKey)`. */
   readonly sessionToken: number;
+}
+
+export interface LabsRequestContext extends LabsSessionIdentity {
   readonly client: PublicApiClient;
   readonly credential: FullWebCredential;
   readonly onUnauthorized?: () => void;
@@ -30,6 +33,7 @@ export interface LabsRequestContext {
 export interface LabsStoreState {
   scopeKey: string;
   sessionToken: number;
+  activationId: symbol | null;
   status: LabsLoadStatus;
   featuresById: Record<string, LabFeatureState>;
   featureOrder: string[];
@@ -37,7 +41,7 @@ export interface LabsStoreState {
   pendingById: Record<string, boolean>;
   mutationErrorById: Record<string, LabsMutationError | null>;
   lastLoadedAtMs: number | null;
-  activateScope: (scopeKey: string) => number;
+  activateScope: (scopeKey: string, activationId?: symbol | null) => number;
   loadFeatures: (
     params: LabsRequestContext,
     options?: { force?: boolean }
@@ -57,14 +61,14 @@ export interface LabsStoreState {
     config: Record<string, unknown>,
     expectedRevision: number
   ) => Promise<LabsMutationResult>;
-  clearMutationError: (featureId: string) => void;
+  clearMutationError: (session: LabsSessionIdentity, featureId: string) => void;
   reset: () => void;
 }
 
 let storeEpoch = 0;
 let requestSeq = 0;
 let lastAppliedListSeq = 0;
-let latestMutationSeqById: Record<string, number> = {};
+let latestAcceptedSeqById: Record<string, number> = {};
 let inFlightList: {
   epoch: number;
   reqSeq: number;
@@ -98,10 +102,11 @@ function classifyLabsError(err: unknown): LabsMutationError {
   return { kind: 'unavailable', timestamp };
 }
 
-function emptyState(scopeKey = '', sessionToken = 0) {
+function emptyState(scopeKey = '', sessionToken = 0, activationId: symbol | null = null) {
   return {
     scopeKey,
     sessionToken,
+    activationId,
     status: 'idle' as LabsLoadStatus,
     featuresById: {} as Record<string, LabFeatureState>,
     featureOrder: [] as string[],
@@ -112,42 +117,52 @@ function emptyState(scopeKey = '', sessionToken = 0) {
   };
 }
 
-function isSessionActive(
+function isSessionTokenActive(
   state: Pick<LabsStoreState, 'scopeKey' | 'sessionToken'>,
-  params: LabsRequestContext
+  session: LabsSessionIdentity
 ): boolean {
   return (
     !__PANEL_LITE__ &&
-    Boolean(params.scopeKey && params.credential.value) &&
-    params.sessionToken > 0 &&
-    params.sessionToken === storeEpoch &&
-    state.sessionToken === params.sessionToken &&
-    state.scopeKey === params.scopeKey
+    Boolean(session.scopeKey) &&
+    session.sessionToken > 0 &&
+    session.sessionToken === storeEpoch &&
+    state.sessionToken === session.sessionToken &&
+    state.scopeKey === session.scopeKey
   );
 }
 
+function isRequestActive(
+  state: Pick<LabsStoreState, 'scopeKey' | 'sessionToken'>,
+  params: LabsRequestContext
+): boolean {
+  return Boolean(params.credential.value) && isSessionTokenActive(state, params);
+}
+
 /**
- * Merges a GET feature snapshot without ever regressing a committed higher
- * revision or overwriting a feature mutated after the GET started.
+ * Unified monotonic snapshot gate shared by ALL publishers (list GET, detail GET,
+ * enabled PUT, config PUT):
+ * - Higher authoritative backend revision always wins.
+ * - Lower revision never regresses a committed or observed higher revision.
+ * - Equal revision only accepts snapshots from requests issued at or after the
+ *   last accepted request sequence for that feature (preventing stale equal-rev
+ *   runtime_state or support-probe clobbers).
  */
-function shouldAcceptReadFeature(
+function shouldAcceptFeatureSnapshot(
   existing: LabFeatureState | undefined,
   incoming: LabFeatureState,
-  readStartedSeq: number
+  reqSeq: number
 ): boolean {
   if (!existing) return true;
+  if (incoming.revision > existing.revision) return true;
   if (incoming.revision < existing.revision) return false;
-  const latestWriteSeq = latestMutationSeqById[incoming.id] ?? 0;
-  if (latestWriteSeq > readStartedSeq && incoming.revision <= existing.revision) {
-    return false;
-  }
-  return true;
+  const lastSeq = latestAcceptedSeqById[incoming.id] ?? 0;
+  return reqSeq >= lastSeq;
 }
 
 function mergeListFeatures(
   current: Pick<LabsStoreState, 'featuresById'>,
   incomingList: readonly LabFeatureState[],
-  readStartedSeq: number
+  reqSeq: number
 ): {
   featuresById: Record<string, LabFeatureState>;
   featureOrder: string[];
@@ -156,52 +171,70 @@ function mergeListFeatures(
   const featureOrder: string[] = [];
   for (const incoming of incomingList) {
     const existing = current.featuresById[incoming.id];
-    const resolved = shouldAcceptReadFeature(existing, incoming, readStartedSeq)
-      ? incoming
-      : existing!;
-    featuresById[incoming.id] = resolved;
+    if (shouldAcceptFeatureSnapshot(existing, incoming, reqSeq)) {
+      featuresById[incoming.id] = incoming;
+      latestAcceptedSeqById[incoming.id] = reqSeq;
+    } else if (existing) {
+      featuresById[incoming.id] = existing;
+    }
     featureOrder.push(incoming.id);
   }
   return { featuresById, featureOrder };
 }
 
-function upsertFeature(
+function upsertAcceptedFeature(
   current: Pick<LabsStoreState, 'featuresById' | 'featureOrder'>,
-  next: LabFeatureState
-): Pick<LabsStoreState, 'featuresById' | 'featureOrder'> {
-  const exists = current.featureOrder.includes(next.id);
+  incoming: LabFeatureState,
+  reqSeq: number
+): {
+  next: Pick<LabsStoreState, 'featuresById' | 'featureOrder'>;
+  resolved: LabFeatureState;
+} {
+  const existing = current.featuresById[incoming.id];
+  if (!shouldAcceptFeatureSnapshot(existing, incoming, reqSeq) && existing) {
+    return {
+      next: {
+        featuresById: current.featuresById,
+        featureOrder: current.featureOrder,
+      },
+      resolved: existing,
+    };
+  }
+  latestAcceptedSeqById[incoming.id] = reqSeq;
+  const exists = current.featureOrder.includes(incoming.id);
   return {
-    featuresById: { ...current.featuresById, [next.id]: next },
-    featureOrder: exists ? current.featureOrder : [...current.featureOrder, next.id],
+    next: {
+      featuresById: { ...current.featuresById, [incoming.id]: incoming },
+      featureOrder: exists ? current.featureOrder : [...current.featureOrder, incoming.id],
+    },
+    resolved: incoming,
   };
 }
 
 function resetSequenceTrackers(): void {
   lastAppliedListSeq = 0;
-  latestMutationSeqById = {};
+  latestAcceptedSeqById = {};
   inFlightList = null;
 }
 
 export const useLabsStore = create<LabsStoreState>((set, get) => ({
   ...emptyState(),
 
-  activateScope: (scopeKey) => {
+  activateScope: (scopeKey, activationId = null) => {
     if (__PANEL_LITE__ || !scopeKey) {
       get().reset();
       return 0;
     }
-    const current = get();
-    if (current.scopeKey === scopeKey && current.sessionToken === storeEpoch && storeEpoch > 0) {
-      return current.sessionToken;
-    }
+    // Always mint a fresh monotonic session token per activation so retired
+    // provider callbacks from an earlier mount/client/scope can never reuse it.
     storeEpoch += 1;
     resetSequenceTrackers();
-    set(emptyState(scopeKey, storeEpoch));
+    set(emptyState(scopeKey, storeEpoch, activationId));
     return storeEpoch;
   },
 
   loadFeatures: async (params, options = {}) => {
-    if (!isSessionActive(get(), params)) {
+    if (!isRequestActive(get(), params)) {
       return null;
     }
 
@@ -231,7 +264,7 @@ export const useLabsStore = create<LabsStoreState>((set, get) => ({
     const promise = (async () => {
       try {
         const features = await listLabs(params.client, params.credential);
-        if (!isSessionActive(get(), params)) {
+        if (!isRequestActive(get(), params)) {
           return null;
         }
         if (reqSeq < lastAppliedListSeq) {
@@ -257,7 +290,7 @@ export const useLabsStore = create<LabsStoreState>((set, get) => ({
         });
         return mergedFeatures;
       } catch (err) {
-        if (!isSessionActive(get(), params)) {
+        if (!isRequestActive(get(), params)) {
           return null;
         }
         const error = classifyLabsError(err);
@@ -285,28 +318,29 @@ export const useLabsStore = create<LabsStoreState>((set, get) => ({
   },
 
   refreshFeature: async (params, featureId) => {
-    if (!isSessionActive(get(), params)) {
+    if (!isRequestActive(get(), params)) {
       return null;
     }
-    const readStartedSeq = ++requestSeq;
+    const reqSeq = ++requestSeq;
     try {
       const latest = await getLab(params.client, params.credential, featureId);
-      if (!isSessionActive(get(), params)) {
+      if (!isRequestActive(get(), params)) {
         return null;
       }
-      const existing = get().featuresById[featureId];
-      if (!shouldAcceptReadFeature(existing, latest, readStartedSeq)) {
-        return existing ?? null;
-      }
-      set((state) => ({
-        status: 'loaded',
-        ...upsertFeature(state, latest),
-        loadError: null,
-        lastLoadedAtMs: Date.now(),
-      }));
-      return latest;
+      let resolved: LabFeatureState = latest;
+      set((state) => {
+        const merged = upsertAcceptedFeature(state, latest, reqSeq);
+        resolved = merged.resolved;
+        return {
+          status: 'loaded',
+          ...merged.next,
+          loadError: null,
+          lastLoadedAtMs: Date.now(),
+        };
+      });
+      return resolved;
     } catch (err) {
-      if (!isSessionActive(get(), params)) {
+      if (!isRequestActive(get(), params)) {
         return null;
       }
       const error = classifyLabsError(err);
@@ -319,7 +353,7 @@ export const useLabsStore = create<LabsStoreState>((set, get) => ({
   },
 
   setFeatureEnabled: async (params, featureId, enabled) => {
-    if (!isSessionActive(get(), params)) {
+    if (!isRequestActive(get(), params)) {
       return { ok: false, error: { kind: 'unavailable', timestamp: Date.now() } };
     }
     if (get().pendingById[featureId]) {
@@ -334,6 +368,7 @@ export const useLabsStore = create<LabsStoreState>((set, get) => ({
       };
     }
 
+    const reqSeq = ++requestSeq;
     set((state) => ({
       pendingById: { ...state.pendingById, [featureId]: true },
       mutationErrorById: { ...state.mutationErrorById, [featureId]: null },
@@ -347,20 +382,24 @@ export const useLabsStore = create<LabsStoreState>((set, get) => ({
         enabled,
         existing.revision
       );
-      if (!isSessionActive(get(), params)) {
+      if (!isRequestActive(get(), params)) {
         return { ok: false, error: { kind: 'unavailable', timestamp: Date.now() } };
       }
-      latestMutationSeqById[featureId] = ++requestSeq;
-      set((state) => ({
-        status: 'loaded',
-        ...upsertFeature(state, updated),
-        pendingById: { ...state.pendingById, [featureId]: false },
-        mutationErrorById: { ...state.mutationErrorById, [featureId]: null },
-        lastLoadedAtMs: Date.now(),
-      }));
-      return { ok: true, state: updated };
+      let resolved: LabFeatureState = updated;
+      set((state) => {
+        const merged = upsertAcceptedFeature(state, updated, reqSeq);
+        resolved = merged.resolved;
+        return {
+          status: 'loaded',
+          ...merged.next,
+          pendingById: { ...state.pendingById, [featureId]: false },
+          mutationErrorById: { ...state.mutationErrorById, [featureId]: null },
+          lastLoadedAtMs: Date.now(),
+        };
+      });
+      return { ok: true, state: resolved };
     } catch (err) {
-      if (!isSessionActive(get(), params)) {
+      if (!isRequestActive(get(), params)) {
         return { ok: false, error: { kind: 'unavailable', timestamp: Date.now() } };
       }
       const baseError = classifyLabsError(err);
@@ -377,10 +416,15 @@ export const useLabsStore = create<LabsStoreState>((set, get) => ({
         if (refreshed) {
           refreshedState = refreshed;
         }
-        if (!isSessionActive(get(), params)) {
+        if (!isRequestActive(get(), params)) {
           return { ok: false, error: { kind: 'unavailable', timestamp: Date.now() } };
         }
-        error = { ...baseError, refreshed: Boolean(refreshedState) };
+        const caughtUp = Boolean(
+          refreshedState &&
+            (baseError.currentRevision === undefined ||
+              refreshedState.revision >= baseError.currentRevision)
+        );
+        error = { ...baseError, refreshed: caughtUp };
       }
 
       set((state) => ({
@@ -392,7 +436,7 @@ export const useLabsStore = create<LabsStoreState>((set, get) => ({
   },
 
   setFeatureConfig: async (params, featureId, config, expectedRevision) => {
-    if (!isSessionActive(get(), params)) {
+    if (!isRequestActive(get(), params)) {
       return { ok: false, error: { kind: 'unavailable', timestamp: Date.now() } };
     }
     if (get().pendingById[featureId]) {
@@ -406,6 +450,7 @@ export const useLabsStore = create<LabsStoreState>((set, get) => ({
       };
     }
 
+    const reqSeq = ++requestSeq;
     set((state) => ({
       pendingById: { ...state.pendingById, [featureId]: true },
       mutationErrorById: { ...state.mutationErrorById, [featureId]: null },
@@ -419,20 +464,24 @@ export const useLabsStore = create<LabsStoreState>((set, get) => ({
         config,
         expectedRevision
       );
-      if (!isSessionActive(get(), params)) {
+      if (!isRequestActive(get(), params)) {
         return { ok: false, error: { kind: 'unavailable', timestamp: Date.now() } };
       }
-      latestMutationSeqById[featureId] = ++requestSeq;
-      set((state) => ({
-        status: 'loaded',
-        ...upsertFeature(state, updated),
-        pendingById: { ...state.pendingById, [featureId]: false },
-        mutationErrorById: { ...state.mutationErrorById, [featureId]: null },
-        lastLoadedAtMs: Date.now(),
-      }));
-      return { ok: true, state: updated };
+      let resolved: LabFeatureState = updated;
+      set((state) => {
+        const merged = upsertAcceptedFeature(state, updated, reqSeq);
+        resolved = merged.resolved;
+        return {
+          status: 'loaded',
+          ...merged.next,
+          pendingById: { ...state.pendingById, [featureId]: false },
+          mutationErrorById: { ...state.mutationErrorById, [featureId]: null },
+          lastLoadedAtMs: Date.now(),
+        };
+      });
+      return { ok: true, state: resolved };
     } catch (err) {
-      if (!isSessionActive(get(), params)) {
+      if (!isRequestActive(get(), params)) {
         return { ok: false, error: { kind: 'unavailable', timestamp: Date.now() } };
       }
       const baseError = classifyLabsError(err);
@@ -449,10 +498,15 @@ export const useLabsStore = create<LabsStoreState>((set, get) => ({
         if (refreshed) {
           refreshedState = refreshed;
         }
-        if (!isSessionActive(get(), params)) {
+        if (!isRequestActive(get(), params)) {
           return { ok: false, error: { kind: 'unavailable', timestamp: Date.now() } };
         }
-        error = { ...baseError, refreshed: Boolean(refreshedState) };
+        const caughtUp = Boolean(
+          refreshedState &&
+            (baseError.currentRevision === undefined ||
+              refreshedState.revision >= baseError.currentRevision)
+        );
+        error = { ...baseError, refreshed: caughtUp };
       }
 
       set((state) => ({
@@ -463,7 +517,10 @@ export const useLabsStore = create<LabsStoreState>((set, get) => ({
     }
   },
 
-  clearMutationError: (featureId) => {
+  clearMutationError: (session, featureId) => {
+    if (!isSessionTokenActive(get(), session)) {
+      return;
+    }
     set((state) => {
       if (!state.mutationErrorById[featureId]) return state;
       return {

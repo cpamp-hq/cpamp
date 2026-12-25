@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, type ReactNode } from 'react';
 import type { FullWebCredential, PublicApiClient } from '@/fullweb/publicApi';
 import { LabsAuthorityContext, type LabsAuthorityContextValue } from './LabsAuthorityContext';
 import { DEFAULT_LABS_REGISTRY } from './registry';
 import type { LabFeatureState, LabRegistry, LabsMutationError } from './types';
-import { useLabsStore } from './useLabsStore';
+import { useLabsStore, type LabsRequestContext } from './useLabsStore';
 
 export interface LabsAuthorityProviderProps {
   readonly client: PublicApiClient;
@@ -32,9 +32,9 @@ export function LabsAuthorityProvider({
     onUnauthorizedRef.current = onUnauthorized;
   }, [onUnauthorized]);
 
-  const sessionTokenRef = useRef<number | null>(null);
-
   const storeScopeKey = useLabsStore((state) => state.scopeKey);
+  const storeSessionToken = useLabsStore((state) => state.sessionToken);
+  const storeActivationId = useLabsStore((state) => state.activationId);
   const status = useLabsStore((state) => state.status);
   const featuresById = useLabsStore((state) => state.featuresById);
   const featureOrder = useLabsStore((state) => state.featureOrder);
@@ -49,27 +49,27 @@ export function LabsAuthorityProvider({
 
   const available = !__PANEL_LITE__ && Boolean(scopeKey && credential);
 
-  const buildRequestContext = useCallback(() => {
-    const token = sessionTokenRef.current;
-    if (!available || token === null || token <= 0) return null;
-    return {
-      scopeKey,
-      sessionToken: token,
-      client,
-      credential: authCredential,
-      onUnauthorized: () => onUnauthorizedRef.current?.(),
-    };
-  }, [authCredential, available, client, scopeKey]);
+  // Mint a unique symbol per (available, client, authCredential, scopeKey) tuple
+  // so snapshot publication and callbacks only activate once the matching effect
+  // has registered this activation in `useLabsStore`.
+  const activationId = useMemo(
+    () => {
+      void available;
+      void client;
+      void authCredential;
+      void scopeKey;
+      return Symbol('labs-activation');
+    },
+    [authCredential, available, client, scopeKey]
+  );
 
   useEffect(() => {
     if (!available) {
-      sessionTokenRef.current = null;
       useLabsStore.getState().reset();
       return;
     }
     const store = useLabsStore.getState();
-    const token = store.activateScope(scopeKey);
-    sessionTokenRef.current = token;
+    const token = store.activateScope(scopeKey, activationId);
     if (registry.list().length > 0 && token > 0) {
       void store.loadFeatures({
         scopeKey,
@@ -81,98 +81,96 @@ export function LabsAuthorityProvider({
     }
 
     return () => {
-      sessionTokenRef.current = null;
       useLabsStore.getState().reset();
     };
-  }, [authCredential, available, client, registry, scopeKey]);
+  }, [activationId, authCredential, available, client, registry, scopeKey]);
 
-  const refreshAll = useCallback(
-    async (options?: { force?: boolean }) => {
-      const ctx = buildRequestContext();
-      if (!ctx) return;
-      await useLabsStore.getState().loadFeatures(ctx, options);
-    },
-    [buildRequestContext]
+  const snapshotMatchesSession = Boolean(
+    available &&
+      storeActivationId === activationId &&
+      storeSessionToken > 0 &&
+      storeScopeKey === scopeKey
   );
 
-  const refreshFeature = useCallback(
-    async (featureId: string) => {
-      const ctx = buildRequestContext();
-      if (!ctx) return null;
-      return useLabsStore.getState().refreshFeature(ctx, featureId);
-    },
-    [buildRequestContext]
-  );
+  // Every callback closes strictly over the immutable session token minted for
+  // this activation. A retired callback can never borrow a later activation's
+  // token—even if the provider transitions A -> B -> A or swaps `client`.
+  const activeSession = useMemo<LabsRequestContext | null>(() => {
+    if (!snapshotMatchesSession) return null;
+    return {
+      scopeKey,
+      sessionToken: storeSessionToken,
+      client,
+      credential: authCredential,
+      onUnauthorized: () => onUnauthorizedRef.current?.(),
+    };
+  }, [authCredential, client, scopeKey, snapshotMatchesSession, storeSessionToken]);
 
-  const setFeatureEnabled = useCallback(
-    async (featureId: string, enabled: boolean) => {
-      const ctx = buildRequestContext();
-      if (!ctx) {
-        return {
-          ok: false as const,
-          error: { kind: 'unavailable' as const, timestamp: Date.now() },
-        };
-      }
-      return useLabsStore.getState().setFeatureEnabled(ctx, featureId, enabled);
-    },
-    [buildRequestContext]
-  );
-
-  const setFeatureConfig = useCallback(
-    async (featureId: string, config: Record<string, unknown>, expectedRevision: number) => {
-      const ctx = buildRequestContext();
-      if (!ctx) {
-        return {
-          ok: false as const,
-          error: { kind: 'unavailable' as const, timestamp: Date.now() },
-        };
-      }
-      return useLabsStore.getState().setFeatureConfig(ctx, featureId, config, expectedRevision);
-    },
-    [buildRequestContext]
-  );
-
-  const clearMutationError = useCallback(
-    (featureId: string) => {
-      if (!buildRequestContext()) return;
-      useLabsStore.getState().clearMutationError(featureId);
-    },
-    [buildRequestContext]
-  );
-
-  const snapshotMatchesScope = storeScopeKey === scopeKey;
+  const boundActions = useMemo(() => {
+    const session = activeSession;
+    return {
+      refreshAll: async (options?: { force?: boolean }) => {
+        if (!session) return;
+        await useLabsStore.getState().loadFeatures(session, options);
+      },
+      refreshFeature: async (featureId: string) => {
+        if (!session) return null;
+        return useLabsStore.getState().refreshFeature(session, featureId);
+      },
+      setFeatureEnabled: async (featureId: string, enabled: boolean) => {
+        if (!session) {
+          return {
+            ok: false as const,
+            error: { kind: 'unavailable' as const, timestamp: Date.now() },
+          };
+        }
+        return useLabsStore.getState().setFeatureEnabled(session, featureId, enabled);
+      },
+      setFeatureConfig: async (
+        featureId: string,
+        config: Record<string, unknown>,
+        expectedRevision: number
+      ) => {
+        if (!session) {
+          return {
+            ok: false as const,
+            error: { kind: 'unavailable' as const, timestamp: Date.now() },
+          };
+        }
+        return useLabsStore
+          .getState()
+          .setFeatureConfig(session, featureId, config, expectedRevision);
+      },
+      clearMutationError: (featureId: string) => {
+        if (!session) return;
+        useLabsStore.getState().clearMutationError(session, featureId);
+      },
+    };
+  }, [activeSession]);
 
   const value = useMemo<LabsAuthorityContextValue | null>(() => {
     if (!available) return null;
     return {
       available: true,
-      status: snapshotMatchesScope ? status : 'idle',
-      featuresById: snapshotMatchesScope ? featuresById : EMPTY_FEATURES,
-      featureOrder: snapshotMatchesScope ? featureOrder : EMPTY_ORDER,
-      loadError: snapshotMatchesScope ? loadError : null,
-      pendingById: snapshotMatchesScope ? pendingById : EMPTY_PENDING,
-      mutationErrorById: snapshotMatchesScope ? mutationErrorById : EMPTY_ERRORS,
+      status: snapshotMatchesSession ? status : 'idle',
+      featuresById: snapshotMatchesSession ? featuresById : EMPTY_FEATURES,
+      featureOrder: snapshotMatchesSession ? featureOrder : EMPTY_ORDER,
+      loadError: snapshotMatchesSession ? loadError : null,
+      pendingById: snapshotMatchesSession ? pendingById : EMPTY_PENDING,
+      mutationErrorById: snapshotMatchesSession ? mutationErrorById : EMPTY_ERRORS,
       registry,
-      refreshAll,
-      refreshFeature,
-      setFeatureEnabled,
-      setFeatureConfig,
-      clearMutationError,
+      ...boundActions,
     };
   }, [
     available,
-    clearMutationError,
+    boundActions,
     featureOrder,
     featuresById,
     loadError,
     mutationErrorById,
     pendingById,
-    refreshAll,
-    refreshFeature,
     registry,
-    setFeatureConfig,
-    setFeatureEnabled,
-    snapshotMatchesScope,
+    snapshotMatchesSession,
     status,
   ]);
 

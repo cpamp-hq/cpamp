@@ -1,9 +1,10 @@
-import { lazy, Suspense, useState, type ComponentType, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useState, type ComponentType, type ReactNode } from 'react';
 import type * as ReactDomModule from 'react-dom';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PublicApiError, type PublicApiClient } from '@/fullweb/publicApi';
+import { useLabsAuthority, type LabsAuthorityContextValue } from './LabsAuthorityContext';
 import { LabsAuthorityProvider } from './LabsAuthorityProvider';
 import { LabsChunkErrorBoundary } from './LabsChunkErrorBoundary';
 import { LabsRouteGate } from './LabsRouteGate';
@@ -722,5 +723,117 @@ describe('LabsSettingsPage, LabsRouteGate, LabsRouteView, and LabSlot', () => {
     } finally {
       consoleErrorSpy.mockRestore();
     }
+  });
+
+  it('retires captured provider callbacks across A -> B -> A transitions so old closures cannot borrow new tokens', async () => {
+    const registry = createLabRegistry([
+      {
+        id: 'demo-page',
+        lifecycle: 'experimental',
+        kind: 'page',
+        nameKey: 'fixture.demo.name',
+        descriptionKey: 'fixture.demo.desc',
+        loadComponent: async () => ({ default: () => <div /> }),
+      },
+    ]);
+
+    const fakeA1 = createFakeLabsClient([
+      makeState({ id: 'demo-page', enabled: false, effective: false, revision: 1 }),
+    ]);
+    const fakeB = createFakeLabsClient([
+      makeState({ id: 'demo-page', enabled: false, effective: false, revision: 2 }),
+    ]);
+    const fakeA2 = createFakeLabsClient([
+      makeState({ id: 'demo-page', enabled: false, effective: false, revision: 3 }),
+    ]);
+
+    const captured: { current: LabsAuthorityContextValue | null } = { current: null };
+    function CaptureAuthority({
+      onAuthority,
+    }: {
+      onAuthority: (value: LabsAuthorityContextValue | null) => void;
+    }) {
+      const authority = useLabsAuthority();
+      useEffect(() => {
+        onAuthority(authority);
+      }, [authority, onAuthority]);
+      return null;
+    }
+    const recordAuthority = (value: LabsAuthorityContextValue | null) => {
+      captured.current = value;
+    };
+
+    // Activation #1 (scope A, client A1)
+    await act(async () => {
+      renderer = create(
+        <LabsAuthorityProvider
+          client={fakeA1.client}
+          credential="cmp_admin_a"
+          scopeKey="/console|1|a"
+          registry={registry}
+        >
+          <CaptureAuthority onAuthority={recordAuthority} />
+        </LabsAuthorityProvider>
+      );
+    });
+    await flushMicrotasks();
+
+    const retiredCallbacks = captured.current!;
+    expect(retiredCallbacks).toBeTruthy();
+
+    // Activation #2 (scope B)
+    await act(async () => {
+      renderer!.update(
+        <LabsAuthorityProvider
+          client={fakeB.client}
+          credential="cmp_admin_b"
+          scopeKey="/console|1|b"
+          registry={registry}
+        >
+          <CaptureAuthority onAuthority={recordAuthority} />
+        </LabsAuthorityProvider>
+      );
+    });
+    await flushMicrotasks();
+
+    // Activation #3 (returns to scope A with new client A2)
+    await act(async () => {
+      renderer!.update(
+        <LabsAuthorityProvider
+          client={fakeA2.client}
+          credential="cmp_admin_a"
+          scopeKey="/console|1|a"
+          registry={registry}
+        >
+          <CaptureAuthority onAuthority={recordAuthority} />
+        </LabsAuthorityProvider>
+      );
+    });
+    await flushMicrotasks();
+
+    // Seed a visible conflict error on Activation #3 so we can verify retired clearMutationError cannot clear it
+    fakeA2.triggerConflictOnNextToggle('demo-page');
+    await act(async () => {
+      await captured.current!.setFeatureEnabled('demo-page', true);
+    });
+    await flushMicrotasks();
+    expect(useLabsStore.getState().mutationErrorById['demo-page']?.kind).toBe('conflict');
+
+    fakeA1.get.mockClear();
+    fakeA1.put.mockClear();
+    fakeA2.get.mockClear();
+    fakeA2.put.mockClear();
+
+    // Invoking retired Activation #1 callbacks must perform ZERO network I/O and leave Activation #3 untouched
+    const staleRes = await retiredCallbacks.setFeatureEnabled('demo-page', true);
+    expect(staleRes.ok).toBe(false);
+    await retiredCallbacks.refreshAll({ force: true });
+    retiredCallbacks.clearMutationError('demo-page');
+
+    expect(fakeA1.get).not.toHaveBeenCalled();
+    expect(fakeA1.put).not.toHaveBeenCalled();
+    expect(fakeA2.get).not.toHaveBeenCalled();
+    expect(fakeA2.put).not.toHaveBeenCalled();
+    expect(useLabsStore.getState().mutationErrorById['demo-page']?.kind).toBe('conflict');
   });
 });

@@ -53,14 +53,9 @@ class LabsChunkErrorBoundaryInner extends Component<
                 variant="primary"
                 size="sm"
                 onClick={() => {
-                  if (
-                    typeof window !== 'undefined' &&
-                    typeof window.location?.reload === 'function'
-                  ) {
-                    window.location.reload();
-                  } else {
-                    this.setState({ hasError: false });
-                  }
+                  // Route-local recovery only: never force a full-page reload
+                  // that would discard retained Key/Gateway drafts.
+                  this.setState({ hasError: false });
                 }}
               >
                 <IconRefreshCw size={15} />

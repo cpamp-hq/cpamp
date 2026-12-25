@@ -1910,6 +1910,9 @@ func migrateAndRecord(ctx context.Context, databasePath string, result Result) (
 	if !found {
 		return model.UpgradeOperation{}, false, errors.New("the copy_in stage is missing from the v2 database after it was recorded")
 	}
+	if _, err := managersqlite.SealLegacyIdentityArchiveGapAtCopyIn(ctx, db, persisted.UpdatedAtMS); err != nil {
+		return model.UpgradeOperation{}, false, fmt.Errorf("seal legacy identity archive gap: %w", err)
+	}
 	var busy, logFrames, checkpointed int
 	if err := db.QueryRowContext(ctx, `pragma wal_checkpoint(truncate)`).Scan(&busy, &logFrames, &checkpointed); err != nil {
 		return model.UpgradeOperation{}, false, fmt.Errorf("checkpoint the staged database: %w", err)

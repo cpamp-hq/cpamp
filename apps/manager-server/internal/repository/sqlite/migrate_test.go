@@ -5282,7 +5282,12 @@ func TestMigrationWithArchiveMetadataNoDeletionAllowsRebuild(t *testing.T) {
 		t.Fatalf("open db: %v", err)
 	}
 
-	// Insert archive run, segment, identity ledger, and ref without raw deletion
+	// Insert a live raw event plus archive run, segment, attached identity ledger,
+	// and undeleted ref (raw_deleted_at_ms IS NULL).
+	if _, err := db.Exec(`insert into usage_events(id, event_hash, timestamp_ms, timestamp, model, input_tokens, output_tokens, total_tokens, created_at_ms)
+		values(1, 'hash-1', 1000, '1970-01-01T00:00:01Z', 'gpt-test', 10, 5, 15, 1000)`); err != nil {
+		t.Fatalf("insert usage event: %v", err)
+	}
 	if _, err := db.Exec(`insert into usage_archive_runs(id, mode, schema_version, format, status, cutoff_timestamp_ms, target_event_id, event_count, created_at_ms, updated_at_ms)
 		values('run-1', 'manual', 1, 'jsonl.gz', 'archived', 2000, 10, 5, 1000, 1000)`); err != nil {
 		t.Fatalf("insert archive run: %v", err)
@@ -5291,8 +5296,8 @@ func TestMigrationWithArchiveMetadataNoDeletionAllowsRebuild(t *testing.T) {
 		values('run-1', 1, 'published', 'run-1/seg-1.jsonl.gz', 1, 10, 1000, 2000, 5, 100, 50, 'sha', 'digest', 1000)`); err != nil {
 		t.Fatalf("insert archive segment: %v", err)
 	}
-	if _, err := db.Exec(`insert into usage_event_identity_ledger(event_hash, timestamp_ms, bucket_ms, first_seen_at_ms, updated_at_ms)
-		values('hash-1', 1000, 1000, 1000, 1000)`); err != nil {
+	if _, err := db.Exec(`insert into usage_event_identity_ledger(event_hash, raw_event_id, timestamp_ms, bucket_ms, first_seen_at_ms, updated_at_ms)
+		values('hash-1', 1, 1000, 1000, 1000, 1000)`); err != nil {
 		t.Fatalf("insert identity ledger: %v", err)
 	}
 	if _, err := db.Exec(`insert into usage_archive_event_refs(event_hash, run_id, segment_sequence, raw_event_id, timestamp_ms, archived_at_ms, raw_deleted_at_ms)

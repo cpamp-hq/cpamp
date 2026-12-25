@@ -2440,6 +2440,86 @@ describe('#162 token-accounting conversion vectors parity (TS vs Go)', () => {
     expect(Math.round(calculateCost(detail, { 'gpt-5': newPrice }) * 1_000_000)).toBe(484);
   });
 
+  // v2 compatibility projection of TA-C03 (prior to TA-3 unknown-vs-zero split).
+  it('matches TA-C03 v2 compatibility projection (I=100, O=40, T=140, hit=20/100, 242 micros)', () => {
+    const details = collectUsageDetails({
+      apis: {
+        'POST /v1/chat/completions': {
+          models: {
+            'gpt-5': {
+              details: [
+                {
+                  timestamp: '2026-12-20T00:00:02Z',
+                  provider: 'openai',
+                  tokens: {
+                    input_tokens: 100,
+                    output_tokens: 40,
+                    cache_read_tokens: 20,
+                    cache_creation_tokens: 0,
+                  },
+                },
+              ],
+            },
+          },
+        },
+      },
+    });
+
+    expect(details).toHaveLength(1);
+    expect(details[0].tokens.input_tokens).toBe(100);
+    expect(details[0].tokens.output_tokens).toBe(40);
+    expect(details[0].tokens.reasoning_tokens).toBe(0);
+    expect(details[0].tokens.total_tokens).toBe(140);
+    expect(
+      getCacheHitTotals({
+        modelName: details[0].__modelName,
+        inputTokens: details[0].tokens.input_tokens,
+        cachedTokens: details[0].tokens.cached_tokens,
+        cacheReadTokens: details[0].tokens.cache_read_tokens,
+        cacheCreationTokens: details[0].tokens.cache_creation_tokens,
+      })
+    ).toEqual({ hitTokens: 20, inputTokens: 100 });
+    expect(Math.round(calculateCost(details[0], { 'gpt-5': fixturePrice }) * 1_000_000)).toBe(242);
+  });
+
+  // v2 compatibility projection of TA-C15 (prior to TA-3 unknown-vs-zero split).
+  it('matches TA-C15 v2 compatibility projection (reported total 123 without fabricating input or cost)', () => {
+    const details = collectUsageDetails({
+      apis: {
+        'POST /v1/chat/completions': {
+          models: {
+            'gpt-5': {
+              details: [
+                {
+                  timestamp: '2026-12-20T00:00:03Z',
+                  provider: 'openai',
+                  tokens: {
+                    total_tokens: 123,
+                  },
+                },
+              ],
+            },
+          },
+        },
+      },
+    });
+
+    expect(details).toHaveLength(1);
+    expect(details[0].tokens.total_tokens).toBe(123);
+    expect(details[0].tokens.input_tokens).toBe(0);
+    expect(details[0].tokens.output_tokens).toBe(0);
+    expect(
+      getCacheHitTotals({
+        modelName: details[0].__modelName,
+        inputTokens: details[0].tokens.input_tokens,
+        cachedTokens: details[0].tokens.cached_tokens,
+        cacheReadTokens: details[0].tokens.cache_read_tokens,
+        cacheCreationTokens: details[0].tokens.cache_creation_tokens,
+      })
+    ).toEqual({ hitTokens: 0, inputTokens: 0 });
+    expect(calculateCost(details[0], { 'gpt-5': fixturePrice })).toBe(0);
+  });
+
   it('rejects canonical v2 breakdown when any raw token field is negative (Go parity)', () => {
     const accounting = normalizeCacheAccounting({
       context: { displayModel: 'claude-alias' },

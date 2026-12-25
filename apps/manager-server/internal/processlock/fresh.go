@@ -165,21 +165,35 @@ func (l *Lock) FreshIdentity() (*bootstrap.FreshIdentity, error) {
 }
 
 func (l *Lock) FinalizeFreshAdmission(identity bootstrap.FreshIdentity) error {
-	r, err := l.PendingFreshAdmission()
+	// FinalizeFreshAdmission is called while fresh.Open already holds a live
+	// writable SQLite pool on l.databasePath. Validate the held marker and
+	// inspect database links without opening/closing l.databasePath so POSIX
+	// close() cannot drop SQLite's process-scoped fcntl record locks.
+	if err := l.validateHeldMarker(); err != nil {
+		return err
+	}
+	if err := rejectHardLinkedDatabaseNoOpen(l.databasePath); err != nil {
+		return err
+	}
+	r, err := parseFreshReceipt(l.file, l.DatabasePath())
 	if err != nil {
 		return err
 	}
-	if r == nil || r.Identity != identity {
+	if r == nil || !r.IsPending() || r.Identity != identity {
 		return errors.New("Fresh admission receipt mismatch")
 	}
 	r.State = "manager"
-	return l.writeReceipt(*r)
+	return l.writeReceiptValidated(*r)
 }
 
 func (l *Lock) writeReceipt(r FreshReceipt) error {
 	if err := l.Validate(); err != nil {
 		return err
 	}
+	return l.writeReceiptValidated(r)
+}
+
+func (l *Lock) writeReceiptValidated(r FreshReceipt) error {
 	data, err := json.Marshal(r)
 	if err != nil {
 		return err

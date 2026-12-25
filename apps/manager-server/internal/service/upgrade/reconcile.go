@@ -21,6 +21,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/coverageincomplete"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/modelprice"
 	managersqlite "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/upgradebackfill"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/upgradeoperation"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/pricing"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usageidentity"
@@ -343,7 +344,7 @@ func Reconcile(ctx context.Context, options Options) (ReconcileReport, error) {
 		deferredCutoff = &cutoff
 	}
 
-	targetObs, err := observeSideWithCutoff(ctx, targetSnapshot.DB(), targetSchema, deferredCutoff)
+	targetObs, err := observeSideWithCutoff(ctx, targetSnapshot.DB(), targetSchema, deferredCutoff, false)
 	if err != nil {
 		return ReconcileReport{}, fmt.Errorf("read the v2 store: %w", err)
 	}
@@ -614,7 +615,7 @@ func compareStoresWithLockAndCutoff(ctx context.Context, sourceRoot string, targ
 			return nil, nil, fmt.Errorf("detect the parity gaps of the 1.x source: %w", err)
 		}
 	}
-	source, err := observeSideWithCutoff(ctx, sourceDB, sourceTables, deferredCutoff)
+	source, err := observeSideWithCutoff(ctx, sourceDB, sourceTables, deferredCutoff, deferredCutoff != nil)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read the 1.x source: %w", err)
 	}
@@ -649,10 +650,10 @@ type sideObservation struct {
 // observeSide reads every comparable domain inside one read-only transaction,
 // so a domain cannot disagree with itself across queries.
 func observeSide(ctx context.Context, db *sql.DB, schema sourceSchema) (sideObservation, error) {
-	return observeSideWithCutoff(ctx, db, schema, nil)
+	return observeSideWithCutoff(ctx, db, schema, nil, false)
 }
 
-func observeSideWithCutoff(ctx context.Context, db *sql.DB, schema sourceSchema, deferredCutoff *int64) (sideObservation, error) {
+func observeSideWithCutoff(ctx context.Context, db *sql.DB, schema sourceSchema, deferredCutoff *int64, normalizeDeferredSource bool) (sideObservation, error) {
 	observation := sideObservation{tables: schema}
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -661,8 +662,14 @@ func observeSideWithCutoff(ctx context.Context, db *sql.DB, schema sourceSchema,
 	defer func() { _ = tx.Rollback() }()
 	if schema.tables["usage_events"] {
 		if deferredCutoff != nil {
-			if observation.retained, err = readRetainedCellsFromCutoff(ctx, tx, *deferredCutoff); err != nil {
-				return observation, err
+			if normalizeDeferredSource {
+				if observation.retained, err = readNormalizedRetainedCellsFromCutoff(ctx, tx, schema, *deferredCutoff); err != nil {
+					return observation, err
+				}
+			} else {
+				if observation.retained, err = readRetainedCellsFromCutoff(ctx, tx, *deferredCutoff); err != nil {
+					return observation, err
+				}
 			}
 		} else {
 			if observation.retained, err = readRetainedCells(ctx, tx); err != nil {
@@ -878,6 +885,133 @@ func readRetainedCellsFromCutoff(ctx context.Context, tx *sql.Tx, cutoffMS int64
 		if err := rows.Scan(&key.hourMS, &key.model, &key.apiKey, &cell.events, &cell.tokens, &cell.failed); err != nil {
 			return nil, err
 		}
+		cells[key] = cell
+	}
+	return cells, rows.Err()
+}
+
+// readNormalizedRetainedCellsFromCutoff observes the 1.x source hot window
+// using the same canonical rev-3 normalization that deferred CopyIn writes to
+// the v2 target, so corrected derived totals reconcile cleanly while missing
+// rows or target mutations remain detectable.
+func readNormalizedRetainedCellsFromCutoff(ctx context.Context, tx *sql.Tx, schema sourceSchema, cutoffMS int64) (map[retainedCellKey]retainedCell, error) {
+	cols := schema.columns["usage_events"]
+	expr := func(name, fallback string) string {
+		if cols[name] {
+			return name
+		}
+		return fallback
+	}
+	intExpr := func(name string) string {
+		if cols[name] {
+			return "coalesce(" + name + ", 0)"
+		}
+		return "0"
+	}
+	modelExpr := "''"
+	if cols["model"] {
+		modelExpr = "coalesce(model, '')"
+	}
+	apiKeyExpr := "''"
+	if cols["api_key_hash"] {
+		apiKeyExpr = "coalesce(api_key_hash, '')"
+	}
+	query := fmt.Sprintf(`select
+		timestamp_ms,
+		%s,
+		%s,
+		%s,
+		%s,
+		%s,
+		%s,
+		%s,
+		%s,
+		%s,
+		%s,
+		%s,
+		%s,
+		%s,
+		%s,
+		%s,
+		%s,
+		%s,
+		%s,
+		%s,
+		%s
+		from usage_events
+		where timestamp_ms >= ?`,
+		modelExpr,
+		apiKeyExpr,
+		intExpr("failed"),
+		expr("provider", "null"),
+		expr("executor_type", "null"),
+		expr("auth_type", "null"),
+		expr("auth_provider_snapshot", "null"),
+		expr("requested_model", "null"),
+		expr("resolved_model", "null"),
+		expr("cache_input_mode", "null"),
+		intExpr("input_tokens"),
+		intExpr("output_tokens"),
+		intExpr("reasoning_tokens"),
+		intExpr("cached_tokens"),
+		intExpr("cache_tokens"),
+		intExpr("cache_read_tokens"),
+		intExpr("cache_creation_tokens"),
+		expr("normalized_total_input_tokens", "null"),
+		intExpr("total_tokens"),
+		expr("raw_json", "null"),
+	)
+	rows, err := tx.QueryContext(ctx, query, cutoffMS)
+	if err != nil {
+		return nil, fmt.Errorf("read the retained hot-window events: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	cells := map[retainedCellKey]retainedCell{}
+	for rows.Next() {
+		var (
+			timestampMS int64
+			modelName   string
+			apiKeyHash  string
+			failedVal   int64
+			in          upgradebackfill.UsageEventNormalizationInput
+		)
+		if err := rows.Scan(
+			&timestampMS,
+			&modelName,
+			&apiKeyHash,
+			&failedVal,
+			&in.Provider,
+			&in.ExecutorType,
+			&in.AuthType,
+			&in.AuthProviderSnapshot,
+			&in.RequestedModel,
+			&in.ResolvedModel,
+			&in.CacheInputMode,
+			&in.InputTokens,
+			&in.OutputTokens,
+			&in.ReasoningTokens,
+			&in.CachedTokens,
+			&in.CacheTokens,
+			&in.CacheReadTokens,
+			&in.CacheCreationTokens,
+			&in.NormalizedTotalInputTokens,
+			&in.TotalTokens,
+			&in.RawJSON,
+		); err != nil {
+			return nil, err
+		}
+		in.TimestampMS = timestampMS
+		in.Model = modelName
+		expectedTotal := upgradebackfill.NormalizedTotalTokens(&in)
+		key := retainedCellKey{
+			hourMS: timestampMS / 3600000 * 3600000,
+			model:  modelName,
+			apiKey: apiKeyHash,
+		}
+		cell := cells[key]
+		cell.events++
+		cell.tokens += expectedTotal
+		cell.failed += failedVal
 		cells[key] = cell
 	}
 	return cells, rows.Err()

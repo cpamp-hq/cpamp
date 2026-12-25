@@ -11,6 +11,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/resourcepolicy"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/identityprojection"
 	ports "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/quotaobservation"
+	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 )
 
 var ErrSourceNotFound = errors.New("source usage event not found")
@@ -168,6 +169,93 @@ func (v view) Observe(ctx context.Context, id identity.APIKeyID, metric resource
 	}
 	if missingSource {
 		return ports.Observation{}, ErrSourceIncomplete
+	}
+	// Fail closed whenever any deleted archive ref overlapping this key's
+	// binding interval and the evaluated quota window lacks a valid schema-v1
+	// canonical projection, without trusting legacy gap bounds as a pre-filter.
+	var unprojectedDeletedOverlap bool
+	if err := v.tx.QueryRowContext(ctx, `select exists (
+		select 1
+		from gateway_api_key_source_bindings b
+		join usage_archive_event_refs a on a.raw_deleted_at_ms is not null
+		where b.api_key_id = ?
+			and a.raw_event_id <= ?
+			and a.timestamp_ms >= ?
+			and a.timestamp_ms < ?
+			and a.timestamp_ms >= b.first_seen_at_ms
+			and (b.retired_at_ms is null or b.retired_at_ms = 0 or a.timestamp_ms < b.retired_at_ms)
+			and not exists (
+				select 1 from gateway_usage_identity_projection_v1 p
+				where p.usage_event_id = a.raw_event_id
+					and p.event_hash = a.event_hash
+					and p.evidence_timestamp_ms = a.timestamp_ms
+					and p.schema_version = 1
+			)
+	)`, id, highWater, start, cappedEnd).Scan(&unprojectedDeletedOverlap); err != nil {
+		return ports.Observation{}, err
+	}
+	if unprojectedDeletedOverlap {
+		return ports.Observation{}, ErrSourceIncomplete
+	}
+	// If upgrade_operations records that a legacy archive gap was sealed, but
+	// the seal row itself is missing (e.g., partial restore that lost both the
+	// seal row and archive refs), fail closed rather than reporting an exact
+	// raw-only observation.
+	var missingSealedGap bool
+	if err := v.tx.QueryRowContext(ctx, `select exists (
+		select 1
+		from upgrade_operations u
+		where u.id = 1
+			and u.legacy_archive_gap_state = ?
+			and not exists (select 1 from gateway_usage_identity_legacy_archive_gap g where g.id = 1)
+	)`, sqliterepo.LegacyArchiveGapStateSealed).Scan(&missingSealedGap); err != nil {
+		return ports.Observation{}, err
+	}
+	if missingSealedGap {
+		return ports.Observation{}, ErrSourceIncomplete
+	}
+	// Also verify the live legacy archive gap seal whenever the durable seal
+	// itself overlaps this key's binding interval and quota window (even if
+	// archive refs were lost in a partial restore) OR when a deleted ref
+	// overlaps the window while a seal exists (catching spurious unknown
+	// projections or narrowed seal bounds).
+	var needsLegacyGapVerify bool
+	if err := v.tx.QueryRowContext(ctx, `select exists (
+		select 1
+		from gateway_usage_identity_legacy_archive_gap g
+		join gateway_api_key_source_bindings b on b.api_key_id = ?
+		where g.id = 1
+			and (
+				(
+					? >= g.min_event_id
+					and g.max_timestamp_ms >= ?
+					and g.min_timestamp_ms < ?
+					and g.max_timestamp_ms >= b.first_seen_at_ms
+					and (b.retired_at_ms is null or b.retired_at_ms = 0 or g.min_timestamp_ms < b.retired_at_ms)
+				)
+				or exists (
+					select 1
+					from usage_archive_event_refs a
+					where a.raw_deleted_at_ms is not null
+						and a.raw_event_id <= ?
+						and a.timestamp_ms >= ?
+						and a.timestamp_ms < ?
+						and a.timestamp_ms >= b.first_seen_at_ms
+						and (b.retired_at_ms is null or b.retired_at_ms = 0 or a.timestamp_ms < b.retired_at_ms)
+				)
+			)
+	)`, id, highWater, start, cappedEnd, highWater, start, cappedEnd).Scan(&needsLegacyGapVerify); err != nil {
+		return ports.Observation{}, err
+	}
+	if needsLegacyGapVerify {
+		if _, err := sqliterepo.VerifyLegacyIdentityArchiveGapTx(ctx, v.tx); err != nil {
+			if errors.Is(err, sqliterepo.ErrLegacyArchiveGapInvalid) ||
+				errors.Is(err, sqliterepo.ErrLegacyArchiveGapProvenance) ||
+				errors.Is(err, sqliterepo.ErrLegacyArchiveGapMismatch) {
+				return ports.Observation{}, ErrSourceIncomplete
+			}
+			return ports.Observation{}, err
+		}
 	}
 	rows, err := v.tx.QueryContext(ctx, observationQuery, id, highWater, start, cappedEnd)
 	if err != nil {

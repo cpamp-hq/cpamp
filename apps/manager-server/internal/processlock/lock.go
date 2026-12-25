@@ -476,6 +476,28 @@ func cleanupCreatedLockFile(file *os.File, lockPath string, locked bool) {
 	_ = file.Close()
 }
 
+func rejectHardLinkedDatabaseNoOpen(databasePath string) error {
+	info, err := os.Lstat(databasePath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect manager database type: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return ErrSymlinkedDatabase
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: manager database is not a regular file", ErrInvalidLockFile)
+	}
+	if multiple, err := hasMultipleLinksPath(databasePath); err != nil {
+		return err
+	} else if multiple {
+		return ErrHardLinked
+	}
+	return nil
+}
+
 func rejectHardLinkedDatabase(databasePath string) error {
 	info, err := os.Lstat(databasePath)
 	if errors.Is(err, os.ErrNotExist) {
@@ -590,8 +612,12 @@ func (l *Lock) Tighten() error {
 	return nil
 }
 
-// Validate detects a closed fence or replacement of its persistent lock file.
-func (l *Lock) Validate() error {
+// validateHeldMarker checks the held lock file descriptor and pathname without
+// opening or closing l.databasePath. Callers that finalize receipts while a
+// live SQLite pool holds POSIX fcntl record locks on l.databasePath must use
+// this plus rejectHardLinkedDatabaseNoOpen so closing a probe descriptor on the
+// database inode cannot drop SQLite's process-scoped POSIX record locks.
+func (l *Lock) validateHeldMarker() error {
 	if l == nil || l.file == nil {
 		return errors.New("manager ownership lock is unavailable")
 	}
@@ -616,6 +642,14 @@ func (l *Lock) Validate() error {
 		return err
 	} else if multiple {
 		return ErrHardLinked
+	}
+	return nil
+}
+
+// Validate detects a closed fence or replacement of its persistent lock file.
+func (l *Lock) Validate() error {
+	if err := l.validateHeldMarker(); err != nil {
+		return err
 	}
 	return rejectHardLinkedDatabase(l.databasePath)
 }

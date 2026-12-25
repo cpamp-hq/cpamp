@@ -398,7 +398,11 @@ func (s *Service) AnalyticsTelemetry(ctx context.Context, req AnalyticsTelemetry
 			ev.ResolvedModel,
 			ev.RequestedModel,
 			ev.AnalyticsModel,
+			ev.ExecutorType,
+			ev.RawProvider,
+			ev.AuthProviderSnapshot,
 			ev.Provider,
+			ev.AuthType,
 			ev.OutputTokens,
 			ev.ReasoningTokens,
 		)
@@ -689,7 +693,11 @@ func telemetryEffectiveOutputTokens(
 	resolvedModel string,
 	requestedModel string,
 	analyticsModel string,
+	executorType string,
+	rawProvider string,
+	providerSnapshot string,
 	provider string,
+	authType string,
 	outputTokens int64,
 	reasoningTokens int64,
 ) int64 {
@@ -702,11 +710,18 @@ func telemetryEffectiveOutputTokens(
 	if reasoningTokens == 0 {
 		return outputTokens
 	}
+	effectiveProvider := rawProvider
+	if effectiveProvider == "" {
+		effectiveProvider = provider
+	}
 	if usage.ReasoningTokensSeparateFromOutput(usage.CacheInputContext{
-		ResolvedModel:  resolvedModel,
-		RequestedModel: requestedModel,
-		DisplayModel:   analyticsModel,
-		Provider:       provider,
+		ResolvedModel:    resolvedModel,
+		RequestedModel:   requestedModel,
+		DisplayModel:     analyticsModel,
+		ExecutorType:     executorType,
+		Provider:         effectiveProvider,
+		ProviderSnapshot: providerSnapshot,
+		AuthType:         authType,
 	}) {
 		return outputTokens + reasoningTokens
 	}

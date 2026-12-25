@@ -5,9 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"hash"
 	"strings"
 	"time"
-
 	appidentity "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/application/identityprojection"
 	ports "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/identityprojection"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
@@ -55,7 +55,13 @@ func (r *repository) releaseCatchUp() {
 }
 
 func (r *repository) GetState(ctx context.Context) (ports.State, error) {
-	row := r.db.QueryRowContext(ctx, `SELECT
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return ports.State{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	row := tx.QueryRowContext(ctx, `SELECT
 		state_name, schema_version, status, last_processed_event_id,
 		target_event_id, processed_events, last_run_started_at_ms,
 		updated_at_ms, finished_at_ms, COALESCE(last_error, '')
@@ -83,6 +89,26 @@ func (r *repository) GetState(ctx context.Context) (ports.State, error) {
 	}
 	if finished.Valid {
 		s.FinishedAtMS = &finished.Int64
+	}
+	gap, err := sqliterepo.LoadVerifiedLegacyIdentityArchiveGap(ctx, tx)
+	if err != nil {
+		if !errors.Is(err, sqliterepo.ErrLegacyArchiveGapInvalid) &&
+			!errors.Is(err, sqliterepo.ErrLegacyArchiveGapProvenance) {
+			return ports.State{}, err
+		}
+		gap = nil
+	}
+	if gap != nil {
+		s.LegacyArchiveGap = &ports.LegacyArchiveGap{
+			Reason:            gap.Reason,
+			DeletedRefCount:   gap.DeletedRefCount,
+			MinEventID:        gap.MinEventID,
+			MaxEventID:        gap.MaxEventID,
+			MinTimestampMS:    gap.MinTimestampMS,
+			MaxTimestampMS:    gap.MaxTimestampMS,
+			MaxRawDeletedAtMS: gap.MaxRawDeletedAtMS,
+			SealedAtMS:        gap.SealedAtMS,
+		}
 	}
 	return s, nil
 }
@@ -205,16 +231,62 @@ func (r *repository) CatchUp(ctx context.Context, limit int, nowMS int64) (ports
 			r.recovery = nil
 			return ports.CatchUpResult{}, errors.New("source binding revision regressed")
 		}
-		if r.recovery != nil && r.recovery.matches(state, checkpointBindingRevision, currentBindingRevision) {
-			return r.recoverBatch(ctx, tx, *r.recovery, state, limit, nowMS)
-		}
 		deleted, err := sqliterepo.HistoricalRawDeletionExists(tx)
 		if err != nil {
 			return ports.CatchUpResult{}, fmt.Errorf("inspect canonical identity replay source: %w", err)
 		}
-		if deleted {
-			progress := recoveryProgress{revision: currentBindingRevision, previous: checkpointBindingRevision, checkpoint: state.LastProcessedEventID}
+		hasGap, err := sqliterepo.LegacyIdentityArchiveGapExists(tx)
+		if err != nil {
+			return ports.CatchUpResult{}, fmt.Errorf("inspect legacy archive gap: %w", err)
+		}
+		gapSealedMarker, err := sqliterepo.LegacyIdentityArchiveGapMarkerSealed(tx)
+		if err != nil {
+			return ports.CatchUpResult{}, fmt.Errorf("inspect legacy archive gap marker: %w", err)
+		}
+		deletedDailyCoverage, err := sqliterepo.DeletedArchiveDailyCoverageExists(tx)
+		if err != nil {
+			return ports.CatchUpResult{}, fmt.Errorf("inspect deleted daily coverage: %w", err)
+		}
+		continuingFullRebuild := r.recovery != nil && r.recovery.fullRebuild && r.recovery.matches(state, checkpointBindingRevision, currentBindingRevision, nil)
+		var detachedLedger, orphanedArchived bool
+		if !continuingFullRebuild {
+			detachedLedger, err = sqliterepo.DetachedIdentityLedgerExists(tx)
+			if err != nil {
+				return ports.CatchUpResult{}, fmt.Errorf("inspect detached identity ledger: %w", err)
+			}
+			orphanedArchived, err = sqliterepo.OrphanedArchivedProjectionExists(tx)
+			if err != nil {
+				return ports.CatchUpResult{}, err
+			}
+		}
+		inPreservedRecovery := r.recovery != nil && !r.recovery.fullRebuild
+		if deleted || hasGap || gapSealedMarker || detachedLedger || deletedDailyCoverage || orphanedArchived || inPreservedRecovery {
+			if (hasGap || gapSealedMarker) && !deleted {
+				r.recovery = nil
+				return ports.CatchUpResult{}, fmt.Errorf("%w: %w", ports.ErrArchiveEvidence, sqliterepo.ErrLegacyArchiveGapMismatch)
+			}
+			if (detachedLedger || deletedDailyCoverage || orphanedArchived || inPreservedRecovery) && !deleted {
+				r.recovery = nil
+				return ports.CatchUpResult{}, fmt.Errorf("%w: archive_evidence_missing", ports.ErrArchiveEvidence)
+			}
+			gap, gapErr := sqliterepo.LoadVerifiedLegacyIdentityArchiveGap(ctx, tx)
+			if gapErr != nil {
+				r.recovery = nil
+				return ports.CatchUpResult{}, fmt.Errorf("%w: %w", ports.ErrArchiveEvidence, gapErr)
+			}
+			if r.recovery != nil && !r.recovery.fullRebuild && r.recovery.matches(state, checkpointBindingRevision, currentBindingRevision, gap) {
+				return r.recoverBatch(ctx, tx, *r.recovery, state, limit, nowMS)
+			}
+			progress := recoveryProgress{
+				revision:   currentBindingRevision,
+				previous:   checkpointBindingRevision,
+				checkpoint: state.LastProcessedEventID,
+				legacyGap:  gap,
+			}
 			return r.recoverBatch(ctx, tx, progress, state, limit, nowMS)
+		}
+		if continuingFullRebuild {
+			return r.recoverBatch(ctx, tx, *r.recovery, state, limit, nowMS)
 		}
 		if state.LastProcessedEventID > 0 {
 			// Keep the previous binding_revision in SQLite across multi-batch
@@ -253,7 +325,7 @@ func (r *repository) CatchUp(ctx context.Context, limit int, nowMS int64) (ports
 		return ports.CatchUpResult{}, err
 	}
 	if len(batch) > 0 {
-		if err := projectBatch(ctx, tx, batch, nowMS); err != nil {
+		if err := projectBatch(ctx, tx, batch, nowMS, nil); err != nil {
 			return ports.CatchUpResult{}, err
 		}
 		state.LastProcessedEventID = batch[len(batch)-1].UsageEventID
@@ -297,7 +369,7 @@ func readEvents(ctx context.Context, tx *sql.Tx, after, targetEventID int64, lim
 	return batch, nil
 }
 
-func projectBatch(ctx context.Context, tx *sql.Tx, batch []appidentity.EventInput, nowMS int64) error {
+func projectBatch(ctx context.Context, tx *sql.Tx, batch []appidentity.EventInput, nowMS int64, retainedDigest hash.Hash) error {
 	insertProjStmt, err := tx.PrepareContext(ctx, `INSERT INTO gateway_usage_identity_projection_v1 (
 		usage_event_id, event_hash, request_id, evidence_timestamp_ms,
 		api_key_state, api_key_id, api_key_source_hash,
@@ -320,7 +392,8 @@ func projectBatch(ctx context.Context, tx *sql.Tx, batch []appidentity.EventInpu
 		credential_state, credential_id, credential_source_auth_id, schema_version)
 	IS NOT (excluded.event_hash, excluded.request_id, excluded.evidence_timestamp_ms, excluded.api_key_state,
 		excluded.api_key_id, excluded.api_key_source_hash, excluded.credential_state, excluded.credential_id,
-		excluded.credential_source_auth_id, excluded.schema_version)`)
+		excluded.credential_source_auth_id, excluded.schema_version)
+	OR projected_at_ms <= 0`)
 	if err != nil {
 		return fmt.Errorf("prepare projection insert: %w", err)
 	}
@@ -362,6 +435,9 @@ func projectBatch(ctx context.Context, tx *sql.Tx, batch []appidentity.EventInpu
 		); err != nil {
 			return fmt.Errorf("insert projection for event %d: %w", proj.UsageEventID, err)
 		}
+		if retainedDigest != nil {
+			appendRetainedProjectionRowDigest(retainedDigest, proj)
+		}
 	}
 	return nil
 }
@@ -388,6 +464,11 @@ func finishBatch(ctx context.Context, tx *sql.Tx, state ports.State, revision, l
 		status, state.LastProcessedEventID, state.TargetEventID, state.ProcessedEvents, revision,
 		nowMS, finishedAtVal, StateName, CurrentSchemaVersion); err != nil {
 		return ports.CatchUpResult{}, fmt.Errorf("update checkpoint state: %w", err)
+	}
+	if revision >= 0 {
+		if err := sqliterepo.MarkNoLegacyIdentityArchiveGapTx(ctx, tx); err != nil {
+			return ports.CatchUpResult{}, fmt.Errorf("finalize legacy archive gap state: %w", err)
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -465,11 +546,18 @@ func (r *repository) Reset(ctx context.Context) error {
 // The retained monitoring projection and public archive format omit raw Auth.ID
 // A destructive reset cannot reuse the retained canonical rows.
 func requireCompleteRawSource(tx *sql.Tx) error {
-	deleted, err := sqliterepo.HistoricalRawDeletionExists(tx)
+	hasDurableEvidence, err := sqliterepo.HasDurableArchiveDeletionEvidence(tx)
 	if err != nil {
 		return fmt.Errorf("inspect canonical identity replay source: %w", err)
 	}
-	if deleted {
+	if hasDurableEvidence {
+		return errors.New("cannot rebuild canonical identity projection: historical raw usage events have been archived and deleted; complete identity evidence is required")
+	}
+	orphanedArchived, err := sqliterepo.OrphanedArchivedProjectionExists(tx)
+	if err != nil {
+		return err
+	}
+	if orphanedArchived {
 		return errors.New("cannot rebuild canonical identity projection: historical raw usage events have been archived and deleted; complete identity evidence is required")
 	}
 	return nil

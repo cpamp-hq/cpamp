@@ -295,9 +295,13 @@ func (r *repository) prepareUsageEvent(rawEvent model.UsageEvent) (preparedUsage
 			}
 		}
 		if recomputeDerivedTotal {
-			event.TotalTokens = accounting.TotalInputTokens + max(event.OutputTokens, int64(0))
-			if usage.ReasoningTokensSeparateFromOutput(accountingContext) {
-				event.TotalTokens += max(event.ReasoningTokens, int64(0))
+			if event.TotalTokens <= 0 && rawHints.HasExplicitTotal && rawHints.ExplicitTotal > 0 {
+				event.TotalTokens = rawHints.ExplicitTotal
+			} else {
+				event.TotalTokens = accounting.TotalInputTokens + max(event.OutputTokens, int64(0))
+				if usage.ReasoningTokensSeparateFromOutput(accountingContext) {
+					event.TotalTokens += max(event.ReasoningTokens, int64(0))
+				}
 			}
 		}
 		if event.RequestServiceTier == "" {

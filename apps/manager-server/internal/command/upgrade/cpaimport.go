@@ -51,6 +51,7 @@ func runCPAImport(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	destination := flags.String("destination-url", "", "destination CPA base URL; defaults to CPA_UPSTREAM_URL")
 	destinationKeyFile := flags.String("destination-management-key-file", "", "file holding the management secret of a recorded destination attempt when resuming")
 	plugins := flags.String("plugins", "", "v2's plugin-runtime choice for the destination: true or false; required")
+	sourceInventory := flags.String("source-inventory", "", "optional verified pre-stop 1.x credential inventory capture JSON file")
 	asJSON := flags.Bool("json", false, "print the import result as JSON")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -200,6 +201,7 @@ func runCPAImport(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		DestinationURL:           destinationURL,
 		DestinationManagementKey: destinationManagementKey,
 		PluginsEnabled:           choice,
+		SourceInventoryPath:      strings.TrimSpace(*sourceInventory),
 	})
 	output.Result = &result
 	if err != nil {
@@ -289,6 +291,10 @@ func writeCPAImportOutput(w io.Writer, asJSON bool, output cpaImportOutput) {
 			if !result.AlreadyComplete {
 				_, _ = fmt.Fprintf(w, "  items copied: %d\n", result.MigratedCount)
 			}
+		}
+		if result.LineageStatus != "" {
+			_, _ = fmt.Fprintf(w, "  lineage: %s (linked=%d, unchanged=%d, unresolved=%d, preserved_revoked=%d)\n",
+				result.LineageStatus, result.LineageLinkedCount, result.LineageUnchangedCount, result.LineageUnresolvedCount, result.LineagePreservedRevokedCount)
 		}
 		_, _ = fmt.Fprintf(w, "  manual items: %d\n", len(result.ManualItems))
 		for _, item := range result.ManualItems {

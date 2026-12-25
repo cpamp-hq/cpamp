@@ -1381,7 +1381,7 @@ func TestAnalyticsCubeSourceAndGroupLimits(t *testing.T) {
 			}
 			defer func() { _ = tx.Rollback() }()
 			load := func(maxRows int) (cubeWindowResult, error) {
-				return svc.loadCubeWindow(ctx, tx, req, req.FromMS, req.ToMS, "UTC", time.UTC,
+				return svc.loadCubeWindow(ctx, tx, req, buildCubeRawFilter(req, req.FromMS, req.ToMS), req.FromMS, req.ToMS, "UTC", time.UTC,
 					cubeGranularityWeek, cubeGranularityWeek, false, nil, nil, false, maxRows)
 			}
 			if window, err := load(count); err != nil || window.source != source || len(window.rows) != count {

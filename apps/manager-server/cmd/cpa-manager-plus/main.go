@@ -34,6 +34,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/command/derivedmaintenance"
 	legacyartifactcommand "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/command/legacyartifact"
 	legacypreflightcommand "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/command/legacypreflight"
+	lineagecommand "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/command/lineage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/command/managerdatabundle"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/command/managerdatasnapshot"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/command/restorepremigrate"
@@ -147,6 +148,17 @@ func main() {
 				}
 				log.Printf("compact usage database: %v", err)
 				os.Exit(1)
+			}
+			return
+		case "lineage":
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			if err := lineagecommand.Run(ctx, os.Args[2:], os.Stdout, os.Stderr); err != nil {
+				if lineagecommand.IsHelp(err) {
+					return
+				}
+				log.Printf("manage credential lineage: %v", err)
+				os.Exit(lineagecommand.ExitCode(err))
 			}
 			return
 		case "store-cpa-connection":

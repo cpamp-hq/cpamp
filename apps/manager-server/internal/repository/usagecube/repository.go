@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageevent"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagepricing"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/sqliteutil"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
@@ -654,7 +655,7 @@ func (r *repository) QueryRangeTx(ctx context.Context, tx *sql.Tx, filter Filter
 	conditions, args = appendInCondition(conditions, args, "analytics_model", normalizeValues(filter.AnalyticsModels))
 	conditions, args = appendInCondition(conditions, args, "billing_model", normalizeValues(filter.BillingModels))
 	conditions, args = appendInCondition(conditions, args, "pricing_model", normalizeValues(filter.PricingModels))
-	conditions, args = appendInCondition(conditions, args, "lower(trim(provider))", normalizeLowerValues(filter.Providers))
+	conditions, args = appendInCondition(conditions, args, usageevent.NormalizedProviderCaseSQL("provider"), usageevent.NormalizeProviderFilterValues(filter.Providers))
 	conditions, args = appendInCondition(conditions, args, "service_tier", normalizeValues(filter.ServiceTiers))
 	conditions, args = appendInCondition(conditions, args, "api_key_hash", normalizeValues(filter.APIKeyHashes))
 	conditions, args = appendInCondition(conditions, args, "auth_file_snapshot", normalizeValues(filter.AuthFileSnapshots))
@@ -1197,23 +1198,6 @@ func nullInt64(value sql.NullInt64) any {
 	return value.Int64
 }
 
-func normalizeLowerValues(values []string) []string {
-	if len(values) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(values))
-	for _, value := range values {
-		trimmed := strings.ToLower(strings.TrimSpace(value))
-		if trimmed != "" {
-			out = append(out, trimmed)
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	slices.Sort(out)
-	return slices.Compact(out)
-}
 
 func (r *repository) acquireCatchUp(ctx context.Context) error {
 	select {

@@ -12,12 +12,14 @@ import (
 
 	adaptersqliteidentityprojection "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/sqlite/identityprojection"
 	adaptersqliteidentity "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/sqlite/identitystore"
+	credentiallineagedomain "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/credentiallineage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	identityprojectionports "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/identityprojection"
 	identitystoreports "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/identitystore"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/accountaction"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/apikeyalias"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/codexinspection"
+	credentiallineagerepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/credentiallineage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/datamigration"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/deadletter"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
@@ -190,6 +192,7 @@ type Store struct {
 	APIKeyAliases       apikeyalias.Repository
 	AccountActions      accountaction.Repository
 	CodexInspections    codexinspection.Repository
+	CredentialLineage   *credentiallineagerepo.Repository
 	DataMigrations      datamigration.Repository
 	QuotaCooldowns      quotacooldown.Repository
 	QuotaSnapshots      quotasnapshot.Repository
@@ -227,6 +230,7 @@ func New(db *sql.DB, protector ...*security.Protector) *Store {
 		APIKeyAliases:       apikeyalias.New(db),
 		AccountActions:      accountaction.New(db),
 		CodexInspections:    codexinspection.New(db),
+		CredentialLineage:   credentiallineagerepo.New(db),
 		DataMigrations:      datamigration.New(db),
 		QuotaCooldowns:      quotacooldown.New(db),
 		QuotaSnapshots:      quotasnapshot.New(db),
@@ -239,6 +243,11 @@ func New(db *sql.DB, protector ...*security.Protector) *Store {
 		IdentityProjections: adaptersqliteidentityprojection.New(db),
 		UsageArchives:       usagearchive.New(db),
 	}
+}
+
+// LoadActiveCredentialLineageGraph reads the store's active lineage snapshot.
+func (s *Store) LoadActiveCredentialLineageGraph(ctx context.Context, providers ...string) (*credentiallineagedomain.ActiveLineageGraph, error) {
+	return s.CredentialLineage.LoadActiveLineageGraph(ctx, providers...)
 }
 
 func (s *Store) Close() error {

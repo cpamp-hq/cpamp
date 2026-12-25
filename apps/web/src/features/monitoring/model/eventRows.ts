@@ -61,6 +61,7 @@ export const buildEventRows = (
       const authIndexIdentity = normalizeAuthIndex(detail.auth_index) ?? '';
       const authIndex = authIndexIdentity || '-';
       const sourceIdentity = readString(detail.source);
+      const authFileIdentity = readString(detail.auth_file_snapshot ?? detail.authFileSnapshot);
       const sourceHashIdentity = readString(detail.source_hash ?? detail.sourceHash);
       const authMeta = authMetaMap.get(authIndex);
       const snapshotProvider = readString(
@@ -303,6 +304,7 @@ export const buildEventRows = (
         accountMasked,
         authIndex,
         authIndexIdentity,
+        authFileIdentity,
         authIndexMasked: maskAuthIndex(authIndex),
         authLabel: authMeta?.label || nonOpaqueSnapshotLabel || sourceMasked,
         authLabelIdentity: snapshotLabel,

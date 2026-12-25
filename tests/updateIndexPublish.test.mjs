@@ -740,6 +740,8 @@ function v2Scenario({
   };
   return {
     calls,
+    fetchImpl,
+    exec,
     run: () =>
       publishUpdateIndex({
         env: {
@@ -2286,5 +2288,41 @@ describe('v2 beta update index rehearsal', () => {
       planV2ChannelEffects(stableRestoreIndex, { v2Channel: 'stable', restore: 'v2.0.1' })
         .selectedBetaStage
     ).toBe('stable');
+  });
+
+  it('sends Connection: close and retries transient fetch failures on idempotent GET requests after image inspection', async () => {
+    const s = v2Scenario({
+      dryRun: false,
+      allowV2Beta: true,
+      v2Channel: 'rc',
+      candidate: false,
+      extraReleases: [makePublishedV2Entry('v2.0.0-rc.3', { id: 851 })],
+    });
+    const origFetch = s.fetchImpl;
+    let parentCommitAttempts = 0;
+    const seenConnections = [];
+    const flakyFetch = async (url, options = {}) => {
+      seenConnections.push(options.headers?.Connection || null);
+      if (url.endsWith('/git/commits/old-ref')) {
+        parentCommitAttempts += 1;
+        if (parentCommitAttempts === 1) {
+          const err = new TypeError('fetch failed');
+          err.cause = Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' });
+          throw err;
+        }
+      }
+      return origFetch(url, options);
+    };
+    const index = await publishUpdateIndex({
+      env: { GITHUB_REPOSITORY: 'cpamp-hq/cpamp', GITHUB_TOKEN: 'token' },
+      fetchImpl: flakyFetch,
+      exec: s.exec,
+      dryRun: false,
+      allowV2Beta: true,
+      v2Channel: 'rc',
+    });
+    expect(parentCommitAttempts).toBe(2);
+    expect(seenConnections.every((v) => v === 'close')).toBe(true);
+    expect(index.channels.rc.version).toBe('v2.0.0-rc.3');
   });
 });

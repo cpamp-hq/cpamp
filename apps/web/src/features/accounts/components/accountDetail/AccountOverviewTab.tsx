@@ -26,6 +26,7 @@ import {
   formatTimestamp,
   formatTimestampTitle,
 } from '@/features/accounts/model/accountsPagePresentation';
+import { formatAntigravityErrorForDisplay } from '@/utils/antigravityErrorLinks';
 import { formatCompactNumber } from '@/utils/usage';
 import {
   MetricSummaryGrid,
@@ -94,8 +95,44 @@ export function AccountOverviewTab({ detailView, getHealthStatusClass }: Account
   const { decision, capacity, credential, recentStatus, activity, attention } = detailView.overview;
   const recentStatusData = statusBarDataFromRecentRequests(recentStatus.recentRequests);
   const hasRecentRequests = recentStatusData.totalSuccess + recentStatusData.totalFailure > 0;
-  const hasStatusMessage = Boolean(recentStatus.statusMessage);
-  const hasStatusBanner = hasStatusMessage || Boolean(recentStatus.actionLink);
+  const rawDecisionReason = t(decision.reasonKey, decision.reasonParams);
+  const displayDecisionReason = formatAntigravityErrorForDisplay(
+    rawDecisionReason,
+    Boolean(decision.actionLink)
+  );
+  const trimmedRecentMessage = recentStatus.statusMessage.trim();
+  const displayRecentMessage = formatAntigravityErrorForDisplay(
+    trimmedRecentMessage,
+    Boolean(recentStatus.actionLink)
+  );
+  const decisionIsAlertState = decision.status !== 'available' && decision.status !== 'raw';
+  const decisionReasonStrings = [
+    rawDecisionReason,
+    displayDecisionReason,
+    ...Object.values(decision.reasonParams ?? {}).filter(
+      (value): value is string => typeof value === 'string' && value.trim() !== ''
+    ),
+  ];
+  const recentStatusDuplicatesDecision =
+    decisionIsAlertState &&
+    ((trimmedRecentMessage !== '' &&
+      decisionReasonStrings.some(
+        (candidate) =>
+          candidate.includes(trimmedRecentMessage) ||
+          (displayRecentMessage !== '' && candidate.includes(displayRecentMessage))
+      )) ||
+      (Boolean(recentStatus.actionLink) &&
+        recentStatus.actionLink?.url === decision.actionLink?.url));
+  const showRecentStatusMessage =
+    Boolean(trimmedRecentMessage) && !recentStatusDuplicatesDecision;
+  const showRecentStatusAction =
+    Boolean(recentStatus.actionLink) && !recentStatusDuplicatesDecision;
+  const showRecentStatusBanner = showRecentStatusMessage || showRecentStatusAction;
+  const showAttentionCard =
+    Boolean(attention) &&
+    (!decisionIsAlertState ||
+      attention?.reasonKey === 'accounts.detail_overview_attention_candidates' ||
+      detailView.strategy.actionCandidates.length > 0);
   const activityScopeLabel =
     activity.scope === 'monitoring_7d'
       ? t('accounts.detail_overview_activity_scope_7d', { days: activity.scopeDays ?? 7 })
@@ -149,8 +186,11 @@ export function AccountOverviewTab({ detailView, getHealthStatusClass }: Account
           'data-overview-health': decision.status,
         }}
       >
-        <p className={styles.overviewDecisionReason}>
-          {t(decision.reasonKey, decision.reasonParams)}
+        <p
+          className={styles.overviewDecisionReason}
+          title={displayDecisionReason !== rawDecisionReason ? rawDecisionReason : undefined}
+        >
+          {displayDecisionReason}
         </p>
         {decision.actionLink ? (
           <div className={styles.overviewDecisionAction}>
@@ -194,11 +234,11 @@ export function AccountOverviewTab({ detailView, getHealthStatusClass }: Account
         timelineHint={t('accounts.detail_overview_recent_status_timeline_hint')}
         emptyMessage={t('accounts.detail_overview_recent_status_empty')}
         failureBannerTitle={
-          hasStatusBanner ? t('accounts.detail_overview_recent_status_message') : undefined
+          showRecentStatusBanner ? t('accounts.detail_overview_recent_status_message') : undefined
         }
-        failureBannerMessage={hasStatusMessage ? recentStatus.statusMessage : undefined}
+        failureBannerMessage={showRecentStatusMessage ? displayRecentMessage : undefined}
         failureBannerAction={
-          recentStatus.actionLink ? (
+          showRecentStatusAction && recentStatus.actionLink ? (
             <ErrorActionLink link={recentStatus.actionLink} variant="banner" />
           ) : undefined
         }
@@ -285,7 +325,7 @@ export function AccountOverviewTab({ detailView, getHealthStatusClass }: Account
         )}
       </DrawerSectionCard>
 
-      {attention ? (
+      {showAttentionCard && attention ? (
         <section
           className={styles.overviewAttentionCard}
           data-overview-section="attention"

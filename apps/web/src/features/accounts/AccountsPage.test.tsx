@@ -12975,8 +12975,8 @@ describe('AccountsPage replacement flows', () => {
       findDetailButtonByName(renderer, file.name).props.onClick();
     });
     await flushPromises();
-    expect(renderer.root.findAllByProps({ 'data-overview-section': 'attention' })).toHaveLength(1);
-
+    expect(getAccountCardText(renderer, selectionKey)).toContain('accounts.health_reauth');
+    expect(renderer.root.findAllByProps({ 'data-overview-section': 'decision' })).toHaveLength(1);
     await act(async () => {
       await findAccountCardButtonByAriaLabel(
         renderer,
@@ -17317,6 +17317,120 @@ describe('AccountsPage replacement flows', () => {
     expect(readText(latencyMetric)).toContain('2345 ms');
     expect(treeText(renderer)).toContain('full-range failure');
     expect(treeText(renderer)).toContain('08/26 17:44:05');
+  });
+
+  it('hides diagnostics recent failure banner after recovery or when duplicated by the top failed event, and extracts nested error.tos_appeal_url', async () => {
+    mocks.panelFeatureAvailability = {
+      checking: false,
+      managerServiceBase: 'http://manager.local:18317',
+      requestMonitoringAvailable: true,
+      serverCodexInspectionAvailable: false,
+    };
+    const failureAtMs = Date.UTC(2026, 7, 26, 17, 44, 5);
+    const file = mocks.files[0];
+    Object.assign(file, {
+      provider: 'antigravity',
+      type: 'antigravity',
+      name: 'ag-appeal@gmail.com',
+      status: 'error',
+      statusMessage: 'TOS_VIOLATION: Account restricted, submit appeal at https://forms.gle/appealDemo1',
+    });
+    const rawJsonFailure =
+      '{"error":{"code":403,"message":"TOS_VIOLATION: Account restricted","tos_appeal_url":"https://forms.gle/appealDemo1"}}';
+
+    mocks.getAnalytics.mockResolvedValue({
+      generated_at_ms: 2500,
+      granularity: 'day',
+      summary: {
+        total_calls: 1,
+        success_calls: 0,
+        failure_calls: 1,
+        success_rate: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        total_tokens: 0,
+        total_cost: 0,
+        p95_latency_ms: 495,
+      },
+      recent_failures: [
+        {
+          timestamp_ms: failureAtMs,
+          model: 'gemini-4-neon-xhigh',
+          fail_status_code: 403,
+          fail_summary: rawJsonFailure,
+        },
+      ],
+      events: {
+        items: [
+          makeAnalyticsEvent({
+            timestamp_ms: failureAtMs,
+            failed: true,
+            fail_status_code: 403,
+            fail_summary: rawJsonFailure,
+          }),
+        ],
+        next_before_ms: 0,
+        has_more: false,
+        total_count: 1,
+      },
+    });
+
+    const renderer = await renderAccountsPage();
+    await act(async () => {
+      findDetailButtonByName(renderer, 'ag-appeal@gmail.com').props.onClick();
+    });
+    await flushPromises();
+    expect(renderer.root.findAllByProps({ 'data-overview-recent-status-message': 'true' })).toHaveLength(0);
+    expect(renderer.root.findAllByProps({ 'data-overview-section': 'attention' })).toHaveLength(0);
+
+    await act(async () => {
+      findHostButtonByText(renderer, 'accounts.detail_tab_diagnostics').props.onClick();
+    });
+    await flushPromises();
+    expect(treeText(renderer)).not.toContain('accounts.detail_activity_latest_failure');
+    expect(treeText(renderer)).toContain('TOS_VIOLATION: Account restricted');
+    expect(treeText(renderer)).not.toContain('"tos_appeal_url"');
+    const appealLinks = renderer.root.findAllByType('a').filter(
+      (node) => node.props.href === 'https://forms.gle/appealDemo1'
+    );
+    expect(appealLinks.length).toBeGreaterThanOrEqual(1);
+
+    mocks.getAnalytics.mockResolvedValue({
+      generated_at_ms: 3500,
+      granularity: 'day',
+      summary: {
+        total_calls: 2,
+        success_calls: 1,
+        failure_calls: 1,
+        success_rate: 0.5,
+        input_tokens: 50,
+        output_tokens: 50,
+        total_tokens: 100,
+        total_cost: 0.01,
+        p95_latency_ms: 300,
+      },
+      recent_failures: [
+        {
+          timestamp_ms: failureAtMs,
+          model: 'gemini-4-neon-xhigh',
+          fail_status_code: 403,
+          fail_summary: rawJsonFailure,
+        },
+      ],
+      events: {
+        items: [
+          makeAnalyticsEvent({ timestamp_ms: failureAtMs + 60_000, failed: false }),
+        ],
+        next_before_ms: 0,
+        has_more: false,
+        total_count: 2,
+      },
+    });
+    await act(async () => {
+      findHostButtonByText(renderer, 'common.refresh').props.onClick();
+    });
+    await flushPromises();
+    expect(treeText(renderer)).not.toContain('accounts.detail_activity_latest_failure');
   });
 
   it('renders the diagnostics tab with the prototype layout marker and active tab state', async () => {

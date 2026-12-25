@@ -74,7 +74,10 @@ import {
 import { PageControlBar } from '@/components/common/PageControlBar';
 import { usePageTransitionLayer } from '@/components/common/PageTransitionLayer';
 import { useIsRouteActive } from '@/router/routeActivity';
-import { useDatabaseMaintenance } from '@/components/common/useDatabaseMaintenance';
+import {
+  isDatabaseMaintenanceExecutionActive,
+  useDatabaseMaintenance,
+} from '@/components/common/useDatabaseMaintenance';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { WorkspaceTableSkeleton } from '@/components/ui/Skeleton';
 import {
@@ -290,7 +293,14 @@ const parseMonitoringDrilldownFilters = (search: string) => {
 
 export function MonitoringCenterPage() {
   const { t, i18n } = useTranslation();
-  const { status: managerStatus } = useDatabaseMaintenance();
+  const {
+    status: managerStatus,
+    bannerCollapsed: maintenanceBannerCollapsed = false,
+    canControl: canControlMaintenance = false,
+    actionPending: maintenanceActionPending = false,
+    setBannerCollapsed: setMaintenanceBannerCollapsed,
+    runMaintenance,
+  } = useDatabaseMaintenance();
   const location = useLocation();
   const navigate = useNavigate();
   const config = useConfigStore((state) => state.config);
@@ -342,7 +352,12 @@ export function MonitoringCenterPage() {
     initialMonitoringCenterUiState.current.timeRange
   );
   const databaseMaintenance = managerStatus?.databaseMaintenance;
-  const monitoringMaintenanceWarning = databaseMaintenance?.performanceDegraded === true;
+  const maintenanceExecution = databaseMaintenance?.execution;
+  const maintenanceActive = isDatabaseMaintenanceExecutionActive(maintenanceExecution);
+  const monitoringMaintenanceWarning =
+    databaseMaintenance?.performanceDegraded === true &&
+    !maintenanceActive &&
+    maintenanceBannerCollapsed;
   const [customStartInput, setCustomStartInput] = useState(
     () =>
       initialMonitoringCenterUiState.current.customStartInput ||
@@ -2609,6 +2624,22 @@ export function MonitoringCenterPage() {
       <MonitoringDatabaseMaintenanceHint
         performanceDegraded={monitoringMaintenanceWarning}
         longRange={monitoringMaintenanceLongRange}
+        bannerCollapsed={maintenanceBannerCollapsed}
+        maintenanceActive={maintenanceActive}
+        canStart={Boolean(canControlMaintenance && maintenanceExecution?.canStart)}
+        actionPending={maintenanceActionPending}
+        onStart={() => {
+          if (maintenanceExecution?.subscribeGapWarning) {
+            setMaintenanceBannerCollapsed?.(false);
+            return;
+          }
+          void runMaintenance?.().then((next) => {
+            if (!isDatabaseMaintenanceExecutionActive(next?.execution)) {
+              setMaintenanceBannerCollapsed?.(false);
+            }
+          });
+        }}
+        onShowDetails={() => setMaintenanceBannerCollapsed?.(false)}
       />
 
       <PageControlBar

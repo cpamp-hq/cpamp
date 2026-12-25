@@ -15,6 +15,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	ports "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/identityusage"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
@@ -315,6 +316,12 @@ func (a *freshApplication) ensureUsageMonitoringDisabledGap(ctx context.Context)
 	if err == nil && hasGap {
 		return
 	}
+	done, blocked := middleware.BeginBackgroundMutation()
+	if blocked {
+		log.Printf("Fresh monitoring disabled gap write deferred while write hold is active")
+		return
+	}
+	defer done()
 	if err := a.usage.RecordMonitoringDisabledGap(writeCtx); err != nil {
 		log.Printf("Fresh monitoring disabled gap write unavailable: %v", err)
 	}
@@ -553,6 +560,11 @@ func (a *freshApplication) recordObservation(ctx context.Context, ev collector.O
 	if a == nil || a.usage == nil {
 		return nil
 	}
+	done, blocked := middleware.BeginBackgroundMutation()
+	if blocked {
+		return errors.New("write hold active")
+	}
+	defer done()
 	return a.usage.RecordObservedCollectionStart(ctx, ports.ObservedCollectionStart{
 		ObservedAtMS:       ev.ObservedAtMS,
 		RetainedQueue:      ev.RetainedQueue,
@@ -567,6 +579,28 @@ func (a *freshApplication) recordObservation(ctx context.Context, ev collector.O
 		ForceGapAdvance:    ev.ForceGapAdvance,
 		StillActive:        a.observedRunStillActive(ev),
 	})
+}
+
+func (a *freshApplication) recordUnreplayedGapWithLease(ctx context.Context) error {
+	if a == nil || a.usage == nil {
+		return nil
+	}
+	done, blocked := middleware.BeginBackgroundMutation()
+	if blocked {
+		return errors.New("write hold active")
+	}
+	defer done()
+	return a.usage.RecordUnreplayedGap(ctx)
+}
+
+func (a *freshApplication) bindFreshKeySourcesWithLease(ctx context.Context, targetIdentity string, nowMS int64) (int64, bool, error) {
+	done, blocked := middleware.BeginBackgroundMutation()
+	if blocked {
+		return 0, true, nil
+	}
+	defer done()
+	bound, err := a.keyRepo.BindFreshKeySources(ctx, targetIdentity, nowMS)
+	return bound, false, err
 }
 
 func (a *freshApplication) handleCollectorObserved(ctx context.Context, ev collector.ObservationEvent) error {
@@ -689,7 +723,7 @@ func (a *freshApplication) handleCollectorUnreplayedDisconnect(ctx context.Conte
 	if a.legacyCollector != nil && runID != 0 && a.legacyCollector.StartCount() != runID {
 		return
 	}
-	if err := a.usage.RecordUnreplayedGap(recordCtx); err != nil {
+	if err := a.recordUnreplayedGapWithLease(recordCtx); err != nil {
 		log.Printf("Fresh usage unreplayed gap write unavailable: %v", err)
 	}
 }
@@ -968,7 +1002,7 @@ func (a *freshApplication) warmStartUsageCollectorBeforeCompletion(ctx context.C
 	}
 	if usageCfg.HasUsageStatisticsEnabled && !usageCfg.UsageStatisticsEnabled {
 		if a.usage != nil {
-			_ = a.usage.RecordUnreplayedGap(a.runCtx)
+			_ = a.recordUnreplayedGapWithLease(a.runCtx)
 		}
 		statsErr := errors.New(usageStartReasonStatisticsDisabled)
 		a.failRunRetention(expectedRunID, statsErr)
@@ -1084,6 +1118,9 @@ func (a *freshApplication) startUsageCollectionWithWarmState(op bootstrap.FreshO
 		a.usageStarted = true
 		a.cancelManagedUsageRuntimeWaiterLocked()
 	}
+	if a.legacyApp != nil {
+		a.legacyApp.DerivedMaintenance.StartupReady()
+	}
 }
 
 func (a *freshApplication) attemptUsageStart(ctx context.Context, op bootstrap.FreshOperation, fromWaiter bool) bool {
@@ -1101,8 +1138,16 @@ func (a *freshApplication) attemptUsageStartWithWarmState(ctx context.Context, o
 	checkpoint := op.Strategy
 	var bound int64
 	if freshkeyapply.ManagerOwnedStrategy(checkpoint) && checkpoint.Stage == "committed" && checkpoint.TargetIdentity != "" {
+		var blocked bool
 		var err error
-		bound, err = a.keyRepo.BindFreshKeySources(ctx, checkpoint.TargetIdentity, time.Now().UnixMilli())
+		bound, blocked, err = a.bindFreshKeySourcesWithLease(ctx, checkpoint.TargetIdentity, time.Now().UnixMilli())
+		if blocked {
+			log.Printf("Fresh key usage bindings deferred while write hold is active")
+			if a.runtime != nil {
+				a.armManagedUsageRuntimeWaiterLocked(a.lifecycleContext(ctx))
+			}
+			return false
+		}
 		if err != nil {
 			log.Printf("Fresh key usage bindings unavailable: %v", err)
 			return false
@@ -1243,7 +1288,7 @@ func (a *freshApplication) attemptUsageStartWithWarmState(ctx context.Context, o
 			}
 			if usageCfg.HasUsageStatisticsEnabled && !usageCfg.UsageStatisticsEnabled {
 				if a.usage != nil {
-					_ = a.usage.RecordUnreplayedGap(ctx)
+					_ = a.recordUnreplayedGapWithLease(ctx)
 				}
 				statsErr := errors.New(usageStartReasonStatisticsDisabled)
 				a.failRunRetention(expectedRunID, statsErr)

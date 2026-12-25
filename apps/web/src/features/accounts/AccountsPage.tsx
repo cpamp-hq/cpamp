@@ -14767,6 +14767,10 @@ export function AccountsPage() {
                 {formatCompactNumber(windowUsageData.currentTokens!)}
               </span>
             </span>
+          ) : !hasForecast && window.source === 'generic' && window.description ? (
+            <span className={styles.quotaWindowDescription} title={window.description}>
+              {window.description}
+            </span>
           ) : (
             <span className={styles.quotaSlotEmpty} aria-hidden="true" />
           )}

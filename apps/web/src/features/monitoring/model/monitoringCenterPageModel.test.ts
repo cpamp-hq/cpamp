@@ -13,6 +13,7 @@ import {
   fetchCodexQuota,
   fetchKimiQuota,
   fetchXaiQuota,
+  parseGenericQuotaResponse,
 } from '@/utils/quota';
 import zhCN from '@/i18n/locales/zh-CN.json';
 import zhTW from '@/i18n/locales/zh-TW.json';
@@ -2379,6 +2380,74 @@ describe('monitoringCenterPageModel account quota', () => {
     summaryByLabelForward.forEach((id, usageLabel) => {
       expect(summaryByLabelReversed.get(usageLabel)).toBe(id);
     });
+  });
+
+  it('preserves HEAD duplicate key ranking through parseGenericQuotaResponse while sanitizing monitoring usageLabel', () => {
+    const resetIso = '2026-12-08T15:00:00Z';
+    const pluginFile: AuthFileItem = {
+      name: 'acme-newline.json',
+      type: 'acme-ai',
+      provider: 'acme-ai',
+      auth_index: 'acme-newline',
+      email: 'newline@example.com',
+      supports_quota: true,
+      quota_provider: 'acme-ai',
+      quota_plugin_id: 'acme-quota',
+    };
+    const storeKey = getQuotaCredentialStoreKey(pluginFile);
+    const parsed = parseGenericQuotaResponse({
+      groups: [
+        {
+          displayName: 'Chat',
+          buckets: [
+            { window: '5h', remainingFraction: 0.5, resetTime: resetIso, description: 'A\nB' },
+            { window: '5h', remainingFraction: 0.5, resetTime: resetIso, description: 'A Z' },
+          ],
+        },
+      ],
+    });
+    expect(parsed.ok).toBe(true);
+    const target: MonitoringAccountQuotaTarget = {
+      key: 'row-newline',
+      provider: 'generic',
+      credentialProvider: 'acme-ai',
+      pluginId: 'acme-quota',
+      quotaProvider: 'acme-ai',
+      authIndex: 'acme-newline',
+      authLabel: 'newline@example.com',
+      fileName: 'acme-newline.json',
+      file: pluginFile,
+      accountId: null,
+      planType: null,
+    };
+    const entry = buildCachedAccountQuotaEntry(
+      target,
+      {
+        antigravityQuota: {},
+        claudeQuota: {},
+        codexQuota: {},
+        kimiQuota: {},
+        xaiQuota: {},
+        genericQuota: {
+          [storeKey]: {
+            status: 'success',
+            pluginId: 'acme-quota',
+            provider: 'acme-ai',
+            authFileKey: storeKey,
+            authFileName: pluginFile.name,
+            authIndex: 'acme-newline',
+            authFileIdentityVerified: true,
+            fetchedAtMs: 1_773_000_000_000,
+            groups: parsed.data.groups,
+            summary: parsed.data.summary,
+          },
+        },
+      },
+      t
+    );
+    const byLabel = new Map((entry?.windows ?? []).map((w) => [w.usageLabel, w.id]));
+    expect(byLabel.get('A Z')).toBe('generic:bucket:Chat:5h');
+    expect(byLabel.get('A B')).toBe('generic:bucket:Chat:5h#2');
   });
 });
 

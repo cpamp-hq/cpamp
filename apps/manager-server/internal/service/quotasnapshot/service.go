@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/codexquota"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/credentiallineage"
@@ -25,6 +26,7 @@ const (
 	maxModelIDs          = 200
 	maxSnapshotsPerQuery = 2000
 	maxProviderKeyLen    = 64
+	maxWindowDescriptionRunes = 256
 	// Codex fixed-window reset timestamps can move by a few seconds between
 	// responses. Keep that transport jitter inside one canonical provider cycle.
 	derivedFixedBoundaryJitterMS = int64(60 * 1000)
@@ -71,6 +73,7 @@ type WindowInput struct {
 	ProviderWindowID      string        `json:"provider_window_id"`
 	ProviderWindowAliases []string      `json:"provider_window_aliases,omitempty"`
 	WindowLabel           string        `json:"window_label,omitempty"`
+	Description           string        `json:"description,omitempty"`
 	WindowKind            string        `json:"window_kind"`
 	WindowMode            string        `json:"window_mode"`
 	ModelScopeKind        string        `json:"model_scope_kind"`
@@ -158,6 +161,7 @@ type Window struct {
 	ProviderWindowID      string                 `json:"provider_window_id"`
 	ProviderWindowAliases []string               `json:"provider_window_aliases,omitempty"`
 	WindowLabel           string                 `json:"window_label,omitempty"`
+	Description           string                 `json:"description,omitempty"`
 	WindowKind            string                 `json:"window_kind"`
 	WindowMode            string                 `json:"window_mode"`
 	ModelScopeKind        string                 `json:"model_scope_kind"`
@@ -970,6 +974,7 @@ func normalizeWindowInput(accountKey, provider string, input WindowInput, nowMS 
 		AccountKey: accountKey, Provider: provider, ProviderWindowID: providerWindowID,
 		ProviderWindowAliases: providerWindowAliases,
 		WindowLabel:           strings.TrimSpace(input.WindowLabel),
+		Description:           normalizeWindowDescription(input.Description),
 		WindowKind:            strings.TrimSpace(input.WindowKind), WindowMode: mode,
 		ModelScopeKind: scopeKind, ModelScopeKey: scopeKey,
 		ModelIDsJSON: modelIDsJSON, ScopeFingerprint: scopeFingerprint, Source: source,
@@ -1554,6 +1559,7 @@ func snapshotWindow(snapshot model.AccountQuotaSnapshot, stale bool) Window {
 		ProviderWindowID:      snapshot.ProviderWindowID,
 		ProviderWindowAliases: providerWindowAliases,
 		WindowLabel:           snapshot.WindowLabel,
+		Description:           snapshot.Description,
 		WindowKind:            snapshot.WindowKind,
 		WindowMode:            snapshot.WindowMode,
 		ModelScopeKind:        modelScopeKind,
@@ -1668,6 +1674,32 @@ func normalizeObservationID(value string) (string, error) {
 	return trimmed, nil
 }
 
+func isDescriptionTrimSpace(r rune) bool {
+	return unicode.IsSpace(r) || r == '\uFEFF'
+}
+
+func normalizeWindowDescription(value string) string {
+	var builder strings.Builder
+	runeCount := 0
+	for _, r := range value {
+		switch {
+		case r == '\r' || r == '\n' || r == '\t':
+			r = ' '
+		case unicode.IsControl(r):
+			continue
+		}
+		if runeCount == 0 && isDescriptionTrimSpace(r) {
+			continue
+		}
+		if runeCount >= maxWindowDescriptionRunes {
+			break
+		}
+		builder.WriteRune(r)
+		runeCount++
+	}
+	return strings.TrimFunc(builder.String(), isDescriptionTrimSpace)
+}
+
 func rollingWindowExpiryMS(observedAtMS, durationSeconds int64) (int64, bool) {
 	if observedAtMS <= 0 || durationSeconds <= 0 || durationSeconds > math.MaxInt64/1000 {
 		return 0, false
@@ -1762,6 +1794,7 @@ func snapshotContentHash(snapshot model.AccountQuotaSnapshot) string {
 		ResetCreditsJSON      string
 		PlanType              string
 		WindowLabel           string `json:"WindowLabel,omitempty"`
+		Description           string `json:"Description,omitempty"`
 	}{
 		ProviderWindowID:      snapshot.ProviderWindowID,
 		WindowKind:            snapshot.WindowKind,
@@ -1788,6 +1821,7 @@ func snapshotContentHash(snapshot model.AccountQuotaSnapshot) string {
 		ResetCreditsJSON:      snapshot.ResetCreditsJSON,
 		PlanType:              snapshot.PlanType,
 		WindowLabel:           snapshot.WindowLabel,
+		Description:           snapshot.Description,
 	})
 	return fmt.Sprintf("%x", sha256.Sum256(payload))
 }

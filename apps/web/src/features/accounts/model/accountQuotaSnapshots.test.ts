@@ -3638,6 +3638,292 @@ describe('account quota snapshots', () => {
     });
   });
 
+  it('persists and restores generic bucket description without affecting non-generic providers', () => {
+    const observedAtMs = 1_774_100_000_000;
+    const genericRow = makeCustomSnapshotRow({
+      selectionKey: 'workbuddy:wb-1',
+      provider: 'workbuddy-cn',
+      authIndex: 'wb-1',
+      supportsQuota: true,
+      quotaProvider: 'workbuddy-cn',
+      quotaPluginId: 'workbuddy-quota',
+    });
+    const genericState = {
+      status: 'success' as const,
+      pluginId: 'workbuddy-quota',
+      provider: 'workbuddy-cn',
+      fetchedAtMs: observedAtMs,
+      groups: [
+        {
+          displayName: '',
+          buckets: [
+            {
+              window: '总积分',
+              remainingFraction: 0.8915,
+              description: '  \u0000838\n/\t940 积分  ',
+            },
+          ],
+        },
+      ],
+      summary: [],
+    };
+    const liveDefinitions = buildAccountQuotaWindowDefinitions(
+      buildGenericQuotaDisplayWindows(genericState, { locale: 'zh-CN' })
+    );
+    const [writeEntry] = buildAccountQuotaSnapshotWriteEntries(
+      [genericRow],
+      new Map([[genericRow.selectionKey, liveDefinitions]]),
+      {
+        getGenericQuota: () => genericState,
+        getObservation: () => ({
+          source: 'api_query',
+          source_observation_id: `accounts-provider-query:${observedAtMs}`,
+          observed_at_ms: observedAtMs,
+          inventory_scope_key: 'generic-plugin:workbuddy-quota',
+          inventory_mode: 'complete',
+        }),
+      }
+    );
+    expect(writeEntry.windows).toHaveLength(1);
+    expect(writeEntry.windows[0]).toMatchObject({
+      provider_window_id: 'generic:bucket:default:%E6%80%BB%E7%A7%AF%E5%88%86',
+      window_label: '总积分',
+      description: '838 / 940 积分',
+    });
+
+    const persistedSnapshot: AccountQuotaSnapshotWindow = {
+      ...writeEntry.windows[0],
+      stale: false,
+    };
+    const [restoredOnly] = mergeAccountQuotaSnapshotWindows([], [persistedSnapshot], {
+      provider: 'workbuddy-cn',
+      locale: 'zh-CN',
+    });
+    expect(restoredOnly?.display).toMatchObject({
+      source: 'generic',
+      label: '总积分',
+      description: '838 / 940 积分',
+    });
+
+    const newerSnapshot: AccountQuotaSnapshotWindow = {
+      ...persistedSnapshot,
+      observed_at_ms: observedAtMs + 60_000,
+      description: '837 / 940 积分',
+    };
+    const [mergedNewer] = mergeAccountQuotaSnapshotWindows(liveDefinitions, [newerSnapshot], {
+      provider: 'workbuddy-cn',
+      locale: 'zh-CN',
+    });
+    expect(mergedNewer?.display.description).toBe('837 / 940 积分');
+
+    const clearedNewerSnapshot: AccountQuotaSnapshotWindow = {
+      ...persistedSnapshot,
+      observed_at_ms: observedAtMs + 120_000,
+      description: undefined,
+    };
+    const [mergedCleared] = mergeAccountQuotaSnapshotWindows(
+      liveDefinitions,
+      [clearedNewerSnapshot],
+      {
+        provider: 'workbuddy-cn',
+        locale: 'zh-CN',
+      }
+    );
+    expect(mergedCleared?.display.description).toBeUndefined();
+
+    const legacyEqualTsSnapshot: AccountQuotaSnapshotWindow = {
+      ...persistedSnapshot,
+      observed_at_ms: observedAtMs,
+      description: undefined,
+    };
+    const [mergedEqualTs] = mergeAccountQuotaSnapshotWindows(
+      liveDefinitions,
+      [legacyEqualTsSnapshot],
+      {
+        provider: 'workbuddy-cn',
+        locale: 'zh-CN',
+      }
+    );
+    expect(mergedEqualTs?.display.description).toBe('838 / 940 积分');
+
+    // Colliding ID-less generic buckets must not be persisted with unstable suffix IDs or
+    // silently reuse legacy persisted windows, while sibling unique buckets persist normally.
+    const collidingState = {
+      status: 'success' as const,
+      pluginId: 'workbuddy-quota',
+      provider: 'workbuddy-cn',
+      fetchedAtMs: observedAtMs,
+      groups: [
+        {
+          displayName: 'Chat',
+          buckets: [
+            { window: '5h', remainingFraction: 0.8, description: 'Fast tier' },
+            { window: '5h', remainingFraction: 0.3, description: 'Slow tier' },
+            { id: 'stable-5h', window: '5h', remainingFraction: 0.5, description: '50 / 100 积分' },
+          ],
+        },
+      ],
+      summary: [],
+    };
+    const collidingDefs = buildAccountQuotaWindowDefinitions(
+      buildGenericQuotaDisplayWindows(collidingState, { locale: 'zh-CN' })
+    );
+    const [collidingWriteEntry] = buildAccountQuotaSnapshotWriteEntries(
+      [genericRow],
+      new Map([[genericRow.selectionKey, collidingDefs]]),
+      {
+        getGenericQuota: () => collidingState,
+        getObservation: () => ({
+          source: 'api_query',
+          source_observation_id: `accounts-provider-query:${observedAtMs}`,
+          observed_at_ms: observedAtMs,
+          inventory_scope_key: 'generic-plugin:workbuddy-quota',
+          inventory_mode: 'complete',
+        }),
+      }
+    );
+    expect(collidingWriteEntry.windows.map((w) => w.provider_window_id)).toEqual([
+      'generic:bucket:Chat:id=stable-5h',
+    ]);
+    expect(collidingWriteEntry.windows[0]?.description).toBe('50 / 100 积分');
+
+    expect(collidingWriteEntry.observation?.inventory_mode).toBe('partial');
+
+    // When every bucket in a response is ambiguous, do not emit an empty complete write entry.
+    const allCollidingState = {
+      ...collidingState,
+      groups: [
+        {
+          displayName: 'Chat',
+          buckets: [
+            { window: '5h', remainingFraction: 0.8, description: 'Fast tier' },
+            { window: '5h', remainingFraction: 0.3, description: 'Slow tier' },
+          ],
+        },
+      ],
+    };
+    const allCollidingDefs = buildAccountQuotaWindowDefinitions(
+      buildGenericQuotaDisplayWindows(allCollidingState, { locale: 'zh-CN' })
+    );
+    const allCollidingWriteEntries = buildAccountQuotaSnapshotWriteEntries(
+      [genericRow],
+      new Map([[genericRow.selectionKey, allCollidingDefs]]),
+      {
+        getGenericQuota: () => allCollidingState,
+        getObservation: () => ({
+          source: 'api_query',
+          source_observation_id: `accounts-provider-query:${observedAtMs}`,
+          observed_at_ms: observedAtMs,
+          inventory_scope_key: 'generic-plugin:workbuddy-quota',
+          inventory_mode: 'complete',
+        }),
+      }
+    );
+    expect(allCollidingWriteEntries).toEqual([]);
+    // Legacy persisted collision snapshots must not attach to or duplicate live ambiguous buckets.
+    const legacyCollisionSnapshots: AccountQuotaSnapshotWindow[] = [
+      {
+        provider_window_id: 'generic:bucket:Chat:5h',
+        window_label: '5h',
+        description: 'Legacy owner A',
+        window_kind: 'five_hour',
+        window_mode: 'unknown',
+        model_scope_kind: 'family',
+        model_scope_key: 'Chat',
+        source: 'api_query',
+        observed_at_ms: observedAtMs + 60_000,
+        boundary_accuracy: 'unknown',
+        used_percent: 90,
+        remaining_percent: 10,
+        stale: false,
+      },
+      {
+        provider_window_id: 'generic:bucket:Chat:5h#2',
+        window_label: '5h',
+        description: 'Legacy owner B',
+        window_kind: 'five_hour',
+        window_mode: 'unknown',
+        model_scope_kind: 'family',
+        model_scope_key: 'Chat',
+        source: 'api_query',
+        observed_at_ms: observedAtMs + 60_000,
+        boundary_accuracy: 'unknown',
+        used_percent: 10,
+        remaining_percent: 90,
+        stale: false,
+      },
+    ];
+    const mergedColliding = mergeAccountQuotaSnapshotWindows(
+      collidingDefs,
+      legacyCollisionSnapshots,
+      { provider: 'workbuddy-cn', locale: 'zh-CN' }
+    );
+    expect(mergedColliding).toHaveLength(3);
+    expect(
+      mergedColliding.find((d) => d.key === 'generic:bucket:Chat:5h')?.display.description
+    ).toBe('Fast tier');
+    expect(
+      mergedColliding.find((d) => d.key === 'generic:bucket:Chat:5h#2')?.display.description
+    ).toBe('Slow tier');
+
+    // Non-generic providers (e.g. Antigravity) must neither serialize nor inject description.
+    const agRow = makeCustomSnapshotRow({
+      selectionKey: 'antigravity:ag-1',
+      provider: 'antigravity',
+      authIndex: 'ag-1',
+    });
+    const agDef = makeDefinition({
+      key: 'gemini-models:gemini-models-weekly',
+      providerWindowId: 'gemini-models:gemini-models-weekly',
+      provider: 'antigravity',
+      label: 'Weekly limit',
+      kind: 'weekly',
+      windowMode: 'fixed',
+      observedAtMs,
+      display: {
+        key: 'gemini-models:gemini-models-weekly',
+        label: 'Weekly limit',
+        kind: 'weekly',
+        remainingPercent: 80,
+        usedPercent: 20,
+        resetLabel: '-',
+        resetAccuracy: 'exact',
+        limitWindowSeconds: 604_800,
+        resetAtMs: observedAtMs + 604_800_000,
+        fromMs: observedAtMs,
+        toMs: observedAtMs + 604_800_000,
+        description: 'Antigravity prose description must stay local',
+        source: 'antigravity',
+      },
+    });
+    const [agWriteEntry] = buildAccountQuotaSnapshotWriteEntries(
+      [agRow],
+      new Map([[agRow.selectionKey, [agDef]]]),
+      {
+        getObservation: () => ({
+          source: 'api_query',
+          observed_at_ms: observedAtMs,
+          inventory_scope_key: 'antigravity:quota',
+          inventory_mode: 'complete',
+        }),
+      }
+    );
+    expect(agWriteEntry.windows[0]).not.toHaveProperty('description');
+
+    const [agRestored] = mergeAccountQuotaSnapshotWindows(
+      [],
+      [
+        {
+          ...agWriteEntry.windows[0],
+          description: 'should not leak to antigravity',
+          stale: false,
+        },
+      ],
+      { provider: 'antigravity', locale: 'en-US' }
+    );
+    expect(agRestored?.display.description).toBeUndefined();
+  });
+
   it('restores deterministic Antigravity groupLabel for snapshot-only windows when live quota is absent', () => {
     const observedAtMs = 1_774_200_000_000;
     const cycleStartMs = observedAtMs - 2 * 24 * 3600 * 1000;

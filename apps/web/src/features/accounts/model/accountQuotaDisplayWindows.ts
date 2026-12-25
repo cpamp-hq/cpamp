@@ -30,6 +30,7 @@ import {
   encodeGenericQuotaMetricUnit,
   formatGenericQuotaMetricValue,
   resolveGenericQuotaPlanType,
+  sanitizeQuotaDescription,
 } from '@/utils/quota/genericQuota';
 import {
   hasConfirmedXaiBillingEntitlement,
@@ -86,6 +87,7 @@ export interface AccountQuotaDisplayWindow {
   cycleEndMs?: number | null;
   modelScope?: QuotaModelScope;
   providerWindowAliases?: string[];
+  ambiguousIdentity?: boolean;
 }
 
 export type TranslateQuotaWindowLabel = (
@@ -1050,11 +1052,12 @@ export const buildGenericQuotaDisplayWindows = (
           label,
           limitWindowSeconds,
         }) ?? undefined;
-      const description = bucket.description?.trim() || undefined;
+      const rawDescription = bucket.description?.trim() ?? '';
+      const description = sanitizeQuotaDescription(bucket.description);
       const discriminator = JSON.stringify([
         groupDisplayName,
         bucketWindow,
-        description ?? '',
+        rawDescription,
         adjustedResetAtMs ?? bucket.resetTime?.trim() ?? '',
         remainingPercent,
       ]);
@@ -1135,12 +1138,21 @@ export const buildGenericQuotaDisplayWindows = (
     });
   });
 
+  const baseKeyCounts = new Map<string, number>();
+  pending.forEach((item) => {
+    baseKeyCounts.set(item.baseKey, (baseKeyCounts.get(item.baseKey) ?? 0) + 1);
+  });
   const assignedKeys = assignOrderIndependentGenericQuotaKeys(
     pending,
     (item) => item.baseKey,
     (item) => item.discriminator
   );
-  return pending.map((item, index) => item.build(assignedKeys[index]));
+  return pending.map((item, index) => {
+    const window = item.build(assignedKeys[index]);
+    return (baseKeyCounts.get(item.baseKey) ?? 0) > 1
+      ? { ...window, ambiguousIdentity: true }
+      : window;
+  });
 };
 
 const buildSummaryQuotaDisplayWindow = (

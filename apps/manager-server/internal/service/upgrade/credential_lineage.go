@@ -71,6 +71,11 @@ type lineageReconcileSummary struct {
 	UnresolvedCount       int
 	PreservedRevokedCount int
 	UnresolvedReasons     map[string]int
+	RuntimeRebindStatus   string
+	RuntimeReboundCount   int
+	RuntimeMergedCount    int
+	RuntimeSkippedCount   int
+	RuntimeRebindWarning  string
 }
 
 // CaptureSourceCredentialInventory queries a running 1.x CPA before shutdown,
@@ -233,6 +238,7 @@ func reconcileCPAImportCredentialLineage(
 	copyInAtMS int64,
 	authFilesClient *cpaauthfiles.Client,
 	verifyGenerationAfterReadback func(ctx context.Context) error,
+	isReplay bool,
 ) (lineageReconcileSummary, error) {
 	if err := ctx.Err(); err != nil {
 		return lineageReconcileSummary{}, err
@@ -291,9 +297,39 @@ func reconcileCPAImportCredentialLineage(
 		settledReceipts = buildReceipts()
 	}
 
+	generationChangedStatus := "skipped_runtime_generation_changed"
+	if isReplay {
+		generationChangedStatus = "skipped_replay_generation_changed"
+	}
 	if verifyGenerationAfterReadback != nil {
 		if err := verifyGenerationAfterReadback(ctx); err != nil {
-			return lineageReconcileSummary{Status: "skipped_replay_generation_changed"}, err
+			return lineageReconcileSummary{Status: generationChangedStatus}, nil
+		}
+	}
+
+	trimmedAttempt := strings.TrimSpace(attemptID)
+	trimmedDestGen := strings.TrimSpace(destinationGeneration)
+	var existingRebind domain.RebindRuntimeStateReport
+	var hasCompletedCheckpoint bool
+	var checkpointLoadErr error
+	if isReplay {
+		existing, sumErr := svc.SummarizeRuntimeRebindsForOperation(ctx, opID, trimmedAttempt, trimmedDestGen)
+		if sumErr != nil {
+			checkpointLoadErr = sumErr
+		} else if existing.Recorded {
+			existingRebind = existing
+			hasCompletedCheckpoint = existing.RecordedStatus != "failed_nonblocking" || len(existing.CompletedLineageVersions) > 0 || existing.LegacyCheckpoint
+			if existing.LegacyCheckpoint {
+				priorLinkDigests, loadErr := loadPriorActiveLineageLinks(ctx, db, opID, trimmedAttempt, trimmedDestGen)
+				if loadErr != nil {
+					return lineageReconcileSummary{Status: "failed_nonblocking", RuntimeRebindStatus: "failed_nonblocking"}, nil
+				}
+				if matErr := svc.MaterializeLegacyRuntimeRebindCheckpoint(ctx, opID, trimmedAttempt, trimmedDestGen, priorLinkDigests); matErr != nil {
+					return lineageReconcileSummary{Status: "failed_nonblocking", RuntimeRebindStatus: "failed_nonblocking"}, nil
+				}
+				existingRebind.CompletedLineageVersions = priorLinkDigests
+				existingRebind.LegacyCheckpoint = false
+			}
 		}
 	}
 
@@ -303,8 +339,8 @@ func reconcileCPAImportCredentialLineage(
 		BlockedDestinationFiles:      blockedDestination,
 		DestinationInventory:         destItems,
 		SettledReceipts:              settledReceipts,
-		DestinationRuntimeGeneration: strings.TrimSpace(destinationGeneration),
-		UpgradeAttempt:               strings.TrimSpace(attemptID),
+		DestinationRuntimeGeneration: trimmedDestGen,
+		UpgradeAttempt:               trimmedAttempt,
 	})
 	if err != nil {
 		return lineageReconcileSummary{}, fmt.Errorf("reconcile credential lineage: %w", err)
@@ -322,14 +358,146 @@ func reconcileCPAImportCredentialLineage(
 		}
 	}
 
-	return lineageReconcileSummary{
+	summary := lineageReconcileSummary{
 		Status:                report.Status,
 		LinkedCount:           report.CreatedCount + report.UpdatedCount,
 		UnchangedCount:        report.UnchangedCount,
 		UnresolvedCount:       report.UnresolvedCount,
 		PreservedRevokedCount: report.PreservedRevokedCount,
 		UnresolvedReasons:     unresolvedReasons,
-	}, nil
+	}
+
+	if verifyGenerationAfterReadback != nil {
+		if err := verifyGenerationAfterReadback(ctx); err != nil {
+			summary.RuntimeRebindStatus = generationChangedStatus
+			return summary, nil
+		}
+	}
+
+	if checkpointLoadErr != nil {
+		summary.RuntimeRebindStatus = "failed_nonblocking"
+		return summary, nil
+	}
+
+	var allowedKeys []string
+	if hasCompletedCheckpoint {
+		allowedKeys = changedOrNewVerifiedLineageKeys(report, existingRebind.CompletedLineageVersions)
+	} else {
+		allowedKeys = activeVerifiedLineageKeys(report)
+	}
+	if hasCompletedCheckpoint && existingRebind.RecordedStatus != "failed_nonblocking" && len(allowedKeys) == 0 {
+		summary.RuntimeRebindStatus = existingRebind.Status()
+		summary.RuntimeReboundCount = existingRebind.ReboundCount
+		summary.RuntimeMergedCount = existingRebind.MergedCount
+		summary.RuntimeSkippedCount = existingRebind.SkippedCount
+		return summary, nil
+	}
+
+	rebindReport, err := svc.RebindRuntimeState(ctx, domain.RebindRuntimeStateOptions{
+		DryRun:                       false,
+		ProvenanceFilter:             domain.ProvenanceUpgradeVerified,
+		UpgradeOperationID:           opID,
+		UpgradeAttempt:               trimmedAttempt,
+		DestinationRuntimeGeneration: trimmedDestGen,
+		RestrictToLineageKeys:        true,
+		AllowedLineageKeys:           allowedKeys,
+		NowMS:                        nowMS,
+	})
+	if err != nil {
+		failCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		recordErr := svc.RecordRuntimeRebindRunFailure(failCtx, opID, trimmedAttempt, trimmedDestGen, nowMS)
+		summary.RuntimeRebindStatus = "failed_nonblocking"
+		if recordErr != nil {
+			summary.RuntimeRebindWarning = "runtime_rebind_failure_not_recorded"
+		}
+		return summary, nil
+	}
+	if hasCompletedCheckpoint {
+		if cumulative, sumErr := svc.SummarizeRuntimeRebindsForOperation(ctx, opID, trimmedAttempt, trimmedDestGen); sumErr == nil && cumulative.Recorded {
+			rebindReport = cumulative
+		}
+	}
+	summary.RuntimeRebindStatus = rebindReport.Status()
+	summary.RuntimeReboundCount = rebindReport.ReboundCount
+	summary.RuntimeMergedCount = rebindReport.MergedCount
+	summary.RuntimeSkippedCount = rebindReport.SkippedCount
+
+	return summary, nil
+}
+
+func loadPriorActiveLineageLinks(ctx context.Context, db *sql.DB, opID int64, attemptID, destGen string) (map[string]string, error) {
+	found, err := tablePresent(ctx, db, "upgrade_credential_lineage_links")
+	if err != nil || !found {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, `select lineage_key, old_source_auth_id, new_source_auth_id,
+		account_snapshot, account_id_snapshot, project_id_snapshot, provenance_kind,
+		upgrade_operation_id, upgrade_attempt, destination_runtime_generation
+		from upgrade_credential_lineage_links
+		where status = 'active' and provenance_kind = ? and upgrade_operation_id = ? and upgrade_attempt = ? and destination_runtime_generation = ?`,
+		string(domain.ProvenanceUpgradeVerified), opID, attemptID, destGen)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	prior := make(map[string]string)
+	for rows.Next() {
+		var key, provenance string
+		var link domain.LineageLink
+		if err := rows.Scan(&key, &link.OldSourceAuthID, &link.NewSourceAuthID,
+			&link.AccountSnapshot, &link.AccountIDSnapshot, &link.ProjectIDSnapshot, &provenance,
+			&link.UpgradeOperationID, &link.UpgradeAttempt, &link.DestinationRuntimeGeneration); err != nil {
+			return nil, err
+		}
+		link.ProvenanceKind = domain.ProvenanceKind(provenance)
+		prior[key] = domain.RuntimeRebindLinkSemanticDigest(link)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return prior, nil
+}
+
+func activeVerifiedLineageKeys(report domain.ReconcileUpgradeReport) []string {
+	if len(report.Links) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(report.Links))
+	keys := make([]string, 0, len(report.Links))
+	for _, link := range report.Links {
+		if link.Status != domain.LinkStatusActive {
+			continue
+		}
+		if _, exists := seen[link.LineageKey]; exists {
+			continue
+		}
+		seen[link.LineageKey] = struct{}{}
+		keys = append(keys, link.LineageKey)
+	}
+	return keys
+}
+
+func changedOrNewVerifiedLineageKeys(report domain.ReconcileUpgradeReport, appliedDigests map[string]string) []string {
+	if len(report.Links) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(report.Links))
+	keys := make([]string, 0, len(report.Links))
+	for _, link := range report.Links {
+		if link.Status != domain.LinkStatusActive {
+			continue
+		}
+		if _, exists := seen[link.LineageKey]; exists {
+			continue
+		}
+		if appliedDigest, ok := appliedDigests[link.LineageKey]; ok && appliedDigest == domain.RuntimeRebindLinkSemanticDigest(link) {
+			continue
+		}
+		seen[link.LineageKey] = struct{}{}
+		keys = append(keys, link.LineageKey)
+	}
+	return keys
 }
 
 func readVerifiedCaptureFileStrict(path string, label string) (domain.InventoryCapture, error) {
@@ -734,8 +902,9 @@ func verifySourceCaptureProvenance(ctx context.Context, capture domain.Inventory
 	return nil
 }
 
-func readRecordedLineageSummary(ctx context.Context, db *sql.DB, attemptID string) (lineageReconcileSummary, error) {
+func readRecordedLineageSummary(ctx context.Context, db *sql.DB, attemptID string, destGeneration string) (lineageReconcileSummary, error) {
 	summary := lineageReconcileSummary{Status: "skipped_no_source_inventory"}
+	attemptID = strings.TrimSpace(attemptID)
 	if attemptID == "" {
 		return summary, nil
 	}
@@ -756,6 +925,34 @@ func readRecordedLineageSummary(ctx context.Context, db *sql.DB, attemptID strin
 	}
 	if summary.UnchangedCount+summary.PreservedRevokedCount != 0 {
 		summary.Status = "recorded"
+	}
+	rebindFound, err := tablePresent(ctx, db, "upgrade_credential_runtime_rebinds")
+	if err != nil {
+		summary.RuntimeRebindStatus = "failed_nonblocking"
+		return summary, err
+	}
+	rebindRunsFound, err := tablePresent(ctx, db, "upgrade_credential_runtime_rebind_runs")
+	if err != nil {
+		summary.RuntimeRebindStatus = "failed_nonblocking"
+		return summary, err
+	}
+	if rebindFound || rebindRunsFound {
+		svc := credentiallineage.New(lineagerepo.New(db), nil)
+		trimmedGen := strings.TrimSpace(destGeneration)
+		rebindReport, err := svc.SummarizeRuntimeRebindsForOperation(ctx, 1, attemptID, trimmedGen)
+		if err == nil && !rebindReport.Recorded && trimmedGen != "" {
+			rebindReport, err = svc.SummarizeRuntimeRebindsForOperation(ctx, 1, attemptID, "")
+		}
+		if err != nil {
+			summary.RuntimeRebindStatus = "failed_nonblocking"
+			return summary, err
+		}
+		if rebindReport.Recorded || len(rebindReport.Items) > 0 {
+			summary.RuntimeRebindStatus = rebindReport.Status()
+			summary.RuntimeReboundCount = rebindReport.ReboundCount
+			summary.RuntimeMergedCount = rebindReport.MergedCount
+			summary.RuntimeSkippedCount = rebindReport.SkippedCount
+		}
 	}
 	return summary, nil
 }

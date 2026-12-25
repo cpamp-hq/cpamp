@@ -230,6 +230,11 @@ type CPAImportResult struct {
 	LineageUnchangedCount        int    `json:"lineageUnchangedCount,omitempty"`
 	LineageUnresolvedCount       int    `json:"lineageUnresolvedCount,omitempty"`
 	LineagePreservedRevokedCount int    `json:"lineagePreservedRevokedCount,omitempty"`
+	RuntimeRebindStatus          string `json:"runtimeRebindStatus,omitempty"`
+	RuntimeReboundCount          int    `json:"runtimeReboundCount,omitempty"`
+	RuntimeMergedCount           int    `json:"runtimeMergedCount,omitempty"`
+	RuntimeSkippedCount          int    `json:"runtimeSkippedCount,omitempty"`
+	RuntimeRebindWarning         string `json:"runtimeRebindWarning,omitempty"`
 	// ServerFingerprint is the digest of the destination's own build version and
 	// v8 configuration body this run proved with. The completion gate re-proves it
 	// against the live CPA, so it is evidence about the target, not a caller's
@@ -484,7 +489,9 @@ func ImportCPA(ctx context.Context, options CPAImportOptions) (CPAImportResult, 
 		run.managementKey, func() []domain.SettledImportReceipt {
 			return convertSettledReceipts(destRecord.CredentialReceipts, run.source)
 		}, formatLineageGeneration(actualDestGeneration),
-		destRecord.OperationID, options, recorded.CreatedAtMS, nil, nil,
+		destRecord.OperationID, options, recorded.CreatedAtMS, nil,
+		makeCPAImportRuntimeGenerationVerifier(options.Runtime, destRecord.Intent.ExpectedRuntimeIdentity, actualDestGeneration),
+		false,
 	)
 	result.applyLineageSummary(lineageSummary, lineageErr)
 	return result, nil
@@ -637,8 +644,12 @@ func replayRecordedManagedImport(
 		return newUpgradeError(UpgradeErrorCPAImportUnproven,
 			"the Manager's stored CPA connection is not the sealed credential the CPA import handed the destination, so this run cannot report the handoff as complete; nothing was written", err)
 	}
+	lineageGeneration := model.RuntimeGeneration(target.attempt.StartRuntimeGeneration)
+	if lineageGeneration == 0 {
+		lineageGeneration = target.attempt.Intent.ExpectedRuntimeGeneration
+	}
 	if options.sourceInventoryCapture == nil {
-		lineageSummary, lineageErr := readRecordedLineageSummary(ctx, db, target.attempt.OperationID)
+		lineageSummary, lineageErr := readRecordedLineageSummary(ctx, db, target.attempt.OperationID, formatLineageGeneration(lineageGeneration))
 		result.applyLineageSummary(lineageSummary, lineageErr)
 	}
 	_ = db.Close()
@@ -651,10 +662,6 @@ func replayRecordedManagedImport(
 	}
 	managementKey := strings.TrimSpace(target.connection.ManagementKey)
 	actualDestGeneration := status.Generation
-	lineageGeneration := model.RuntimeGeneration(target.attempt.StartRuntimeGeneration)
-	if lineageGeneration == 0 {
-		lineageGeneration = target.attempt.Intent.ExpectedRuntimeGeneration
-	}
 	if restartOfflineReplay {
 		nextRecord := nextCPAImportDestinationStart(target.attempt)
 		nextRecord.TerminalFailure = false
@@ -713,16 +720,8 @@ func replayRecordedManagedImport(
 				return convertSettledReceipts(target.attempt.CredentialReceipts, source)
 			}, formatLineageGeneration(actualDestGeneration),
 			target.attempt.OperationID, options, recorded.CreatedAtMS, nil,
-			func(ctx context.Context) error {
-				statusAfter, err := options.Runtime.Status(ctx)
-				if err != nil {
-					return fmt.Errorf("verify runtime generation after destination inventory readback: %w", err)
-				}
-				if statusAfter.Generation != lineageGeneration {
-					return errors.New("runtime generation changed during destination inventory readback")
-				}
-				return nil
-			},
+			makeCPAImportRuntimeGenerationVerifier(options.Runtime, target.attempt.Intent.ExpectedRuntimeIdentity, lineageGeneration),
+			true,
 		)
 		result.applyLineageSummary(lineageSummary, lineageErr)
 	}
@@ -745,6 +744,40 @@ func (r *CPAImportResult) applyLineageSummary(summary lineageReconcileSummary, e
 	r.LineageUnchangedCount = summary.UnchangedCount
 	r.LineageUnresolvedCount = summary.UnresolvedCount
 	r.LineagePreservedRevokedCount = summary.PreservedRevokedCount
+	r.RuntimeRebindStatus = summary.RuntimeRebindStatus
+	r.RuntimeReboundCount = summary.RuntimeReboundCount
+	r.RuntimeMergedCount = summary.RuntimeMergedCount
+	r.RuntimeSkippedCount = summary.RuntimeSkippedCount
+	r.RuntimeRebindWarning = summary.RuntimeRebindWarning
+}
+
+func makeCPAImportRuntimeGenerationVerifier(
+	runtime CPAImportRuntime,
+	expectedIdentity model.RuntimeIdentity,
+	expectedGeneration model.RuntimeGeneration,
+) func(ctx context.Context) error {
+	if runtime == nil {
+		return nil
+	}
+	return func(ctx context.Context) error {
+		statusAfter, err := runtime.Status(ctx)
+		if err != nil {
+			return fmt.Errorf("verify runtime generation after destination inventory readback: %w", err)
+		}
+		if err := statusAfter.Validate(); err != nil {
+			return fmt.Errorf("verify runtime generation after destination inventory readback: %w", err)
+		}
+		if statusAfter.State != model.RuntimeStateReady {
+			return fmt.Errorf("runtime state is %q instead of ready during destination inventory readback", statusAfter.State)
+		}
+		if expectedIdentity != "" && statusAfter.Identity != expectedIdentity {
+			return errors.New("runtime identity changed during destination inventory readback")
+		}
+		if expectedGeneration == 0 || statusAfter.Generation != expectedGeneration {
+			return errors.New("runtime generation changed during destination inventory readback")
+		}
+		return nil
+	}
 }
 
 // requireRecordedReplayRequest compares the inputs a replay still carries with the

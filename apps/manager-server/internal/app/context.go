@@ -20,6 +20,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaauthfiles"
 	cpaupdatesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaupdate"
 	dashboardsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/dashboard"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/derivedmaintenance"
 	managerconfigsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/managerconfig"
 	modelpricesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/modelprice"
 	monitoringsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/monitoring"
@@ -82,6 +83,7 @@ type Context struct {
 	PanelService                   *panelsvc.Service
 	AutomationRuntimeService       AutomationRuntimeService
 	DatabaseMaintenance            DatabaseMaintenanceStatusProvider
+	DerivedMaintenance             *derivedmaintenance.Service
 	UpgradeAPIKeys                 func(w http.ResponseWriter, r *http.Request, resource string)
 }
 

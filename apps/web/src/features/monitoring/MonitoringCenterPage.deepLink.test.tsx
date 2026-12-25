@@ -238,9 +238,13 @@ vi.mock('@/hooks/useRequestMonitoringAvailability', () => ({
 vi.mock('@/components/common/PageTransitionLayer', () => ({
   usePageTransitionLayer: () => null,
 }));
-vi.mock('@/components/common/useDatabaseMaintenance', () => ({
-  useDatabaseMaintenance: () => ({ status: null }),
-}));
+vi.mock('@/components/common/useDatabaseMaintenance', async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return {
+    ...actual,
+    useDatabaseMaintenance: () => ({ status: null }),
+  };
+});
 vi.mock('@/features/monitoring/components/MonitoringDataPanel', () => ({
   MonitoringDataPanel: (props: { activeTab: string; renderContent: (tab: string) => ReactNode }) => {
     mocks.lastActiveDataTab = props.activeTab;

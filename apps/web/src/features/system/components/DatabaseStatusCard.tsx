@@ -1,13 +1,21 @@
-import { useId } from 'react';
+import { useId, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useDatabaseMaintenance } from '@/components/common/useDatabaseMaintenance';
+import { DatabaseMaintenanceOfflineSteps } from '@/components/common/DatabaseMaintenanceOfflineSteps';
+import {
+  getDatabaseMaintenanceProgressPercent,
+  isDatabaseMaintenanceExecutionActive,
+  resolveDatabaseMaintenanceErrorLabel,
+  resolveDatabaseMaintenanceReasonLabel,
+  useDatabaseMaintenance,
+} from '@/components/common/useDatabaseMaintenance';
+import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { IconDatabaseZap } from '@/components/ui/icons';
+import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
 import { normalizeHistoricalBackfillPercent } from '@/services/api/historicalBackfill';
 import type { UsageServiceStatus } from '@/services/api/usageService';
 import { formatFileSize } from '@/utils/format';
 import styles from './DatabaseStatusCard.module.scss';
-
 interface DatabaseStatusCardProps {
   status: UsageServiceStatus | null;
   loading: boolean;
@@ -50,10 +58,24 @@ const formatWalUsagePercent = (walBytes: number | undefined, limitBytes: number 
 
 export function DatabaseStatusCard({ status, loading, error }: DatabaseStatusCardProps) {
   const { t, i18n } = useTranslation();
-  const database = status?.database;
-  const databaseMaintenance = status?.databaseMaintenance;
+  const { managerServiceAvailable } = usePanelFeatureAvailability();
   const maintenanceContext = useDatabaseMaintenance();
+  const [confirmingGap, setConfirmingGap] = useState(false);
+  const database = status?.database;
+  const databaseMaintenance =
+    maintenanceContext.status?.databaseMaintenance ?? status?.databaseMaintenance;
+  const execution = databaseMaintenance?.execution;
+  const maintenanceActive = isDatabaseMaintenanceExecutionActive(execution);
+  const maintenanceCompleted = Boolean(
+    execution?.state === 'completed' && !databaseMaintenance?.required
+  );
+  const showMaintenanceSection = Boolean(
+    databaseMaintenance?.required || maintenanceActive || maintenanceCompleted
+  );
+  const canOperateMaintenance =
+    !__PANEL_LITE__ && Boolean(managerServiceAvailable && maintenanceContext.canControl);
   const backfill = (maintenanceContext.status ?? status)?.historicalBackfill;
+  const maintenanceTitleId = useId();
   const backfillTitleId = useId();
   const backfillPercent = normalizeHistoricalBackfillPercent(backfill);
   const backfillProgressText = backfill ? t('database_maintenance.backfill_progress', {
@@ -95,14 +117,78 @@ export function DatabaseStatusCard({ status, loading, error }: DatabaseStatusCar
     databaseMaintenance?.deferredIndexes
   );
   const maintenanceOfflineJobs = normalizeMaintenanceCount(databaseMaintenance?.offlineJobs);
+  const maintenanceOnlineCount = execution
+    ? normalizeMaintenanceCount(execution.onlineEligibleCount)
+    : maintenanceDeferredIndexes;
+  const maintenanceOfflineCount = execution
+    ? normalizeMaintenanceCount(execution.offlineOnlyCount)
+    : maintenanceOfflineJobs;
   const maintenanceDeferredIndexLabel = t('database_maintenance.query_index_count', {
-    count: maintenanceDeferredIndexes,
-    formattedCount: formatCount(maintenanceDeferredIndexes, i18n.language),
+    count: maintenanceOnlineCount,
+    formattedCount: formatCount(maintenanceOnlineCount, i18n.language),
   });
   const maintenanceOfflineJobLabel = t('database_maintenance.offline_job_count', {
-    count: maintenanceOfflineJobs,
-    formattedCount: formatCount(maintenanceOfflineJobs, i18n.language),
+    count: maintenanceOfflineCount,
+    formattedCount: formatCount(maintenanceOfflineCount, i18n.language),
   });
+  const maintenanceTotalSteps = normalizeMaintenanceCount(execution?.totalSteps);
+  const maintenanceDisplayTotalSteps =
+    maintenanceTotalSteps > 0 ? maintenanceTotalSteps : Math.max(maintenanceOnlineCount, 1);
+  const maintenanceCompletedSteps = normalizeMaintenanceCount(execution?.completedSteps);
+  const maintenancePercent = getDatabaseMaintenanceProgressPercent(execution);
+  const maintenanceBlockedLabel = resolveDatabaseMaintenanceReasonLabel(
+    execution?.blockedReasonCode,
+    t
+  );
+  const maintenanceLastErrorLabel = resolveDatabaseMaintenanceErrorLabel(
+    execution?.lastErrorCode,
+    '',
+    t
+  );
+  const maintenanceActionErrorLabel = resolveDatabaseMaintenanceErrorLabel(
+    maintenanceContext.actionErrorCode,
+    maintenanceContext.actionError,
+    t
+  );
+  const maintenanceStateTone = maintenanceCompleted
+    ? styles.maintenanceBadge_completed
+    : maintenanceActive
+      ? styles.maintenanceBadge_active
+      : execution?.state === 'failed'
+        ? styles.maintenanceBadge_failed
+        : execution?.state === 'offline_only'
+          ? styles.maintenanceBadge_neutral
+          : styles.maintenanceBadge_warn;
+  const maintenanceStateLabel = execution
+    ? t(`database_maintenance.status_${execution.state}`, { defaultValue: execution.state })
+    : '';
+  const maintenanceActionPending = Boolean(maintenanceContext.actionPending);
+  const showStartMaintenance = Boolean(
+    canOperateMaintenance && execution?.canStart && !maintenanceActive && !confirmingGap
+  );
+  const showCancelMaintenance = Boolean(
+    canOperateMaintenance &&
+      execution &&
+      maintenanceActive &&
+      (execution.canCancel || execution.cancelRequested)
+  );
+  const handleStartMaintenance = async () => {
+    if (execution?.subscribeGapWarning) {
+      setConfirmingGap(true);
+      return;
+    }
+    const next = await maintenanceContext.runMaintenance?.();
+    if (
+      next?.execution?.subscribeGapWarning &&
+      !isDatabaseMaintenanceExecutionActive(next.execution)
+    ) {
+      setConfirmingGap(true);
+    }
+  };
+  const handleConfirmMaintenance = async () => {
+    setConfirmingGap(false);
+    await maintenanceContext.runMaintenance?.({ acknowledgeSubscribeGap: true });
+  };
 
   const checkpointMode = (() => {
     switch (checkpointModeRaw) {
@@ -288,16 +374,152 @@ export function DatabaseStatusCard({ status, loading, error }: DatabaseStatusCar
         ))}
       </div>
 
-      {databaseMaintenance?.required ? (
-        <div className={styles.maintenanceNotice} role="status" aria-live="polite">
-          <strong>{t('system_info.database_maintenance_title')}</strong>
-          <span>
-            {t('system_info.database_maintenance_counts', {
-              indexes: maintenanceDeferredIndexLabel,
-              jobs: maintenanceOfflineJobLabel,
-            })}
-          </span>
-          <span>{t('system_info.database_maintenance_hint')}</span>
+      {showMaintenanceSection ? (
+        <div
+          className={`${styles.maintenanceNotice} ${
+            maintenanceCompleted
+              ? styles.maintenanceCompleted
+              : maintenanceActive
+                ? styles.maintenanceActive
+                : execution?.state === 'failed'
+                  ? styles.maintenanceFailed
+                  : ''
+          }`}
+          role="status"
+          aria-live="polite"
+        >
+          <div className={styles.maintenanceHeader}>
+            <strong id={maintenanceTitleId}>
+              {maintenanceCompleted
+                ? t('database_maintenance.completed_summary')
+                : t('system_info.database_maintenance_title')}
+            </strong>
+            {maintenanceStateLabel ? (
+              <span className={`${styles.maintenanceBadge} ${maintenanceStateTone}`}>
+                {maintenanceStateLabel}
+              </span>
+            ) : null}
+          </div>
+          {databaseMaintenance?.required ? (
+            <span>
+              {t('system_info.database_maintenance_counts', {
+                indexes: maintenanceDeferredIndexLabel,
+                jobs: maintenanceOfflineJobLabel,
+              })}
+            </span>
+          ) : null}
+          {maintenanceActive && execution ? (
+            <>
+              <div
+                className={styles.maintenanceProgress}
+                role="progressbar"
+                aria-labelledby={maintenanceTitleId}
+                aria-valuenow={maintenancePercent}
+                aria-valuemin={0}
+                aria-valuemax={100}
+              >
+                <div style={{ width: `${maintenancePercent}%` }} />
+              </div>
+              <span>
+                {execution.state === 'pausing'
+                  ? t('database_maintenance.pausing_progress_summary', {
+                      completed: maintenanceCompletedSteps,
+                      total: maintenanceDisplayTotalSteps,
+                    })
+                  : execution.mode === 'auto' || execution.state === 'auto_pending'
+                    ? t('database_maintenance.auto_progress_summary', {
+                        completed: maintenanceCompletedSteps,
+                        total: maintenanceDisplayTotalSteps,
+                      })
+                    : t('database_maintenance.manual_progress_summary', {
+                        completed: maintenanceCompletedSteps,
+                        total: maintenanceDisplayTotalSteps,
+                      })}
+              </span>
+            </>
+          ) : null}
+          {execution && !execution.diskSpaceOk ? (
+            <span className={styles.maintenanceError}>
+              {t('database_maintenance.detail_disk_low')}
+            </span>
+          ) : maintenanceBlockedLabel ? (
+            <span>{maintenanceBlockedLabel}</span>
+          ) : null}
+          {maintenanceLastErrorLabel ? (
+            <span className={styles.maintenanceError}>{maintenanceLastErrorLabel}</span>
+          ) : null}
+          {maintenanceActionErrorLabel && !confirmingGap ? (
+            <span className={styles.maintenanceError}>{maintenanceActionErrorLabel}</span>
+          ) : null}
+          {showStartMaintenance || showCancelMaintenance ? (
+            <div className={styles.maintenanceActions}>
+              {showStartMaintenance ? (
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="xs"
+                  loading={maintenanceActionPending}
+                  disabled={maintenanceActionPending}
+                  onClick={() => void handleStartMaintenance()}
+                >
+                  {execution?.state === 'failed'
+                    ? t('database_maintenance.action_retry')
+                    : t('database_maintenance.action_start')}
+                </Button>
+              ) : null}
+              {showCancelMaintenance ? (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="xs"
+                  disabled={maintenanceActionPending || execution?.cancelRequested}
+                  onClick={() => void maintenanceContext.cancelMaintenance?.()}
+                >
+                  {execution?.cancelRequested
+                    ? t('database_maintenance.action_stopping')
+                    : t('database_maintenance.action_stop_remaining')}
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+          {confirmingGap && !maintenanceActive && execution?.canStart ? (
+            <div className={styles.maintenanceConfirm}>
+              <span>{t('database_maintenance.subscribe_gap_confirm_text')}</span>
+              <div className={styles.maintenanceActions}>
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="xs"
+                  loading={maintenanceActionPending}
+                  disabled={maintenanceActionPending}
+                  onClick={() => void handleConfirmMaintenance()}
+                >
+                  {t('database_maintenance.action_confirm_start')}
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  disabled={maintenanceActionPending}
+                  onClick={() => setConfirmingGap(false)}
+                >
+                  {t('database_maintenance.action_cancel')}
+                </Button>
+              </div>
+            </div>
+          ) : null}
+          {!execution ||
+          execution.eligibility === 'offline_only' ||
+          normalizeMaintenanceCount(execution.offlineOnlyCount) > 0 ||
+          maintenanceOfflineJobs > 0 ? (
+            <span>{t('system_info.database_maintenance_hint')}</span>
+          ) : null}
+          {databaseMaintenance?.required ? (
+            <details className={styles.maintenanceDetails}>
+              <summary>{t('database_maintenance.offline_steps_title')}</summary>
+              <DatabaseMaintenanceOfflineSteps compact />
+            </details>
+          ) : null}
         </div>
       ) : null}
       {backfill ? (

@@ -19,21 +19,46 @@
 
 .databaseMaintenanceHint {
   display: flex;
-  align-items: baseline;
+  align-items: center;
+  justify-content: space-between;
   flex-wrap: wrap;
-  gap: 6px 10px;
-  padding: 10px 12px;
-  border: 1px solid color-mix(in srgb, var(--data-amber-base) 38%, var(--border-color));
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-color);
   border-radius: var(--app-radius-md);
-  background: color-mix(in srgb, var(--data-amber-base) 8%, var(--bg-primary));
+  background: var(--app-surface);
   color: var(--text-secondary);
-  font-size: 13px;
-  line-height: 1.5;
+  font-size: 12.5px;
+  line-height: 1.45;
+
+  strong {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
 }
 
-.databaseMaintenanceHint strong {
-  color: var(--text-primary);
-  font-weight: 700;
+.databaseMaintenanceHintContent {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.databaseMaintenanceHintDot {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: var(--status-graphic-warning);
+}
+
+.databaseMaintenanceHintActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
 }
 
 .statusBar {

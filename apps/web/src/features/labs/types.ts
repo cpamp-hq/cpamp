@@ -118,6 +118,8 @@ export interface LabsMutationError {
   readonly code?: string;
   readonly message?: string;
   readonly currentRevision?: number;
+  /** True when a 409 conflict automatically re-fetched authoritative server state. */
+  readonly refreshed?: boolean;
   readonly timestamp: number;
 }
 

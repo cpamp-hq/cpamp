@@ -30,6 +30,7 @@ import { RuntimeStatusPage } from '@/features/system/RuntimeStatusPage';
 import { LogsAuthorityClientContext } from '@/features/logs/LogsAuthorityContext';
 import { LoadingSpinner } from '../components/ui/LoadingSpinner';
 import { LabsAuthorityProvider } from '../features/labs/LabsAuthorityProvider';
+import { LabsChunkErrorBoundary } from '../features/labs/LabsChunkErrorBoundary';
 import { DEFAULT_LABS_REGISTRY } from '../features/labs/registry';
 import type { LabRegistry } from '../features/labs/types';
 import { FreshSystemWorkspace } from './FreshSystemWorkspace';
@@ -235,9 +236,11 @@ export function LegacyConsolePage({
               }
               if (route === '/labs' || route.startsWith('/labs/')) {
                 return (
-                  <Suspense fallback={<LoadingSpinner />}>
-                    <LazyLabsRouteView routePath={route} />
-                  </Suspense>
+                  <LabsChunkErrorBoundary resetKey={route}>
+                    <Suspense fallback={<LoadingSpinner />}>
+                      <LazyLabsRouteView routePath={route} />
+                    </Suspense>
+                  </LabsChunkErrorBoundary>
                 );
               }
               return undefined;

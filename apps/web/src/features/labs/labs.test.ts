@@ -376,8 +376,10 @@ describe('useLabsStore authoritative state & CAS conflict recovery', () => {
       throw new PublicApiError('http', 404);
     });
 
+    const tokenA = useLabsStore.getState().activateScope('/console|1|token-a');
     const ctx: LabsRequestContext = {
       scopeKey: '/console|1|token-a',
+      sessionToken: tokenA,
       client: {
         get: get as unknown as PublicApiClient['get'],
         post: vi.fn(),
@@ -403,6 +405,7 @@ describe('useLabsStore authoritative state & CAS conflict recovery', () => {
     if (!conflictResult.ok) {
       expect(conflictResult.error.kind).toBe('conflict');
       expect(conflictResult.error.currentRevision).toBe(5);
+      expect(conflictResult.error.refreshed).toBe(true);
       expect(conflictResult.refreshedState?.revision).toBe(5);
     }
     // Store converged to latest authoritative revision instead of overwriting
@@ -415,33 +418,150 @@ describe('useLabsStore authoritative state & CAS conflict recovery', () => {
     expect(useLabsStore.getState().featuresById['demo-page']?.revision).toBe(6);
     expect(useLabsStore.getState().featuresById['demo-page']?.enabled).toBe(false);
 
-    // Switching scope resets state cleanly
-    useLabsStore.getState().activateScope('/console|1|token-b');
+    // Switching scope resets state cleanly and retires old session callbacks
+    const tokenB = useLabsStore.getState().activateScope('/console|1|token-b');
     expect(useLabsStore.getState().featuresById).toEqual({});
     expect(useLabsStore.getState().status).toBe('idle');
+
+    // Retired Session A callback cannot reclaim the store or issue network I/O
+    get.mockClear();
+    put.mockClear();
+    const staleEnable = await useLabsStore.getState().setFeatureEnabled(ctx, 'demo-page', true);
+    expect(staleEnable.ok).toBe(false);
+    const staleLoad = await useLabsStore.getState().loadFeatures(ctx, { force: true });
+    expect(staleLoad).toBeNull();
+    expect(get).not.toHaveBeenCalled();
+    expect(put).not.toHaveBeenCalled();
+    expect(useLabsStore.getState().scopeKey).toBe('/console|1|token-b');
 
     // 401 invokes onUnauthorized and resets store
     get.mockRejectedValueOnce(new PublicApiError('authentication', 401));
     await useLabsStore.getState().loadFeatures({
       ...ctx,
       scopeKey: '/console|1|token-b',
+      sessionToken: tokenB,
     });
     expect(onUnauthorized).toHaveBeenCalledTimes(1);
     expect(useLabsStore.getState().status).toBe('idle');
   });
+
+  it('prevents stale in-flight GETs from undoing a newer disable mutation and enforces draft CAS on config updates', async () => {
+    const initialEnabled = makeState({
+      id: 'demo-page',
+      enabled: true,
+      effective: true,
+      revision: 3,
+    });
+    const disabledState = makeState({
+      id: 'demo-page',
+      enabled: false,
+      effective: false,
+      revision: 4,
+    });
+    let resolveStaleList!: (value: { features: LabFeatureState[] }) => void;
+    const staleListPromiseInner = new Promise<{ features: LabFeatureState[] }>((resolve) => {
+      resolveStaleList = resolve;
+    });
+    let resolveStaleDetail!: (value: LabFeatureState) => void;
+    const staleDetailPromiseInner = new Promise<LabFeatureState>((resolve) => {
+      resolveStaleDetail = resolve;
+    });
+    let listCall = 0;
+
+    const get = vi.fn((resource: string) => {
+      if (resource === 'labs') {
+        listCall += 1;
+        if (listCall === 1) return Promise.resolve({ features: [initialEnabled] });
+        return staleListPromiseInner;
+      }
+      if (resource === 'labs/demo-page') {
+        return staleDetailPromiseInner;
+      }
+      return Promise.reject(new PublicApiError('http', 404));
+    });
+
+    const put = vi.fn(async (resource: string, body: unknown) => {
+      const payload = body as {
+        enabled?: boolean;
+        config?: Record<string, unknown>;
+        expected_revision: number;
+      };
+      if (resource === 'labs/demo-page/enabled') {
+        expect(payload.expected_revision).toBe(3);
+        return disabledState;
+      }
+      if (resource === 'labs/demo-page/config') {
+        expect(payload.expected_revision).toBe(3);
+        throw new PublicApiError(
+          'http',
+          409,
+          undefined,
+          'lab_revision_conflict',
+          undefined,
+          'stale draft',
+          undefined,
+          undefined,
+          undefined,
+          false,
+          4
+        );
+      }
+      throw new PublicApiError('http', 404);
+    });
+
+    const token = useLabsStore.getState().activateScope('/console|1|race-test');
+    const ctx: LabsRequestContext = {
+      scopeKey: '/console|1|race-test',
+      sessionToken: token,
+      client: {
+        get: get as unknown as PublicApiClient['get'],
+        post: vi.fn(),
+        put: put as unknown as PublicApiClient['put'],
+      },
+      credential: ADMIN_CREDENTIAL,
+    };
+
+    await useLabsStore.getState().loadFeatures(ctx);
+    expect(useLabsStore.getState().featuresById['demo-page']?.effective).toBe(true);
+
+    const staleListPromise = useLabsStore.getState().loadFeatures(ctx, { force: true });
+    const staleDetailPromise = useLabsStore.getState().refreshFeature(ctx, 'demo-page');
+
+    const disableRes = await useLabsStore.getState().setFeatureEnabled(ctx, 'demo-page', false);
+    expect(disableRes.ok).toBe(true);
+    expect(useLabsStore.getState().featuresById['demo-page']?.effective).toBe(false);
+    expect(useLabsStore.getState().featuresById['demo-page']?.revision).toBe(4);
+
+    resolveStaleList({ features: [initialEnabled] });
+    resolveStaleDetail(initialEnabled);
+    await Promise.all([staleListPromise, staleDetailPromise]);
+
+    expect(useLabsStore.getState().featuresById['demo-page']?.revision).toBe(4);
+    expect(useLabsStore.getState().featuresById['demo-page']?.enabled).toBe(false);
+    expect(useLabsStore.getState().featuresById['demo-page']?.effective).toBe(false);
+
+    get.mockRejectedValueOnce(new PublicApiError('http', 503));
+    const configRes = await useLabsStore
+      .getState()
+      .setFeatureConfig(ctx, 'demo-page', { mode: 'draft' }, 3);
+    expect(configRes.ok).toBe(false);
+    if (!configRes.ok) {
+      expect(configRes.error.kind).toBe('conflict');
+      expect(configRes.error.refreshed).toBe(false);
+    }
+  });
 });
 
 describe('Labs manual feedback template sanitization', () => {
-  it('strips URLs, auth headers, and secret-like tokens and never includes config payloads', () => {
+  it('strips scheme URLs (http/socks5), auth headers, and tokens and omits free-form diagnostics', () => {
     const cleaned = sanitizeFeedbackText(
-      'Failed talking to https://user:pass@secret.internal:8317/v0 with Bearer cmp_admin_1234567890abcdef and sk_live_abcdef1234567890'
+      'Failed via socks5://user:pass@proxy.internal:1080 and https://secret.internal:8317/v0 with Bearer cmp_admin_1234567890abcdef and sk_live_abcdef1234567890'
     );
+    expect(cleaned).not.toContain('proxy.internal');
     expect(cleaned).not.toContain('secret.internal');
     expect(cleaned).not.toContain('cmp_admin_1234567890abcdef');
     expect(cleaned).not.toContain('sk_live_abcdef1234567890');
     expect(cleaned).toContain('[redacted-url]');
-    expect(cleaned).toContain('[redacted-auth]');
-    expect(cleaned).toContain('[redacted-token]');
 
     const template = buildLabFeedbackTemplate({
       featureId: 'demo-page',
@@ -452,15 +572,17 @@ describe('Labs manual feedback template sanitization', () => {
       enabled: true,
       configured: false,
       effective: false,
-      reason: 'Missing upstream config at https://internal.local/api',
       appVersion: '2.0.0-rc.3',
       language: 'en',
     });
 
     expect(template.title).toBe('[Labs] demo-page: <brief summary>');
     expect(template.body).toContain('Feature ID: `demo-page`');
-    expect(template.body).toContain('supported=`true`, enabled=`true`, configured=`false`, effective=`false`');
-    expect(template.body).not.toContain('internal.local');
+    expect(template.body).toContain('Status Summary: `unconfigured`');
+    expect(template.body).toContain(
+      'supported=`true`, enabled=`true`, configured=`false`, effective=`false`'
+    );
+    expect(template.body).not.toContain('Reason:');
     expect(template.issueUrl.startsWith(`${LABS_GITHUB_ISSUES_NEW_URL}?`)).toBe(true);
   });
 });

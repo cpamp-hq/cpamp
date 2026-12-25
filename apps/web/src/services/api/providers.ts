@@ -9,6 +9,12 @@ import {
   isPersistedOpenAIKeyEntry,
   preservePersistedOpenAIKeyEntry,
 } from '@/utils/openAIKeyEntries';
+import {
+  createSafeProxyError,
+  hasProxyUrlCredentials,
+  readSafeErrorCode,
+  readSafeErrorStatus,
+} from '@/utils/proxyDiagnostics';
 import { configApi } from './config';
 import {
   normalizeClaudeFingerprintProfile,
@@ -45,6 +51,29 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 
 const hasOwnField = (value: unknown, field: string): value is Record<string, unknown> =>
   isRecord(value) && Object.prototype.hasOwnProperty.call(value, field);
+
+const hasCredentialProxyField = (value: unknown): boolean =>
+  isRecord(value) &&
+  ['proxy-url', 'proxyUrl', 'proxy_url'].some((field) => {
+    const proxyUrl = value[field];
+    return typeof proxyUrl === 'string' && hasProxyUrlCredentials(proxyUrl);
+  });
+
+const projectProviderCollectionWriteError = (error: unknown, collection: unknown[]): unknown => {
+  // A collection PUT can resend proxy credentials on rows other than the one being edited.
+  const hasCredentialProxy = collection.some(
+    (row) =>
+      isRecord(row) &&
+      (hasCredentialProxyField(row) ||
+        ['keys', 'api-key-entries', 'apiKeyEntries', 'api-keys'].some((field) => {
+          const entries = row[field];
+          return Array.isArray(entries) && entries.some(hasCredentialProxyField);
+        }))
+  );
+  return hasCredentialProxy
+    ? createSafeProxyError({ status: readSafeErrorStatus(error), code: readSafeErrorCode(error) })
+    : error;
+};
 
 const AUTH_INDEX_FIELDS = ['auth-index', 'authIndex', 'auth_index'] as const;
 const DISABLE_COOLING_FIELDS = ['disable-cooling', 'disableCooling', 'disable_cooling'] as const;
@@ -261,9 +290,15 @@ const getScopedV0 = <T = unknown>(url: string, scope?: CapturedWriteScope) => {
   return apiClient.get<T>(url);
 };
 
-const putScopedV0 = <T = unknown>(url: string, data: unknown, scope: CapturedWriteScope) => {
+const putScopedV0 = async <T = unknown>(url: string, data: unknown[], scope: CapturedWriteScope) => {
   assertConnectionEpochUnchanged(scope.epoch);
-  return scope.v0Config ? apiClient.put<T>(url, data, scope.v0Config) : apiClient.put<T>(url, data);
+  try {
+    return await (scope.v0Config
+      ? apiClient.put<T>(url, data, scope.v0Config)
+      : apiClient.put<T>(url, data));
+  } catch (error) {
+    throw projectProviderCollectionWriteError(error, data);
+  }
 };
 
 const deleteScopedV0 = <T = unknown>(url: string, scope: CapturedWriteScope) => {
@@ -2794,7 +2829,7 @@ const putV8Groups = async (
     return result;
   } catch (error) {
     recordLatestV8ConfigEtag(readErrorEtag(error), scope.epoch);
-    throw error;
+    throw projectProviderCollectionWriteError(error, groups);
   }
 };
 

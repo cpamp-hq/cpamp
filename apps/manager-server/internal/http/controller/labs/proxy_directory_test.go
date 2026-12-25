@@ -3,6 +3,7 @@ package labs
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -125,6 +126,28 @@ func TestProxyDirectoryControllerGateCRUDAndRevocations(t *testing.T) {
 	assertProxyResponse(t, request("PUT", "labs/proxy_directory/enabled", `{"enabled":true,"expected_revision":2}`), 200, "")
 	assertProxyResponse(t, request("DELETE", path, `{"expected_revision":2}`), 200, "")
 	assertProxyResponse(t, request("POST", path+"/resolve", ""), 404, "proxy_directory_item_not_found")
+}
+
+func TestProxyDirectoryAcceptsFramedEmptyBody(t *testing.T) {
+	h, _, svc := proxyControllerFixture(t, true)
+	if _, err := svc.SetEnabled(t.Context(), labssvc.ProxyDirectoryFeatureID, true, 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		method, resource string
+		status           int
+		code             string
+	}{
+		{"GET", proxyDirectoryItemsResource, 200, ""},
+		{"POST", proxyDirectoryItemsResource + "/00000000000000000000000000000001/resolve", 404, "proxy_directory_item_not_found"},
+		{"POST", proxyDirectoryItemsResource + "/00000000000000000000000000000001/test", 404, "proxy_directory_item_not_found"},
+	} {
+		req := httptest.NewRequest(tc.method, "/ctrl/api/v2/"+tc.resource, nil)
+		req.Body = io.NopCloser(strings.NewReader(""))
+		rec := httptest.NewRecorder()
+		h.ServeResource(rec, req, tc.resource)
+		assertProxyResponse(t, rec, tc.status, tc.code)
+	}
 }
 
 func TestProxyDirectoryControllerStrictRequestsAndNoProtector(t *testing.T) {

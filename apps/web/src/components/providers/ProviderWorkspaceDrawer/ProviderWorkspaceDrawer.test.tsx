@@ -5063,4 +5063,31 @@ describe('ProviderWorkspaceDrawer', () => {
     expect(renderedJson).not.toContain(sentinel);
     expect(renderer.root.findAllByProps({ 'data-testid': 'auth-diagnostic-chips' })).toHaveLength(0);
   });
+
+  it('renders only bounded diagnostics when saving a provider with an authenticated proxy fails', async () => {
+    const proxyUrl = 'http://fixture-user:fixture-password@relay.example:8080';
+    const rows = buildProviderRows({
+      gemini: [], codex: [], vertex: [], openai: [],
+      claude: [{ name: 'Claude', apiKey: 'fixture-key', baseUrl: 'https://api.anthropic.com', proxyUrl }],
+      usageByProvider: emptyUsageByProvider,
+    });
+    mocks.getClaudeConfigs.mockResolvedValue([rows[0].raw]);
+    mocks.updateClaudeConfig.mockRejectedValueOnce(Object.assign(new Error(proxyUrl), { status: 400 }));
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(<ProviderWorkspaceDrawer open mode="view-edit" row={rows[0]} initialTab="config"
+        usageByProvider={emptyUsageByProvider} onClose={vi.fn()} onSaved={vi.fn()} />);
+    });
+    renderers.push(renderer);
+    await flush();
+    const name = findInputByLabel(renderer.root, i18n.t('ai_providers.name_label', { defaultValue: '名称 / 别名' }));
+    await act(async () => { name!.props.onChange({ target: { value: 'New name' } }); });
+    const save = findButtonByText(renderer.root, i18n.t('ai_providers.drawer_save_config', { defaultValue: '保存配置' }));
+    await act(async () => { await save!.props.onClick(); });
+
+    expect(mocks.updateClaudeConfig.mock.calls[0][1]).toMatchObject({ proxyUrl });
+    expect(extractText(renderer.root)).toContain('HTTP 400');
+    expect(extractText(renderer.root)).not.toContain('fixture-password');
+    expect(JSON.stringify(mocks.showNotification.mock.calls)).not.toContain('fixture-password');
+  });
 });

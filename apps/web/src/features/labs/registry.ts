@@ -8,7 +8,7 @@ import type {
   LabSlotRenderProps,
   ResolvedLabSlot,
 } from './types';
-import { PROXY_DIRECTORY_FEATURE, PROXY_DIRECTORY_SLOT } from './proxyDirectorySlot';
+import { buildLabRoutePath, PROXY_DIRECTORY_FEATURE, PROXY_DIRECTORY_SLOT } from './routes';
 
 /**
  * Matches Manager Server `labsrepo.ValidFeatureID`:
@@ -29,10 +29,6 @@ export function isValidLabFeatureId(id: string): boolean {
 
 export function isValidLabSlotId(slotId: string): boolean {
   return typeof slotId === 'string' && LAB_SLOT_ID_PATTERN.test(slotId);
-}
-
-export function buildLabRoutePath(featureId: string): string {
-  return `/labs/${featureId === PROXY_DIRECTORY_FEATURE ? 'proxy-directory' : featureId}`;
 }
 
 export function buildLabNavId(featureId: string): string {

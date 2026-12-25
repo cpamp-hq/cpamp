@@ -142,7 +142,8 @@ func proxyBodyAllowed(w http.ResponseWriter, r *http.Request, allowEmptyObject b
 		writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "unsupported content encoding")
 		return false
 	}
-	if r.Body == nil || r.Body == http.NoBody {
+	// HTTP/2 and body middleware may supply a reader for a framed empty body.
+	if r.Body == nil || r.Body == http.NoBody || (r.ContentLength == 0 && len(r.TransferEncoding) == 0) {
 		return true
 	}
 	if !allowEmptyObject {

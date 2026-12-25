@@ -19,7 +19,6 @@ export type {
 
 export {
   buildLabNavId,
-  buildLabRoutePath,
   createLabRegistry,
   DEFAULT_LABS_REGISTRY,
   isValidLabFeatureId,
@@ -31,6 +30,7 @@ export {
   LABS_SETTINGS_ROUTE,
   projectEffectiveLabNavItems,
 } from './registry';
+export { buildLabRoutePath } from './routes';
 
 export {
   getLab,

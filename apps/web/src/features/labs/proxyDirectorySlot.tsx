@@ -2,9 +2,7 @@ import type { ReactNode } from 'react';
 import { Input } from '@/components/ui/Input';
 import { LabSlot } from './LabSlot';
 import type { ProxyUrlComboboxProps } from './proxyDirectory/types';
-
-export const PROXY_DIRECTORY_FEATURE = 'proxy_directory';
-export const PROXY_DIRECTORY_SLOT = 'form.proxy-url';
+import { PROXY_DIRECTORY_FEATURE, PROXY_DIRECTORY_SLOT } from './routes';
 
 /** Preserves the host's controlled input and field presentation when inactive. */
 interface ProxyFieldProps extends ProxyUrlComboboxProps {

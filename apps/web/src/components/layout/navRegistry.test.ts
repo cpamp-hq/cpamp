@@ -357,18 +357,10 @@ describe('navRegistry', () => {
       renderPluginIcon: () => 'plugin-icon',
       labsMenuVisible: true,
       labsFeatures: [
-        {
-          id: 'labs.demo-page',
-          featureId: 'demo-page',
-          path: '/labs/demo-page',
-          label: 'Demo Page',
-        },
-        {
-          id: 'labs.invalid',
-          featureId: 'settings',
-          path: '/labs/settings',
-          label: 'Reserved',
-        },
+        { id: 'labs.demo-page', featureId: 'demo-page', path: '/labs/demo-page', label: 'Demo Page' },
+        { id: 'labs.invalid', featureId: 'settings', path: '/labs/settings', label: 'Reserved' },
+        { id: 'labs.proxy_directory', featureId: 'proxy_directory', path: '/labs/proxy_directory', label: 'Wrong path' },
+        { id: 'labs.proxy_directory', featureId: 'proxy_directory', path: '/labs/proxy-directory', label: 'Proxy Directory' },
       ],
     });
     const labsSection = visibleModel.canonicalSections.find((s) => s.id === 'labs')!;
@@ -376,15 +368,17 @@ describe('navRegistry', () => {
     expect(labsSection.items.map((item) => item.id)).toEqual([
       CANONICAL_NAV_IDS.labsSettings,
       'labs.demo-page',
+      'labs.proxy_directory',
     ]);
     expect(labsSection.items.map((item) => item.path)).toEqual([
       '/labs/settings',
       '/labs/demo-page',
+      '/labs/proxy-directory',
     ]);
 
     const pinned = projectNavSections({
       canonicalSections: visibleModel.canonicalSections,
-      pinnedIds: [CANONICAL_NAV_IDS.labsSettings, 'labs.demo-page'],
+      pinnedIds: [CANONICAL_NAV_IDS.labsSettings, 'labs.demo-page', 'labs.proxy_directory'],
       enablePinnedNav: true,
       pinnedSectionLabel: 'Pinned',
       pinnedSectionIcon: icons.pinned,
@@ -392,6 +386,7 @@ describe('navRegistry', () => {
     expect(pinned.displaySections[0].items.map((item) => item.id)).toEqual([
       CANONICAL_NAV_IDS.labsSettings,
       'labs.demo-page',
+      'labs.proxy_directory',
     ]);
   });
 });

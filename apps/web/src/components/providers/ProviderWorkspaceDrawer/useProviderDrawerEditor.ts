@@ -14,6 +14,7 @@ import { getDiscoveryCompleteness } from '@/services/api/models';
 import {
   formatSafeProxyError,
   formatSafeProxyFailure,
+  hasProxyUrlCredentials,
   isCredentialBearingProxyContext,
   isSafeProxyFailureError,
   isTimeoutErrorCode,
@@ -3402,7 +3403,9 @@ export function useProviderDrawerEditor({
           onClose();
         }
       } catch (err: unknown) {
-        const message = getErrorMessage(err);
+        const usesCredentialProxy = form.apiKeyEntries.some((entry) => hasProxyUrlCredentials(entry.proxyUrl)) ||
+          (row?.kind === 'openai' && row.raw.apiKeyEntries?.some((entry) => hasProxyUrlCredentials(entry.proxyUrl)));
+        const message = usesCredentialProxy ? formatSafeProxyError(err, t('common.unknown_error')) : getErrorMessage(err);
         if (!unmountedRef.current && sessionTokenRef.current === sessionTokenAtStart) {
           setError(message);
         }
@@ -3887,7 +3890,9 @@ export function useProviderDrawerEditor({
         onClose();
       }
     } catch (err: unknown) {
-      const message = getErrorMessage(err);
+      const usesCredentialProxy = hasProxyUrlCredentials(form.proxyUrl) ||
+        (row && row.kind !== 'openai' && hasProxyUrlCredentials(row.raw.proxyUrl));
+      const message = usesCredentialProxy ? formatSafeProxyError(err, t('common.unknown_error')) : getErrorMessage(err);
       if (!unmountedRef.current && sessionTokenRef.current === sessionTokenAtStart) {
         setError(message);
       }

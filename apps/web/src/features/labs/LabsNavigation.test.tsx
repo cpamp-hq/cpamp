@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MainLayout } from '@/components/layout/MainLayout';
 import type { PublicApiClient } from '@/fullweb/publicApi';
 import { LabsAuthorityProvider } from './LabsAuthorityProvider';
-import { buildLabNavId, buildLabRoutePath, createLabRegistry } from './registry';
+import { createLabRegistry, DEFAULT_LABS_REGISTRY } from './registry';
 import type { LabFeatureState } from './types';
 import { useLabsStore } from './useLabsStore';
 
@@ -148,11 +148,11 @@ describe('MainLayout Labs sidebar projection, mobile drawer, breadcrumbs, and Pa
     vi.unstubAllGlobals();
   });
 
-  it('projects Labs group with fixed Labs Settings and dynamically adds/removes enabled page experiments', async () => {
-    let feature = makeFeatureState({ enabled: false, effective: false, revision: 1 });
+  it('projects and removes the production Proxy Directory under Labs Settings', async () => {
+    let feature = makeFeatureState({ id: 'proxy_directory', kind: 'composite' });
     const get = vi.fn(async (resource: string) => {
       if (resource === 'labs') return { features: [feature] };
-      if (resource === 'labs/demo-page') return feature;
+      if (resource === 'labs/proxy_directory') return feature;
       throw new Error(`unexpected GET ${resource}`);
     });
     const put = vi.fn(async (_resource: string, body: unknown) => {
@@ -171,19 +171,6 @@ describe('MainLayout Labs sidebar projection, mobile drawer, breadcrumbs, and Pa
       put: put as unknown as PublicApiClient['put'],
     };
 
-    const registry = createLabRegistry([
-      {
-        id: 'demo-page',
-        lifecycle: 'experimental',
-        kind: 'page',
-        nameKey: 'Demo Lab Page',
-        descriptionKey: 'Demo description',
-        routePath: buildLabRoutePath('demo-page'),
-        navId: buildLabNavId('demo-page'),
-        loadComponent: async () => ({ default: () => null }),
-      },
-    ]);
-
     await act(async () => {
       renderer = create(
         <MemoryRouter initialEntries={['/custom-admin/labs/settings']}>
@@ -191,7 +178,7 @@ describe('MainLayout Labs sidebar projection, mobile drawer, breadcrumbs, and Pa
             client={client}
             credential="cmp_admin_secret"
             scopeKey="/custom-admin|1|cmp_admin_secret"
-            registry={registry}
+            registry={DEFAULT_LABS_REGISTRY}
           >
             <MainLayout
               routeBase="/custom-admin"
@@ -216,7 +203,7 @@ describe('MainLayout Labs sidebar projection, mobile drawer, breadcrumbs, and Pa
 
     // Initially only fixed Labs Settings is projected under custom controlBasePath
     expect(getNavHrefs()).toContain('/custom-admin/labs/settings');
-    expect(getNavHrefs()).not.toContain('/custom-admin/labs/demo-page');
+    expect(getNavHrefs()).not.toContain('/custom-admin/labs/proxy-directory');
 
     // Enable feature -> menu item appears dynamically
     await act(async () => {
@@ -227,14 +214,14 @@ describe('MainLayout Labs sidebar projection, mobile drawer, breadcrumbs, and Pa
           client,
           credential: { kind: 'admin', value: 'cmp_admin_secret' },
         },
-        'demo-page',
+        'proxy_directory',
         true
       );
     });
     await flushMicrotasks();
 
     expect(getNavHrefs()).toContain('/custom-admin/labs/settings');
-    expect(getNavHrefs()).toContain('/custom-admin/labs/demo-page');
+    expect(getNavHrefs()).toContain('/custom-admin/labs/proxy-directory');
 
     // Disable feature -> menu item disappears immediately, Labs Settings stays reachable
     await act(async () => {
@@ -245,14 +232,14 @@ describe('MainLayout Labs sidebar projection, mobile drawer, breadcrumbs, and Pa
           client,
           credential: { kind: 'admin', value: 'cmp_admin_secret' },
         },
-        'demo-page',
+        'proxy_directory',
         false
       );
     });
     await flushMicrotasks();
 
     expect(getNavHrefs()).toContain('/custom-admin/labs/settings');
-    expect(getNavHrefs()).not.toContain('/custom-admin/labs/demo-page');
+    expect(getNavHrefs()).not.toContain('/custom-admin/labs/proxy-directory');
   });
 
   it('shows Labs breadcrumb for gated disabled deep links and opens Labs section in mobile drawer', async () => {

@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import type { TFunction } from 'i18next';
 import type { PluginResourceEntry } from '@/features/plugins/pluginResources';
+import { buildLabRoutePath } from '@/features/labs/routes';
 import { isOwnedPluginDocumentPath, resolveOwnedPluginImageURL } from '@/utils/pluginAssets';
 import { isValidNavPinId } from './navPreferences';
 
@@ -390,7 +391,7 @@ export function buildCanonicalNavModel({
             for (const entry of labsFeatures) {
               const pinId = buildLabFeatureNavPinId(entry.featureId);
               if (!pinId || seenLabIds.has(pinId)) continue;
-              if (entry.path !== `/labs/${entry.featureId}`) continue;
+              if (entry.path !== buildLabRoutePath(entry.featureId)) continue;
               seenLabIds.add(pinId);
               items.push({
                 id: pinId,

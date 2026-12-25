@@ -11,11 +11,8 @@ import { LabsRouteGate } from './LabsRouteGate';
 import { LabsRouteView } from './LabsRouteView';
 import { LabsSettingsPage } from './LabsSettingsPage';
 import { LabSlot } from './LabSlot';
-import {
-  buildLabNavId,
-  buildLabRoutePath,
-  createLabRegistry,
-} from './registry';
+import { buildLabNavId, createLabRegistry } from './registry';
+import { buildLabRoutePath } from './routes';
 import type { LabFeatureState, LabPageProps, LabRegistry, LabSlotRenderProps } from './types';
 import { useLabsStore } from './useLabsStore';
 

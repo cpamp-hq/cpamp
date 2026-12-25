@@ -14,12 +14,12 @@ import {
 import { buildLabFeedbackTemplate, LABS_GITHUB_ISSUES_NEW_URL, sanitizeFeedbackText } from './feedback';
 import {
   buildLabNavId,
-  buildLabRoutePath,
   createLabRegistry,
   DEFAULT_LABS_REGISTRY,
   isValidLabFeatureId,
   projectEffectiveLabNavItems,
 } from './registry';
+import { buildLabRoutePath } from './routes';
 import type { LabFeatureManifest, LabFeatureState } from './types';
 import { useLabsStore, type LabsRequestContext } from './useLabsStore';
 

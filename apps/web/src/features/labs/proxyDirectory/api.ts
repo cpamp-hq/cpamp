@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { PublicApiError } from '@/fullweb/publicApi';
 import { useLabsAuthority } from '../LabsAuthorityContext';
-import { PROXY_DIRECTORY_FEATURE } from '../proxyDirectorySlot';
+import { PROXY_DIRECTORY_FEATURE } from '../routes';
 import type {
   ProxyDirectoryApi,
   ProxyDirectoryItem,

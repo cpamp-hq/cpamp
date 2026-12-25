@@ -320,6 +320,17 @@ describe('buildUsageDetailsFromAnalyticsEvents', () => {
 });
 
 describe('buildAnalyticsFilters', () => {
+  it.each([
+    ['grok', 'xai'], ['gemini-interactions', 'interactions'],
+    ['vertex-compat', 'vertex'], ['openai', 'openai-compatibility'],
+    ['openai-compatible-custom', 'openai'], [' X_AI ', 'grok'],
+  ])('intersects equivalent account provider %s and provider %s', (accountProvider, provider) => {
+    const account = buildMonitoringAccountFilterValue({ account: 'account', provider: accountProvider });
+    expect(buildAnalyticsFilters({ account, provider }, new Map(), [])).toEqual({
+      accounts: ['account'], providers: [accountProvider.trim().toLowerCase()],
+    });
+  });
+
   it('maps client_category and fail_code drilldown filters into analytics filters', () => {
     const filters = buildAnalyticsFilters(
       {

@@ -157,6 +157,7 @@ export type MonitoringEventRow = {
   accountMasked: string;
   authIndex: string;
   authIndexIdentity?: string;
+  authFileIdentity?: string;
   authIndexMasked: string;
   authLabel: string;
   authLabelIdentity?: string;

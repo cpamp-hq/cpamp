@@ -1957,11 +1957,18 @@ export interface MonitoringAnalyticsCoverage {
   comparison_affected_to_ms?: number;
 }
 
+export interface MonitoringLineageScopeAliases {
+  auth_indices?: string[];
+  auth_files?: string[];
+  revision?: string;
+}
+
 export interface MonitoringAnalyticsResponse {
   generated_at_ms: number;
   granularity: 'hour' | 'day' | string;
   first_stored_ms?: number | null;
   coverage?: MonitoringAnalyticsCoverage;
+  lineage_scope_aliases?: MonitoringLineageScopeAliases;
   summary?: MonitoringAnalyticsSummary;
   summary_comparison?: MonitoringAnalyticsSummaryComparison;
   timeline?: MonitoringAnalyticsTimelinePoint[];

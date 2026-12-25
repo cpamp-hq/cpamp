@@ -6,6 +6,7 @@ import {
   shouldPreferApiKeyAlias,
   type ApiKeyDisplayInfo,
 } from '@/entities/monitoring';
+import type { MonitoringLineageScopeAliases } from '@/services/api/usageService';
 import {
   calculateCacheHitRateFromTotals,
   getCacheHitTotals,
@@ -14,6 +15,7 @@ import {
 import {
   buildMonitoringAccountFilterValue,
   parseMonitoringAccountFilterValue,
+  normalizeScopeProvider,
 } from './analyticsAdapters';
 import { buildMonitoringAccountRowId, normalizeMonitoringProvider } from './accountIdentity';
 import { getRangeBounds } from './range';
@@ -105,17 +107,24 @@ const hasCacheActivity = (
 
 export const buildScopeFilteredRows = (
   rows: MonitoringEventRow[],
-  scopeFilters?: MonitoringScopeFilters
+  scopeFilters?: MonitoringScopeFilters,
+  lineageAliases?: MonitoringLineageScopeAliases
 ) => {
   if (!scopeFilters) return rows;
 
   const accountCriteria = parseMonitoringAccountFilterValue(scopeFilters.account);
   const account = normalizeScopeValue(accountCriteria.accounts[0] || scopeFilters.account);
   const accountAuthIndices = new Set(accountCriteria.authIndices.map(normalizeScopeValue));
+  const lineageAuthIndices = new Set(
+    (lineageAliases?.auth_indices ?? []).map(normalizeScopeValue).filter(Boolean)
+  );
+  const lineageAuthFiles = new Set(
+    (lineageAliases?.auth_files ?? []).map(normalizeScopeValue).filter(Boolean)
+  );
   const accountApiKeyHashes = new Set(accountCriteria.apiKeyHashes.map(normalizeScopeValue));
   const hasAccountSourceHashFilter = accountCriteria.sourceHashes.length > 0;
-  const accountProvider = normalizeScopeValue(accountCriteria.provider);
-  const provider = normalizeScopeValue(scopeFilters.provider);
+  const accountProvider = normalizeScopeProvider(accountCriteria.provider);
+  const provider = normalizeScopeProvider(scopeFilters.provider);
   const authFile = normalizeScopeValue(scopeFilters.authFile);
   const authIndex = normalizeScopeValue(scopeFilters.authIndex);
   const clientCategory = normalizeScopeValue(scopeFilters.clientCategory);
@@ -139,7 +148,10 @@ export const buildScopeFilteredRows = (
   return rows.filter((row) => {
     if (isActiveScopeFilterValue(scopeFilters.account)) {
       if (accountAuthIndices.size > 0) {
-        if (!accountAuthIndices.has(normalizeScopeValue(row.authIndex))) return false;
+        const rowAuthIndex = normalizeScopeValue(row.authIndex);
+        if (!accountAuthIndices.has(rowAuthIndex) && !lineageAuthIndices.has(rowAuthIndex)) {
+          return false;
+        }
       } else if (accountApiKeyHashes.size > 0) {
         if (!accountApiKeyHashes.has(normalizeScopeValue(row.apiKeyHash))) return false;
       } else if (hasAccountSourceHashFilter) {
@@ -148,7 +160,7 @@ export const buildScopeFilteredRows = (
       } else {
         if (
           accountProvider &&
-          normalizeScopeValue(row.providerIdentity ?? row.provider) !== accountProvider
+          normalizeScopeProvider(row.providerIdentity || row.provider) !== accountProvider
         ) {
           return false;
         }
@@ -170,7 +182,7 @@ export const buildScopeFilteredRows = (
 
     if (
       isActiveScopeFilterValue(scopeFilters.provider) &&
-      normalizeScopeValue(row.provider) !== provider
+      normalizeScopeProvider(row.providerIdentity || row.provider) !== provider
     ) {
       return false;
     }
@@ -179,14 +191,20 @@ export const buildScopeFilteredRows = (
       isActiveScopeFilterValue(scopeFilters.authFile) &&
       normalizeScopeValue(row.source) !== authFile &&
       normalizeScopeValue(row.sourceMasked) !== authFile &&
-      !normalizeScopeValue(row.searchText).includes(authFile)
+      normalizeScopeValue(row.authFileIdentity) !== authFile &&
+      !normalizeScopeValue(row.searchText).includes(authFile) &&
+      !lineageAuthFiles.has(normalizeScopeValue(row.source)) &&
+      !lineageAuthFiles.has(normalizeScopeValue(row.sourceMasked)) &&
+      !lineageAuthFiles.has(normalizeScopeValue(row.sourceIdentity)) &&
+      !lineageAuthFiles.has(normalizeScopeValue(row.authFileIdentity))
     ) {
       return false;
     }
 
     if (
       isActiveScopeFilterValue(scopeFilters.authIndex) &&
-      normalizeScopeValue(row.authIndex) !== authIndex
+      normalizeScopeValue(row.authIndex) !== authIndex &&
+      !lineageAuthIndices.has(normalizeScopeValue(row.authIndex))
     ) {
       return false;
     }

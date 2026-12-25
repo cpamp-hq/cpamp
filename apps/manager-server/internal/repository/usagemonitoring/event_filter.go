@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageevent"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageprojection"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usageidentity"
 )
@@ -159,8 +160,12 @@ func eventFilterConditions(filter AnalyticsFilter, prefix string, projected bool
 	addAccountEventCondition(filter.Accounts, prefix, &conditions, &args)
 	credentialExpr := fmt.Sprintf("coalesce(nullif(%sauth_file_snapshot, ''), nullif(%sauth_index, ''), nullif(%ssource_hash, ''), nullif(%ssource, ''), '-')", prefix, prefix, prefix, prefix)
 	addInCondition(credentialExpr, filter.CredentialIDs)
-	addInCondition(column("auth_file_snapshot"), filter.AuthFiles)
-	addInCondition(column("auth_index"), filter.AuthIndices)
+	if len(filter.CredentialScopes) > 0 {
+		conditions, args = filter.CredentialScopes.AppendEventConditions(prefix, conditions, args)
+	} else {
+		addInCondition(column("auth_file_snapshot"), filter.AuthFiles)
+		addInCondition(column("auth_index"), filter.AuthIndices)
+	}
 	addInCondition(column("api_key_hash"), filter.APIKeyHashes)
 	addInCondition(column("source_hash"), filter.SourceHashes)
 	addInCondition(usageidentity.SQLProjectIDSnapshotExpression(prefix), filter.ProjectIDs)
@@ -207,12 +212,12 @@ func eventFilterConditions(filter AnalyticsFilter, prefix string, projected bool
 }
 
 func addProviderEventCondition(values []string, prefix string, conditions *[]string, args *[]any) {
-	normalized := normalizeLowerFilterValues(values)
+	normalized := usageevent.NormalizeProviderFilterValues(values)
 	if len(normalized) == 0 {
 		return
 	}
 	encoded := encodeJSONFilterValues(normalized)
-	*conditions = append(*conditions, "lower(trim(coalesce(nullif(trim("+prefix+"auth_provider_snapshot), ''), "+prefix+"provider, ''))) in (select value from json_each(?))")
+	*conditions = append(*conditions, usageevent.NormalizedEventProviderSQL(prefix)+" in (select value from json_each(?))")
 	*args = append(*args, encoded)
 }
 

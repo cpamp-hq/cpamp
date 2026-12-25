@@ -1506,6 +1506,146 @@ func TestUpgradeHistoricalBackfillCanonicalRev3NormalizationParity(t *testing.T)
 	}
 }
 
+func TestUpgradeHistoricalBackfillCorrectsDerivedTotalParity(t *testing.T) {
+	const dayMS = int64(86_400_000)
+	coldTS := int64(1_770_000_000_000)/dayMS*dayMS + 3_600_000
+	hotCutoff := coldTS - (coldTS % dayMS) + dayMS
+	oldSepInput := int64(120)
+
+	events := []sourceEventFixture{
+		{
+			ID:              1,
+			EventHash:       sha256StringHex("ta2-cold-claude-legacy-130"),
+			TimestampMS:     coldTS,
+			Provider:        "anthropic",
+			Model:           "claude-sonnet-4-5",
+			InputTokens:     80,
+			OutputTokens:    40,
+			ReasoningTokens: 10,
+			CacheReadTokens: 20,
+			TotalTokens:     130,
+			RawJSON:         `{"model":"claude-sonnet-4-5","tokens":{"input_tokens":80,"output_tokens":40,"reasoning_tokens":10,"cache_read_tokens":20}}`,
+		},
+		{
+			ID:              2,
+			EventHash:       sha256StringHex("ta2-cold-gemini-alias-160"),
+			TimestampMS:     coldTS + 1000,
+			AuthType:        "aistudio",
+			Model:           "custom-alias",
+			CacheInputMode:  usage.CacheInputModeSeparate,
+			InputTokens:     100,
+			OutputTokens:    30,
+			ReasoningTokens: 10,
+			CachedTokens:    20,
+			NormTotalInput:  &oldSepInput,
+			TotalTokens:     160,
+			RawJSON:         `{"model":"custom-alias","auth_type":"aistudio","tokens":{"input_tokens":100,"output_tokens":30,"reasoning_tokens":10,"cached_tokens":20}}`,
+		},
+		{
+			ID:              3,
+			EventHash:       sha256StringHex("ta2-cold-explicit-155"),
+			TimestampMS:     coldTS + 2000,
+			Provider:        "anthropic",
+			Model:           "claude-sonnet-4-5",
+			InputTokens:     80,
+			OutputTokens:    40,
+			ReasoningTokens: 10,
+			CacheReadTokens: 20,
+			TotalTokens:     155,
+			RawJSON:         `{"model":"claude-sonnet-4-5","tokens":{"input_tokens":80,"output_tokens":40,"reasoning_tokens":10,"cache_read_tokens":20,"total_tokens":155}}`,
+		},
+	}
+
+	srcDir := filepath.Join(t.TempDir(), "src")
+	_ = os.MkdirAll(srcDir, 0o755)
+	sourcePath, sourceSHA := createFrozenSourceDB(t, srcDir, "usage.sqlite", events)
+
+	targetDir := filepath.Join(t.TempDir(), "v2-data")
+	_ = os.MkdirAll(targetDir, 0o755)
+	st, err := store.Open(filepath.Join(targetDir, "usage.sqlite"))
+	if err != nil {
+		t.Fatalf("open target store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	initBackfillRow(t, st, model.UpgradeHistoricalBackfill{
+		Status:               model.UpgradeBackfillStatusPending,
+		SourcePath:           sourcePath,
+		SourceDBSHA256:       sourceSHA,
+		SourceFingerprint:    "fp-ta2-derived-total",
+		HotWindowMS:          dayMS,
+		HotCutoffTimestampMS: hotCutoff,
+		SourceMinEventID:     1,
+		SourceMaxEventID:     3,
+		CursorSourceEventID:  0,
+		TotalSourceEvents:    3,
+		UpdatedAtMS:          hotCutoff,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	doneCh := make(chan struct{}, 1)
+	w := NewUpgradeHistoricalBackfillWorker(st, UpgradeHistoricalBackfillOptions{
+		BatchSize:          4,
+		BatchInterval:      time.Millisecond,
+		InitialDelay:       -1,
+		ForbiddenTargetDir: targetDir,
+		OnCompleted:        func() { doneCh <- struct{}{} },
+	})
+	w.Start(ctx)
+	select {
+	case <-doneCh:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for derived total parity backfill")
+	}
+	w.Wait()
+
+	wantTotals := map[string]int64{
+		events[0].EventHash: 140,
+		events[1].EventHash: 140,
+		events[2].EventHash: 155,
+	}
+	for hash, wantTotal := range wantTotals {
+		var gotTotal, gotInput int64
+		if err := st.SQLDB().QueryRow(`select normalized_total_input_tokens, total_tokens from usage_events where event_hash = ?`, hash).
+			Scan(&gotInput, &gotTotal); err != nil {
+			t.Fatalf("query backfilled row %s: %v", hash, err)
+		}
+		if gotInput != 100 || gotTotal != wantTotal {
+			t.Fatalf("backfilled row %s = (I=%d T=%d), want (100, %d)", hash, gotInput, gotTotal, wantTotal)
+		}
+	}
+
+	// Verify normalized source day summary equals 435 (140+140+155, net decrease from raw 445)
+	// and that a missing-token target day (434 < 435) still fails compareColdDaySummaries.
+	src := NewLocalReadOnlyBackfillSource(sourcePath, targetDir)
+	if err := src.Open(ctx, sourceSHA); err != nil {
+		t.Fatalf("open source for summary check: %v", err)
+	}
+	t.Cleanup(func() { _ = src.Close() })
+	srcSums, err := src.ReadColdDaySummaries(ctx, 3, hotCutoff)
+	if err != nil {
+		t.Fatalf("ReadColdDaySummaries: %v", err)
+	}
+	dayKey := time.Unix(coldTS/1000, 0).UTC().Format("2006-01-02")
+	if srcSums[dayKey].TotalTokens != 435 {
+		t.Fatalf("normalized source cold day total = %d, want 435", srcSums[dayKey].TotalTokens)
+	}
+	tamperedTarget := map[string]HistoricalColdDaySummary{
+		dayKey: {
+			Day:             dayKey,
+			Count:           srcSums[dayKey].Count,
+			InputTokens:     srcSums[dayKey].InputTokens,
+			OutputTokens:    srcSums[dayKey].OutputTokens,
+			ReasoningTokens: srcSums[dayKey].ReasoningTokens,
+			TotalTokens:     434,
+		},
+	}
+	if err := compareColdDaySummaries(srcSums, tamperedTarget); err == nil {
+		t.Fatal("expected compareColdDaySummaries to reject tampered target total 434 < normalized source 435")
+	}
+}
+
 type hookHistoricalBackfillSource struct {
 	inner                  HistoricalBackfillSource
 	onReadBatch            func(afterID, maxID, beforeTimestampMS int64, limit int) ([]HistoricalBackfillRow, error, bool)

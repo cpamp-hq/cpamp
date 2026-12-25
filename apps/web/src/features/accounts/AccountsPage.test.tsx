@@ -27713,6 +27713,1213 @@ describe('AccountsPage replacement flows', () => {
     });
   });
 
+  describe('Antigravity list quota lifecycle forecast consistency', () => {
+    const makeAntigravityAccountFile = (
+      name = 'antigravity-pro.json',
+      authIndex = 'ag-auth-1',
+      email = 'ag@example.com'
+    ): AuthFileItem =>
+      ({
+        name,
+        type: 'antigravity',
+        provider: 'antigravity',
+        authIndex,
+        account: email,
+        email,
+        status: 'active',
+        disabled: false,
+      }) as AuthFileItem;
+
+    const arrangeAntigravityListAccount = (options: {
+      nowMs: number;
+      plan?: string;
+      gemini5hRemaining: number;
+      geminiWeeklyRemaining: number;
+      claude5hRemaining: number;
+      claudeWeeklyRemaining: number;
+      fiveHourResetAtMs: number;
+      weeklyResetAtMs: number;
+      layout?: 'table' | 'card';
+    }) => {
+      const file = makeAntigravityAccountFile();
+      const selectionKey = getAuthFileSelectionKey(file);
+      mocks.files = [file];
+      mocks.authFilesList.mockResolvedValue({ files: [file] });
+      mocks.location = {
+        pathname: '/accounts',
+        search: options.layout === 'card' ? '?layout=card' : '',
+      };
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: 'http://manager.local:18317',
+        requestMonitoringAvailable: true,
+        serverCodexInspectionAvailable: false,
+      };
+      mocks.quotaState.antigravityQuota = buildCredentialScopedQuotaRecord(file, {
+        status: 'success',
+        fetchedAtMs: options.nowMs,
+        quotaInventoryObserved: true,
+        subscription: options.plan ? { plan: options.plan } : { plan: 'pro' },
+        groups: [
+          {
+            id: 'claude-and-gpt-models',
+            label: 'Claude and GPT models',
+            buckets: [
+              {
+                id: 'claude-and-gpt-models-5h',
+                label: '5h',
+                window: '5h',
+                remainingFraction: options.claude5hRemaining,
+                resetTime: new Date(options.fiveHourResetAtMs).toISOString(),
+              },
+              {
+                id: 'claude-and-gpt-models-weekly',
+                label: 'Weekly',
+                window: 'weekly',
+                remainingFraction: options.claudeWeeklyRemaining,
+                resetTime: new Date(options.weeklyResetAtMs).toISOString(),
+              },
+            ],
+          },
+          {
+            id: 'gemini-models',
+            label: 'Gemini models',
+            buckets: [
+              {
+                id: 'gemini-models-5h',
+                label: '5h',
+                window: '5h',
+                remainingFraction: options.gemini5hRemaining,
+                resetTime: new Date(options.fiveHourResetAtMs).toISOString(),
+              },
+              {
+                id: 'gemini-models-weekly',
+                label: 'Weekly',
+                window: 'weekly',
+                remainingFraction: options.geminiWeeklyRemaining,
+                resetTime: new Date(options.weeklyResetAtMs).toISOString(),
+              },
+            ],
+          },
+        ],
+      });
+      return { file, selectionKey };
+    };
+
+    it('recalibrates Antigravity Gemini weekly after a same-natural-cycle reset while keeping 5h and Claude weekly ready', async () => {
+      vi.useFakeTimers();
+      try {
+        const nowMs = Date.parse('2026-12-25T10:00:00Z');
+        vi.setSystemTime(nowMs);
+        const weeklyStartMs = nowMs - 4 * 24 * 3600 * 1000;
+        const weeklyResetAtMs = nowMs + 3 * 24 * 3600 * 1000;
+        const resetDetectedAtMs = nowMs - 10 * 60 * 1000;
+        const fiveHourStartMs = nowMs - 4 * 3600 * 1000;
+        const fiveHourResetAtMs = nowMs + 1 * 3600 * 1000;
+        const { selectionKey } = arrangeAntigravityListAccount({
+          nowMs,
+          plan: 'pro',
+          claude5hRemaining: 1,
+          claudeWeeklyRemaining: 0.53,
+          gemini5hRemaining: 0.82,
+          geminiWeeklyRemaining: 0.984,
+          fiveHourResetAtMs,
+          weeklyResetAtMs,
+          layout: 'card',
+        });
+
+        vi.mocked(accountQuotaSnapshotApi.write).mockResolvedValue({
+          observed_at_ms: nowMs,
+          items: [
+            {
+              row_key: selectionKey,
+              account_key: selectionKey,
+              provider: 'antigravity',
+              inserted_count: 4,
+            },
+          ],
+        });
+        vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue({
+          generated_at_ms: nowMs,
+          items: [
+            {
+              row_key: selectionKey,
+              account_key: selectionKey,
+              provider: 'antigravity',
+              windows: [
+                {
+                  provider_window_id: 'gemini-models:gemini-models-5h',
+                  window_kind: 'five_hour',
+                  window_mode: 'fixed',
+                  model_scope_kind: 'family',
+                  model_scope_key: 'gemini',
+                  model_ids: [],
+                  source: 'api_query',
+                  observed_at_ms: nowMs,
+                  boundary_accuracy: 'exact',
+                  duration_seconds: 5 * 3600,
+                  cycle_start_ms: fiveHourStartMs,
+                  cycle_end_ms: fiveHourResetAtMs,
+                  remaining_percent: 82,
+                  used_percent: 18,
+                  stale: false,
+                  availability: 'active',
+                  current_cycle: {
+                    id: 10,
+                    activation_id: 1,
+                    state: 'active',
+                    scheduled_start_ms: fiveHourStartMs,
+                    scheduled_end_ms: fiveHourResetAtMs,
+                    actual_start_ms: fiveHourStartMs,
+                    actual_end_ms: undefined,
+                    duration_seconds: 5 * 3600,
+                    boundary_accuracy: 'exact',
+                    end_reason: '',
+                    parent_cycle_id: undefined,
+                    forecast_eligible: true,
+                  },
+                },
+                {
+                  provider_window_id: 'gemini-models:gemini-models-weekly',
+                  window_kind: 'weekly',
+                  window_mode: 'fixed',
+                  model_scope_kind: 'family',
+                  model_scope_key: 'gemini',
+                  model_ids: [],
+                  source: 'api_query',
+                  observed_at_ms: nowMs,
+                  boundary_accuracy: 'exact',
+                  duration_seconds: 7 * 24 * 3600,
+                  cycle_start_ms: weeklyStartMs,
+                  cycle_end_ms: weeklyResetAtMs,
+                  remaining_percent: 98.4,
+                  used_percent: 1.6,
+                  stale: false,
+                  availability: 'active',
+                  current_cycle: {
+                    id: 21,
+                    activation_id: 2,
+                    state: 'active',
+                    scheduled_start_ms: weeklyStartMs,
+                    scheduled_end_ms: weeklyResetAtMs,
+                    actual_start_ms: resetDetectedAtMs,
+                    actual_end_ms: undefined,
+                    duration_seconds: 7 * 24 * 3600,
+                    boundary_accuracy: 'exact',
+                    end_reason: '',
+                    parent_cycle_id: 20,
+                    forecast_eligible: true,
+                  },
+                  previous_cycle: {
+                    id: 20,
+                    activation_id: 2,
+                    state: 'closed',
+                    scheduled_start_ms: weeklyStartMs,
+                    scheduled_end_ms: weeklyResetAtMs,
+                    actual_start_ms: weeklyStartMs,
+                    actual_end_ms: resetDetectedAtMs,
+                    duration_seconds: 7 * 24 * 3600,
+                    boundary_accuracy: 'exact',
+                    end_reason: 'early_reset',
+                    parent_cycle_id: undefined,
+                    forecast_eligible: false,
+                  },
+                },
+                {
+                  provider_window_id: 'claude-and-gpt-models:claude-and-gpt-models-weekly',
+                  window_kind: 'weekly',
+                  window_mode: 'fixed',
+                  model_scope_kind: 'family',
+                  model_scope_key: 'claude_gpt',
+                  model_ids: [],
+                  source: 'api_query',
+                  observed_at_ms: nowMs,
+                  boundary_accuracy: 'exact',
+                  duration_seconds: 7 * 24 * 3600,
+                  cycle_start_ms: weeklyStartMs,
+                  cycle_end_ms: weeklyResetAtMs,
+                  remaining_percent: 53,
+                  used_percent: 47,
+                  stale: false,
+                  availability: 'active',
+                  current_cycle: {
+                    id: 30,
+                    activation_id: 3,
+                    state: 'active',
+                    scheduled_start_ms: weeklyStartMs,
+                    scheduled_end_ms: weeklyResetAtMs,
+                    actual_start_ms: weeklyStartMs,
+                    actual_end_ms: undefined,
+                    duration_seconds: 7 * 24 * 3600,
+                    boundary_accuracy: 'exact',
+                    end_reason: '',
+                    parent_cycle_id: undefined,
+                    forecast_eligible: true,
+                  },
+                },
+              ],
+            },
+          ],
+        });
+
+        mocks.getAccountWindowUsage.mockImplementation(async (_base, _key, request) => ({
+          generated_at_ms: nowMs,
+          items: request.windows.map((w) => {
+            if (w.provider_window_id === 'gemini-models:gemini-models-5h') {
+              return {
+                request_key: w.request_key,
+                row_key: w.row_key,
+                window_key: w.window_key,
+                provider_window_id: w.provider_window_id,
+                period: w.period,
+                from_ms: w.from_ms,
+                to_ms: w.to_ms,
+                matched: true,
+                total_requests: 50,
+                success_calls: 50,
+                failure_calls: 0,
+                total_tokens: 305_300_000,
+                total_cost: 103.85,
+                success_rate: 1,
+                last_seen_ms: nowMs - 1_000,
+                scope_match_status: 'complete',
+                unmatched_requests: 0,
+                sync_status: 'ready',
+              };
+            }
+            if (w.provider_window_id === 'claude-and-gpt-models:claude-and-gpt-models-weekly') {
+              return {
+                request_key: w.request_key,
+                row_key: w.row_key,
+                window_key: w.window_key,
+                provider_window_id: w.provider_window_id,
+                period: w.period,
+                from_ms: w.from_ms,
+                to_ms: w.to_ms,
+                matched: true,
+                total_requests: 20,
+                success_calls: 20,
+                failure_calls: 0,
+                total_tokens: 9_900_000,
+                total_cost: 19.41,
+                success_rate: 1,
+                last_seen_ms: nowMs - 1_000,
+                scope_match_status: 'complete',
+                unmatched_requests: 0,
+                sync_status: 'ready',
+              };
+            }
+            return {
+              request_key: w.request_key,
+              row_key: w.row_key,
+              window_key: w.window_key,
+              provider_window_id: w.provider_window_id,
+              period: w.period,
+              from_ms: w.from_ms,
+              to_ms: w.to_ms,
+              matched: true,
+              total_requests: 5,
+              success_calls: 5,
+              failure_calls: 0,
+              total_tokens: 4_000_000,
+              total_cost: 3.2,
+              success_rate: 1,
+              last_seen_ms: nowMs - 1_000,
+              scope_match_status: 'complete',
+              unmatched_requests: 0,
+              sync_status: 'ready',
+            };
+          }),
+        }));
+
+        const renderer = await renderAccountsPage();
+        await flushPromises();
+        await flushPromises();
+
+        expect(accountQuotaSnapshotApi.write).toHaveBeenCalledTimes(1);
+        expect(accountQuotaSnapshotApi.query).toHaveBeenCalledTimes(1);
+        const usageRequest = mocks.getAccountWindowUsage.mock.calls[0]?.[2] as {
+          windows: Array<{ provider_window_id: string; period: string; from_ms: number }>;
+        };
+        const geminiWeeklyCurrent = usageRequest.windows.find(
+          (item) =>
+            item.provider_window_id === 'gemini-models:gemini-models-weekly' &&
+            item.period === 'current'
+        );
+        expect(geminiWeeklyCurrent?.from_ms).toBe(resetDetectedAtMs);
+
+        const card = findAccountCardByKey(renderer, selectionKey);
+        const geminiWeeklyCard = card.findByProps({
+          'data-account-quota-window': 'gemini-models:gemini-models-weekly',
+        });
+        const gemini5hCard = card.findByProps({
+          'data-account-quota-window': 'gemini-models:gemini-models-5h',
+        });
+        const claudeWeeklyCard = card.findByProps({
+          'data-account-quota-window': 'claude-and-gpt-models:claude-and-gpt-models-weekly',
+        });
+        expect(geminiWeeklyCard.props['data-quota-forecast-state']).toBe('recalibrating');
+        expect(readText(geminiWeeklyCard)).toContain('$3.20');
+        expect(readText(geminiWeeklyCard)).not.toContain('$200');
+        expect(readText(geminiWeeklyCard)).not.toContain('61.50K');
+        expect(gemini5hCard.props['data-quota-forecast-state']).toBe('ready');
+        expect(claudeWeeklyCard.props['data-quota-forecast-state']).toBe('ready');
+
+        await act(async () => {
+          renderer.unmount();
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('triggers snapshot sync when a hidden Antigravity weekly bucket changes in compact free-card view', async () => {
+      vi.useFakeTimers();
+      try {
+        const nowMs = Date.parse('2026-12-25T10:00:00Z');
+        vi.setSystemTime(nowMs);
+        const fiveHourResetAtMs = nowMs + 2 * 3600 * 1000;
+        const weeklyResetAtMs = nowMs + 3 * 24 * 3600 * 1000;
+        const { selectionKey } = arrangeAntigravityListAccount({
+          nowMs,
+          plan: 'free',
+          claude5hRemaining: 0.8,
+          claudeWeeklyRemaining: 0.7,
+          gemini5hRemaining: 0.9,
+          geminiWeeklyRemaining: 0.2,
+          fiveHourResetAtMs,
+          weeklyResetAtMs,
+          layout: 'card',
+        });
+
+        vi.mocked(accountQuotaSnapshotApi.write).mockResolvedValue({
+          observed_at_ms: nowMs,
+          items: [
+            {
+              row_key: selectionKey,
+              account_key: selectionKey,
+              provider: 'antigravity',
+              inserted_count: 4,
+            },
+          ],
+        });
+        vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue({
+          generated_at_ms: nowMs,
+          items: [{ row_key: selectionKey, account_key: selectionKey, provider: 'antigravity', windows: [] }],
+        });
+        mocks.getAccountWindowUsage.mockResolvedValue({ generated_at_ms: nowMs, items: [] });
+
+        const renderer = await renderAccountsPage();
+        await flushPromises();
+        await flushPromises();
+        expect(accountQuotaSnapshotApi.write).toHaveBeenCalledTimes(1);
+
+        // Update ONLY the hidden weekly bucket's remainingFraction (0.2 -> 0.98) while 5h windows stay identical.
+        arrangeAntigravityListAccount({
+          nowMs: nowMs + 60_000,
+          plan: 'free',
+          claude5hRemaining: 0.8,
+          claudeWeeklyRemaining: 0.7,
+          gemini5hRemaining: 0.9,
+          geminiWeeklyRemaining: 0.98,
+          fiveHourResetAtMs,
+          weeklyResetAtMs,
+          layout: 'card',
+        });
+        await act(async () => {
+          renderer.update(<AccountsPage />);
+        });
+        await flushPromises();
+        await flushPromises();
+
+        expect(accountQuotaSnapshotApi.write).toHaveBeenCalledTimes(2);
+        await act(async () => {
+          renderer.unmount();
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('aligns list usage queries and rendering when live models-only fallback coexists with persisted structured buckets', async () => {
+      vi.useFakeTimers();
+      try {
+        const nowMs = Date.parse('2026-12-25T10:00:00Z');
+        vi.setSystemTime(nowMs);
+        const weeklyStartMs = nowMs - 4 * 24 * 3600 * 1000;
+        const weeklyResetAtMs = nowMs + 3 * 24 * 3600 * 1000;
+        const resetDetectedAtMs = nowMs - 10 * 60 * 1000;
+        const file = makeAntigravityAccountFile(
+          'ag-mixed-fallback.json',
+          'ag-mixed',
+          'mixed@example.com'
+        );
+        const selectionKey = getAuthFileSelectionKey(file);
+        mocks.files = [file];
+        mocks.authFilesList.mockResolvedValue({ files: [file] });
+        mocks.location = { pathname: '/accounts', search: '?layout=card' };
+        mocks.panelFeatureAvailability = {
+          checking: false,
+          managerServiceBase: 'http://manager.local:18317',
+          requestMonitoringAvailable: true,
+          serverCodexInspectionAvailable: false,
+        };
+        mocks.quotaState.antigravityQuota = buildCredentialScopedQuotaRecord(file, {
+          status: 'success',
+          fetchedAtMs: nowMs,
+          quotaInventoryObserved: false,
+          subscription: { plan: 'pro' },
+          groups: [
+            {
+              id: 'gemini',
+              label: 'Gemini',
+              buckets: [
+                {
+                  id: 'gemini-shared',
+                  label: 'Shared',
+                  remainingFraction: 0.85,
+                },
+              ],
+            },
+          ],
+        });
+        vi.mocked(accountQuotaSnapshotApi.write).mockResolvedValue({
+          observed_at_ms: nowMs,
+          items: [
+            {
+              row_key: selectionKey,
+              account_key: selectionKey,
+              provider: 'antigravity',
+              inserted_count: 1,
+            },
+          ],
+        });
+        vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue({
+          generated_at_ms: nowMs,
+          items: [
+            {
+              row_key: selectionKey,
+              account_key: selectionKey,
+              provider: 'antigravity',
+              windows: [
+                {
+                  provider_window_id: 'gemini-models:gemini-models-weekly',
+                  window_kind: 'weekly',
+                  window_mode: 'fixed',
+                  model_scope_kind: 'family',
+                  model_scope_key: 'gemini',
+                  model_ids: [],
+                  source: 'api_query',
+                  observed_at_ms: nowMs - 60_000,
+                  boundary_accuracy: 'exact',
+                  duration_seconds: 7 * 24 * 3600,
+                  cycle_start_ms: weeklyStartMs,
+                  cycle_end_ms: weeklyResetAtMs,
+                  remaining_percent: 98,
+                  used_percent: 2,
+                  stale: false,
+                  availability: 'active',
+                  current_cycle: {
+                    id: 41,
+                    activation_id: 2,
+                    state: 'active',
+                    scheduled_start_ms: weeklyStartMs,
+                    scheduled_end_ms: weeklyResetAtMs,
+                    actual_start_ms: resetDetectedAtMs,
+                    actual_end_ms: undefined,
+                    duration_seconds: 7 * 24 * 3600,
+                    boundary_accuracy: 'exact',
+                    end_reason: '',
+                    parent_cycle_id: 40,
+                    forecast_eligible: true,
+                  },
+                  previous_cycle: {
+                    id: 40,
+                    activation_id: 2,
+                    state: 'closed',
+                    scheduled_start_ms: weeklyStartMs,
+                    scheduled_end_ms: weeklyResetAtMs,
+                    actual_start_ms: weeklyStartMs,
+                    actual_end_ms: resetDetectedAtMs,
+                    duration_seconds: 7 * 24 * 3600,
+                    boundary_accuracy: 'exact',
+                    end_reason: 'early_reset',
+                    parent_cycle_id: undefined,
+                    forecast_eligible: false,
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        mocks.getAccountWindowUsage.mockImplementation(async (_base, _key, request) => ({
+          generated_at_ms: nowMs,
+          items: request.windows.map((w) => ({
+            request_key: w.request_key,
+            row_key: w.row_key,
+            window_key: w.window_key,
+            provider_window_id: w.provider_window_id,
+            period: w.period,
+            from_ms: w.from_ms,
+            to_ms: w.to_ms,
+            matched: true,
+            total_requests: 3,
+            success_calls: 3,
+            failure_calls: 0,
+            total_tokens: 2_000_000,
+            total_cost: 2.4,
+            success_rate: 1,
+            last_seen_ms: nowMs - 1_000,
+            scope_match_status: 'complete',
+            unmatched_requests: 0,
+            sync_status: 'ready',
+          })),
+        }));
+
+        const renderer = await renderAccountsPage();
+        await flushPromises();
+        await flushPromises();
+
+        const usageRequest = mocks.getAccountWindowUsage.mock.calls[0]?.[2] as {
+          windows: Array<{ provider_window_id: string; period: string; from_ms: number }>;
+        };
+        const queriedWeekly = usageRequest.windows.find(
+          (w) =>
+            w.provider_window_id === 'gemini-models:gemini-models-weekly' &&
+            w.period === 'current'
+        );
+        expect(queriedWeekly?.from_ms).toBe(resetDetectedAtMs);
+
+        const card = findAccountCardByKey(renderer, selectionKey);
+        const weeklyCard = card.findByProps({
+          'data-account-quota-window': 'gemini-models:gemini-models-weekly',
+        });
+        expect(weeklyCard.props['data-quota-forecast-state']).toBe('recalibrating');
+        expect(readText(weeklyCard)).toContain('$2.40');
+        await act(async () => {
+          renderer.unmount();
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('hides unconfirmed Antigravity detail current usage and forecast when snapshot sync fails', async () => {
+      vi.useFakeTimers();
+      try {
+        const nowMs = Date.parse('2026-12-25T10:00:00Z');
+        vi.setSystemTime(nowMs);
+        const weeklyResetAtMs = nowMs + 3 * 24 * 3600 * 1000;
+        const fiveHourResetAtMs = nowMs + 1 * 3600 * 1000;
+        const { selectionKey } = arrangeAntigravityListAccount({
+          nowMs,
+          plan: 'pro',
+          claude5hRemaining: 1,
+          claudeWeeklyRemaining: 0.53,
+          gemini5hRemaining: 0.82,
+          geminiWeeklyRemaining: 0.984,
+          fiveHourResetAtMs,
+          weeklyResetAtMs,
+        });
+        mocks.location = {
+          pathname: '/accounts',
+          search: `?account=${encodeURIComponent(selectionKey)}&tab=quota`,
+        };
+        vi.mocked(accountQuotaSnapshotApi.write).mockRejectedValue(
+          new Error('snapshot write failed')
+        );
+        vi.mocked(accountQuotaSnapshotApi.query).mockRejectedValue(
+          new Error('snapshot query failed')
+        );
+        mocks.getAccountWindowUsage.mockImplementation(async (_base, _key, request) => ({
+          generated_at_ms: nowMs,
+          items: request.windows.map((w) => ({
+            request_key: w.request_key,
+            row_key: w.row_key,
+            window_key: w.window_key,
+            provider_window_id: w.provider_window_id,
+            period: w.period,
+            from_ms: w.from_ms,
+            to_ms: w.to_ms,
+            matched: true,
+            total_requests: 500,
+            success_calls: 500,
+            failure_calls: 0,
+            total_tokens: 2_800_000_000,
+            total_cost: 983.28,
+            success_rate: 1,
+            last_seen_ms: nowMs - 1_000,
+            scope_match_status: 'complete',
+            unmatched_requests: 0,
+            sync_status: 'ready',
+          })),
+        }));
+
+        const renderer = await renderAccountsPage();
+        await flushPromises();
+        await flushPromises();
+
+        const detailCards = renderer.root.findAllByType(QuotaWindowCard);
+        const geminiWeeklyDetail = detailCards.find(
+          (card) => card.props.window?.providerWindowId === 'gemini-models:gemini-models-weekly'
+        );
+        expect(geminiWeeklyDetail).toBeDefined();
+        expect(geminiWeeklyDetail?.props.window?.currentUsage).toBeNull();
+        expect(geminiWeeklyDetail?.props.window?.forecast).toBeNull();
+        expect(geminiWeeklyDetail?.props.window?.forecastState).toBe('insufficient_evidence');
+        await act(async () => {
+          renderer.unmount();
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('omits pending_absent live buckets from compact card usage queries so active weekly buckets keep their slots', async () => {
+      vi.useFakeTimers();
+      try {
+        const nowMs = Date.parse('2026-12-25T10:00:00Z');
+        vi.setSystemTime(nowMs);
+        const weeklyStartMs = nowMs - 4 * 24 * 3600 * 1000;
+        const weeklyResetAtMs = nowMs + 3 * 24 * 3600 * 1000;
+        const fiveHourStartMs = nowMs - 2 * 3600 * 1000;
+        const fiveHourResetAtMs = nowMs + 3 * 3600 * 1000;
+        const { selectionKey } = arrangeAntigravityListAccount({
+          nowMs,
+          plan: 'free',
+          claude5hRemaining: 0.9,
+          claudeWeeklyRemaining: 0.6,
+          gemini5hRemaining: 0.85,
+          geminiWeeklyRemaining: 0.5,
+          fiveHourResetAtMs,
+          weeklyResetAtMs,
+          layout: 'card',
+        });
+        vi.mocked(accountQuotaSnapshotApi.write).mockResolvedValue({
+          observed_at_ms: nowMs,
+          items: [
+            {
+              row_key: selectionKey,
+              account_key: selectionKey,
+              provider: 'antigravity',
+              inserted_count: 4,
+            },
+          ],
+        });
+        vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue({
+          generated_at_ms: nowMs,
+          items: [
+            {
+              row_key: selectionKey,
+              account_key: selectionKey,
+              provider: 'antigravity',
+              windows: [
+                {
+                  provider_window_id: 'claude-and-gpt-models:claude-and-gpt-models-5h',
+                  window_kind: 'five_hour',
+                  window_mode: 'fixed',
+                  model_scope_kind: 'family',
+                  model_scope_key: 'claude_gpt',
+                  model_ids: [],
+                  source: 'api_query',
+                  observed_at_ms: nowMs,
+                  boundary_accuracy: 'exact',
+                  duration_seconds: 5 * 3600,
+                  cycle_start_ms: fiveHourStartMs,
+                  cycle_end_ms: fiveHourResetAtMs,
+                  remaining_percent: 90,
+                  used_percent: 10,
+                  stale: false,
+                  availability: 'pending_absent',
+                },
+                {
+                  provider_window_id: 'gemini-models:gemini-models-5h',
+                  window_kind: 'five_hour',
+                  window_mode: 'fixed',
+                  model_scope_kind: 'family',
+                  model_scope_key: 'gemini',
+                  model_ids: [],
+                  source: 'api_query',
+                  observed_at_ms: nowMs,
+                  boundary_accuracy: 'exact',
+                  duration_seconds: 5 * 3600,
+                  cycle_start_ms: fiveHourStartMs,
+                  cycle_end_ms: fiveHourResetAtMs,
+                  remaining_percent: 85,
+                  used_percent: 15,
+                  stale: false,
+                  availability: 'pending_absent',
+                },
+                {
+                  provider_window_id: 'gemini-models:gemini-models-weekly',
+                  window_kind: 'weekly',
+                  window_mode: 'fixed',
+                  model_scope_kind: 'family',
+                  model_scope_key: 'gemini',
+                  model_ids: [],
+                  source: 'api_query',
+                  observed_at_ms: nowMs,
+                  boundary_accuracy: 'exact',
+                  duration_seconds: 7 * 24 * 3600,
+                  cycle_start_ms: weeklyStartMs,
+                  cycle_end_ms: weeklyResetAtMs,
+                  remaining_percent: 50,
+                  used_percent: 50,
+                  stale: false,
+                  availability: 'active',
+                  current_cycle: {
+                    id: 51,
+                    activation_id: 2,
+                    state: 'active',
+                    scheduled_start_ms: weeklyStartMs,
+                    scheduled_end_ms: weeklyResetAtMs,
+                    actual_start_ms: weeklyStartMs,
+                    actual_end_ms: undefined,
+                    duration_seconds: 7 * 24 * 3600,
+                    boundary_accuracy: 'exact',
+                    end_reason: '',
+                    parent_cycle_id: undefined,
+                    forecast_eligible: true,
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        mocks.getAccountWindowUsage.mockResolvedValue({ generated_at_ms: nowMs, items: [] });
+
+        const renderer = await renderAccountsPage();
+        await flushPromises();
+        await flushPromises();
+
+        const usageRequest = mocks.getAccountWindowUsage.mock.calls[0]?.[2] as {
+          windows: Array<{ provider_window_id: string; period: string }>;
+        };
+        const queriedWindowIds = usageRequest.windows.map((w) => w.provider_window_id);
+        expect(queriedWindowIds).toContain('gemini-models:gemini-models-weekly');
+        expect(queriedWindowIds).not.toContain('gemini-models:gemini-models-5h');
+        expect(queriedWindowIds).not.toContain('claude-and-gpt-models:claude-and-gpt-models-5h');
+
+        await act(async () => {
+          renderer.unmount();
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('keeps rendered and queried weekly buckets identical on compact cards when live order differs from snapshot order', async () => {
+      vi.useFakeTimers();
+      try {
+        const nowMs = Date.parse('2026-12-25T10:00:00Z');
+        vi.setSystemTime(nowMs);
+        const weeklyStartMs = nowMs - 4 * 24 * 3600 * 1000;
+        const weeklyResetAtMs = nowMs + 3 * 24 * 3600 * 1000;
+        const fiveHourStartMs = nowMs - 2 * 3600 * 1000;
+        const fiveHourResetAtMs = nowMs + 3 * 3600 * 1000;
+        const file = makeAntigravityAccountFile(
+          'ag-order-parity.json',
+          'ag-order-parity',
+          'orderparity@example.com'
+        );
+        const selectionKey = getAuthFileSelectionKey(file);
+        mocks.files = [file];
+        mocks.authFilesList.mockResolvedValue({ files: [file] });
+        mocks.location = { pathname: '/accounts', search: '?layout=card' };
+        mocks.panelFeatureAvailability = {
+          checking: false,
+          managerServiceBase: 'http://manager.local:18317',
+          requestMonitoringAvailable: true,
+          serverCodexInspectionAvailable: false,
+        };
+        // Compact free card (limit=2): 1 pending_absent 5h + 3 active weekly buckets
+        // in non-alphabetical live order [weekly-gamma, weekly-alpha, weekly-beta],
+        // while snapshot order is [weekly-beta, weekly-alpha, weekly-gamma].
+        mocks.quotaState.antigravityQuota = buildCredentialScopedQuotaRecord(file, {
+          status: 'success',
+          fetchedAtMs: nowMs,
+          quotaInventoryObserved: true,
+          subscription: { plan: 'free' },
+          groups: [
+            {
+              id: 'gemini-models',
+              label: 'Gemini models',
+              buckets: [
+                {
+                  id: 'gemini-models-5h',
+                  label: '5h',
+                  window: '5h',
+                  remainingFraction: 0.9,
+                  resetTime: new Date(fiveHourResetAtMs).toISOString(),
+                },
+                {
+                  id: 'weekly-gamma',
+                  label: 'Weekly Gamma',
+                  window: 'weekly',
+                  remainingFraction: 0.5,
+                  resetTime: new Date(weeklyResetAtMs).toISOString(),
+                },
+                {
+                  id: 'weekly-alpha',
+                  label: 'Weekly Alpha',
+                  window: 'weekly',
+                  remainingFraction: 0.7,
+                  resetTime: new Date(weeklyResetAtMs).toISOString(),
+                },
+                {
+                  id: 'weekly-beta',
+                  label: 'Weekly Beta',
+                  window: 'weekly',
+                  remainingFraction: 0.6,
+                  resetTime: new Date(weeklyResetAtMs).toISOString(),
+                },
+              ],
+            },
+          ],
+        });
+        vi.mocked(accountQuotaSnapshotApi.write).mockResolvedValue({
+          observed_at_ms: nowMs,
+          items: [
+            {
+              row_key: selectionKey,
+              account_key: selectionKey,
+              provider: 'antigravity',
+              inserted_count: 4,
+            },
+          ],
+        });
+        const makeActiveWeeklySnapshot = (id: string, usedPercent: number) => ({
+          provider_window_id: `gemini-models:${id}`,
+          window_kind: 'weekly' as const,
+          window_mode: 'fixed' as const,
+          model_scope_kind: 'family' as const,
+          model_scope_key: 'gemini',
+          model_ids: [] as string[],
+          source: 'api_query' as const,
+          observed_at_ms: nowMs,
+          boundary_accuracy: 'exact' as const,
+          duration_seconds: 7 * 24 * 3600,
+          cycle_start_ms: weeklyStartMs,
+          cycle_end_ms: weeklyResetAtMs,
+          remaining_percent: 100 - usedPercent,
+          used_percent: usedPercent,
+          stale: false,
+          availability: 'active' as const,
+          current_cycle: {
+            id: 60 + usedPercent,
+            activation_id: 2,
+            state: 'active' as const,
+            scheduled_start_ms: weeklyStartMs,
+            scheduled_end_ms: weeklyResetAtMs,
+            actual_start_ms: weeklyStartMs,
+            actual_end_ms: undefined,
+            duration_seconds: 7 * 24 * 3600,
+            boundary_accuracy: 'exact' as const,
+            end_reason: '',
+            parent_cycle_id: undefined,
+            forecast_eligible: true,
+          },
+        });
+        vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue({
+          generated_at_ms: nowMs,
+          items: [
+            {
+              row_key: selectionKey,
+              account_key: selectionKey,
+              provider: 'antigravity',
+              windows: [
+                {
+                  provider_window_id: 'gemini-models:gemini-models-5h',
+                  window_kind: 'five_hour',
+                  window_mode: 'fixed',
+                  model_scope_kind: 'family',
+                  model_scope_key: 'gemini',
+                  model_ids: [],
+                  source: 'api_query',
+                  observed_at_ms: nowMs,
+                  boundary_accuracy: 'exact',
+                  duration_seconds: 5 * 3600,
+                  cycle_start_ms: fiveHourStartMs,
+                  cycle_end_ms: fiveHourResetAtMs,
+                  remaining_percent: 90,
+                  used_percent: 10,
+                  stale: false,
+                  availability: 'pending_absent',
+                },
+                makeActiveWeeklySnapshot('weekly-beta', 40),
+                makeActiveWeeklySnapshot('weekly-alpha', 30),
+                makeActiveWeeklySnapshot('weekly-gamma', 50),
+              ],
+            },
+          ],
+        });
+        mocks.getAccountWindowUsage.mockResolvedValue({ generated_at_ms: nowMs, items: [] });
+
+        const renderer = await renderAccountsPage();
+        await flushPromises();
+        await flushPromises();
+        const gridButton = renderer.root.findByProps({
+          'aria-label': 'accounts.view_mode_grid',
+        });
+        await act(async () => {
+          gridButton.props.onClick();
+        });
+        await flushPromises();
+        await flushPromises();
+
+        const usageCalls = mocks.getAccountWindowUsage.mock.calls;
+        const lastUsageCall = usageCalls[usageCalls.length - 1]?.[2] as {
+          windows: Array<{ provider_window_id: string; period: string }>;
+        };
+        const queriedCurrentIds = lastUsageCall.windows
+          .filter((w) => w.period === 'current')
+          .map((w) => w.provider_window_id);
+        const card = findAccountCardByKey(renderer, selectionKey);
+        const renderedIds = card
+          .findAll((node) => typeof node.props['data-account-quota-window'] === 'string')
+          .map((node) => String(node.props['data-account-quota-window']));
+
+        expect(renderedIds).toEqual([
+          'gemini-models:weekly-gamma',
+          'gemini-models:weekly-alpha',
+        ]);
+        expect(queriedCurrentIds).toEqual(renderedIds);
+        await act(async () => {
+          renderer.unmount();
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('queries a newly revealed snapshot-only bucket when switching a free Antigravity row from card to table layout', async () => {
+      vi.useFakeTimers();
+      try {
+        const nowMs = Date.parse('2026-12-25T10:00:00Z');
+        vi.setSystemTime(nowMs);
+        const weeklyStartMs = nowMs - 4 * 24 * 3600 * 1000;
+        const weeklyResetAtMs = nowMs + 3 * 24 * 3600 * 1000;
+        const fiveHourStartMs = nowMs - 2 * 3600 * 1000;
+        const fiveHourResetAtMs = nowMs + 3 * 3600 * 1000;
+        const file = makeAntigravityAccountFile(
+          'ag-card-to-table.json',
+          'ag-card-to-table',
+          'cardtotable@example.com'
+        );
+        const selectionKey = getAuthFileSelectionKey(file);
+        mocks.files = [file];
+        mocks.authFilesList.mockResolvedValue({ files: [file] });
+        mocks.location = { pathname: '/accounts', search: '' };
+        mocks.panelFeatureAvailability = {
+          checking: false,
+          managerServiceBase: 'http://manager.local:18317',
+          requestMonitoringAvailable: true,
+          serverCodexInspectionAvailable: false,
+        };
+        // Only 2 live buckets (5h), while Manager holds a 3rd active weekly bucket.
+        mocks.quotaState.antigravityQuota = buildCredentialScopedQuotaRecord(file, {
+          status: 'success',
+          fetchedAtMs: nowMs,
+          quotaInventoryObserved: false,
+          subscription: { plan: 'free' },
+          groups: [
+            {
+              id: 'claude-and-gpt-models',
+              label: 'Claude and GPT models',
+              buckets: [
+                {
+                  id: 'claude-and-gpt-models-5h',
+                  label: '5h',
+                  window: '5h',
+                  remainingFraction: 0.9,
+                  resetTime: new Date(fiveHourResetAtMs).toISOString(),
+                },
+              ],
+            },
+            {
+              id: 'gemini-models',
+              label: 'Gemini models',
+              buckets: [
+                {
+                  id: 'gemini-models-5h',
+                  label: '5h',
+                  window: '5h',
+                  remainingFraction: 0.8,
+                  resetTime: new Date(fiveHourResetAtMs).toISOString(),
+                },
+              ],
+            },
+          ],
+        });
+        vi.mocked(accountQuotaSnapshotApi.write).mockResolvedValue({
+          observed_at_ms: nowMs,
+          items: [
+            {
+              row_key: selectionKey,
+              account_key: selectionKey,
+              provider: 'antigravity',
+              inserted_count: 2,
+            },
+          ],
+        });
+        vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue({
+          generated_at_ms: nowMs,
+          items: [
+            {
+              row_key: selectionKey,
+              account_key: selectionKey,
+              provider: 'antigravity',
+              windows: [
+                {
+                  provider_window_id: 'claude-and-gpt-models:claude-and-gpt-models-5h',
+                  window_kind: 'five_hour',
+                  window_mode: 'fixed',
+                  model_scope_kind: 'family',
+                  model_scope_key: 'claude_gpt',
+                  model_ids: [],
+                  source: 'api_query',
+                  observed_at_ms: nowMs,
+                  boundary_accuracy: 'exact',
+                  duration_seconds: 5 * 3600,
+                  cycle_start_ms: fiveHourStartMs,
+                  cycle_end_ms: fiveHourResetAtMs,
+                  remaining_percent: 90,
+                  used_percent: 10,
+                  stale: false,
+                  availability: 'active',
+                  current_cycle: {
+                    id: 71,
+                    activation_id: 1,
+                    state: 'active',
+                    scheduled_start_ms: fiveHourStartMs,
+                    scheduled_end_ms: fiveHourResetAtMs,
+                    actual_start_ms: fiveHourStartMs,
+                    actual_end_ms: undefined,
+                    duration_seconds: 5 * 3600,
+                    boundary_accuracy: 'exact',
+                    end_reason: '',
+                    parent_cycle_id: undefined,
+                    forecast_eligible: true,
+                  },
+                },
+                {
+                  provider_window_id: 'gemini-models:gemini-models-5h',
+                  window_kind: 'five_hour',
+                  window_mode: 'fixed',
+                  model_scope_kind: 'family',
+                  model_scope_key: 'gemini',
+                  model_ids: [],
+                  source: 'api_query',
+                  observed_at_ms: nowMs,
+                  boundary_accuracy: 'exact',
+                  duration_seconds: 5 * 3600,
+                  cycle_start_ms: fiveHourStartMs,
+                  cycle_end_ms: fiveHourResetAtMs,
+                  remaining_percent: 80,
+                  used_percent: 20,
+                  stale: false,
+                  availability: 'active',
+                  current_cycle: {
+                    id: 72,
+                    activation_id: 2,
+                    state: 'active',
+                    scheduled_start_ms: fiveHourStartMs,
+                    scheduled_end_ms: fiveHourResetAtMs,
+                    actual_start_ms: fiveHourStartMs,
+                    actual_end_ms: undefined,
+                    duration_seconds: 5 * 3600,
+                    boundary_accuracy: 'exact',
+                    end_reason: '',
+                    parent_cycle_id: undefined,
+                    forecast_eligible: true,
+                  },
+                },
+                {
+                  provider_window_id: 'gemini-models:gemini-models-weekly',
+                  window_kind: 'weekly',
+                  window_mode: 'fixed',
+                  model_scope_kind: 'family',
+                  model_scope_key: 'gemini',
+                  model_ids: [],
+                  source: 'api_query',
+                  observed_at_ms: nowMs - 60_000,
+                  boundary_accuracy: 'exact',
+                  duration_seconds: 7 * 24 * 3600,
+                  cycle_start_ms: weeklyStartMs,
+                  cycle_end_ms: weeklyResetAtMs,
+                  remaining_percent: 50,
+                  used_percent: 50,
+                  stale: false,
+                  availability: 'active',
+                  current_cycle: {
+                    id: 73,
+                    activation_id: 3,
+                    state: 'active',
+                    scheduled_start_ms: weeklyStartMs,
+                    scheduled_end_ms: weeklyResetAtMs,
+                    actual_start_ms: weeklyStartMs,
+                    actual_end_ms: undefined,
+                    duration_seconds: 7 * 24 * 3600,
+                    boundary_accuracy: 'exact',
+                    end_reason: '',
+                    parent_cycle_id: undefined,
+                    forecast_eligible: true,
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        mocks.getAccountWindowUsage.mockResolvedValue({ generated_at_ms: nowMs, items: [] });
+
+        const renderer = await renderAccountsPage();
+        await flushPromises();
+        await flushPromises();
+
+        // Switch to compact grid (limit=2): only the two 5h buckets are queried.
+        const gridButton = renderer.root.findByProps({
+          'aria-label': 'accounts.view_mode_grid',
+        });
+        await act(async () => {
+          gridButton.props.onClick();
+        });
+        await flushPromises();
+        await flushPromises();
+        const gridCalls = mocks.getAccountWindowUsage.mock.calls;
+        const gridRequest = gridCalls[gridCalls.length - 1]?.[2];
+        const gridQueriedIds = (gridRequest?.windows ?? [])
+          .filter((w) => w.period === 'current')
+          .map((w) => w.provider_window_id);
+        expect(gridQueriedIds).toEqual([
+          'claude-and-gpt-models:claude-and-gpt-models-5h',
+          'gemini-models:gemini-models-5h',
+        ]);
+
+        // Switch back to table (limit=5): must re-query and include the 3rd snapshot-only weekly bucket.
+        const tableButton = renderer.root.findByProps({
+          'aria-label': 'accounts.view_mode_table',
+        });
+        await act(async () => {
+          tableButton.props.onClick();
+        });
+        await flushPromises();
+        await flushPromises();
+        const tableCalls = mocks.getAccountWindowUsage.mock.calls;
+        const tableRequest = tableCalls[tableCalls.length - 1]?.[2];
+        const tableQueriedIds = (tableRequest?.windows ?? [])
+          .filter((w) => w.period === 'current')
+          .map((w) => w.provider_window_id);
+        expect(tableQueriedIds).toContain('gemini-models:gemini-models-weekly');
+
+        await act(async () => {
+          renderer.unmount();
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
   describe('Compact quota row presentation and Models tab count stability', () => {
     it('omits inline window.description text from Antigravity percentage quota rows in both table and card layouts', async () => {
       const antigravityFile = {

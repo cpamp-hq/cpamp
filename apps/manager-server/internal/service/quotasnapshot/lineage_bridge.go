@@ -415,7 +415,7 @@ func projectAncestorCurrentAsPreviousCycle(
 	if ancCurrent.ActualStartMS <= 0 || ancCurrent.ActualStartMS >= canonicalCurrent.ActualStartMS {
 		return nil
 	}
-	if ancCurrent.ProviderCycleKey != "" && ancCurrent.ProviderCycleKey == canonicalCurrent.ProviderCycleKey {
+	if quotasnapshotrepo.SameProviderCycleKey(ancCurrent.ProviderCycleKey, canonicalCurrent.ProviderCycleKey) {
 		return nil
 	}
 	if !ancestorCycleOverlapsEra(ancCurrent, ancState, hasBoundedCandidate, anc) {
@@ -471,7 +471,7 @@ func isEligibleAncestorClosedPreviousCycle(
 		!withinPreviousCycleOverlapFence(canonicalCurrent.ActualStartMS, *candidate.ActualEndMS) {
 		return false
 	}
-	if candidate.ProviderCycleKey != "" && candidate.ProviderCycleKey == canonicalCurrent.ProviderCycleKey {
+	if quotasnapshotrepo.SameProviderCycleKey(candidate.ProviderCycleKey, canonicalCurrent.ProviderCycleKey) {
 		return false
 	}
 	return ancestorCycleOverlapsEra(candidate, ancState, hasBoundedCandidate, anc)

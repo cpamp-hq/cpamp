@@ -312,6 +312,39 @@ func TestPrepareUsageEventRecomputesDerivedTotalAfterSnapshotEnrichmentAndPreser
 	}
 }
 
+func TestPrepareUsageEventRecoversExplicitTotalAliasWhenStoredTotalNonpositive(t *testing.T) {
+	db, err := sqliterepo.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatalf("open sqlite store: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	repo := New(db)
+	ev := usage.Event{
+		EventHash:       ta2TestHash("prepare-explicit-alias-zero-stored"),
+		TimestampMS:     1_766_232_000_000,
+		Timestamp:       "2026-12-20T12:00:00Z",
+		Provider:        "anthropic",
+		Model:           "claude-sonnet-4-5",
+		InputTokens:     80,
+		OutputTokens:    40,
+		ReasoningTokens: 10,
+		CacheReadTokens: 20,
+		TotalTokens:     0,
+		RawJSON:         `{"model":"claude-sonnet-4-5","tokens":{"input_tokens":80,"output_tokens":40,"reasoning_tokens":10,"cache_read_tokens":20,"total_tokens":0,"totalTokens":155}}`,
+	}
+	if _, err := repo.InsertBatch(context.Background(), []usage.Event{ev}); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	recent, err := repo.ListRecent(context.Background(), 10)
+	if err != nil {
+		t.Fatalf("ListRecent: %v", err)
+	}
+	if len(recent) != 1 || recent[0].TotalTokens != 155 {
+		t.Fatalf("stored event = %+v, want TotalTokens=155 from explicit totalTokens alias", recent)
+	}
+}
+
 func ta2TestHash(label string) string {
 	sum := sha256.Sum256([]byte(label))
 	return hex.EncodeToString(sum[:])

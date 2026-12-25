@@ -1377,3 +1377,86 @@ func TestAnalyticsTelemetryWrappedCode429LaneAndFullEmailRedaction(t *testing.T)
 		t.Fatalf("sanitizeTelemetryFailSummary(raw) = %q, want full email and URL redaction", rawOut)
 	}
 }
+
+func TestAnalyticsTelemetrySeparateReasoningParityWithCubeOnAliasContext(t *testing.T) {
+	ctx := context.Background()
+	db := newMonitoringTestStore(t)
+	baseMS := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC).UnixMilli()
+
+	// 1. Custom alias identified strictly via auth_type='aistudio' (provider & snapshot & executor empty).
+	//    output=60, reasoning=40 -> effective output=100, decode=2000ms -> TPS=50.
+	e1 := monitoringEvent("tps-alias-auth", baseMS+1000, "custom-thinking-alias", "a1", "s1", false, 50, 60, 40, 0, 150, new(int64(2500)))
+	e1.Provider = ""
+	e1.AuthProviderSnapshot = ""
+	e1.ExecutorType = ""
+	e1.AuthType = "aistudio"
+	e1.TTFTMS = new(int64(500))
+	e1.Stream = new(true)
+
+	// 2. Custom alias isolating RawProvider='gemini' behind non-gemini auth_provider_snapshot='custom-relay'
+	//    (executor_type and auth_type empty). output=30, reasoning=20 -> effective output=50, decode=1000ms -> TPS=50.
+	e2 := monitoringEvent("tps-alias-raw-provider", baseMS+2000, "custom-thinking-alias", "a2", "s2", false, 50, 30, 20, 0, 100, new(int64(1200)))
+	e2.Provider = "gemini"
+	e2.AuthProviderSnapshot = "custom-relay"
+	e2.ExecutorType = ""
+	e2.AuthType = ""
+	e2.TTFTMS = new(int64(200))
+	e2.Stream = new(true)
+
+	// 3. Custom alias isolating ExecutorType='gemini' behind non-gemini auth_provider_snapshot='custom-relay'
+	//    (provider and auth_type empty). output=30, reasoning=20 -> effective output=50, decode=1000ms -> TPS=50.
+	e3 := monitoringEvent("tps-alias-executor", baseMS+3000, "custom-thinking-alias", "a3", "s3", false, 50, 30, 20, 0, 100, new(int64(1200)))
+	e3.Provider = ""
+	e3.AuthProviderSnapshot = "custom-relay"
+	e3.ExecutorType = "gemini"
+	e3.AuthType = ""
+	e3.TTFTMS = new(int64(200))
+	e3.Stream = new(true)
+
+	if _, err := db.UsageEvents.InsertBatch(ctx, []usage.Event{e1, e2, e3}); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	svc := New(db, false)
+	telResp, err := svc.AnalyticsTelemetry(ctx, AnalyticsTelemetryRequest{
+		FromMS:  baseMS,
+		ToMS:    baseMS + cubeHourMS,
+		TPSMode: TelemetryTPSModeExcludeTTFT,
+	})
+	if err != nil {
+		t.Fatalf("AnalyticsTelemetry: %v", err)
+	}
+	if telResp.Summary.TPS.Samples != 3 {
+		t.Fatalf("telemetry samples = %d, want 3", telResp.Summary.TPS.Samples)
+	}
+	if telResp.Summary.TPS.Avg == nil || math.Abs(*telResp.Summary.TPS.Avg-50.0) > 1e-9 {
+		t.Fatalf("telemetry exclude_ttft avg = %v, want 50.0 (matching cube separate reasoning)", telResp.Summary.TPS.Avg)
+	}
+	// Verify auth_provider_snapshot='custom-relay' remains the provider dimension grouping key.
+	customRelayCount := 0
+	for _, pt := range telResp.Scatter {
+		if pt.Provider == "custom-relay" {
+			customRelayCount++
+		}
+	}
+	if customRelayCount != 2 {
+		t.Fatalf("scatter custom-relay provider count = %d, want 2 (snapshot grouping preserved)", customRelayCount)
+	}
+
+	includeComp := false
+	cubeResp, err := svc.AnalyticsCube(ctx, AnalyticsCubeRequest{
+		FromMS:            baseMS,
+		ToMS:              baseMS + cubeHourMS,
+		Timezone:          "UTC",
+		Granularity:       "hour",
+		IncludeComparison: &includeComp,
+	})
+	if err != nil {
+		t.Fatalf("AnalyticsCube: %v", err)
+	}
+	sumCube := sumCubeRows(t, cubeResp.Rows)
+	// Cube stream_output_tokens (col 22) = (60+40) + (30+20) + (30+20) = 200, decode_ms (col 23) = 4000 -> 50 tok/s.
+	if sumCube[22] != 200 || sumCube[23] != 4000 {
+		t.Fatalf("cube stream = (out=%.0f, decode_ms=%.0f), want (200, 4000)", sumCube[22], sumCube[23])
+	}
+}

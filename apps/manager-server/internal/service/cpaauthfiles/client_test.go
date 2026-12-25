@@ -1922,3 +1922,32 @@ func TestDefaultClientTimeoutIsBounded(t *testing.T) {
 		t.Fatalf("default client Timeout = %v, want bounded <= 30s", c.httpClient.Timeout)
 	}
 }
+
+func TestNativeClaudeOAuthRejectsOtherUpstreamsAndConflictingEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		extra          map[string]any
+		native, custom bool
+	}{
+		{"default host", nil, true, false},
+		{"official host", map[string]any{"attributes": map[string]string{"base_url": " https://api.anthropic.com/ "}}, true, false},
+		{"conflicting host", map[string]any{"base_url": "https://api.anthropic.com", "fields": map[string]any{"baseUrl": "https://api.anthropic.com.example.org"}}, false, true},
+		{"userinfo", map[string]any{"base_url": "https://api.anthropic.com@other.example"}, false, true},
+		{"http", map[string]any{"base_url": "http://api.anthropic.com"}, false, true},
+		{"malformed", map[string]any{"base_url": []string{"https://api.anthropic.com"}}, false, true},
+		{"api key", map[string]any{"attributes": map[string]any{"auth_type": "api_key"}}, false, false},
+		{"no affirmative OAuth", map[string]any{"account_type": ""}, false, false},
+		{"mixed identity", map[string]any{"account": "one@example.test", "email": "two@example.test"}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := map[string]any{"provider": "claude", "account_type": "oauth"}
+			for k, v := range tc.extra {
+				raw[k] = v
+			}
+			file := FromMap(raw)
+			if file.IsNativeClaudeOAuth() != tc.native || file.HasNonAnthropicBaseURL() != tc.custom {
+				t.Fatalf("identified native=%t custom=%t", file.IsNativeClaudeOAuth(), file.HasNonAnthropicBaseURL())
+			}
+		})
+	}
+}

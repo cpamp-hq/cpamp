@@ -516,33 +516,66 @@ func (s *LocalReadOnlyBackfillSource) ReadColdDaySummaries(ctx context.Context, 
 		return map[string]HistoricalColdDaySummary{}, nil
 	}
 
-	inputExpr := "0"
-	if s.presentColNames["input_tokens"] {
-		inputExpr = "coalesce(sum(input_tokens), 0)"
+	expr := func(name, fallback string) string {
+		if s.presentColNames[name] {
+			return name
+		}
+		return fallback
 	}
-	outputExpr := "0"
-	if s.presentColNames["output_tokens"] {
-		outputExpr = "coalesce(sum(output_tokens), 0)"
+	intExpr := func(name string) string {
+		if s.presentColNames[name] {
+			return "coalesce(" + name + ", 0)"
+		}
+		return "0"
 	}
-	reasoningExpr := "0"
-	if s.presentColNames["reasoning_tokens"] {
-		reasoningExpr = "coalesce(sum(reasoning_tokens), 0)"
-	}
-	totalExpr := "0"
-	if s.presentColNames["total_tokens"] {
-		totalExpr = "coalesce(sum(total_tokens), 0)"
+	modelExpr := "''"
+	if s.presentColNames["model"] {
+		modelExpr = "coalesce(model, '')"
 	}
 
 	query := fmt.Sprintf(`select
 		strftime('%%Y-%%m-%%d', timestamp_ms / 1000, 'unixepoch') as utc_day,
-		count(*),
+		timestamp_ms,
+		%s,
+		%s,
+		%s,
+		%s,
+		%s,
+		%s,
+		%s,
+		%s,
+		%s,
+		%s,
+		%s,
+		%s,
+		%s,
+		%s,
 		%s,
 		%s,
 		%s,
 		%s
 		from usage_events
 		where id <= ? and timestamp_ms < ?
-		group by 1`, inputExpr, outputExpr, reasoningExpr, totalExpr)
+		order by id asc`,
+		modelExpr,
+		expr("provider", "null"),
+		expr("executor_type", "null"),
+		expr("auth_type", "null"),
+		expr("auth_provider_snapshot", "null"),
+		expr("requested_model", "null"),
+		expr("resolved_model", "null"),
+		expr("cache_input_mode", "null"),
+		intExpr("input_tokens"),
+		intExpr("output_tokens"),
+		intExpr("reasoning_tokens"),
+		intExpr("cached_tokens"),
+		intExpr("cache_tokens"),
+		intExpr("cache_read_tokens"),
+		intExpr("cache_creation_tokens"),
+		expr("normalized_total_input_tokens", "null"),
+		intExpr("total_tokens"),
+		expr("raw_json", "null"),
+	)
 
 	rows, queryErr := s.db.QueryContext(ctx, query, maxID, beforeTimestampMS)
 	if queryErr != nil {
@@ -555,21 +588,44 @@ func (s *LocalReadOnlyBackfillSource) ReadColdDaySummaries(ctx context.Context, 
 	summaries := make(map[string]HistoricalColdDaySummary)
 	var scanErr error
 	for rows.Next() {
-		var day sql.NullString
-		var summary HistoricalColdDaySummary
+		var (
+			day sql.NullString
+			in  upgradebackfill.UsageEventNormalizationInput
+		)
 		scanErr = rows.Scan(
 			&day,
-			&summary.Count,
-			&summary.InputTokens,
-			&summary.OutputTokens,
-			&summary.ReasoningTokens,
-			&summary.TotalTokens,
+			&in.TimestampMS,
+			&in.Model,
+			&in.Provider,
+			&in.ExecutorType,
+			&in.AuthType,
+			&in.AuthProviderSnapshot,
+			&in.RequestedModel,
+			&in.ResolvedModel,
+			&in.CacheInputMode,
+			&in.InputTokens,
+			&in.OutputTokens,
+			&in.ReasoningTokens,
+			&in.CachedTokens,
+			&in.CacheTokens,
+			&in.CacheReadTokens,
+			&in.CacheCreationTokens,
+			&in.NormalizedTotalInputTokens,
+			&in.TotalTokens,
+			&in.RawJSON,
 		)
 		if scanErr != nil {
 			break
 		}
+		expectedTotal := upgradebackfill.NormalizedTotalTokens(&in)
+		summary := summaries[day.String]
 		summary.Day = day.String
-		summaries[summary.Day] = summary
+		summary.Count++
+		summary.InputTokens += in.InputTokens
+		summary.OutputTokens += in.OutputTokens
+		summary.ReasoningTokens += in.ReasoningTokens
+		summary.TotalTokens += expectedTotal
+		summaries[day.String] = summary
 	}
 	rowsErr := rows.Err()
 	_ = rows.Close()
@@ -1656,6 +1712,7 @@ func prepareHistoricalBackfillRows(rows []HistoricalBackfillRow) ([]HistoricalBa
 		row.NormalizedTotalInput = in.NormalizedTotalInputTokens
 		row.NormalizedCacheRead = in.NormalizedCacheReadTokens
 		row.NormalizedCacheCreation = in.NormalizedCacheCreationTokens
+		row.TotalTokens = in.TotalTokens
 		row.ResponseMetadataJSON = in.ResponseMetadataJSON
 		row.HeaderQuotaRecoverAtMS = in.HeaderQuotaRecoverAtMS
 		row.HeaderQuotaUsedPercent = in.HeaderQuotaUsedPercent

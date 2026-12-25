@@ -58,7 +58,7 @@ func IsHelp(err error) bool {
 	return errors.Is(err, flag.ErrHelp)
 }
 
-// Run executes `cpamp lineage <discover|link|list|unlink> [flags]`.
+// Run executes `cpamp lineage <discover|link|list|rebind|unlink> [flags]`.
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer) (runErr error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -81,7 +81,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) (runErr e
 	}()
 	if len(args) == 0 {
 		writeUsage(stderr)
-		return fmt.Errorf("%w: subcommand is required (discover, link, list, unlink)", ErrUsage)
+		return fmt.Errorf("%w: subcommand is required (discover, link, list, rebind, unlink)", ErrUsage)
 	}
 
 	switch args[0] {
@@ -91,6 +91,8 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) (runErr e
 		return runLink(ctx, args[1:], stdout, stderr)
 	case "list":
 		return runList(ctx, args[1:], stdout, stderr)
+	case "rebind":
+		return runRebind(ctx, args[1:], stdout, stderr)
 	case "unlink":
 		return runUnlink(ctx, args[1:], stdout, stderr)
 	case "help":
@@ -104,7 +106,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) (runErr e
 				return err
 			}
 			writeUsage(stderr)
-			return fmt.Errorf("%w: subcommand is required (discover, link, list, unlink)", ErrUsage)
+			return fmt.Errorf("%w: subcommand is required (discover, link, list, rebind, unlink)", ErrUsage)
 		}
 		writeUsage(stderr)
 		return fmt.Errorf("%w: unknown subcommand %q", ErrUsage, args[0])
@@ -156,6 +158,9 @@ func runHelp(args []string, stdout, stderr io.Writer) error {
 	case "list":
 		writeListUsage(stdout)
 		return nil
+	case "rebind":
+		writeRebindUsage(stdout)
+		return nil
 	case "unlink":
 		writeUnlinkUsage(stdout)
 		return nil
@@ -175,6 +180,8 @@ func writeUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "           Confirm one candidate pair or all eligible candidates (requires stopped Manager Server).")
 	_, _ = fmt.Fprintln(w, "  list     [--db-path PATH | --target DIR] [--status active|revoked|all] [--provider P] [--provenance upgrade_verified|operator_confirmed] [--json]")
 	_, _ = fmt.Fprintln(w, "           List recorded credential lineage links read-only (safe while Manager Server is running).")
+	_, _ = fmt.Fprintln(w, "  rebind   [--db-path PATH | --target DIR] [--dry-run] [--json]")
+	_, _ = fmt.Fprintln(w, "           Preview runtime state changes read-only, or apply them with Manager Server stopped.")
 	_, _ = fmt.Fprintln(w, "  unlink   [--db-path PATH | --target DIR] --key LINEAGE_KEY [--reason CODE] [--json]")
 	_, _ = fmt.Fprintln(w, "           Revoke an active credential lineage link (requires stopped Manager Server).")
 }
@@ -192,6 +199,10 @@ func writeLinkUsage(w io.Writer) {
 func writeListUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "Usage: cpamp lineage list [--db-path PATH | --target DIR] [--status active|revoked|all] [--provider P] [--provenance upgrade_verified|operator_confirmed] [--json]")
 	_, _ = fmt.Fprintln(w, "List recorded credential lineage links strictly read-only.")
+}
+func writeRebindUsage(w io.Writer) {
+	_, _ = fmt.Fprintln(w, "Usage: cpamp lineage rebind [--db-path PATH | --target DIR] [--dry-run] [--json]")
+	_, _ = fmt.Fprintln(w, "Preview read-only with --dry-run; stop Manager Server before applying changes.")
 }
 
 func writeUnlinkUsage(w io.Writer) {
@@ -253,6 +264,11 @@ type linkBatchOutput struct {
 type unlinkOutput struct {
 	DatabasePath string          `json:"databasePath"`
 	Link         lineageLinkJSON `json:"link"`
+}
+type rebindOutput struct {
+	DatabasePath string `json:"databasePath"`
+	Status       string `json:"status"`
+	domain.RebindRuntimeStateReport
 }
 
 func runDiscover(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -570,6 +586,83 @@ func runList(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		return writeJSON(stdout, out)
 	}
 	return writeListText(stdout, out)
+}
+
+func runRebind(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("lineage rebind", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dbPathFlag := fs.String("db-path", "", "SQLite database path; defaults to Manager Server config")
+	targetFlag := fs.String("target", "", "v2 data directory containing usage.sqlite")
+	dryRun := fs.Bool("dry-run", false, "preview changes read-only")
+	asJSON := fs.Bool("json", false, "output structured JSON")
+	fs.Usage = func() {
+		writeRebindUsage(stderr)
+		fs.PrintDefaults()
+	}
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("%w: unexpected positional argument %q", ErrUsage, fs.Arg(0))
+	}
+	dbPath, err := resolveDBTarget(fs, *dbPathFlag, *targetFlag)
+	if err != nil {
+		return err
+	}
+	var report domain.RebindRuntimeStateReport
+	run := func(db *sql.DB) error {
+		svc := credentiallineagesvc.New(credentiallineagerepo.New(db), nil)
+		var rebindErr error
+		report, rebindErr = svc.RebindRuntimeState(ctx, domain.RebindRuntimeStateOptions{DryRun: *dryRun})
+		return rebindErr
+	}
+	if *dryRun {
+		err = withReadOnlyDB(ctx, dbPath, func(db *sql.DB) error {
+			if err := validateV2ManagerDB(ctx, db, dbPath); err != nil {
+				return err
+			}
+			return run(db)
+		})
+	} else {
+		err = withWritableDB(ctx, dbPath, "lineage rebind", func(db *sql.DB, canonicalPath string) error {
+			dbPath = canonicalPath
+			return run(db)
+		})
+	}
+	if err != nil {
+		return err
+	}
+	if report.Items == nil {
+		report.Items = []domain.RuntimeRebindItem{}
+	}
+	out := rebindOutput{DatabasePath: dbPath, Status: report.Status(), RebindRuntimeStateReport: report}
+	if *asJSON {
+		return writeJSON(stdout, out)
+	}
+	return writeRebindText(stdout, out)
+}
+
+func writeRebindText(w io.Writer, out rebindOutput) error {
+	if _, err := fmt.Fprintf(w, "Database: %s\n", out.DatabasePath); err != nil {
+		return err
+	}
+	mode := "apply"
+	if out.DryRun {
+		mode = "dry-run"
+	}
+	if _, err := fmt.Fprintf(w, "Status: %s | Mode: %s | Schema initialized: %t\nLinks evaluated: %d | Rebound: %d | Merged: %d | Skipped: %d (pending delete: %d, conflict: %d, legacy index: %d, identity mismatch: %d)\n", out.Status, mode, out.SchemaInitialized, out.EvaluatedLinks, out.ReboundCount, out.MergedCount, out.SkippedCount, out.SkippedPendingDeleteCount, out.SkippedConflictCount, out.SkippedLegacyIndexCount, out.SkippedIdentityMismatchCount); err != nil {
+		return err
+	}
+	if len(out.Items) == 0 {
+		_, err := fmt.Fprintln(w, "No runtime state changes.")
+		return err
+	}
+	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "LINEAGE\tTABLE\tOUTCOME\tPROVIDER\tOLD_INDEX\tNEW_INDEX\tROWS\tREASON")
+	for _, item := range out.Items {
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\n", item.LineageKey, item.TargetTable, item.Outcome, item.Provider, item.OldAuthIndex, item.NewAuthIndex, item.AffectedRows, dashIfEmpty(item.Reason))
+	}
+	return tw.Flush()
 }
 
 func runUnlink(ctx context.Context, args []string, stdout, stderr io.Writer) error {

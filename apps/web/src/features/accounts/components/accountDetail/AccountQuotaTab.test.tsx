@@ -564,4 +564,45 @@ describe('AccountQuotaTab initial state', () => {
     expect(link.props.target).toBe('_blank');
     act(() => renderer.unmount());
   });
+
+  it('renders Claude cooldown copy and reason for cpamp_claude_quota_429 manager cooldowns', () => {
+    const detailView = makeDetailView(0);
+    detailView.identity.provider = 'claude';
+    detailView.quota.cooldown = {
+      authFileName: 'claude-a.json',
+      provider: 'claude',
+      owner: 'cpamp_claude_quota_429',
+      reasonCode: 'claude_shared_quota_exhausted',
+      windowKind: 'five_hour',
+      recoverAtMs: 1_794_542_430_000,
+    };
+
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(
+        <AccountQuotaTab
+          detailView={detailView}
+          windowUsageError=""
+          historyAvailable={false}
+          historyRefreshing={false}
+          onRefreshHistory={vi.fn()}
+          onResetQuota={vi.fn()}
+          resetQuotaDisabled
+          clearCooldown={{
+            onClick: vi.fn(),
+            loading: false,
+            disabled: false,
+          }}
+        />
+      );
+    });
+
+    const serialized = JSON.stringify(renderer.toJSON());
+    expect(serialized).toContain('claude_quota.cooldown_title');
+    expect(serialized).toContain('claude_quota.cooldown_description');
+    expect(serialized).toContain('claude_quota.cooldown_reason_usage_429');
+    expect(serialized).toContain('claude_quota.cooldown_clear_button');
+    expect(serialized).not.toContain('codex_quota.cooldown_description');
+    act(() => renderer.unmount());
+  });
 });

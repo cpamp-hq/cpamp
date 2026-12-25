@@ -23,6 +23,8 @@ import enLocale from '@/i18n/locales/en.json';
 import zhCNLocale from '@/i18n/locales/zh-CN.json';
 import zhTWLocale from '@/i18n/locales/zh-TW.json';
 import ruLocale from '@/i18n/locales/ru.json';
+import type * as UseDatabaseMaintenanceModule from '@/components/common/useDatabaseMaintenance';
+import type { UsageServiceStatus } from '@/services/api/usageService';
 
 const mocks = vi.hoisted(() => ({
   updates: {
@@ -48,8 +50,29 @@ const mocks = vi.hoisted(() => ({
   rollbackSlot: vi.fn<(...args: unknown[]) => Promise<SlotActionAccepted>>(),
   fetchStatus: vi.fn<(...args: unknown[]) => Promise<UpdateStatus>>(),
   createAttemptId: vi.fn<() => string>(),
+  maintenance: {
+    status: null as UsageServiceStatus | null,
+    loading: false,
+    error: '',
+    actionPending: false,
+    actionError: '',
+    actionErrorCode: '',
+    bannerCollapsed: false,
+    canControl: true,
+    setBannerCollapsed: vi.fn(),
+    refresh: vi.fn(),
+    runMaintenance: vi.fn(),
+    cancelMaintenance: vi.fn(),
+  },
 }));
 vi.mock('./ManagerUpdates', () => ({ useManagerUpdates: () => mocks.updates }));
+vi.mock('@/components/common/useDatabaseMaintenance', async (importOriginal) => {
+  const actual = await importOriginal<typeof UseDatabaseMaintenanceModule>();
+  return {
+    ...actual,
+    useDatabaseMaintenance: () => mocks.maintenance,
+  };
+});
 vi.mock('./useCPAUpdateFlow', () => ({ useCPAUpdateFlow: () => mocks.cpa }));
 vi.mock('@/hooks/useHeaderRefresh', () => ({ useHeaderRefresh: vi.fn() }));
 vi.mock('@/utils/clipboard', () => ({ copyToClipboard: mocks.copy }));
@@ -266,6 +289,21 @@ beforeEach(() => {
   mocks.updates.refresh.mockResolvedValue(undefined);
   mocks.updates.check.mockResolvedValue(undefined);
   mocks.updates.setChannel.mockResolvedValue(undefined);
+  mocks.maintenance.status = null;
+  mocks.maintenance.loading = false;
+  mocks.maintenance.error = '';
+  mocks.maintenance.actionPending = false;
+  mocks.maintenance.actionError = '';
+  mocks.maintenance.actionErrorCode = '';
+  mocks.maintenance.bannerCollapsed = false;
+  mocks.maintenance.canControl = true;
+  mocks.maintenance.setBannerCollapsed.mockReset();
+  mocks.maintenance.refresh.mockReset();
+  mocks.maintenance.refresh.mockResolvedValue(undefined);
+  mocks.maintenance.runMaintenance.mockReset();
+  mocks.maintenance.runMaintenance.mockResolvedValue(null);
+  mocks.maintenance.cancelMaintenance.mockReset();
+  mocks.maintenance.cancelMaintenance.mockResolvedValue(null);
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -9800,5 +9838,164 @@ describe('ManagerUpdatePage', () => {
     expect(text(renderer!.root)).not.toContain('manager_updates.slot_reconnecting_title');
     expect(text(renderer!.root)).toContain('manager_updates.slot_error_snapshot_failed');
     expect(text(renderer!.root)).toContain('preflight snapshot failed');
+  });
+
+  it('renders active and manual maintenance handoff inline inside the update card and lets Later un-suppress the global banner', async () => {
+    mocks.maintenance.status = {
+      databaseMaintenance: {
+        required: true,
+        performanceDegraded: true,
+        deferredIndexes: 2,
+        offlineJobs: 0,
+        reasons: ['deferred_indexes'],
+        execution: {
+          operationId: 'dm-10',
+          state: 'running',
+          mode: 'auto',
+          eligibility: 'auto',
+          onlineEligibleCount: 2,
+          offlineOnlyCount: 0,
+          dbSizeBytes: 1024,
+          walSizeBytes: 128,
+          diskSpaceOk: true,
+          subscribeGapWarning: false,
+          totalSteps: 2,
+          completedSteps: 1,
+          currentStepKind: 'query_index',
+          canStart: false,
+          canCancel: true,
+          cancelRequested: false,
+          blockedReasonCode: '',
+          lastErrorCode: '',
+          startedAtMs: 1,
+          updatedAtMs: 2,
+          finishedAtMs: 0,
+        },
+      },
+    };
+    await renderPage();
+    expect(text(renderer!.root)).toContain('database_maintenance.update_handoff_title');
+    expect(text(renderer!.root)).toContain('database_maintenance.update_handoff_progress_auto');
+    expect(text(renderer!.root)).toContain('database_maintenance.action_stop_remaining');
+
+    mocks.maintenance.status = {
+      databaseMaintenance: {
+        ...mocks.maintenance.status.databaseMaintenance!,
+        execution: {
+          ...mocks.maintenance.status.databaseMaintenance!.execution!,
+          state: 'idle',
+          mode: 'manual',
+          eligibility: 'manual_recommended',
+          subscribeGapWarning: true,
+          canStart: true,
+          canCancel: false,
+        },
+      },
+    };
+    await renderPage();
+    await act(async () => {
+      button('database_maintenance.action_start').props.onClick();
+    });
+    expect(mocks.maintenance.runMaintenance).not.toHaveBeenCalled();
+    expect(text(renderer!.root)).toContain('database_maintenance.subscribe_gap_confirm_text');
+    await act(async () => {
+      button('database_maintenance.action_confirm_start').props.onClick();
+    });
+    expect(mocks.maintenance.runMaintenance).toHaveBeenCalledWith({
+      acknowledgeSubscribeGap: true,
+    });
+
+    await act(async () => {
+      button('database_maintenance.action_later').props.onClick();
+    });
+    expect(mocks.maintenance.setBannerCollapsed).toHaveBeenCalledWith(false);
+    expect(text(renderer!.root)).not.toContain('database_maintenance.update_handoff_title');
+  });
+
+  it('keeps upgrade completion distinct from maintenance failure and classifies 503 database_maintenance_active explicitly', async () => {
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      self_update: asyncSelfUpdate({
+        capabilities: undefined,
+        activation_operation: null,
+      }),
+    };
+    mocks.activateSlot.mockRejectedValueOnce(
+      new ManagerSelfUpdateError('database_maintenance_active', 'optimizing', 503)
+    );
+    await renderPage();
+    await confirmStagedActivation();
+    expect(text(renderer!.root)).toContain('usage_service_errors.database_maintenance_active');
+    expect(text(renderer!.root)).not.toContain('manager_updates.slot_switch_ambiguous_title');
+
+    act(() => {
+      renderer?.unmount();
+    });
+    renderer = undefined;
+    vi.useFakeTimers();
+    mocks.createAttemptId.mockImplementationOnce(() => 'attempt-1111222233334444');
+    mocks.activateSlot.mockResolvedValueOnce({
+      accepted: true,
+      target_version: 'v2.0.0-beta.2',
+      attempt_id: 'attempt-1111222233334444',
+    });
+    mocks.fetchStatus.mockResolvedValueOnce(
+      asyncStatus(
+        {
+          state: 'committed',
+          active_slot: 'v2.0.0-beta.2',
+          active_attempt_id: '',
+          last_attempt_id: 'attempt-1111222233334444',
+          activation_operation: activationOperation({
+            attempt_id: 'attempt-1111222233334444',
+            phase: 'committed',
+            revision: 4,
+            target_version: 'v2.0.0-beta.2',
+            write_hold_active: false,
+          }),
+        },
+        'v2.0.0-beta.2'
+      )
+    );
+    mocks.maintenance.status = {
+      databaseMaintenance: {
+        required: true,
+        performanceDegraded: true,
+        deferredIndexes: 2,
+        offlineJobs: 0,
+        reasons: ['deferred_indexes'],
+        execution: {
+          operationId: 'dm-failed',
+          state: 'failed',
+          mode: 'manual',
+          eligibility: 'manual_recommended',
+          onlineEligibleCount: 2,
+          offlineOnlyCount: 0,
+          dbSizeBytes: 1024,
+          walSizeBytes: 128,
+          diskSpaceOk: true,
+          subscribeGapWarning: false,
+          totalSteps: 2,
+          completedSteps: 0,
+          canStart: true,
+          canCancel: false,
+          cancelRequested: false,
+          blockedReasonCode: '',
+          lastErrorCode: 'sqlite_busy',
+          startedAtMs: 1,
+          updatedAtMs: 2,
+          finishedAtMs: 3,
+        },
+      },
+    };
+    await renderPage();
+    await confirmStagedActivation();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(text(renderer!.root)).toContain('manager_updates.slot_upgrade_succeeded:v2.0.0-beta.2');
+    expect(text(renderer!.root)).toContain('database_maintenance.manual_summary_failed');
+    expect(text(renderer!.root)).toContain('database_maintenance.action_retry');
+    expect(mocks.maintenance.refresh).toHaveBeenCalled();
   });
 });

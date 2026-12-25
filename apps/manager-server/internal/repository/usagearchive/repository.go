@@ -396,6 +396,18 @@ func (r *Repository) MaintenanceLock(ctx context.Context) (MaintenanceLock, bool
 	return lock, true, nil
 }
 
+// DatabaseMaintenanceConflict includes durable work that is active or waiting
+// to resume, even when there is no in-memory runner yet.
+func (r *Repository) DatabaseMaintenanceConflict(ctx context.Context) (bool, error) {
+	var active bool
+	err := r.db.QueryRowContext(ctx, `select exists(select 1 from usage_maintenance_locks)
+		or exists(select 1 from usage_archive_runs
+			where requested_stage in (?, ?, ?) or status in (?, ?, ?))`,
+		StatusArchiving, StatusVerifying, StatusDeleting,
+		StatusArchiving, StatusVerifying, StatusDeleting).Scan(&active)
+	return active, err
+}
+
 func (r *Repository) MaintenanceCounts(ctx context.Context) (MaintenanceCounts, error) {
 	var counts MaintenanceCounts
 	if err := r.db.QueryRowContext(ctx, `select

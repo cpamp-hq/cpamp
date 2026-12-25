@@ -378,6 +378,45 @@ const (
 	createUpgradeCredentialLineageLinksStatusIndex = `create index if not exists idx_upgrade_cred_lineage_status
 			on upgrade_credential_lineage_links(status, provenance_kind, updated_at_ms desc)`
 
+	createUpgradeCredentialRuntimeRebindsTable = `create table if not exists upgrade_credential_runtime_rebinds (
+			lineage_key text not null,
+			provenance_kind text not null,
+			target_table text not null,
+			old_auth_index text not null,
+			new_auth_index text not null,
+			provider text not null,
+			destination_runtime_generation text not null default '',
+			upgrade_operation_id integer not null default 0,
+			upgrade_attempt text not null default '',
+			outcome text not null,
+			affected_rows integer not null default 0,
+			reason text not null default '',
+			created_at_ms integer not null
+		)`
+
+	createUpgradeCredentialRuntimeRebindsLineageIndex = `create index if not exists idx_upgrade_cred_runtime_rebinds_lineage
+			on upgrade_credential_runtime_rebinds(lineage_key, target_table, created_at_ms desc)`
+
+	createUpgradeCredentialRuntimeRebindsOperationIndex = `create index if not exists idx_upgrade_cred_runtime_rebinds_op
+			on upgrade_credential_runtime_rebinds(upgrade_operation_id, upgrade_attempt, destination_runtime_generation, created_at_ms desc)`
+
+	createUpgradeCredentialRuntimeRebindRunsTable = `create table if not exists upgrade_credential_runtime_rebind_runs (
+			upgrade_operation_id integer not null,
+			upgrade_attempt text not null default '',
+			destination_runtime_generation text not null default '',
+			status text not null,
+			rebound_count integer not null default 0,
+			merged_count integer not null default 0,
+			skipped_count integer not null default 0,
+			skipped_pending_delete_count integer not null default 0,
+			skipped_conflict_count integer not null default 0,
+			skipped_legacy_index_count integer not null default 0,
+			skipped_identity_mismatch_count integer not null default 0,
+			updated_at_ms integer not null,
+			completed_lineage_versions_json text not null default '',
+			primary key (upgrade_operation_id, upgrade_attempt, destination_runtime_generation)
+		)`
+
 	createUsageCoverageIncompleteDaysTable = `create table if not exists usage_coverage_incomplete_days (
 			day text primary key,
 			reason text not null,
@@ -1916,6 +1955,47 @@ func ensureUpgradeSourceCredentialVersionColumns(db *sql.DB) error {
 	return tx.Commit()
 }
 
+func ensureUpgradeCredentialRuntimeRebindTables(ctx context.Context, conn *sql.Conn) error {
+	var draftSchema bool
+	if err := conn.QueryRowContext(ctx, `select exists(
+		select 1 from pragma_table_info('upgrade_credential_runtime_rebinds')
+		where name in ('old_file_name', 'new_file_name', 'member_discriminator')
+	)`).Scan(&draftSchema); err != nil {
+		return err
+	}
+	// The draft detail table had no authoritative run records and accepted
+	// identity text. Do not carry its rows into the opaque audit schema.
+	if draftSchema {
+		if _, err := conn.ExecContext(ctx, `drop table upgrade_credential_runtime_rebinds`); err != nil {
+			return err
+		}
+	}
+	for _, ddl := range []string{
+		createUpgradeCredentialRuntimeRebindsTable,
+		createUpgradeCredentialRuntimeRebindsLineageIndex,
+		createUpgradeCredentialRuntimeRebindsOperationIndex,
+		createUpgradeCredentialRuntimeRebindRunsTable,
+	} {
+		if _, err := conn.ExecContext(ctx, ddl); err != nil {
+			return err
+		}
+	}
+	var hasCompletedVersions bool
+	if err := conn.QueryRowContext(ctx, `select exists(
+		select 1 from pragma_table_info('upgrade_credential_runtime_rebind_runs')
+		where name = 'completed_lineage_versions_json'
+	)`).Scan(&hasCompletedVersions); err != nil {
+		return err
+	}
+	if !hasCompletedVersions {
+		// Existing rows have no evidence-version checkpoint. Leave them distinct from '{}'.
+		_, err := conn.ExecContext(ctx, `alter table upgrade_credential_runtime_rebind_runs
+			add column completed_lineage_versions_json text not null default ''`)
+		return err
+	}
+	return nil
+}
+
 func execStatementsInImmediateTx(ctx context.Context, db *sql.DB, statements []string) error {
 	conn, err := db.Conn(ctx)
 	if err != nil {
@@ -1936,6 +2016,9 @@ func execStatementsInImmediateTx(ctx context.Context, db *sql.DB, statements []s
 		if _, err := conn.ExecContext(ctx, statement); err != nil {
 			return err
 		}
+	}
+	if err := ensureUpgradeCredentialRuntimeRebindTables(ctx, conn); err != nil {
+		return fmt.Errorf("ensure credential runtime rebind audit: %w", err)
 	}
 	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
 		return err

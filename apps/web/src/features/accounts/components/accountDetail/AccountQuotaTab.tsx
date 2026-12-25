@@ -28,6 +28,7 @@ import {
 import {
   getAccountQuotaSemanticGroup,
 } from '@/features/accounts/model/accountQuotaDisplayWindows';
+import { CLAUDE_COOLDOWN_OWNER } from '@/features/accounts/model/claudeCooldownSync';
 import { useInterval } from '@/hooks/useInterval';
 import { formatCompactNumber, formatUsd } from '@/utils/usage';
 import { QuotaWindowCard } from '../QuotaWindowCard';
@@ -579,9 +580,12 @@ export function AccountQuotaTab({
         <DrawerSectionCard
           id="quota-cooldown"
           icon={<IconRefreshCw size={15} />}
-          title={t('codex_quota.cooldown_title')}
+          title={t(isClaude ? 'claude_quota.cooldown_title' : 'codex_quota.cooldown_title')}
           headingLevel="h3"
-          hint={clearCooldown?.disabledReason || t('codex_quota.cooldown_description')}
+          hint={
+            clearCooldown?.disabledReason ||
+            t(isClaude ? 'claude_quota.cooldown_description' : 'codex_quota.cooldown_description')
+          }
           metaActions={
             clearCooldown ? (
               <Button
@@ -595,7 +599,11 @@ export function AccountQuotaTab({
                 title={clearCooldown.disabledReason}
               >
                 <IconRefreshCw size={13} />
-                {t('codex_quota.cooldown_clear_button')}
+                {t(
+                  isClaude
+                    ? 'claude_quota.cooldown_clear_button'
+                    : 'codex_quota.cooldown_clear_button'
+                )}
               </Button>
             ) : undefined
           }
@@ -611,7 +619,9 @@ export function AccountQuotaTab({
                   {t('codex_quota.cooldown_source_manager')} ·{' '}
                   {detailView.quota.cooldown.owner === 'cpamp_usage_429'
                     ? t('codex_quota.cooldown_reason_usage_429')
-                    : t('accounts.detail_cooldown')}
+                    : detailView.quota.cooldown.owner === CLAUDE_COOLDOWN_OWNER
+                      ? t('claude_quota.cooldown_reason_usage_429')
+                      : t('accounts.detail_cooldown')}
                 </span>
                 <strong data-quota-cooldown-recover-at="true">
                   {formatQuotaResetTimestamp(detailView.quota.cooldown.recoverAtMs, i18n.language)}

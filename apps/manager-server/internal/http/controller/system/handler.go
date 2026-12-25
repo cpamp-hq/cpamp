@@ -9,7 +9,9 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/response"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/upgradebackfill"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/derivedmaintenance"
 )
 
 type Handler struct {
@@ -55,7 +57,7 @@ func (h *Handler) Status(w http.ResponseWriter, r *http.Request) {
 	if !middleware.AuthorizePanel(w, r, h.App.AdminAuthService) {
 		return
 	}
-	databaseMaintenance, err := h.App.Store.DerivedMaintenanceStatus(r.Context())
+	databaseMaintenance, err := h.databaseMaintenance(r)
 	if err != nil {
 		log.Printf("read database maintenance status: %v", err)
 		response.Error(w, http.StatusInternalServerError, errors.New("database maintenance status unavailable"))
@@ -120,4 +122,23 @@ func (h *Handler) Status(w http.ResponseWriter, r *http.Request) {
 		payload["historicalBackfill"] = historicalBackfill
 	}
 	response.JSON(w, http.StatusOK, payload)
+}
+
+func (h *Handler) databaseMaintenance(r *http.Request) (derivedmaintenance.Status, error) {
+	if h.App.DerivedMaintenance != nil {
+		return h.App.DerivedMaintenance.Status(r.Context())
+	}
+	if h.App.Store == nil {
+		return derivedmaintenance.Status{}, errors.New("database store is unavailable")
+	}
+	plan, err := sqliterepo.ReadDerivedMaintenancePlan(r.Context(), h.App.Store.SQLDB())
+	execution := derivedmaintenance.Execution{
+		State: "idle", Eligibility: "manual_recommended",
+		OnlineEligibleCount: len(plan.OnlineIndexes), OfflineOnlyCount: plan.OfflineOnlyCount,
+	}
+	if plan.Status.Required && len(plan.OnlineIndexes) == 0 {
+		execution.State, execution.Eligibility = "offline_only", "offline_only"
+		execution.BlockedReasonCode = "offline_only_items"
+	}
+	return derivedmaintenance.Status{DerivedMaintenanceStatus: plan.Status, Execution: execution}, err
 }

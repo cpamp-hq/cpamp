@@ -54,6 +54,11 @@ type Event struct {
 	AuthAccountIDSnapshot string `json:"auth_account_id_snapshot,omitempty"`
 	AuthProjectIDSnapshot string `json:"auth_project_id_snapshot,omitempty"`
 	AuthSnapshotAtMS      int64  `json:"auth_snapshot_at_ms,omitempty"`
+	// ClaudeCredentialMismatch is transient collector evidence, never exported.
+	ClaudeCredentialMismatch bool `json:"-"`
+	// ClaudeSourceAccount preserves the unmasked normalized source identity
+	// captured at ingest for Claude OAuth attribution; it is never exported or persisted.
+	ClaudeSourceAccount string `json:"-"`
 	// ReasoningEffort is the request-side effort setting added by CPA v7.1.18+.
 	// It is not the same as response-side tokens.reasoning_tokens usage.
 	ReasoningEffort     string `json:"reasoning_effort,omitempty"`
@@ -811,38 +816,9 @@ func cacheInputModeFromRecord(record map[string]any) string {
 }
 
 func explicitPositiveTotalFromRecord(record map[string]any) (int64, bool) {
-	for _, parent := range []string{"tokens", "usage"} {
-		if nested, ok := record[parent].(map[string]any); ok {
-			if total, ok := positiveIntValue(first(nested, "total_tokens", "totalTokens", "total")); ok {
-				return total, true
-			}
-		}
-	}
-	return positiveIntValue(first(record, "total_tokens", "totalTokens", "total"))
-}
-
-func positiveIntValue(value any) (int64, bool) {
-	switch typed := value.(type) {
-	case float64:
-		if typed > 0 {
-			return int64(typed), true
-		}
-	case json.Number:
-		if parsed, err := typed.Int64(); err == nil && parsed > 0 {
-			return parsed, true
-		}
-	case string:
-		if parsed, err := strconv.ParseInt(strings.TrimSpace(typed), 10, 64); err == nil && parsed > 0 {
-			return parsed, true
-		}
-	case int64:
-		if typed > 0 {
-			return typed, true
-		}
-	case int:
-		if typed > 0 {
-			return int64(typed), true
-		}
+	total := readNestedThenTopInt(record, []string{"total_tokens", "totalTokens", "total"})
+	if total > 0 {
+		return total, true
 	}
 	return 0, false
 }
@@ -919,6 +895,7 @@ func NormalizeRaw(raw []byte) (Event, error) {
 	if !ok {
 		return Event{}, fmt.Errorf("usage payload is not a JSON object")
 	}
+	clearConflictingClaudeRawHeaders(raw, record)
 
 	timestampMS, timestamp := readTimestamp(record)
 	method := strings.ToUpper(readString(record, "method", "http_method", "httpMethod"))
@@ -971,6 +948,12 @@ func NormalizeRaw(raw []byte) (Event, error) {
 	}
 	provider := readString(record, "provider", "type", "auth_type", "authType")
 	executorType := readString(record, "executor_type", "executorType")
+	claudeSourceAccount := ""
+	if strings.EqualFold(strings.TrimSpace(provider), "claude") && sourceRaw != "" && !strings.Contains(sourceRaw, "***") {
+		if normalized, ok := usageidentity.NormalizeClaudeAccountSnapshot(sourceRaw); ok {
+			claudeSourceAccount = normalized
+		}
+	}
 	authType := readString(record, "auth_type", "authType")
 	clientIP := readString(record, "client_ip", "clientIp")
 	xForwardedFor := readString(record, "x_forwarded_for", "xForwardedFor")
@@ -1047,6 +1030,7 @@ func NormalizeRaw(raw []byte) (Event, error) {
 		SourceHash:                    hashString(sourceRaw),
 		APIKeyHash:                    hashString(apiKey),
 		AccountSnapshot:               readString(record, "account_snapshot", "accountSnapshot"),
+		ClaudeSourceAccount:           claudeSourceAccount,
 		AuthLabelSnapshot:             readString(record, "auth_label_snapshot", "authLabelSnapshot"),
 		AuthFileSnapshot:              readString(record, "auth_file_snapshot", "authFileSnapshot"),
 		AuthProviderSnapshot:          authProviderSnapshot,

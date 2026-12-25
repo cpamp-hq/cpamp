@@ -83,6 +83,7 @@ type WindowInput struct {
 	CycleStartMS          *int64        `json:"cycle_start_ms,omitempty"`
 	CycleEndMS            *int64        `json:"cycle_end_ms,omitempty"`
 	DurationSeconds       *int64        `json:"duration_seconds,omitempty"`
+	ResetAfterSeconds     *int64        `json:"-"`
 	UsedPercent           *float64      `json:"used_percent,omitempty"`
 	RemainingPercent      *float64      `json:"remaining_percent,omitempty"`
 	UsedValue             *float64      `json:"used_value,omitempty"`
@@ -451,7 +452,7 @@ func (s *Service) stabilizeNewDerivedFixedBoundaries(
 	for writeIndex := range writes {
 		for snapshotIndex := range writes[writeIndex].Snapshots {
 			snapshot := writes[writeIndex].Snapshots[snapshotIndex]
-			if !isDerivedResponseHeaderFixedBoundary(snapshot) {
+			if !isDerivedResponseHeaderFixedBoundary(snapshot) || isClaudeSharedWindow(snapshot) {
 				continue
 			}
 			key := snapshotAccountProviderKey{
@@ -974,7 +975,7 @@ func normalizeWindowInput(accountKey, provider string, input WindowInput, nowMS 
 		ModelIDsJSON: modelIDsJSON, ScopeFingerprint: scopeFingerprint, Source: source,
 		SourceObservationID: sourceObservationID, ObservedAtMS: observedAtMS,
 		BoundaryAccuracy: accuracy, CycleStartMS: cycleStart, CycleEndMS: cycleEnd,
-		DurationSeconds: duration, UsedPercent: input.UsedPercent,
+		DurationSeconds: duration, ResetAfterSeconds: input.ResetAfterSeconds, UsedPercent: input.UsedPercent,
 		RemainingPercent: input.RemainingPercent, UsedValue: input.UsedValue,
 		LimitValue: input.LimitValue, QuotaUnit: strings.TrimSpace(input.QuotaUnit),
 		ResetCreditsAvailable: input.ResetCreditsAvailable,
@@ -1062,17 +1063,22 @@ func selectWindows(
 		key := candidate.ProviderWindowID + "\x00" + candidate.ScopeFingerprint
 		groups[key] = append(groups[key], candidate)
 	}
-	lifecycleLastSeen := make(map[string]int64, len(states))
+	lifecycle := make(map[string]model.AccountQuotaWindowState, len(states))
 	for _, state := range states {
 		normalizeCodexWindowStateForQuery(&state)
 		key := state.ProviderWindowID + "\x00" + state.ScopeFingerprint
-		if previous, ok := lifecycleLastSeen[key]; !ok || state.LastSeenAtMS > previous {
-			lifecycleLastSeen[key] = state.LastSeenAtMS
+		if previous, ok := lifecycle[key]; !ok || state.LastSeenAtMS > previous.LastSeenAtMS {
+			lifecycle[key] = state
 		}
 	}
 	result := make([]Window, 0, len(groups))
 	for key, group := range groups {
-		lastSeenAtMS, hasLifecycleState := lifecycleLastSeen[key]
+		state, hasLifecycleState := lifecycle[key]
+		if isClaudeSharedWindow(group[0]) {
+			result = append(result, selectClaudeSharedWindow(group, state.CurrentCycle, nowMS))
+			continue
+		}
+		lastSeenAtMS := state.LastSeenAtMS
 		selectionWatermarkMS := lastSeenAtMS
 		if hasLifecycleState {
 			for _, candidate := range group {
@@ -1185,6 +1191,80 @@ func selectWindows(
 	return result
 }
 
+func isClaudeSharedWindow(snapshot model.AccountQuotaSnapshot) bool {
+	return snapshot.Provider == "claude" && snapshot.ModelScopeKind == "all" &&
+		(snapshot.ProviderWindowID == "five-hour" || snapshot.ProviderWindowID == "seven-day")
+}
+
+func selectClaudeSharedWindow(group []model.AccountQuotaSnapshot, cycle *model.AccountQuotaCycle, nowMS int64) Window {
+	sort.SliceStable(group, func(i, j int) bool {
+		left, right := group[i], group[j]
+		if left.ObservedAtMS != right.ObservedAtMS {
+			return left.ObservedAtMS > right.ObservedAtMS
+		}
+		if (left.Source == "api_query") != (right.Source == "api_query") {
+			return left.Source == "api_query"
+		}
+		return left.ID > right.ID
+	})
+	selected := group[0]
+	window := snapshotWindow(selected, isStale(selected, nowMS))
+	window.FieldSources = make(map[string]FieldSource, 2)
+	window.UsedPercent, window.RemainingPercent, window.UsedValue, window.LimitValue, window.QuotaUnit = nil, nil, nil, nil, ""
+	window.CycleStartMS, window.CycleEndMS, window.BoundaryAccuracy = nil, nil, "unknown"
+	var bestBoundary *model.AccountQuotaSnapshot
+	boundaryRank := func(s model.AccountQuotaSnapshot) int {
+		rank := 0
+		if s.BoundaryAccuracy == "exact" {
+			rank += 4
+		} else if s.BoundaryAccuracy == "derived" {
+			rank += 2
+		}
+		if s.Source == "api_query" {
+			rank += 1
+		}
+		return rank
+	}
+	for i := range group {
+		candidate := group[i]
+		if cycle != nil && candidate.CycleID != cycle.ID && candidate.ID != selected.ID {
+			continue // Never mix an earlier cycle's quota into the current cycle.
+		}
+		if _, set := window.FieldSources["quota"]; !set && (candidate.UsedPercent != nil || candidate.RemainingPercent != nil || candidate.UsedValue != nil || candidate.LimitValue != nil) {
+			window.UsedPercent, window.RemainingPercent = candidate.UsedPercent, candidate.RemainingPercent
+			window.UsedValue, window.LimitValue, window.QuotaUnit = candidate.UsedValue, candidate.LimitValue, candidate.QuotaUnit
+			window.FieldSources["quota"] = FieldSource{Source: candidate.Source, ObservedAtMS: candidate.ObservedAtMS}
+		}
+		if candidate.CycleStartMS != nil && candidate.CycleEndMS != nil {
+			cycleMatches := cycle == nil
+			if !cycleMatches && cycle.ScheduledEndMS != nil {
+				diff := *cycle.ScheduledEndMS - *candidate.CycleEndMS
+				if diff < 0 {
+					diff = -diff
+				}
+				cycleMatches = diff <= int64(60*time.Second/time.Millisecond)
+			}
+			if cycleMatches {
+				if bestBoundary == nil ||
+					boundaryRank(candidate) > boundaryRank(*bestBoundary) ||
+					(boundaryRank(candidate) == boundaryRank(*bestBoundary) &&
+						(candidate.ObservedAtMS > bestBoundary.ObservedAtMS ||
+							(candidate.ObservedAtMS == bestBoundary.ObservedAtMS && candidate.ID > bestBoundary.ID))) {
+					c := candidate
+					bestBoundary = &c
+				}
+			}
+		}
+	}
+	if bestBoundary != nil {
+		window.WindowMode, window.BoundaryAccuracy = bestBoundary.WindowMode, bestBoundary.BoundaryAccuracy
+		window.CycleStartMS, window.CycleEndMS, window.DurationSeconds = bestBoundary.CycleStartMS, bestBoundary.CycleEndMS, bestBoundary.DurationSeconds
+		window.FieldSources["boundary"] = FieldSource{Source: bestBoundary.Source, ObservedAtMS: bestBoundary.ObservedAtMS}
+	}
+	window.Stale = window.CycleEndMS != nil && *window.CycleEndMS <= nowMS
+	return window
+}
+
 func sortWindows(windows []Window) {
 	sort.SliceStable(windows, func(i, j int) bool {
 		left, right := windowSortRank(windows[i]), windowSortRank(windows[j])
@@ -1238,12 +1318,34 @@ func mergeLifecycleWindows(
 		window.CurrentCycle = quotaCycleResponse(state.CurrentCycle, true)
 		window.PreviousCycle = quotaCycleResponse(state.PreviousCycle, false)
 		if state.CurrentCycle != nil {
-			start := state.CurrentCycle.ActualStartMS
-			window.CycleStartMS = &start
-			window.CycleEndMS = copyInt64Pointer(state.CurrentCycle.ScheduledEndMS)
-			window.DurationSeconds = copyInt64Pointer(state.CurrentCycle.DurationSeconds)
-			window.BoundaryAccuracy = state.CurrentCycle.BoundaryAccuracy
-			window.Stale = state.CurrentCycle.ScheduledEndMS != nil && *state.CurrentCycle.ScheduledEndMS <= nowMS
+			preserveSelectedClaudeBoundary := false
+			if state.Provider == "claude" &&
+				state.ModelScopeKind == "all" &&
+				(window.ProviderWindowID == "five-hour" || window.ProviderWindowID == "seven-day") &&
+				window.FieldSources["boundary"].Source == "api_query" &&
+				window.CycleStartMS != nil && window.CycleEndMS != nil &&
+				state.CurrentCycle.ScheduledEndMS != nil {
+				diff := *state.CurrentCycle.ScheduledEndMS - *window.CycleEndMS
+				if diff < 0 {
+					diff = -diff
+				}
+				preserveSelectedClaudeBoundary = diff <= int64(60*time.Second/time.Millisecond)
+			}
+			if preserveSelectedClaudeBoundary {
+				window.Stale = *window.CycleEndMS <= nowMS
+				if window.CurrentCycle != nil {
+					window.CurrentCycle.ScheduledStartMS = copyInt64Pointer(window.CycleStartMS)
+					window.CurrentCycle.ScheduledEndMS = copyInt64Pointer(window.CycleEndMS)
+					window.CurrentCycle.BoundaryAccuracy = window.BoundaryAccuracy
+				}
+			} else {
+				start := state.CurrentCycle.ActualStartMS
+				window.CycleStartMS = &start
+				window.CycleEndMS = copyInt64Pointer(state.CurrentCycle.ScheduledEndMS)
+				window.DurationSeconds = copyInt64Pointer(state.CurrentCycle.DurationSeconds)
+				window.BoundaryAccuracy = state.CurrentCycle.BoundaryAccuracy
+				window.Stale = state.CurrentCycle.ScheduledEndMS != nil && *state.CurrentCycle.ScheduledEndMS <= nowMS
+			}
 		}
 		if state.Availability == "pending_absent" || state.Availability == "inactive" {
 			window.Stale = true
@@ -1259,6 +1361,7 @@ func quotaCycleResponse(cycle *model.AccountQuotaCycle, current bool) *Cycle {
 	}
 	reliableBoundary := cycle.BoundaryAccuracy == "exact" || cycle.BoundaryAccuracy == "derived"
 	forecastEligible := reliableBoundary &&
+		!cycle.CounterDiscontinuous &&
 		((current && cycle.State == "active" && cycle.ScheduledEndMS != nil) ||
 			(!current && cycle.EndReason == "scheduled"))
 	return &Cycle{

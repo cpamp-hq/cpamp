@@ -33,6 +33,7 @@ const (
 	defaultArchiveSegmentEventLimit = 10_000
 	defaultArchiveSegmentByteLimit  = 64 * 1024 * 1024
 	defaultArchiveDeleteBatchSize   = 1_000
+	defaultArchiveDeleteBatchPause  = 75 * time.Millisecond
 	archiveReadinessBackfillBatch   = 1_000
 	maxArchiveRecordBytes           = usageparser.MaxJSONLRecordBytes
 	maxArchiveSegmentBytes          = 64 * 1024 * 1024
@@ -231,13 +232,14 @@ type ArchiveManifestSegment struct {
 	ContentSHA256     string `json:"content_sha256"`
 	EventHashDigest   string `json:"event_hash_digest"`
 }
-
 type archiveManager struct {
-	store     *store.Store
-	config    ArchiveConfig
-	configErr error
-	mu        sync.Mutex
-	testHook  func(string) error
+	store            *store.Store
+	config           ArchiveConfig
+	configErr        error
+	deleteBatchPause time.Duration
+	deleteBatchWait  func(context.Context, time.Duration) error
+	mu               sync.Mutex
+	testHook         func(string) error
 }
 
 type archiveRecordEnvelope struct {
@@ -277,7 +279,7 @@ func newArchiveManager(st *store.Store, config ArchiveConfig) *archiveManager {
 		config.DeleteBatchSize = defaultArchiveDeleteBatchSize
 	}
 	directory := strings.TrimSpace(config.Directory)
-	manager := &archiveManager{store: st, config: config}
+	manager := &archiveManager{store: st, config: config, deleteBatchPause: defaultArchiveDeleteBatchPause}
 	if directory == "" {
 		manager.configErr = ErrArchiveUnavailable
 		return manager
@@ -1101,6 +1103,15 @@ func (m *archiveManager) deleteLocked(ctx context.Context, runID string) (Archiv
 			if err := m.callTestHook("delete_batch_committed"); err != nil {
 				return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusDeleting, err)
 			}
+			if m.deleteBatchPause > 0 {
+				waitFn := m.deleteBatchWait
+				if waitFn == nil {
+					waitFn = waitArchiveDeleteBatchPause
+				}
+				if err := waitFn(ctx, m.deleteBatchPause); err != nil {
+					return ArchiveStatus{}, m.recordFailure(ctx, activeRunID, usagearchive.StatusDeleting, err)
+				}
+			}
 		}
 		if result.Completed {
 			break
@@ -1111,6 +1122,17 @@ func (m *archiveManager) deleteLocked(ctx context.Context, runID string) (Archiv
 		return ArchiveStatus{}, err
 	}
 	return ArchiveStatus{Run: run, Segments: segments}, nil
+}
+
+func waitArchiveDeleteBatchPause(ctx context.Context, pause time.Duration) error {
+	timer := time.NewTimer(pause)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func (m *archiveManager) recordFailure(ctx context.Context, runID, resumeStatus string, failure error) error {

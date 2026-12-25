@@ -124,9 +124,15 @@ func (p proxyProbe) destination(ctx context.Context, endpoint proxyEndpoint) (st
 	if blockedProbeHost(endpoint.host) {
 		return "", probeBlocked
 	}
-	// Pin a numeric address only after validating every resolved answer.
-	// No fallback, redial, or redirect is performed.
-	ips, err := p.lookup(ctx, "ip", endpoint.host)
+	// Resolve dotted hostnames as absolute FQDNs so resolver search domains
+	// cannot redirect them; single-label names (e.g. localhost or sidecar
+	// services) resolve directly. Pin one numeric IP only after validating
+	// every returned answer. No fallback, redial, or redirect is performed.
+	lookupHost := endpoint.host
+	if strings.Contains(lookupHost, ".") && !strings.HasSuffix(lookupHost, ".") {
+		lookupHost += "."
+	}
+	ips, err := p.lookup(ctx, "ip", lookupHost)
 	if err != nil || len(ips) == 0 {
 		return "", probeFailure(err, probeDNS)
 	}
@@ -151,14 +157,22 @@ func blockedProbeHost(host string) bool {
 	return strings.HasSuffix(host, ".metadata.google.internal")
 }
 
-// Special-use, cloud metadata, and non-routable allocations that must never be
-// dialed by the manual proxy handshake probe. Loopback and private LAN/Docker
-// addresses remain allowed because self-hosted proxies routinely run locally.
+// Special-use, cloud metadata, documentation, and non-routable allocations
+// that must never be dialed by the manual proxy handshake probe. Loopback and
+// private LAN/Docker addresses remain allowed for self-hosted proxies.
 var excludedProbeNetworks = [...]netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),
-	netip.MustParsePrefix("168.63.129.16/32"),
-	netip.MustParsePrefix("240.0.0.0/4"),
-	netip.MustParsePrefix("fd00:ec2::254/128"),
+	netip.MustParsePrefix("100.100.100.200/32"), // Alibaba Cloud ECS IMDS
+	netip.MustParsePrefix("168.63.129.16/32"),   // Azure wire server / metadata
+	netip.MustParsePrefix("192.0.0.0/24"),       // IETF protocol assignments (incl. 192.0.0.192 OCI legacy metadata)
+	netip.MustParsePrefix("192.0.2.0/24"),       // TEST-NET-1 documentation
+	netip.MustParsePrefix("198.18.0.0/15"),      // Benchmarking
+	netip.MustParsePrefix("198.51.100.0/24"),    // TEST-NET-2 documentation
+	netip.MustParsePrefix("203.0.113.0/24"),     // TEST-NET-3 documentation
+	netip.MustParsePrefix("240.0.0.0/4"),        // Reserved + 255.255.255.255/32 broadcast
+	netip.MustParsePrefix("100::/64"),           // IPv6 discard-only
+	netip.MustParsePrefix("2001:db8::/32"),      // IPv6 documentation
+	netip.MustParsePrefix("fd00:ec2::254/128"),  // AWS IPv6 IMDS
 }
 
 func allowedProbeIP(ip netip.Addr) bool {

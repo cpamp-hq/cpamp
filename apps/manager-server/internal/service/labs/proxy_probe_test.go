@@ -17,8 +17,11 @@ import (
 
 func TestProxyProbeAddressPolicyAndDNSPinning(t *testing.T) {
 	for _, raw := range []string{
-		"0.0.0.0", "0.0.0.1", "169.254.169.254", "168.63.129.16", "224.0.0.1", "240.0.0.1", "255.255.255.255",
-		"::", "::ffff:169.254.169.254", "fe80::1", "ff02::1", "fd00:ec2::254",
+		"0.0.0.0", "0.0.0.1", "100.100.100.200", "169.254.169.254", "168.63.129.16",
+		"192.0.0.192", "192.0.2.1", "198.18.0.1", "198.51.100.1", "203.0.113.1",
+		"224.0.0.1", "240.0.0.1", "255.255.255.255",
+		"::", "::ffff:100.100.100.200", "::ffff:169.254.169.254", "100::1", "2001:db8::1",
+		"fe80::1", "ff02::1", "fd00:ec2::254",
 	} {
 		if allowedProbeIP(netip.MustParseAddr(raw)) {
 			t.Errorf("allowed blocked metadata/special-use IP %s", raw)
@@ -41,19 +44,27 @@ func TestProxyProbeAddressPolicyAndDNSPinning(t *testing.T) {
 			t.Fatalf("metadata host %s produced %q, want %q", host, code, probeBlocked)
 		}
 	}
-	e := proxyEndpoint{"http", "proxy.example", 8080}
-	lookup := func(_ context.Context, network, host string) ([]netip.Addr, error) {
-		if network != "ip" || host != "proxy.example" {
-			t.Fatalf("unexpected lookup args: %q %q", network, host)
+	for _, blockedAddr := range []string{"100.100.100.200", "192.0.0.192", "169.254.169.254", "198.51.100.1"} {
+		if code := pNoDial.run(t.Context(), proxyEndpoint{"http", blockedAddr, 80}, nil); code != probeBlocked {
+			t.Fatalf("metadata/non-routable literal %s produced %q, want %q", blockedAddr, code, probeBlocked)
 		}
-		return []netip.Addr{netip.MustParseAddr("8.8.8.8"), netip.MustParseAddr("::ffff:169.254.169.254")}, nil
 	}
-	p := proxyProbe{lookup: lookup, dial: func(context.Context, string, string) (net.Conn, error) {
-		t.Fatal("probe dialed a DNS result containing a link-local address")
-		return nil, errors.New("unexpected dial")
-	}}
-	if code := p.run(t.Context(), e, nil); code != probeBlocked {
-		t.Fatalf("mixed DNS result: %q", code)
+	e := proxyEndpoint{"http", "proxy.example", 8080}
+	var p proxyProbe
+	for _, badIP := range []string{"::ffff:169.254.169.254", "100.100.100.200", "192.0.0.192"} {
+		lookup := func(_ context.Context, network, host string) ([]netip.Addr, error) {
+			if network != "ip" || host != "proxy.example." {
+				t.Fatalf("unexpected lookup args: %q %q", network, host)
+			}
+			return []netip.Addr{netip.MustParseAddr("8.8.8.8"), netip.MustParseAddr(badIP)}, nil
+		}
+		p = proxyProbe{lookup: lookup, dial: func(context.Context, string, string) (net.Conn, error) {
+			t.Fatalf("probe dialed DNS result containing blocked address %s", badIP)
+			return nil, errors.New("unexpected dial")
+		}}
+		if code := p.run(t.Context(), e, nil); code != probeBlocked {
+			t.Fatalf("mixed DNS result with %s: %q", badIP, code)
+		}
 	}
 	p.lookup = func(context.Context, string, string) ([]netip.Addr, error) {
 		return []netip.Addr{netip.MustParseAddr("2606:4700:4700::1111"), netip.MustParseAddr("8.8.8.8")}, nil

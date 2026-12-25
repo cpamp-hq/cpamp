@@ -785,7 +785,7 @@ export function ProviderWorkspaceDrawer({
                 saving={editor.saving}
                 v8AliasSupported={v8AliasSupported}
                 onOpenAIKeyCountChange={handleOpenAIKeyCountChange}
-                proxySlotInstanceKey={`${openEpoch}:${currentRowSessionToken}:${mode}:${activeKind}:${resetNonce}`}
+                proxySlotInstanceKey={`${openEpoch}:${currentRowSessionToken}:${mode}:${activeKind}:${resetNonce}:${editor.draftEpoch}`}
                 proxySlotActive={open && activeTab === 'config'}
               />
             )}

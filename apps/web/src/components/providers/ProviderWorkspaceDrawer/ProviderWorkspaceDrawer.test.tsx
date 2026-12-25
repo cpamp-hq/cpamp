@@ -12,6 +12,10 @@ import {
 } from '@/utils/openAIKeyEntries';
 import { attachDiscoveryCompleteness } from '@/services/api/models';
 import { createHostProxySlotFixture, SELECTED_PROXY } from '@/features/labs/hostProxySlotFixture';
+import { LabsAuthorityContext, type LabsAuthorityContextValue } from '@/features/labs/LabsAuthorityContext';
+import { createLabRegistry } from '@/features/labs/registry';
+import type { LabFeatureState } from '@/features/labs/types';
+import ProxyUrlComboboxSlot from '@/features/labs/proxyDirectory/ProxyUrlCombobox';
 
 const mocks = vi.hoisted(() => ({
   getGeminiKeys: vi.fn(),
@@ -5135,5 +5139,159 @@ describe('ProviderWorkspaceDrawer', () => {
       i18n.t('ai_providers.proxy_url_label', { defaultValue: '代理地址' })
     );
     expect(proxyInput?.props.value).toBe(SELECTED_PROXY);
+  });
+
+  it('discards an in-flight OpenAI proxy resolve when a clean server refresh replaces the key collection', async () => {
+    let resolveDeferred!: (value: { proxy_url: string }) => void;
+    const deferredResolve = new Promise<{ proxy_url: string }>((resolve) => {
+      resolveDeferred = resolve;
+    });
+    const proxyRegistry = createLabRegistry([{
+      id: 'proxy_directory',
+      lifecycle: 'experimental',
+      kind: 'composite',
+      nameKey: 'labs.proxy_directory.title',
+      descriptionKey: 'labs.proxy_directory.description',
+      slotId: 'form.proxy-url',
+      loadComponent: () => Promise.resolve({ default: () => null }),
+      loadSlotComponent: () => Promise.resolve({ default: ProxyUrlComboboxSlot }),
+    }]);
+    const featureState: LabFeatureState = {
+      id: 'proxy_directory',
+      lifecycle: 'experimental',
+      kind: 'composite',
+      supported: true,
+      enabled: true,
+      configured: true,
+      effective: true,
+      revision: 1,
+      config: {},
+      reason: '',
+      updated_at_ms: 1700000000000,
+    };
+    const authority: LabsAuthorityContextValue = {
+      available: true,
+      status: 'loaded',
+      featuresById: { proxy_directory: featureState },
+      featureOrder: ['proxy_directory'],
+      loadError: null,
+      pendingById: {},
+      mutationErrorById: {},
+      registry: proxyRegistry,
+      refreshAll: async () => {},
+      refreshFeature: async () => featureState,
+      setFeatureEnabled: async () => ({ ok: true, state: featureState }),
+      setFeatureConfig: async () => ({ ok: true, state: featureState }),
+      clearMutationError: () => {},
+      requestForFeature: async (_featureId, _rev, op) =>
+        op(
+          {
+            get: async () => ({
+              revision: 1,
+              items: [{
+                id: 'auth-1',
+                name: 'Auth SOCKS',
+                display_url: 'socks5://relay.example:1080',
+                scheme: 'socks5',
+                host: 'relay.example',
+                port: 1080,
+                has_credentials: true,
+                global_compatible: false,
+                enabled: true,
+                tags: [],
+                note: '',
+                fallback_group: '',
+                updated_at_ms: 1700000000000,
+              }],
+            }),
+            post: async () => deferredResolve,
+            put: async () => ({}),
+          } as unknown as Parameters<typeof op>[0],
+          'fixture-token'
+        ),
+    };
+
+    const initialRow = buildProviderRows({
+      gemini: [], codex: [], vertex: [], claude: [],
+      openai: [{
+        name: 'OpenAI Group',
+        baseUrl: 'https://api.openai.com/v1',
+        authIndex: 'oa-group-1',
+        apiKeyEntries: [
+          markPersistedOpenAIKeyEntry({ apiKey: 'sk-first', proxyUrl: '', authIndex: 'k-1' }, 0),
+          markPersistedOpenAIKeyEntry({ apiKey: 'sk-second', proxyUrl: '', authIndex: 'k-2' }, 1),
+        ],
+      }],
+      usageByProvider: emptyUsageByProvider,
+    })[0];
+
+    const refreshedRow = buildProviderRows({
+      gemini: [], codex: [], vertex: [], claude: [],
+      openai: [{
+        name: 'OpenAI Group',
+        baseUrl: 'https://api.openai.com/v1',
+        authIndex: 'oa-group-1',
+        apiKeyEntries: [
+          markPersistedOpenAIKeyEntry({ apiKey: 'sk-second', proxyUrl: '', authIndex: 'k-2' }, 0),
+          markPersistedOpenAIKeyEntry({ apiKey: 'sk-first', proxyUrl: '', authIndex: 'k-1' }, 1),
+        ],
+      }],
+      usageByProvider: emptyUsageByProvider,
+    })[0];
+
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(
+        <LabsAuthorityContext.Provider value={authority}>
+          <ProviderWorkspaceDrawer
+            open
+            mode="view-edit"
+            row={initialRow}
+            initialTab="config"
+            usageByProvider={emptyUsageByProvider}
+            onClose={vi.fn()}
+            onSaved={vi.fn()}
+          />
+        </LabsAuthorityContext.Provider>
+      );
+    });
+    renderers.push(renderer);
+    await flush();
+    await flush();
+
+    const triggers = renderer.root.findAll((n) => n.props['data-testid'] === 'proxy-combobox-trigger');
+    expect(triggers.length).toBe(2);
+    await act(async () => { triggers[0].props.onClick(); });
+    await flush();
+    const authOption = renderer.root.find((n) => n.props['data-testid'] === 'proxy-combobox-option-auth-1');
+    await act(async () => { authOption.props.onClick(); });
+
+    await act(async () => {
+      renderer.update(
+        <LabsAuthorityContext.Provider value={authority}>
+          <ProviderWorkspaceDrawer
+            open
+            mode="view-edit"
+            row={refreshedRow}
+            initialTab="config"
+            usageByProvider={emptyUsageByProvider}
+            onClose={vi.fn()}
+            onSaved={vi.fn()}
+          />
+        </LabsAuthorityContext.Provider>
+      );
+    });
+    await flush();
+
+    await act(async () => {
+      resolveDeferred({ proxy_url: 'socks5://u:p@relay.example:1080' });
+      await Promise.resolve();
+    });
+    await flush();
+
+    const proxyInputs = renderer.root.findAll(
+      (n) => n.type === 'input' && n.props.placeholder === i18n.t('ai_providers.openai_proxy_placeholder')
+    );
+    expect(proxyInputs.map((input) => input.props.value)).toEqual(['', '']);
   });
 });

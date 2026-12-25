@@ -1255,6 +1255,7 @@ export function useProviderDrawerEditor({
   const [form, setForm] = useState<ProviderDrawerFormState>(() =>
     mode === 'view-edit' && row ? buildFormFromRow(row) : buildEmptyForm(activeKind)
   );
+  const [draftEpoch, setDraftEpoch] = useState(0);
   const [baseline, setBaseline] = useState<ProviderDrawerBaseline>(() =>
     buildBaseline(
       activeKind,
@@ -1515,6 +1516,7 @@ export function useProviderDrawerEditor({
           committedAnchorRef.current = null;
           const nextForm = buildFormFromRow(row);
           setForm(nextForm);
+          setDraftEpoch((value) => value + 1);
           setBaseline(buildBaseline(activeKind, nextForm, row.enabled));
           setError('');
           setModelDiscoveryOpen(false);
@@ -1572,6 +1574,7 @@ export function useProviderDrawerEditor({
     const nextForm =
       mode === 'view-edit' && row ? buildFormFromRow(row) : buildEmptyForm(activeKind);
     setForm(nextForm);
+    setDraftEpoch((value) => value + 1);
     setBaseline(
       buildBaseline(activeKind, nextForm, mode === 'view-edit' && row ? row.enabled : undefined)
     );
@@ -1647,6 +1650,7 @@ export function useProviderDrawerEditor({
         ? buildFormFromRow(row)
         : buildEmptyForm(activeKind);
     setForm(nextForm);
+    setDraftEpoch((value) => value + 1);
     setBaseline(
       buildBaseline(activeKind, nextForm, mode === 'view-edit' && row ? row.enabled : undefined)
     );
@@ -3349,6 +3353,7 @@ export function useProviderDrawerEditor({
               };
             }
             setForm(committedForm);
+            setDraftEpoch((value) => value + 1);
             setBaseline(committedBaseline);
           }
           const savedResult = await onSaved('openai', {
@@ -3839,6 +3844,7 @@ export function useProviderDrawerEditor({
             };
           }
           setForm(committedForm);
+          setDraftEpoch((value) => value + 1);
           setBaseline(committedBaseline);
         }
         const savedResult = await onSaved(activeKind, {
@@ -3924,6 +3930,7 @@ export function useProviderDrawerEditor({
   return {
     form,
     setForm,
+    draftEpoch,
     saving,
     error,
     isConfigDirty,

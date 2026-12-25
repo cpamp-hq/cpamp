@@ -79,6 +79,13 @@ const t = ((key: string, options?: Record<string, unknown>) => {
     'monitoring.provider_rate_limit_tokens': 'Tokens',
     'monitoring.provider_data_policy': 'Data policy',
     'monitoring.provider_zero_retention': 'Zero retention',
+    'monitoring.header_quota': 'Header Quota',
+    'monitoring.header_recover_at': 'recovers',
+    'monitoring.header_claude_quota_5h': '5h',
+    'monitoring.header_claude_quota_7d': '7d',
+    'monitoring.header_claude_quota_status': 'Status',
+    'monitoring.header_claude_quota_claim': 'Claim',
+    'monitoring.header_claude_quota_overage': 'Overage',
     'monitoring.service_tier_short': 'Tier',
     'monitoring.request_service_tier_short': 'Requested tier',
     'monitoring.response_service_tier_short': 'Reported tier',
@@ -1008,5 +1015,46 @@ describe('RealtimeEventsPanel', () => {
     expect(markup).toContain('>API Key: OMP</small>');
     expect(markup).not.toContain('API Key: OMP (…i671)');
     expect(markup).toContain('Masked key: …i671');
+  });
+
+  it('renders compact read-only Claude header quota diagnostics on successful and failed Claude events', () => {
+    const claudeMetadata = {
+      claude_quota: {
+        five_hour: {
+          used_percent: 28,
+          reset_at_ms: 1_794_542_400_000,
+          status: 'allowed',
+        },
+        seven_day: {
+          used_percent: 32,
+          reset_at_ms: 1_794_654_000_000,
+          status: 'allowed_warning',
+        },
+        representative_claim: 'five_hour',
+      },
+    };
+
+    const okMarkup = renderPanel(
+      baseRow({
+        provider: 'claude',
+        failed: false,
+        responseMetadata: claudeMetadata,
+      })
+    );
+    expect(okMarkup).toContain('data-claude-quota-diagnostics="true"');
+    expect(okMarkup).toContain('>5h 28% (allowed)');
+    expect(okMarkup).toContain('7d 32% (allowed_warning)');
+
+    const failedMarkup = renderPanel(
+      baseRow({
+        provider: 'claude',
+        failed: true,
+        failStatusCode: 429,
+        responseMetadata: claudeMetadata,
+      })
+    );
+    expect(failedMarkup).toContain('data-claude-quota-diagnostics="true"');
+    expect(failedMarkup).toContain('>5h 28% (allowed)');
+    expect(failedMarkup).toContain('Claim: five_hour');
   });
 });

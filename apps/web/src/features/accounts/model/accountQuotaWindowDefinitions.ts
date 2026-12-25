@@ -1,3 +1,4 @@
+import type { AccountQuotaSnapshotWindow } from '@/services/api/usageService';
 import type { QuotaModelScope, QuotaObservationSource, QuotaWindowMode } from '@/types';
 import type {
   AccountQuotaDisplayWindow,
@@ -33,6 +34,7 @@ export interface AccountQuotaWindowDefinition {
   modelScope: QuotaModelScope;
   providerWindowAliases?: string[];
   observationSource: QuotaObservationSource;
+  fieldSources?: AccountQuotaSnapshotWindow['field_sources'];
   observedAtMs: number | null;
   quotaProgressObservedAtMs: number | null;
   boundaryAccuracy: AccountQuotaBoundaryAccuracy;

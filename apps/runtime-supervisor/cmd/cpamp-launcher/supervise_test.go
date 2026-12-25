@@ -2961,15 +2961,13 @@ func TestTrialProbeRollbackDiagnosticsAndCancellation(t *testing.T) {
 				}
 				stderrOut = blockWriter
 			}
-			cfg := buildTrialSupervisorTestConfig(t, fx, store, slot, filepath.Join(t.TempDir(), "hold.log"), stderrOut)
-			cfg.Timings.TrialProbeTimeout = 250 * time.Millisecond
-			cfg.Timings.TrialWatchdogTimeout = 8 * time.Second
-			if name == "stalled_sink_skips_rollback_writes" {
-				cfg.Timings.SIGKILLReapWait = 40 * time.Millisecond
-			}
 			var handshakes, readiness atomic.Int32
-			launcherToken := cfg.Trial.LauncherToken
+			var launcherToken atomic.Value
+			// Bind the mock probe server before allocating simulated child ports
+			// so the OS cannot hand the child's recently closed ephemeral port to
+			// httptest.NewServer.
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				tok, _ := launcherToken.Load().(string)
 				switch r.URL.Path {
 				case runtimeHandshakeProbePath:
 					if r.Header.Get("Authorization") != "Bearer "+runtimeToken {
@@ -2982,7 +2980,7 @@ func TestTrialProbeRollbackDiagnosticsAndCancellation(t *testing.T) {
 					}
 					_, _ = fmt.Fprint(w, body)
 				case trialReadinessProbePath:
-					if r.Header.Get("Authorization") != "Bearer "+launcherToken {
+					if r.Header.Get("Authorization") != "Bearer "+tok {
 						t.Error("missing launcher authorization")
 					}
 					reqNum := readiness.Add(1)
@@ -2990,22 +2988,29 @@ func TestTrialProbeRollbackDiagnosticsAndCancellation(t *testing.T) {
 						switch reqNum {
 						case 1:
 							// Exercise embedded_wait log path with untrusted reason.
-							_, _ = fmt.Fprintf(w, `{"required":true,"ready":false,"failed":false,"reason":%q}`, reason+body+runtimeToken+launcherToken)
+							_, _ = fmt.Fprintf(w, `{"required":true,"ready":false,"failed":false,"reason":%q}`, reason+body+runtimeToken+tok)
 							return
 						case 2:
 							_, _ = fmt.Fprintf(w, `{"required":true,"ready":true,"failed":false,"reason":%q}`, reason)
 							return
 						default:
-							_, _ = fmt.Fprintf(w, `{"required":true,"ready":false,"failed":true,"reason":%q}`, reason+body+runtimeToken+launcherToken)
+							_, _ = fmt.Fprintf(w, `{"required":true,"ready":false,"failed":true,"reason":%q}`, reason+body+runtimeToken+tok)
 							return
 						}
 					}
-					_, _ = fmt.Fprintf(w, `{"required":true,"ready":true,"failed":false,"reason":%q}`, reason+body+runtimeToken+launcherToken)
+					_, _ = fmt.Fprintf(w, `{"required":true,"ready":true,"failed":false,"reason":%q}`, reason+body+runtimeToken+tok)
 				default:
 					http.NotFound(w, r)
 				}
 			}))
 			defer server.Close()
+			cfg := buildTrialSupervisorTestConfig(t, fx, store, slot, filepath.Join(t.TempDir(), "hold.log"), stderrOut)
+			cfg.Timings.TrialProbeTimeout = 250 * time.Millisecond
+			cfg.Timings.TrialWatchdogTimeout = 8 * time.Second
+			if name == "stalled_sink_skips_rollback_writes" {
+				cfg.Timings.SIGKILLReapWait = 40 * time.Millisecond
+			}
+			launcherToken.Store(cfg.Trial.LauncherToken)
 			cfg.Trial.ManagerAddr = server.Listener.Addr().String()
 			client := newLoopbackNoProxyHTTPClient(time.Second)
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -3077,7 +3082,7 @@ func TestTrialProbeRollbackDiagnosticsAndCancellation(t *testing.T) {
 				return
 			}
 			output := logs.String()
-			for _, secret := range []string{runtimeToken, launcherToken, reason, body} {
+			for _, secret := range []string{runtimeToken, cfg.Trial.LauncherToken, reason, body} {
 				if strings.Contains(output, secret) {
 					t.Fatal("trial output contains untrusted probe material")
 				}

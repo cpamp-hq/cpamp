@@ -132,6 +132,7 @@ var inspectionTableNames = []string{
 	GatewayCredentialSourceBindingsTable, GatewayCredentialDeleteIntentsTable,
 	GatewayCredentialDeleteIntentItemsTable, GatewayUsageIdentityProjectionTable,
 	GatewayUsageIdentityProjectionStateTable, GatewayQuotaPoliciesTable,
+	GatewayUsageIdentityLegacyArchiveGapTable,
 	GatewayQuotaPolicyRulesTable, GatewayAPIKeyPolicyBindingsTable,
 	GatewayQuotaDecisionEventsTable, "gateway_source_binding_revision",
 }

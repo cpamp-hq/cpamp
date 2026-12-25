@@ -4581,6 +4581,179 @@ func TestRepositoryDeferredHistoricalBackfillGate(t *testing.T) {
 	}
 }
 
+func TestDeleteBatchAllowsVerifiedLegacyArchiveGapOnResumedLegacyRunAndRejectsTamper(t *testing.T) {
+	ctx := context.Background()
+	db := openArchiveTestDB(t)
+	repo := New(db)
+
+	// Seed events 1 and 2, build normal 1.x derived read models, then simulate
+	// a 1.x archive run where event 1 was already deleted in 1.x before upgrade
+	// (no v2 canonical projection existed) and event 2 remained in usage_events.
+	if _, err := db.Exec(`insert into usage_events (
+		id, request_id, event_hash, timestamp_ms, timestamp, model,
+		input_tokens, output_tokens, total_tokens, latency_ms, ttft_ms, failed, raw_json, created_at_ms
+	) values
+		(1, 'req-1', 'hash-1', 1000, '1970-01-01T00:00:01Z', 'gpt-4o', 1, 1, 2, 5, 1, 0, '{}', 1000),
+		(2, 'req-2', 'hash-2', 2000, '1970-01-01T00:00:02Z', 'gpt-4o', 1, 1, 2, 5, 1, 0, '{}', 2000)`); err != nil {
+		t.Fatalf("seed events: %v", err)
+	}
+	if _, err := db.Exec(`insert into usage_event_identity_ledger (
+		event_hash, raw_event_id, timestamp_ms, bucket_ms, first_seen_at_ms, updated_at_ms
+	) values
+		('hash-1', 1, 1000, 0, 1000, 1000),
+		('hash-2', 2, 2000, 0, 2000, 2000)`); err != nil {
+		t.Fatalf("seed ledger: %v", err)
+	}
+	if _, err := db.Exec(`update usage_data_migrations set status = ?, last_event_id = 2, target_event_id = 2 where name = ?`,
+		datamigration.StatusCompleted, datamigration.UsageCacheAccountingMigrationName); err != nil {
+		t.Fatalf("complete cache migration: %v", err)
+	}
+	catchUpHourlyAggregate(t, ctx, db, 2400)
+	catchUpDeleteReadiness(t, ctx, db, 2500)
+
+	// Simulate pre-upgrade 1.x half-deleted archive run & uninitialized v2 canonical projection.
+	for _, stmt := range []string{
+		`delete from gateway_usage_identity_projection_v1`,
+		`update gateway_usage_identity_projection_state
+			set status = 'pending', last_processed_event_id = 0, target_event_id = 0,
+				processed_events = 0, binding_revision = -1, finished_at_ms = null, last_error = null
+			where state_name = 'canonical_identity_v1'`,
+		`insert into upgrade_operations (
+			id, stage, last_forward_stage, revision, domains_done, source_kind, source_version,
+			source_root, source_fingerprint_before, source_fingerprint_after, backup_manifest_sha256,
+			reconciliation, verification, manual_items, error_code, error_detail, created_at_ms, updated_at_ms
+		) values (
+			1, 'complete', 'complete', 1, '["source_copy"]', 'upgraded-legacy', 'v1.14.10',
+			'/legacy', 'fp-before', 'fp-after', 'backup-sha', '{}', '{}', '[]', '', '', 1000, 1000
+		)`,
+		`insert into usage_archive_runs (
+			id, mode, schema_version, format, status, cutoff_timestamp_ms, target_event_id,
+			event_count, archived_event_count, archived_uncompressed_bytes, archived_compressed_bytes,
+			deleted_event_count, last_archived_event_id, last_deleted_event_id,
+			manifest_file, manifest_sha256, archive_digest,
+			created_at_ms, updated_at_ms, archived_at_ms, verified_at_ms, delete_started_at_ms
+		) values ('legacy-half-run', 'manual', 1, 'gzip-jsonl-v1', 'deleting', 5000, 2, 2, 2, 20, 10, 1, 2, 1, 'legacy-half-run/manifest.json', 'msha', 'adig', 1000, 1500, 1050, 1100, 1150)`,
+		`insert into usage_archive_segments (
+			run_id, sequence, status, file_name, first_event_id, last_event_id,
+			min_timestamp_ms, max_timestamp_ms, event_count, uncompressed_bytes, compressed_bytes,
+			content_sha256, event_hash_digest, created_at_ms, verified_at_ms
+		) values ('legacy-half-run', 1, 'verified', 'seg-1.jsonl.gz', 1, 2, 1000, 2000, 2, 20, 10, 'sha', 'dig', 1000, 1100)`,
+		`insert into usage_maintenance_locks (name, run_id, operation, acquired_at_ms, updated_at_ms)
+			values ('` + MaintenanceLockName + `', 'legacy-half-run', 'deleting', 1150, 1500)
+			on conflict(name) do update set run_id = excluded.run_id, operation = excluded.operation, updated_at_ms = excluded.updated_at_ms`,
+		`insert into usage_archive_event_refs (
+			event_hash, run_id, segment_sequence, raw_event_id, timestamp_ms, archived_at_ms, raw_deleted_at_ms
+		) values
+			('hash-1', 'legacy-half-run', 1, 1, 1000, 1100, 1200),
+			('hash-2', 'legacy-half-run', 1, 2, 2000, 1100, null)`,
+		`update usage_event_identity_ledger set raw_event_id = null where event_hash = 'hash-1'`,
+		`delete from usage_events where id = 1`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("simulate 1.x half-deleted archive (%s): %v", stmt, err)
+		}
+	}
+
+	if sealed, err := sqlite.SealLegacyIdentityArchiveGapIfEligible(ctx, db, 1600); err != nil || !sealed {
+		t.Fatalf("SealLegacyIdentityArchiveGapIfEligible = %t, err = %v", sealed, err)
+	}
+	canonical := identityprojection.New(db)
+	for i := range 10 {
+		res, err := canonical.CatchUp(ctx, 100, 2600+int64(i))
+		if err != nil {
+			t.Fatalf("canonical CatchUp after legacy gap seal: %v", err)
+		}
+		if !res.Pending {
+			break
+		}
+	}
+	if _, err := db.Exec(`insert into usage_rollup_checkpoints (name, last_event_id, updated_at_ms) values (?, 2, 2650)
+		on conflict(name) do update set last_event_id = excluded.last_event_id, updated_at_ms = excluded.updated_at_ms`,
+		usagerollup.AccountHistoryCheckpointName); err != nil {
+		t.Fatalf("seed account history checkpoint: %v", err)
+	}
+	if _, err := db.Exec(`update usage_monitoring_search_index_state set ready = 1 where id = 1`); err != nil {
+		t.Fatalf("mark search index ready: %v", err)
+	}
+
+	// Tampered provenance must fail closed with ErrCoverageIncomplete.
+	if _, err := db.Exec(`update upgrade_operations set backup_manifest_sha256 = 'tampered'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.DeleteBatch(ctx, "legacy-half-run", 10, 3000, archiveTestFileVerifier); !errors.Is(err, ErrCoverageIncomplete) {
+		t.Fatalf("DeleteBatch with tampered legacy gap = %v, want ErrCoverageIncomplete", err)
+	}
+
+	// Restoring provenance and inserting a spurious unknown projection row for
+	// the sealed legacy ref must STILL fail closed with ErrCoverageIncomplete.
+	if _, err := db.Exec(`update upgrade_operations set backup_manifest_sha256 = 'backup-sha'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`insert into gateway_usage_identity_projection_v1 (
+		usage_event_id, event_hash, request_id, evidence_timestamp_ms,
+		api_key_state, api_key_source_hash, credential_state, credential_source_auth_id,
+		schema_version, projected_at_ms
+	) values (1, 'hash-1', '', 1000, 'unknown', '', 'unknown', '', 1, 2700)`); err != nil {
+		t.Fatalf("insert spurious unknown projection: %v", err)
+	}
+	if _, err := repo.DeleteBatch(ctx, "legacy-half-run", 10, 3001, archiveTestFileVerifier); !errors.Is(err, ErrCoverageIncomplete) {
+		t.Fatalf("DeleteBatch with spurious unknown projection on sealed ref = %v, want ErrCoverageIncomplete", err)
+	}
+	if _, err := db.Exec(`delete from gateway_usage_identity_projection_v1 where usage_event_id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	// Removing the singleton seal row while upgrade_operations still records
+	// legacy_archive_gap_state = 'sealed' must fail closed with ErrCoverageIncomplete.
+	var savedGap struct {
+		schemaVersion          int
+		reason                 string
+		sourceKind             string
+		backupManifestSHA256   string
+		sourceFingerprintAfter string
+		deletedRefCount        int64
+		minEventID             int64
+		maxEventID             int64
+		minTimestampMS         int64
+		maxTimestampMS         int64
+		maxRawDeletedAtMS      int64
+		refsDigest             string
+		sealedAtMS             int64
+	}
+	if err := db.QueryRow(`select schema_version, reason, source_kind, backup_manifest_sha256,
+		source_fingerprint_after, deleted_ref_count, min_event_id, max_event_id,
+		min_timestamp_ms, max_timestamp_ms, max_raw_deleted_at_ms, refs_digest, sealed_at_ms
+		from gateway_usage_identity_legacy_archive_gap where id = 1`).Scan(
+		&savedGap.schemaVersion, &savedGap.reason, &savedGap.sourceKind, &savedGap.backupManifestSHA256,
+		&savedGap.sourceFingerprintAfter, &savedGap.deletedRefCount, &savedGap.minEventID, &savedGap.maxEventID,
+		&savedGap.minTimestampMS, &savedGap.maxTimestampMS, &savedGap.maxRawDeletedAtMS, &savedGap.refsDigest, &savedGap.sealedAtMS,
+	); err != nil {
+		t.Fatalf("read saved legacy archive gap: %v", err)
+	}
+	if _, err := db.Exec(`delete from gateway_usage_identity_legacy_archive_gap where id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.DeleteBatch(ctx, "legacy-half-run", 10, 3001, archiveTestFileVerifier); !errors.Is(err, ErrCoverageIncomplete) {
+		t.Fatalf("DeleteBatch with sealed marker + missing seal row = %v, want ErrCoverageIncomplete", err)
+	}
+	if _, err := db.Exec(`insert into gateway_usage_identity_legacy_archive_gap (
+		id, schema_version, reason, source_kind, backup_manifest_sha256,
+		source_fingerprint_after, deleted_ref_count, min_event_id, max_event_id,
+		min_timestamp_ms, max_timestamp_ms, max_raw_deleted_at_ms, refs_digest, sealed_at_ms
+	) values (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		savedGap.schemaVersion, savedGap.reason, savedGap.sourceKind, savedGap.backupManifestSHA256,
+		savedGap.sourceFingerprintAfter, savedGap.deletedRefCount, savedGap.minEventID, savedGap.maxEventID,
+		savedGap.minTimestampMS, savedGap.maxTimestampMS, savedGap.maxRawDeletedAtMS, savedGap.refsDigest, savedGap.sealedAtMS,
+	); err != nil {
+		t.Fatalf("restore legacy archive gap: %v", err)
+	}
+
+	// With un-tampered seal & valid projection for retained event 2, DeleteBatch completes cleanly.
+	res, err := repo.DeleteBatch(ctx, "legacy-half-run", 10, 3002, archiveTestFileVerifier)
+	if err != nil || !res.Completed || res.Deleted != 1 {
+		t.Fatalf("DeleteBatch on verified resumed legacy run = %+v, err = %v", res, err)
+	}
+}
+
 func TestRepositoryCreateRunComputesAuthoritativeScopeAndValidatesSchema(t *testing.T) {
 	ctx := context.Background()
 

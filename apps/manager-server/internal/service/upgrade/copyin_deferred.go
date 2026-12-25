@@ -1763,6 +1763,9 @@ func recordAndCheckpointDeferredDatabase(
 	if !found {
 		return model.UpgradeOperation{}, false, errors.New("the deferred copy_in stage is missing from the v2 database after it was recorded")
 	}
+	if err := managersqlite.MarkNoLegacyIdentityArchiveGap(ctx, db); err != nil {
+		return model.UpgradeOperation{}, false, fmt.Errorf("close legacy identity archive gap on deferred copy_in: %w", err)
+	}
 
 	var busy, logFrames, checkpointed int
 	if err := db.QueryRowContext(ctx, `pragma wal_checkpoint(truncate)`).Scan(&busy, &logFrames, &checkpointed); err != nil {

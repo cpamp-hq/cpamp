@@ -522,10 +522,127 @@ describe('SankeyFlowChart', () => {
     expect(texts).toContain('usage_analytics.sankey_col_api_key');
     expect(texts).toContain('usage_analytics.sankey_col_model');
     expect(texts).toContain('usage_analytics.sankey_col_provider');
-    const truncatedNodeLabel = renderer.root
-      .findAllByType('tspan')
-      .map((el) => getText(el))
-      .find((text) => text.startsWith('中文测试'));
+    const truncatedNodeLabel = texts.find((text) => text.startsWith('中文测试'));
     expect(truncatedNodeLabel).toBe('中文测试密钥名称超级无敌…');
+  });
+
+  it('assigns per-link linear gradients and orders node ports by opposite node vertical position', () => {
+    const makeNode = (
+      id: string,
+      column: 0 | 1,
+      dimension: 'apiKey' | 'model',
+      value: number
+    ) => ({
+      id,
+      column,
+      dimension,
+      label: id,
+      rawKey: id,
+      filterValue: id,
+      isOther: false,
+      value,
+      calls: value,
+      failedCalls: 0,
+      totalTokens: value * 10,
+      costUsd: value,
+      share: value / 100,
+    });
+
+    // model:top sits above model:bottom, while flow.links intentionally lists bottom first.
+    const flow: SankeyFlowResult = {
+      flowMetric: 'tokens',
+      totalValue: 100,
+      nodes: [
+        makeNode('key:main', 0, 'apiKey', 100),
+        makeNode('model:top', 1, 'model', 70),
+        makeNode('model:bottom', 1, 'model', 30),
+      ],
+      links: [
+        {
+          id: 'key:main->model:bottom',
+          sourceId: 'key:main',
+          targetId: 'model:bottom',
+          sourceLabel: 'key:main',
+          targetLabel: 'model:bottom',
+          value: 30,
+          calls: 30,
+          totalTokens: 300,
+          costUsd: 30,
+          share: 0.3,
+        },
+        {
+          id: 'key:main->model:top',
+          sourceId: 'key:main',
+          targetId: 'model:top',
+          sourceLabel: 'key:main',
+          targetLabel: 'model:top',
+          value: 70,
+          calls: 70,
+          totalTokens: 700,
+          costUsd: 70,
+          share: 0.7,
+        },
+      ],
+    };
+
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(
+        <SankeyFlowChart
+          flow={flow}
+          activeFilters={{ apiKeyHash: 'all', model: 'all', provider: 'all' }}
+          onNodeClick={vi.fn()}
+        />
+      );
+    });
+
+    const gradients = renderer.root.findAllByType('linearGradient');
+    const paths = renderer.root.findAllByType('path');
+    expect(gradients).toHaveLength(2);
+    expect(paths).toHaveLength(2);
+    for (const path of paths) {
+      const fill = String(path.props.fill);
+      expect(fill).toMatch(/^url\(#.+\)$/);
+      const gradId = fill.slice(5, -1);
+      expect(gradients.some((g) => g.props.id === gradId)).toBe(true);
+    }
+
+    // Path[0] goes to model:bottom, Path[1] goes to model:top.
+    // Because ports are ordered by target Y, top link must start above bottom link on key:main.
+    const y0TopOfBottomLink = Number(String(paths[0].props.d).match(/-?\d+(?:\.\d+)?/g)?.[1]);
+    const y0TopOfTopLink = Number(String(paths[1].props.d).match(/-?\d+(?:\.\d+)?/g)?.[1]);
+    expect(y0TopOfTopLink).toBeLessThan(y0TopOfBottomLink);
+  });
+
+  it('normalizes ellipsis key suffixes and shows floating tooltip details on hover', () => {
+    const flow = sampleFlow();
+    flow.nodes[0].label = 'OMP (...i671)';
+    flow.links[0].sourceLabel = 'OMP (...i671)';
+
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(
+        <SankeyFlowChart
+          flow={flow}
+          activeFilters={{ apiKeyHash: 'all', model: 'all', provider: 'all' }}
+          onNodeClick={vi.fn()}
+        />
+      );
+    });
+
+    const texts = renderer.root.findAllByType('text').map((el) => getText(el));
+    expect(texts).toContain('OMP (****i671)');
+    expect(renderer.root.findAllByProps({ 'data-testid': 'sankey-tooltip' })).toHaveLength(0);
+
+    const firstNode = renderer.root.findAllByProps({ role: 'button' })[0];
+    act(() => {
+      firstNode.props.onMouseEnter({ clientX: 120, clientY: 80 });
+    });
+
+    const tooltip = renderer.root.findByProps({ 'data-testid': 'sankey-tooltip' });
+    const tooltipText = getText(tooltip);
+    expect(tooltipText).toContain('OMP (****i671)');
+    expect(tooltipText).toContain('70.0%');
+    expect(tooltipText).toContain('$7.00');
   });
 });

@@ -1903,13 +1903,10 @@ export function AccountsPage() {
   const [accountWindowUsageByKey, setAccountWindowUsageByKey] = useState<
     Map<string, MonitoringAccountWindowUsageItem>
   >(() => new Map());
-  const [listWindowUsageByKey, setListWindowUsageByKey] = useState<
-    Map<string, MonitoringAccountWindowUsageItem>
-  >(() => new Map());
-  const [listWindowUsageQueryContext, setListWindowUsageQueryContext] = useState<{
-    pageKeys: string[];
+  const [listWindowUsageState, setListWindowUsageState] = useState<{
     identityByRowKey: Map<string, string>;
-    asOfMs: number;
+    asOfMsByRowKey: Map<string, number>;
+    usageByRowKey: Map<string, Map<string, MonitoringAccountWindowUsageItem>>;
   } | null>(null);
   const [accountWindowUsageQueryContext, setAccountWindowUsageQueryContext] = useState<{
     rowKey: string;
@@ -2106,6 +2103,9 @@ export function AccountsPage() {
   const listWindowUsageReqIdRef = useRef(0);
   const listWindowUsageAbortRef = useRef<AbortController | null>(null);
   const listWindowUsageAutoLoadKeyRef = useRef<string | null>(null);
+  const listCodexSnapshotReadyKeyRef = useRef<string | null>(null);
+  const listCodexSnapshotReqIdRef = useRef(0);
+  const listCodexSnapshotAbortRef = useRef<AbortController | null>(null);
   const quotaSnapshotConnectionGenRef = useRef(0);
   const quotaSnapshotSyncTokenRef = useRef(0);
   const quotaSnapshotInFlightRef = useRef<
@@ -2861,6 +2861,10 @@ export function AccountsPage() {
     accountActionCandidatesRef.current = [];
     accountWindowUsageAutoLoadKeyRef.current = null;
     listWindowUsageAutoLoadKeyRef.current = null;
+    listCodexSnapshotReadyKeyRef.current = null;
+    listCodexSnapshotReqIdRef.current += 1;
+    listCodexSnapshotAbortRef.current?.abort();
+    listCodexSnapshotAbortRef.current = null;
     usageValuesRequestIdRef.current += 1;
     usageValuesAutoLoadKeyRef.current = null;
     detailEventsRequestIdRef.current += 1;
@@ -2877,9 +2881,8 @@ export function AccountsPage() {
     setQuotaSnapshotWindowsByRowKey((current) => (current.size === 0 ? current : new Map()));
     setQuotaSnapshotDegradedRowKeys((current) => (current.size === 0 ? current : new Set()));
     setAccountWindowUsageByKey((current) => (current.size === 0 ? current : new Map()));
-    setListWindowUsageByKey((current) => (current.size === 0 ? current : new Map()));
     setAccountWindowUsageQueryContext(null);
-    setListWindowUsageQueryContext(null);
+    setListWindowUsageState(null);
     setAccountWindowUsageError('');
     setUsageRows([]);
     setDetailEventsRowKey(null);
@@ -2911,6 +2914,7 @@ export function AccountsPage() {
       accountHistoryTargetAbortRef.current?.abort();
       accountWindowUsageAbortRef.current?.abort();
       listWindowUsageAbortRef.current?.abort();
+      listCodexSnapshotAbortRef.current?.abort();
       quotaSnapshotConnectionGenRef.current += 1;
       quotaSnapshotInFlightRef.current.forEach((entry) => {
         entry.batchAbortController.abort();
@@ -5864,16 +5868,20 @@ export function AccountsPage() {
     }
     const result = new Map<string, AccountQuotaWindowDefinition[]>();
     quotaWindowDefinitionsByRowKey.forEach((definitions, rowKey) => {
+      const provider = providerByRowKey.get(rowKey);
+      const snapshotWindows = quotaSnapshotWindowsByRowKey.get(rowKey) ?? [];
       const isDegraded = quotaSnapshotDegradedRowKeys.has(rowKey);
+      const shouldMarkSnapshotUnavailable =
+        isDegraded && (requiresConfirmedQuotaLifecycle(provider) || snapshotWindows.length > 0);
       const merged = mergeQuotaSnapshotWindowsForRow(
-        providerByRowKey.get(rowKey),
+        provider,
         definitions,
-        quotaSnapshotWindowsByRowKey.get(rowKey) ?? [],
-        isDegraded
+        snapshotWindows,
+        shouldMarkSnapshotUnavailable
       );
       result.set(
         rowKey,
-        isDegraded
+        shouldMarkSnapshotUnavailable
           ? merged.map((definition) => ({ ...definition, snapshotUnavailable: true }))
           : merged
       );
@@ -6060,6 +6068,13 @@ export function AccountsPage() {
     quotaDisplayWindowsByRowKey,
     quotaWindowDefinitionsByRowKey,
   ]);
+  const shouldSyncListQuotaSnapshots = useCallback(
+    (row: AccountRow): boolean =>
+      requiresConfirmedQuotaLifecycle(row.provider) ||
+      row.provider === CODEX_CONFIG.type ||
+      (!isNativeQuotaProvider(row.provider) && isCredentialQuotaSupported(row)),
+    []
+  );
   const listQuotaWindowsByRowKey = useMemo(() => {
     const result = new Map<string, AccountQuotaWindowDefinition[]>();
     for (const row of pageRows) {
@@ -6069,9 +6084,11 @@ export function AccountsPage() {
       const liveDisplayWindows =
         quotaDisplayWindowsByRowKey.get(row.selectionKey) ??
         allLiveDefinitions.map((definition) => definition.display);
-      // Claude and Antigravity list rows consume the same merged lifecycle as
-      // the detail quota tab so current-cycle usage and forecast share one generation.
-      if (requiresConfirmedQuotaLifecycle(row.provider)) {
+      // Claude, Antigravity, Codex, and quota-capable generic plugin list rows
+      // consume the same merged snapshot lifecycle as the detail quota tab so
+      // persisted plugin descriptions, idle Codex boundary suppression, and
+      // current-cycle usage stay consistent on initial list load and reload.
+      if (shouldSyncListQuotaSnapshots(row)) {
         result.set(
           row.selectionKey,
           selectEffectiveListDefinitions(
@@ -6094,14 +6111,14 @@ export function AccountsPage() {
     quotaDisplayWindowsByRowKey,
     quotaWindowDefinitionsByRowKey,
     selectEffectiveListDefinitions,
+    shouldSyncListQuotaSnapshots,
   ]);
-  const isListQueryContextMatching = useMemo(() => {
-    if (!listWindowUsageQueryContext) return false;
-    if (listWindowUsageQueryContext.pageKeys.length !== pageRows.length) return false;
-    return pageRows.every(
-      (row, idx) => listWindowUsageQueryContext.pageKeys[idx] === row.selectionKey
-    );
-  }, [listWindowUsageQueryContext, pageRows]);
+  const currentPageRowKeySet = useMemo(
+    () => new Set(pageRows.map((row) => row.selectionKey)),
+    [pageRows]
+  );
+  const currentPageRowKeySetRef = useRef<Set<string>>(currentPageRowKeySet);
+  currentPageRowKeySetRef.current = currentPageRowKeySet;
   // The auth index can stay unchanged while the credential account changes.
   // Only reuse a window-usage snapshot for the exact identity it queried.
   const listWindowUsageIdentityByRowKey = useMemo(
@@ -6114,107 +6131,145 @@ export function AccountsPage() {
       ),
     [pageRows]
   );
-  const listWindowUsageIdentitySignature = JSON.stringify(
-    Array.from(listWindowUsageIdentityByRowKey)
-  );
   const listWindowUsageTargets = useMemo(() => {
     if (pageRows.length === 0) return [];
-    const asOfMs = isListQueryContextMatching
-      ? listWindowUsageQueryContext!.asOfMs
-      : undefined;
-    return buildAccountWindowUsageTargetEntries(pageRows, listQuotaWindowsByRowKey, asOfMs);
-  }, [isListQueryContextMatching, listQuotaWindowsByRowKey, listWindowUsageQueryContext, pageRows]);
-  const matchingListWindowUsageByKey = useMemo(
-    () =>
-      isListQueryContextMatching
-        ? filterAccountWindowUsageByTargetRanges(
-            listWindowUsageTargets.filter(
-              (entry) =>
-                listWindowUsageQueryContext?.identityByRowKey.get(entry.rowKey) ===
-                listWindowUsageIdentityByRowKey.get(entry.rowKey)
-            ),
-            listWindowUsageByKey
-          )
-        : new Map<string, MonitoringAccountWindowUsageItem>(),
+    return pageRows.flatMap((row) => {
+      const asOfMs = listWindowUsageState?.asOfMsByRowKey.get(row.selectionKey);
+      return buildAccountWindowUsageTargetEntries([row], listQuotaWindowsByRowKey, asOfMs);
+    });
+  }, [listQuotaWindowsByRowKey, listWindowUsageState, pageRows]);
+  const matchingListWindowUsageByKey = useMemo(() => {
+    if (!listWindowUsageState) {
+      return new Map<string, MonitoringAccountWindowUsageItem>();
+    }
+    const flattenedUsageByKey = new Map<string, MonitoringAccountWindowUsageItem>();
+    listWindowUsageState.usageByRowKey.forEach((rowMap, rowKey) => {
+      if (!currentPageRowKeySet.has(rowKey)) return;
+      rowMap.forEach((item, requestKey) => {
+        flattenedUsageByKey.set(requestKey, item);
+      });
+    });
+    return filterAccountWindowUsageByTargetRanges(
+      listWindowUsageTargets.filter(
+        (entry) =>
+          listWindowUsageState.asOfMsByRowKey.has(entry.rowKey) &&
+          listWindowUsageState.identityByRowKey.get(entry.rowKey) ===
+            listWindowUsageIdentityByRowKey.get(entry.rowKey)
+      ),
+      flattenedUsageByKey
+    );
+  }, [
+    currentPageRowKeySet,
+    listWindowUsageIdentityByRowKey,
+    listWindowUsageState,
+    listWindowUsageTargets,
+  ]);
+  const nonCodexPageRows = useMemo(
+    () => pageRows.filter((row) => row.provider !== CODEX_CONFIG.type),
+    [pageRows]
+  );
+  const codexPageRows = useMemo(
+    () => pageRows.filter((row) => row.provider === CODEX_CONFIG.type),
+    [pageRows]
+  );
+  const buildListScopeDefinitionsSignature = useCallback(
+    (rows: AccountRow[]) =>
+      JSON.stringify(
+        rows.map((row) => {
+          const definitions = localListQuotaWindowsByRowKey.get(row.selectionKey) ?? [];
+          const tracksListSnapshots = shouldSyncListQuotaSnapshots(row);
+          const fullDefinitions = tracksListSnapshots
+            ? (quotaWindowDefinitionsByRowKey.get(row.selectionKey) ?? definitions)
+            : null;
+          return {
+            rowKey: row.selectionKey,
+            ...(tracksListSnapshots
+              ? { layoutLimit: getMainListQuotaWindowLimit(effectiveLayoutMode, row) }
+              : {}),
+            definitions: definitions.map((def) => ({
+              key: def.key,
+              providerWindowId: def.providerWindowId,
+              windowMode: def.windowMode,
+              modelScope: def.modelScope,
+              boundaryAccuracy: def.boundaryAccuracy,
+              cycleStartMs: def.cycleStartMs,
+              cycleEndMs: def.cycleEndMs,
+              durationSeconds: def.durationSeconds,
+              stale: def.stale,
+              availability: def.availability,
+              // Track usedPercent (and generic bucket description) without observedAtMs
+              // so batch quota refreshes persist value updates without N+1 sync bursts.
+              ...(tracksListSnapshots
+                ? {
+                    usedPercent: def.usedPercent,
+                    description: def.display.description,
+                  }
+                : {}),
+            })),
+            // Track full local definitions (e.g. hidden weekly buckets on compact
+            // cards) so non-visible quota counter changes still persist snapshots.
+            ...(fullDefinitions
+              ? {
+                  lifecycleDefinitions: fullDefinitions.map((def) => ({
+                    key: def.key,
+                    providerWindowId: def.providerWindowId,
+                    modelScope: def.modelScope,
+                    cycleStartMs: def.cycleStartMs,
+                    cycleEndMs: def.cycleEndMs,
+                    usedPercent: def.usedPercent,
+                    description: def.display.description,
+                  })),
+                }
+              : {}),
+          };
+        })
+      ),
     [
-      isListQueryContextMatching,
-      listWindowUsageByKey,
-      listWindowUsageIdentityByRowKey,
-      listWindowUsageQueryContext,
-      listWindowUsageTargets,
+      effectiveLayoutMode,
+      localListQuotaWindowsByRowKey,
+      quotaWindowDefinitionsByRowKey,
+      shouldSyncListQuotaSnapshots,
     ]
   );
-  const listWindowUsageDefinitionsSignature = useMemo(() => {
-    const payload = pageRows.map((row) => {
-      const definitions = localListQuotaWindowsByRowKey.get(row.selectionKey) ?? [];
-      const tracksLifecycle = requiresConfirmedQuotaLifecycle(row.provider);
-      const fullDefinitions = tracksLifecycle
-        ? (quotaWindowDefinitionsByRowKey.get(row.selectionKey) ?? definitions)
-        : null;
-      return {
-        rowKey: row.selectionKey,
-        ...(tracksLifecycle
-          ? { layoutLimit: getMainListQuotaWindowLimit(effectiveLayoutMode, row) }
-          : {}),
-        definitions: definitions.map((def) => ({
-          key: def.key,
-          providerWindowId: def.providerWindowId,
-          windowMode: def.windowMode,
-          modelScope: def.modelScope,
-          boundaryAccuracy: def.boundaryAccuracy,
-          cycleStartMs: def.cycleStartMs,
-          cycleEndMs: def.cycleEndMs,
-          durationSeconds: def.durationSeconds,
-          stale: def.stale,
-          availability: def.availability,
-          // Claude/Antigravity mid-cycle resets can drop usedPercent within the
-          // same natural reset boundary; track usedPercent without observedAtMs
-          // so batch quota refreshes do not trigger redundant N+1 sync bursts.
-          ...(tracksLifecycle ? { usedPercent: def.usedPercent } : {}),
-        })),
-        // Track full local definitions (e.g. hidden weekly buckets on compact
-        // cards) so non-visible quota counter changes still persist snapshots.
-        ...(fullDefinitions
-          ? {
-              lifecycleDefinitions: fullDefinitions.map((def) => ({
-                key: def.key,
-                providerWindowId: def.providerWindowId,
-                modelScope: def.modelScope,
-                cycleStartMs: def.cycleStartMs,
-                cycleEndMs: def.cycleEndMs,
-                usedPercent: def.usedPercent,
-              })),
-            }
-          : {}),
-      };
-    });
-    return JSON.stringify(payload);
-  }, [
-    effectiveLayoutMode,
-    localListQuotaWindowsByRowKey,
-    pageRows,
-    quotaWindowDefinitionsByRowKey,
-  ]);
-  const listWindowUsageAutoContextKey = useMemo(
-    () =>
-      JSON.stringify({
+  const buildListScopeAutoLoadKey = useCallback(
+    (scopeRows: AccountRow[]) => {
+      if (scopeRows.length === 0) return '';
+      const sortedRows = [...scopeRows].sort((a, b) =>
+        a.selectionKey.localeCompare(b.selectionKey)
+      );
+      const contextKey = JSON.stringify({
         checking: featureAvailability.checking,
         managerConnectionFingerprint,
         requestMonitoringAvailable: featureAvailability.requestMonitoringAvailable,
-        pageKeys: pageRows.map((r) => r.selectionKey),
-        identitySignature: listWindowUsageIdentitySignature,
-        definitionsSignature: listWindowUsageDefinitionsSignature,
-      }),
+        scopeKeys: sortedRows.map((r) => r.selectionKey),
+        identitySignature: JSON.stringify(
+          sortedRows.map((r) => [
+            r.selectionKey,
+            listWindowUsageIdentityByRowKey.get(r.selectionKey) ?? '',
+          ])
+        ),
+        definitionsSignature: buildListScopeDefinitionsSignature(sortedRows),
+      });
+      return `${contextKey}\u0000${accountHistoryAutoRefreshRevision}\u0000${listWindowUsageRefreshRevision}`;
+    },
     [
+      accountHistoryAutoRefreshRevision,
+      buildListScopeDefinitionsSignature,
       featureAvailability.checking,
       featureAvailability.requestMonitoringAvailable,
-      listWindowUsageDefinitionsSignature,
-      listWindowUsageIdentitySignature,
+      listWindowUsageIdentityByRowKey,
+      listWindowUsageRefreshRevision,
       managerConnectionFingerprint,
-      pageRows,
     ]
   );
-  const listWindowUsageAutoLoadKey = `${listWindowUsageAutoContextKey}\u0000${accountHistoryAutoRefreshRevision}\u0000${listWindowUsageRefreshRevision}`;
+  const nonCodexListAutoLoadKey = useMemo(
+    () => buildListScopeAutoLoadKey(nonCodexPageRows),
+    [buildListScopeAutoLoadKey, nonCodexPageRows]
+  );
+  const codexListAutoLoadKey = useMemo(
+    () => buildListScopeAutoLoadKey(codexPageRows),
+    [buildListScopeAutoLoadKey, codexPageRows]
+  );
   const accountDisplayHint = t(
     accountDisplayMode === 'masked'
       ? 'accounts.show_full_credentials_hint'
@@ -10238,144 +10293,195 @@ export function AccountsPage() {
     selectedRowKey,
   ]);
 
-  const loadListWindowUsage = useCallback(async () => {
-    const requestId = listWindowUsageReqIdRef.current + 1;
-    listWindowUsageReqIdRef.current = requestId;
-    listWindowUsageAbortRef.current?.abort();
-    listWindowUsageAbortRef.current = null;
+  const runScopedListWindowUsage = useCallback(
+    async (
+      scopeRows: AccountRow[],
+      reqIdRef: { current: number },
+      abortRef: { current: AbortController | null }
+    ) => {
+      const requestId = reqIdRef.current + 1;
+      reqIdRef.current = requestId;
+      abortRef.current?.abort();
+      abortRef.current = null;
 
-    // Same as the detail loader: checking is a re-check, not a scope change,
-    // and `managerStorageAvailable` is false during it.
-    if (featureAvailability.checking) return;
-    if (
-      !managerStorageAvailable ||
-      !featureAvailability.requestMonitoringAvailable ||
-      pageRows.length === 0
-    ) {
-      setListWindowUsageByKey((current) => (current.size === 0 ? current : new Map()));
-      setListWindowUsageQueryContext(null);
-      return;
-    }
-
-    const controller = new AbortController();
-    listWindowUsageAbortRef.current = controller;
-    const isCurrentRequest = () =>
-      listWindowUsageReqIdRef.current === requestId && !controller.signal.aborted;
-    const currentPageKeys = pageRows.map((r) => r.selectionKey);
-
-    try {
-      // Reuse the detail quota-snapshot coordination for Claude and Antigravity
-      // list rows, keeping request volume bounded to the visible page and
-      // existing refresh triggers without adding independent background polling.
-      const lifecycleSyncRows = pageRows.filter((row) =>
-        requiresConfirmedQuotaLifecycle(row.provider)
-      );
-      const effectiveListDefinitionsByRowKey = new Map(listQuotaWindowsByRowKey);
-      if (lifecycleSyncRows.length > 0) {
-        const snapshotSync = await synchronizeAccountQuotaSnapshots(
-          lifecycleSyncRows,
-          controller,
-          isCurrentRequest
-        );
-        if (!isCurrentRequest()) return;
-        if (snapshotSync) {
-          for (const row of lifecycleSyncRows) {
-            const localDefinitions = quotaWindowDefinitionsByRowKey.get(row.selectionKey) ?? [];
-            const localListDefinitions =
-              localListQuotaWindowsByRowKey.get(row.selectionKey) ?? [];
-            const liveDisplayWindows =
-              quotaDisplayWindowsByRowKey.get(row.selectionKey) ??
-              localDefinitions.map((definition) => definition.display);
-            const snapshotWindows =
-              snapshotSync.windowsByRowKey.get(row.selectionKey) ??
-              quotaSnapshotWindowsByRowKey.get(row.selectionKey) ??
-              [];
-            const isDegraded = snapshotSync.degradedRowKeys.has(row.selectionKey);
-            const merged = mergeQuotaSnapshotWindowsForRow(
-              row.provider,
-              localDefinitions,
-              snapshotWindows,
-              isDegraded
-            );
-            const effectiveDefinitions = isDegraded
-              ? merged.map((definition) => ({ ...definition, snapshotUnavailable: true }))
-              : merged;
-            effectiveListDefinitionsByRowKey.set(
-              row.selectionKey,
-              selectEffectiveListDefinitions(
-                row,
-                liveDisplayWindows,
-                localDefinitions,
-                localListDefinitions,
-                effectiveDefinitions
-              )
-            );
-          }
+      // Same as the detail loader: checking is a re-check, not a scope change,
+      // and `managerStorageAvailable` is false during it.
+      if (featureAvailability.checking) return;
+      if (!managerStorageAvailable || pageRows.length === 0 || scopeRows.length === 0) {
+        if (!managerStorageAvailable || pageRows.length === 0) {
+          setListWindowUsageState(null);
         }
-      }
-
-      const queryAsOfMs = Date.now();
-      const queryTargets = buildAccountWindowUsageTargetEntries(
-        pageRows,
-        effectiveListDefinitionsByRowKey,
-        queryAsOfMs
-      );
-      if (queryTargets.length === 0) {
-        if (!isCurrentRequest()) return;
-        setListWindowUsageByKey((current) => (current.size === 0 ? current : new Map()));
-        setListWindowUsageQueryContext({
-          pageKeys: currentPageKeys,
-          identityByRowKey: new Map(listWindowUsageIdentityByRowKey),
-          asOfMs: queryAsOfMs,
-        });
         return;
       }
 
-      const response = await monitoringAnalyticsApi.getAccountWindowUsage(
-        featureAvailability.managerServiceBase,
-        managementKey,
-        {
-          windows: queryTargets.map((entry) => entry.target),
-        },
-        controller.signal
-      );
-      if (!isCurrentRequest()) return;
-      setListWindowUsageQueryContext({
-        pageKeys: currentPageKeys,
-        identityByRowKey: new Map(listWindowUsageIdentityByRowKey),
-        asOfMs: queryAsOfMs,
-      });
-      setListWindowUsageByKey(
-        buildAccountWindowUsageByKey(queryTargets, response.items ?? [])
-      );
-    } catch {
-      // Keep the last successful usage while this refresh fails. The existing
-      // target-range and identity filters still reject changed credentials or
-      // quota cycles, so stale scope data cannot resurface.
-    } finally {
-      if (listWindowUsageReqIdRef.current === requestId) {
-        if (listWindowUsageAbortRef.current === controller) {
-          listWindowUsageAbortRef.current = null;
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const isCurrentRequest = () => reqIdRef.current === requestId && !controller.signal.aborted;
+      const commitScopedUsage = (
+        queryTargets: ReturnType<typeof buildAccountWindowUsageTargetEntries>,
+        responseItems: MonitoringAccountWindowUsageItem[],
+        queryAsOfMs: number
+      ) => {
+        const usageByRequestKey = buildAccountWindowUsageByKey(queryTargets, responseItems);
+        const nextUsageByRowKey = new Map<string, Map<string, MonitoringAccountWindowUsageItem>>();
+        for (const entry of queryTargets) {
+          const matched = usageByRequestKey.get(entry.requestKey);
+          if (!matched) continue;
+          let rowMap = nextUsageByRowKey.get(entry.rowKey);
+          if (!rowMap) {
+            rowMap = new Map();
+            nextUsageByRowKey.set(entry.rowKey, rowMap);
+          }
+          rowMap.set(entry.requestKey, matched);
+        }
+
+        setListWindowUsageState((prev) => {
+          const identityByRowKey = prev
+            ? new Map(prev.identityByRowKey)
+            : new Map<string, string>();
+          const asOfMsByRowKey = prev ? new Map(prev.asOfMsByRowKey) : new Map<string, number>();
+          const usageByRowKey = prev
+            ? new Map(prev.usageByRowKey)
+            : new Map<string, Map<string, MonitoringAccountWindowUsageItem>>();
+          const livePageKeySet = currentPageRowKeySetRef.current;
+          for (const row of scopeRows) {
+            if (!livePageKeySet.has(row.selectionKey)) {
+              identityByRowKey.delete(row.selectionKey);
+              asOfMsByRowKey.delete(row.selectionKey);
+              usageByRowKey.delete(row.selectionKey);
+              continue;
+            }
+            const identity = listWindowUsageIdentityByRowKey.get(row.selectionKey);
+            if (identity !== undefined) {
+              identityByRowKey.set(row.selectionKey, identity);
+            } else {
+              identityByRowKey.delete(row.selectionKey);
+            }
+            asOfMsByRowKey.set(row.selectionKey, queryAsOfMs);
+            const rowUsage = nextUsageByRowKey.get(row.selectionKey);
+            if (rowUsage && rowUsage.size > 0) {
+              usageByRowKey.set(row.selectionKey, rowUsage);
+            } else {
+              usageByRowKey.delete(row.selectionKey);
+            }
+          }
+          return {
+            identityByRowKey,
+            asOfMsByRowKey,
+            usageByRowKey,
+          };
+        });
+      };
+
+      try {
+        // Reuse the detail quota-snapshot coordination for Claude, Antigravity,
+        // Codex, and quota-capable generic plugin list rows, keeping request
+        // volume bounded to the visible page and disjoint provider scopes.
+        const listSnapshotSyncRows = scopeRows.filter((row) => shouldSyncListQuotaSnapshots(row));
+        const effectiveListDefinitionsByRowKey = new Map(listQuotaWindowsByRowKey);
+        if (listSnapshotSyncRows.length > 0) {
+          const snapshotSync = await synchronizeAccountQuotaSnapshots(
+            listSnapshotSyncRows,
+            controller,
+            isCurrentRequest
+          );
+          if (!isCurrentRequest()) return;
+          if (snapshotSync) {
+            for (const row of listSnapshotSyncRows) {
+              const localDefinitions = quotaWindowDefinitionsByRowKey.get(row.selectionKey) ?? [];
+              const localListDefinitions =
+                localListQuotaWindowsByRowKey.get(row.selectionKey) ?? [];
+              const liveDisplayWindows =
+                quotaDisplayWindowsByRowKey.get(row.selectionKey) ??
+                localDefinitions.map((definition) => definition.display);
+              const snapshotWindows =
+                snapshotSync.windowsByRowKey.get(row.selectionKey) ??
+                quotaSnapshotWindowsByRowKey.get(row.selectionKey) ??
+                [];
+              const isDegraded = snapshotSync.degradedRowKeys.has(row.selectionKey);
+              const shouldMarkSnapshotUnavailable =
+                isDegraded &&
+                (requiresConfirmedQuotaLifecycle(row.provider) || snapshotWindows.length > 0);
+              const merged = mergeQuotaSnapshotWindowsForRow(
+                row.provider,
+                localDefinitions,
+                snapshotWindows,
+                shouldMarkSnapshotUnavailable
+              );
+              const effectiveDefinitions = shouldMarkSnapshotUnavailable
+                ? merged.map((definition) => ({ ...definition, snapshotUnavailable: true }))
+                : merged;
+              effectiveListDefinitionsByRowKey.set(
+                row.selectionKey,
+                selectEffectiveListDefinitions(
+                  row,
+                  liveDisplayWindows,
+                  localDefinitions,
+                  localListDefinitions,
+                  effectiveDefinitions
+                )
+              );
+            }
+          }
+        }
+
+        if (!featureAvailability.requestMonitoringAvailable) {
+          if (!isCurrentRequest()) return;
+          setListWindowUsageState(null);
+          return;
+        }
+
+        const queryAsOfMs = Date.now();
+        const queryTargets = buildAccountWindowUsageTargetEntries(
+          scopeRows,
+          effectiveListDefinitionsByRowKey,
+          queryAsOfMs
+        );
+        if (queryTargets.length === 0) {
+          if (!isCurrentRequest()) return;
+          commitScopedUsage([], [], queryAsOfMs);
+          return;
+        }
+
+        const response = await monitoringAnalyticsApi.getAccountWindowUsage(
+          featureAvailability.managerServiceBase,
+          managementKey,
+          {
+            windows: queryTargets.map((entry) => entry.target),
+          },
+          controller.signal
+        );
+        if (!isCurrentRequest()) return;
+        commitScopedUsage(queryTargets, response.items ?? [], queryAsOfMs);
+      } catch {
+        // Keep the last successful usage while this refresh fails. The existing
+        // target-range and identity filters still reject changed credentials or
+        // quota cycles, so stale scope data cannot resurface.
+      } finally {
+        if (reqIdRef.current === requestId && abortRef.current === controller) {
+          abortRef.current = null;
         }
       }
-    }
-  }, [
-    featureAvailability.checking,
-    featureAvailability.managerServiceBase,
-    featureAvailability.requestMonitoringAvailable,
-    listQuotaWindowsByRowKey,
-    listWindowUsageIdentityByRowKey,
-    localListQuotaWindowsByRowKey,
-    managementKey,
-    managerStorageAvailable,
-    mergeQuotaSnapshotWindowsForRow,
-    pageRows,
-    quotaDisplayWindowsByRowKey,
-    quotaSnapshotWindowsByRowKey,
-    quotaWindowDefinitionsByRowKey,
-    selectEffectiveListDefinitions,
-    synchronizeAccountQuotaSnapshots,
-  ]);
+    },
+    [
+      featureAvailability.checking,
+      featureAvailability.managerServiceBase,
+      featureAvailability.requestMonitoringAvailable,
+      listQuotaWindowsByRowKey,
+      listWindowUsageIdentityByRowKey,
+      localListQuotaWindowsByRowKey,
+      managementKey,
+      managerStorageAvailable,
+      mergeQuotaSnapshotWindowsForRow,
+      pageRows.length,
+      quotaDisplayWindowsByRowKey,
+      quotaSnapshotWindowsByRowKey,
+      quotaWindowDefinitionsByRowKey,
+      selectEffectiveListDefinitions,
+      shouldSyncListQuotaSnapshots,
+      synchronizeAccountQuotaSnapshots,
+    ]
+  );
 
   useEffect(() => {
     if (activeView !== 'accounts') {
@@ -10383,12 +10489,116 @@ export function AccountsPage() {
       listWindowUsageReqIdRef.current += 1;
       listWindowUsageAbortRef.current?.abort();
       listWindowUsageAbortRef.current = null;
+      listCodexSnapshotReadyKeyRef.current = null;
+      listCodexSnapshotReqIdRef.current += 1;
+      listCodexSnapshotAbortRef.current?.abort();
+      listCodexSnapshotAbortRef.current = null;
       return;
     }
-    if (listWindowUsageAutoLoadKeyRef.current === listWindowUsageAutoLoadKey) return;
-    listWindowUsageAutoLoadKeyRef.current = listWindowUsageAutoLoadKey;
-    void loadListWindowUsage();
-  }, [activeView, listWindowUsageAutoLoadKey, loadListWindowUsage]);
+    if (!managerStorageAvailable || pageRows.length === 0) {
+      listWindowUsageAutoLoadKeyRef.current = null;
+      listWindowUsageReqIdRef.current += 1;
+      listWindowUsageAbortRef.current?.abort();
+      listWindowUsageAbortRef.current = null;
+      listCodexSnapshotReadyKeyRef.current = null;
+      listCodexSnapshotReqIdRef.current += 1;
+      listCodexSnapshotAbortRef.current?.abort();
+      listCodexSnapshotAbortRef.current = null;
+      if (!featureAvailability.checking) {
+        setListWindowUsageState(null);
+      }
+      return;
+    }
+    setListWindowUsageState((prev) => {
+      if (!prev) return prev;
+      let hasOffPageKey = false;
+      prev.identityByRowKey.forEach((_value, key) => {
+        if (!currentPageRowKeySet.has(key)) hasOffPageKey = true;
+      });
+      if (!hasOffPageKey) {
+        prev.asOfMsByRowKey.forEach((_value, key) => {
+          if (!currentPageRowKeySet.has(key)) hasOffPageKey = true;
+        });
+      }
+      if (!hasOffPageKey) {
+        prev.usageByRowKey.forEach((_value, key) => {
+          if (!currentPageRowKeySet.has(key)) hasOffPageKey = true;
+        });
+      }
+      if (!hasOffPageKey) return prev;
+      const identityByRowKey = new Map<string, string>();
+      const asOfMsByRowKey = new Map<string, number>();
+      const usageByRowKey = new Map<string, Map<string, MonitoringAccountWindowUsageItem>>();
+      prev.identityByRowKey.forEach((value, key) => {
+        if (currentPageRowKeySet.has(key)) identityByRowKey.set(key, value);
+      });
+      prev.asOfMsByRowKey.forEach((value, key) => {
+        if (currentPageRowKeySet.has(key)) asOfMsByRowKey.set(key, value);
+      });
+      prev.usageByRowKey.forEach((value, key) => {
+        if (currentPageRowKeySet.has(key)) usageByRowKey.set(key, value);
+      });
+      return { identityByRowKey, asOfMsByRowKey, usageByRowKey };
+    });
+
+    if (nonCodexPageRows.length === 0) {
+      listWindowUsageAutoLoadKeyRef.current = null;
+      listWindowUsageReqIdRef.current += 1;
+      listWindowUsageAbortRef.current?.abort();
+      listWindowUsageAbortRef.current = null;
+    }
+    if (codexPageRows.length === 0) {
+      listCodexSnapshotReadyKeyRef.current = null;
+      listCodexSnapshotReqIdRef.current += 1;
+      listCodexSnapshotAbortRef.current?.abort();
+      listCodexSnapshotAbortRef.current = null;
+    }
+
+    if (loading || quotaRefreshing) return;
+
+    if (
+      nonCodexPageRows.length > 0 &&
+      listWindowUsageAutoLoadKeyRef.current !== nonCodexListAutoLoadKey
+    ) {
+      listWindowUsageAutoLoadKeyRef.current = nonCodexListAutoLoadKey;
+      void runScopedListWindowUsage(
+        nonCodexPageRows,
+        listWindowUsageReqIdRef,
+        listWindowUsageAbortRef
+      );
+    }
+
+    const codexHeaderSnapshotsReady =
+      !canLoadHeaderSnapshots || headerSnapshotLoadedKey === headerSnapshotLoadKey;
+    if (
+      codexPageRows.length > 0 &&
+      codexHeaderSnapshotsReady &&
+      listCodexSnapshotReadyKeyRef.current !== codexListAutoLoadKey
+    ) {
+      listCodexSnapshotReadyKeyRef.current = codexListAutoLoadKey;
+      void runScopedListWindowUsage(
+        codexPageRows,
+        listCodexSnapshotReqIdRef,
+        listCodexSnapshotAbortRef
+      );
+    }
+  }, [
+    activeView,
+    canLoadHeaderSnapshots,
+    codexListAutoLoadKey,
+    codexPageRows,
+    currentPageRowKeySet,
+    featureAvailability.checking,
+    headerSnapshotLoadKey,
+    headerSnapshotLoadedKey,
+    loading,
+    managerStorageAvailable,
+    nonCodexListAutoLoadKey,
+    nonCodexPageRows,
+    pageRows.length,
+    quotaRefreshing,
+    runScopedListWindowUsage,
+  ]);
   const hasPendingCodexResetIntent = useCallback(
     (row: AccountRow | null): boolean => {
       if (!row || row.provider !== CODEX_CONFIG.type || row.runtimeOnly) return false;

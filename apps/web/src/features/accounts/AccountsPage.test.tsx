@@ -16186,7 +16186,7 @@ describe('AccountsPage replacement flows', () => {
         windows: [],
       },
     };
-    vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValueOnce({
+    vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue({
       generated_at_ms: Date.now(),
       items: [
         {
@@ -25917,6 +25917,1731 @@ describe('AccountsPage replacement flows', () => {
         renderer.unmount();
       });
     });
+
+    it('restores persisted generic bucket description on the list page without opening the detail drawer', async () => {
+      const pluginFile: AuthFileItem = {
+        name: 'workbuddy-list.json',
+        type: 'workbuddy-cn',
+        provider: 'workbuddy-cn',
+        auth_index: 'auth-wb-list',
+        email: 'wb-list@example.com',
+        supports_quota: true,
+        quota_provider: 'workbuddy-cn',
+        quota_plugin_id: 'workbuddy-quota',
+      };
+      const selectionKey = getAuthFileSelectionKey(pluginFile);
+      const observedAtMs = Date.now() - 60_000;
+      mocks.files = [pluginFile];
+      mocks.authFilesList.mockResolvedValue({ files: [pluginFile] });
+      mocks.location = {
+        pathname: '/accounts',
+        search: '',
+      };
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: 'http://manager.local:18317',
+        requestMonitoringAvailable: true,
+        serverCodexInspectionAvailable: false,
+      };
+      mocks.quotaState.genericQuota = {};
+      vi.mocked(accountQuotaSnapshotApi.write).mockClear();
+      vi.mocked(accountQuotaSnapshotApi.query).mockClear();
+      vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue({
+        generated_at_ms: Date.now(),
+        items: [
+          {
+            row_key: selectionKey,
+            account_key: 'workbuddy-cn:auth-wb-list',
+            provider: 'workbuddy-cn',
+            windows: [
+              {
+                provider_window_id: 'generic:bucket:default:id=total-credits',
+                window_label: '总积分',
+                description: '745 / 838 积分',
+                window_kind: 'unknown',
+                window_mode: 'unknown',
+                model_scope_kind: 'all',
+                source: 'api_query',
+                observed_at_ms: observedAtMs,
+                boundary_accuracy: 'unknown',
+                used_percent: 11.42,
+                remaining_percent: 88.58,
+                stale: false,
+                availability: 'active',
+              },
+            ],
+          },
+        ],
+      });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      await flushPromises();
+
+      expect(accountQuotaSnapshotApi.write).not.toHaveBeenCalled();
+      expect(accountQuotaSnapshotApi.query).toHaveBeenCalledTimes(1);
+      const pluginCard = findAccountCardByKey(renderer, selectionKey);
+      const bucketWindow = pluginCard.findByProps({
+        'data-account-quota-window': 'generic:bucket:default:id=total-credits',
+      });
+      expect(readText(bucketWindow)).toContain('总积分');
+      expect(readText(bucketWindow)).toContain('745 / 838 积分');
+      expect(String(bucketWindow.props.title ?? '')).toContain('745 / 838 积分');
+      expect(renderer.root.findAllByProps({ 'data-detail-tab': 'quota' })).toHaveLength(0);
+
+      await act(async () => {
+        renderer.unmount();
+      });
+    });
+
+    it('suppresses sliding reset countdowns for idle Codex 0% rows on the list page without opening the detail drawer', async () => {
+      const nowMs = Date.now();
+      const fiveHourResetAtMs = nowMs + 5 * 3600 * 1000;
+      const weeklyResetAtMs = nowMs + 7 * 24 * 3600 * 1000;
+      const codexFile = makeCodexFile(
+        'codex-idle-list.json',
+        'auth-codex-idle-list',
+        'idle-list@example.com'
+      );
+      const selectionKey = getAuthFileSelectionKey(codexFile);
+      mocks.files = [codexFile];
+      mocks.authFilesList.mockResolvedValue({ files: [codexFile] });
+      mocks.location = {
+        pathname: '/accounts',
+        search: '',
+      };
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: 'http://manager.local:18317',
+        requestMonitoringAvailable: true,
+        serverCodexInspectionAvailable: false,
+      };
+      mocks.quotaState.codexQuota = buildCredentialScopedQuotaRecord(codexFile, {
+        status: 'success',
+        windows: [
+          {
+            id: 'five-hour',
+            label: '5h',
+            usedPercent: 0,
+            resetLabel: new Date(fiveHourResetAtMs).toISOString(),
+            resetAtMs: fiveHourResetAtMs,
+            resetAccuracy: 'exact',
+            limitWindowSeconds: 5 * 3600,
+            modelScope: CODEX_MAIN_SCOPE,
+          },
+          {
+            id: 'weekly',
+            label: 'Weekly',
+            usedPercent: 0,
+            resetLabel: new Date(weeklyResetAtMs).toISOString(),
+            resetAtMs: weeklyResetAtMs,
+            resetAccuracy: 'exact',
+            limitWindowSeconds: 7 * 24 * 3600,
+            modelScope: CODEX_MAIN_SCOPE,
+          },
+        ],
+      });
+      vi.mocked(accountQuotaSnapshotApi.query).mockClear();
+      vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue({
+        generated_at_ms: nowMs,
+        items: [
+          {
+            row_key: selectionKey,
+            account_key: selectionKey,
+            provider: 'codex',
+            windows: [
+              {
+                provider_window_id: 'five-hour',
+                window_kind: 'five_hour',
+                window_mode: 'fixed',
+                model_scope_kind: 'all',
+                source: 'inspection',
+                observed_at_ms: nowMs,
+                boundary_accuracy: 'exact',
+                cycle_start_ms: nowMs,
+                cycle_end_ms: fiveHourResetAtMs,
+                duration_seconds: 5 * 3600,
+                used_percent: 0,
+                remaining_percent: 100,
+                stale: false,
+                availability: 'active',
+                logical_window_id: 1,
+                current_cycle: undefined,
+              },
+              {
+                provider_window_id: 'weekly',
+                window_kind: 'weekly',
+                window_mode: 'fixed',
+                model_scope_kind: 'all',
+                source: 'inspection',
+                observed_at_ms: nowMs,
+                boundary_accuracy: 'exact',
+                cycle_start_ms: nowMs,
+                cycle_end_ms: weeklyResetAtMs,
+                duration_seconds: 7 * 24 * 3600,
+                used_percent: 0,
+                remaining_percent: 100,
+                stale: false,
+                availability: 'active',
+                logical_window_id: 2,
+                current_cycle: undefined,
+              },
+            ],
+          },
+        ],
+      });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      await flushPromises();
+
+      expect(accountQuotaSnapshotApi.query).toHaveBeenCalledTimes(1);
+      const codexCard = findAccountCardByKey(renderer, selectionKey);
+      const fiveHourCard = codexCard.findByProps({
+        'data-account-quota-window': 'five-hour',
+      });
+      const weeklyCard = codexCard.findByProps({
+        'data-account-quota-window': 'weekly',
+      });
+      expect(readText(fiveHourCard)).toBe('5hRem100%');
+      expect(readText(weeklyCard)).toBe('WeeklyRem100%');
+      expect(String(fiveHourCard.props.title ?? '')).not.toContain('accounts.col_reset');
+      expect(String(weeklyCard.props.title ?? '')).not.toContain('accounts.col_reset');
+      expect(renderer.root.findAllByProps({ 'data-detail-tab': 'quota' })).toHaveLength(0);
+
+      await act(async () => {
+        renderer.unmount();
+      });
+    });
+
+    it('restores persisted generic bucket description on the list page when monitoring collection is disabled', async () => {
+      const pluginFile: AuthFileItem = {
+        name: 'workbuddy-storage-only.json',
+        type: 'workbuddy-cn',
+        provider: 'workbuddy-cn',
+        auth_index: 'auth-wb-storage-only',
+        email: 'wb-storage-only@example.com',
+        supports_quota: true,
+        quota_provider: 'workbuddy-cn',
+        quota_plugin_id: 'workbuddy-quota',
+      };
+      const selectionKey = getAuthFileSelectionKey(pluginFile);
+      const observedAtMs = Date.now() - 60_000;
+      mocks.files = [pluginFile];
+      mocks.authFilesList.mockResolvedValue({ files: [pluginFile] });
+      mocks.location = { pathname: '/accounts', search: '' };
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: 'http://manager.local:18317',
+        requestMonitoringAvailable: false,
+        serverCodexInspectionAvailable: false,
+      };
+      mocks.quotaState.genericQuota = {};
+      mocks.getAccountWindowUsage.mockClear();
+      vi.mocked(accountQuotaSnapshotApi.query).mockClear();
+      vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue({
+        generated_at_ms: Date.now(),
+        items: [
+          {
+            row_key: selectionKey,
+            account_key: 'workbuddy-cn:auth-wb-storage-only',
+            provider: 'workbuddy-cn',
+            windows: [
+              {
+                provider_window_id: 'generic:bucket:default:id=total-credits',
+                window_label: '总积分',
+                description: '745 / 838 积分',
+                window_kind: 'unknown',
+                window_mode: 'unknown',
+                model_scope_kind: 'all',
+                source: 'api_query',
+                observed_at_ms: observedAtMs,
+                boundary_accuracy: 'unknown',
+                used_percent: 11.42,
+                remaining_percent: 88.58,
+                stale: false,
+                availability: 'active',
+              },
+            ],
+          },
+        ],
+      });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      await flushPromises();
+
+      expect(accountQuotaSnapshotApi.query).toHaveBeenCalledTimes(1);
+      expect(mocks.getAccountWindowUsage).not.toHaveBeenCalled();
+      const pluginCard = findAccountCardByKey(renderer, selectionKey);
+      expect(readText(pluginCard)).toContain('总积分');
+      expect(readText(pluginCard)).toContain('745 / 838 积分');
+
+      await act(async () => {
+        renderer.unmount();
+      });
+    });
+
+    it('preserves live Codex list forecast when snapshot query fails without cached snapshots', async () => {
+      const nowMs = Date.now();
+      const fiveHourResetAtMs = nowMs + 3 * 3600 * 1000;
+      const codexFile = makeCodexFile(
+        'codex-live-forecast.json',
+        'auth-codex-live-forecast',
+        'live-forecast@example.com'
+      );
+      const selectionKey = getAuthFileSelectionKey(codexFile);
+      mocks.files = [codexFile];
+      mocks.authFilesList.mockResolvedValue({ files: [codexFile] });
+      mocks.location = { pathname: '/accounts', search: '' };
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: 'http://manager.local:18317',
+        requestMonitoringAvailable: true,
+        serverCodexInspectionAvailable: false,
+      };
+      mocks.quotaState.codexQuota = buildCredentialScopedQuotaRecord(codexFile, {
+        status: 'success',
+        fetchedAtMs: nowMs,
+        windows: [
+          {
+            id: 'five-hour',
+            label: '5h',
+            usedPercent: 40,
+            resetLabel: new Date(fiveHourResetAtMs).toISOString(),
+            resetAtMs: fiveHourResetAtMs,
+            resetAccuracy: 'exact',
+            limitWindowSeconds: 5 * 3600,
+            modelScope: CODEX_MAIN_SCOPE,
+          },
+        ],
+      });
+      vi.mocked(accountQuotaSnapshotApi.query).mockRejectedValueOnce(
+        new Error('snapshot query failed')
+      );
+      mocks.getAccountWindowUsage.mockImplementation(async (_base, _key, request) => ({
+        generated_at_ms: nowMs,
+        items: request.windows.map((w) => ({
+          request_key: w.request_key,
+          row_key: w.row_key,
+          window_key: w.window_key,
+          provider_window_id: w.provider_window_id,
+          period: w.period,
+          from_ms: w.from_ms,
+          to_ms: w.to_ms,
+          matched: true,
+          total_requests: 20,
+          success_calls: 20,
+          failure_calls: 0,
+          total_tokens: 1_000_000,
+          total_cost: 4.0,
+          success_rate: 1,
+          last_seen_ms: nowMs - 1_000,
+          scope_match_status: 'complete',
+          unmatched_requests: 0,
+          sync_status: 'ready',
+        })),
+      }));
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      await flushPromises();
+
+      const codexCard = findAccountCardByKey(renderer, selectionKey);
+      const fiveHourCard = codexCard.findByProps({ 'data-account-quota-window': 'five-hour' });
+      expect(readText(fiveHourCard)).toContain('$10.00');
+      expect(readText(fiveHourCard)).toContain('$4.00');
+
+      await act(async () => {
+        renderer.unmount();
+      });
+    });
+
+    it('coalesces staggered batch quota refreshes into one list snapshot sync on completion', async () => {
+      const pluginA: AuthFileItem = {
+        name: 'workbuddy-a.json',
+        type: 'workbuddy-cn',
+        provider: 'workbuddy-cn',
+        auth_index: 'auth-wb-a',
+        email: 'wb-a@example.com',
+        supports_quota: true,
+        quota_provider: 'workbuddy-cn',
+        quota_plugin_id: 'workbuddy-quota',
+      };
+      const pluginB: AuthFileItem = {
+        name: 'workbuddy-b.json',
+        type: 'workbuddy-cn',
+        provider: 'workbuddy-cn',
+        auth_index: 'auth-wb-b',
+        email: 'wb-b@example.com',
+        supports_quota: true,
+        quota_provider: 'workbuddy-cn',
+        quota_plugin_id: 'workbuddy-quota',
+      };
+      mocks.files = [pluginA, pluginB];
+      mocks.authFilesList.mockResolvedValue({ files: [pluginA, pluginB] });
+      mocks.location = { pathname: '/accounts', search: '' };
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: 'http://manager.local:18317',
+        requestMonitoringAvailable: true,
+        serverCodexInspectionAvailable: false,
+      };
+      mocks.quotaState.genericQuota = {
+        ...buildCredentialScopedQuotaRecord(pluginA, {
+          status: 'success',
+          pluginId: 'workbuddy-quota',
+          provider: 'workbuddy-cn',
+          fetchedAtMs: Date.now() - 60_000,
+          groups: [
+            {
+              displayName: '',
+              buckets: [
+                {
+                  id: 'credits',
+                  window: '总积分',
+                  remainingFraction: 0.8,
+                  description: '800 / 1000 积分',
+                },
+              ],
+            },
+          ],
+          summary: [],
+        }),
+        ...buildCredentialScopedQuotaRecord(pluginB, {
+          status: 'success',
+          pluginId: 'workbuddy-quota',
+          provider: 'workbuddy-cn',
+          fetchedAtMs: Date.now() - 60_000,
+          groups: [
+            {
+              displayName: '',
+              buckets: [
+                {
+                  id: 'credits',
+                  window: '总积分',
+                  remainingFraction: 0.8,
+                  description: '800 / 1000 积分',
+                },
+              ],
+            },
+          ],
+          summary: [],
+        }),
+      };
+      vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue({
+        generated_at_ms: Date.now(),
+        items: [],
+      });
+
+      mocks.quotaState.setGenericQuota.mockImplementation((updater) => {
+        mocks.quotaState.genericQuota =
+          typeof updater === 'function' ? updater(mocks.quotaState.genericQuota) : updater;
+      });
+      let resolveA!: (value: unknown) => void;
+      let resolveB!: (value: unknown) => void;
+      const deferredA = {
+        promise: new Promise<unknown>((resolve) => {
+          resolveA = resolve;
+        }),
+        resolve: (value: unknown) => resolveA(value),
+      };
+      const deferredB = {
+        promise: new Promise<unknown>((resolve) => {
+          resolveB = resolve;
+        }),
+        resolve: (value: unknown) => resolveB(value),
+      };
+      mocks.fetchPluginQuota
+        .mockImplementationOnce(() => deferredA.promise)
+        .mockImplementationOnce(() => deferredB.promise);
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      await flushPromises();
+
+      vi.mocked(accountQuotaSnapshotApi.query).mockClear();
+      const refreshQuotaBtn = renderer.root
+        .findAllByType(Button)
+        .find((btn) => readText(btn.props.children).includes('accounts.refresh_quota'));
+      if (!refreshQuotaBtn) throw new Error('Refresh quota button not found');
+
+      await act(async () => {
+        refreshQuotaBtn.props.onClick();
+        await Promise.resolve();
+      });
+
+      await act(async () => {
+        deferredA.resolve({
+          groups: [
+            {
+              displayName: '',
+              buckets: [
+                {
+                  id: 'credits',
+                  window: '总积分',
+                  remainingFraction: 0.8,
+                  description: '799 / 1000 积分',
+                },
+              ],
+            },
+          ],
+          summary: [],
+        });
+        await Promise.resolve();
+      });
+      await flushPromises();
+      expect(accountQuotaSnapshotApi.query).not.toHaveBeenCalled();
+
+      await act(async () => {
+        deferredB.resolve({
+          groups: [
+            {
+              displayName: '',
+              buckets: [
+                {
+                  id: 'credits',
+                  window: '总积分',
+                  remainingFraction: 0.8,
+                  description: '798 / 1000 积分',
+                },
+              ],
+            },
+          ],
+          summary: [],
+        });
+        await Promise.resolve();
+      });
+      await flushPromises();
+      await flushPromises();
+
+      expect(accountQuotaSnapshotApi.query).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        renderer.unmount();
+      });
+    });
+
+    it.each(['resolved', 'rejected'] as const)(
+      'does not delay or duplicate a deep-linked Claude sync on a mixed page when Codex headers are deferred and %s',
+      async (headerOutcome) => {
+        const nowMs = Date.now();
+        const claudeFile: AuthFileItem = {
+          name: 'claude-mixed.json',
+          type: 'claude',
+          provider: 'claude',
+          auth_index: 'auth-claude-mixed',
+          email: 'claude-mixed@example.com',
+        };
+        const codexFile = makeCodexFile(
+          'codex-mixed.json',
+          'auth-codex-mixed',
+          'codex-mixed@example.com'
+        );
+        const claudeSelectionKey = getAuthFileSelectionKey(claudeFile);
+        const codexSelectionKey = getAuthFileSelectionKey(codexFile);
+        mocks.files = [claudeFile, codexFile];
+        mocks.authFilesList.mockResolvedValue({ files: [claudeFile, codexFile] });
+        mocks.location = {
+          pathname: '/accounts',
+          search: `?account=${encodeURIComponent(claudeSelectionKey)}&tab=quota`,
+        };
+        mocks.panelFeatureAvailability = {
+          checking: false,
+          managerServiceBase: 'http://manager.local:18317',
+          requestMonitoringAvailable: true,
+          serverCodexInspectionAvailable: false,
+        };
+
+        let resolveHeaders!: (value: HeaderSnapshotsResponseForTest) => void;
+        let rejectHeaders!: (reason?: unknown) => void;
+        const deferredHeaders = {
+          promise: new Promise<HeaderSnapshotsResponseForTest>((resolve, reject) => {
+            resolveHeaders = resolve;
+            rejectHeaders = reject;
+          }),
+          resolve: (value: HeaderSnapshotsResponseForTest) => resolveHeaders(value),
+          reject: (reason?: unknown) => rejectHeaders(reason),
+        };
+        mocks.getHeaderSnapshots.mockImplementationOnce(() => deferredHeaders.promise);
+        vi.mocked(accountQuotaSnapshotApi.query).mockClear();
+        vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue({
+          generated_at_ms: nowMs,
+          items: [],
+        });
+
+        const renderer = await renderAccountsPage();
+        await flushPromises();
+        await flushPromises();
+
+        expect(accountQuotaSnapshotApi.query).toHaveBeenCalledTimes(1);
+        const firstQueryAccounts =
+          vi.mocked(accountQuotaSnapshotApi.query).mock.calls[0]?.[2] ?? [];
+        expect(firstQueryAccounts.map((a) => a.row_key)).toEqual([claudeSelectionKey]);
+
+        await act(async () => {
+          if (headerOutcome === 'resolved') {
+            deferredHeaders.resolve({
+              from_ms: nowMs - 3_600_000,
+              to_ms: nowMs,
+              generated_at_ms: nowMs,
+              items: [],
+            });
+          } else {
+            deferredHeaders.reject(new Error('header snapshots failed'));
+          }
+          await Promise.resolve();
+        });
+        await flushPromises();
+        await flushPromises();
+
+        expect(accountQuotaSnapshotApi.query).toHaveBeenCalledTimes(2);
+        const secondQueryAccounts =
+          vi.mocked(accountQuotaSnapshotApi.query).mock.calls[1]?.[2] ?? [];
+        expect(secondQueryAccounts.map((a) => a.row_key)).toEqual([codexSelectionKey]);
+
+        await act(async () => {
+          renderer.unmount();
+        });
+      }
+    );
+
+    it.each(['nonCodexFirst', 'codexFirst'] as const)(
+      'preserves current-window usage on a mixed Claude and Codex list page regardless of completion order (%s)',
+      async (completionOrder) => {
+        let fakeNowMs = 1_760_000_000_000;
+        const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeNowMs);
+        try {
+          const fiveHourResetAtMs = fakeNowMs + 4 * 3600 * 1000;
+          const claudeFile: AuthFileItem = {
+            name: 'claude-mixed-usage.json',
+            type: 'claude',
+            provider: 'claude',
+            auth_index: 'auth-claude-mixed-usage',
+            email: 'claude-mixed-usage@example.com',
+          };
+          const codexFile = makeCodexFile(
+            'codex-mixed-usage.json',
+            'auth-codex-mixed-usage',
+            'codex-mixed-usage@example.com'
+          );
+          const claudeSelectionKey = getAuthFileSelectionKey(claudeFile);
+          const codexSelectionKey = getAuthFileSelectionKey(codexFile);
+          mocks.files = [claudeFile, codexFile];
+          mocks.authFilesList.mockResolvedValue({ files: [claudeFile, codexFile] });
+          mocks.location = {
+            pathname: '/accounts',
+            search: '?layout=grid',
+          };
+          mocks.panelFeatureAvailability = {
+            checking: false,
+            managerServiceBase: 'http://manager.local:18317',
+            requestMonitoringAvailable: true,
+            serverCodexInspectionAvailable: false,
+          };
+          mocks.quotaState.claudeQuota = buildCredentialScopedQuotaRecord(claudeFile, {
+            status: 'success',
+            fetchedAtMs: fakeNowMs - 30_000,
+            quotaInventoryObserved: true,
+            windows: [
+              {
+                id: 'five-hour',
+                label: '5 hours',
+                usedPercent: 30,
+                resetLabel: new Date(fiveHourResetAtMs).toISOString(),
+                resetAtMs: fiveHourResetAtMs,
+                resetAccuracy: 'exact',
+                limitWindowSeconds: 5 * 3600,
+              },
+            ],
+          });
+          mocks.quotaState.codexQuota = buildCredentialScopedQuotaRecord(codexFile, {
+            status: 'success',
+            fetchedAtMs: fakeNowMs - 30_000,
+            quotaInventoryObserved: true,
+            windows: [
+              {
+                id: 'five-hour',
+                label: '5 hours',
+                usedPercent: 45,
+                resetLabel: new Date(fiveHourResetAtMs).toISOString(),
+                resetAtMs: fiveHourResetAtMs,
+                resetAccuracy: 'exact',
+                limitWindowSeconds: 5 * 3600,
+                modelScope: CODEX_MAIN_SCOPE,
+              },
+            ],
+          });
+
+          let resolveHeaders!: (value: HeaderSnapshotsResponseForTest) => void;
+          const deferredHeaders = new Promise<HeaderSnapshotsResponseForTest>((resolve) => {
+            resolveHeaders = resolve;
+          });
+          mocks.getHeaderSnapshots.mockImplementationOnce(() => deferredHeaders);
+          const fiveHourStartMs = fiveHourResetAtMs - 5 * 3600 * 1000;
+          vi.mocked(accountQuotaSnapshotApi.query).mockClear();
+          vi.mocked(accountQuotaSnapshotApi.query).mockImplementation(async (_base, _key, accounts) => ({
+            generated_at_ms: fakeNowMs,
+            items: accounts
+              .filter((account) => account.row_key === claudeSelectionKey)
+              .map((account) => ({
+                row_key: account.row_key,
+                account_key: 'claude:auth-claude-mixed-usage',
+                provider: 'claude',
+                windows: [
+                  {
+                    provider_window_id: 'five-hour',
+                    window_label: '5 hours',
+                    window_kind: 'five_hour',
+                    window_mode: 'fixed',
+                    model_scope_kind: 'all',
+                    source: 'api_query',
+                    observed_at_ms: fakeNowMs - 30_000,
+                    cycle_start_ms: fiveHourStartMs,
+                    cycle_end_ms: fiveHourResetAtMs,
+                    duration_seconds: 5 * 3600,
+                    boundary_accuracy: 'exact',
+                    used_percent: 30,
+                    remaining_percent: 70,
+                    stale: false,
+                    availability: 'active' as const,
+                    current_cycle: {
+                      id: 1,
+                      activation_id: 1,
+                      cycle_key: `five-hour:${fiveHourStartMs}`,
+                      state: 'active' as const,
+                      scheduled_start_ms: fiveHourStartMs,
+                      scheduled_end_ms: fiveHourResetAtMs,
+                      actual_start_ms: fiveHourStartMs,
+                      actual_end_ms: undefined,
+                      duration_seconds: 5 * 3600,
+                      boundary_accuracy: 'exact' as const,
+                      forecast_eligible: true,
+                    },
+                  },
+                ],
+              })),
+          }));
+          vi.mocked(accountQuotaSnapshotApi.write).mockClear();
+          vi.mocked(accountQuotaSnapshotApi.write).mockResolvedValue({
+            observed_at_ms: fakeNowMs,
+            items: [],
+          });
+
+          type UsageDeferred = {
+            request: AccountWindowUsageRequestForTest;
+            resolve: (value: AccountWindowUsageResponseForTest) => void;
+          };
+          let claudeUsageCall: UsageDeferred | null = null;
+          let codexUsageCall: UsageDeferred | null = null;
+          mocks.getAccountWindowUsage.mockReset();
+          mocks.getAccountWindowUsage.mockImplementation(
+            (_base, _key, request: AccountWindowUsageRequestForTest) =>
+              new Promise<AccountWindowUsageResponseForTest>((resolve) => {
+                const hasClaude = request.windows.some((w) => w.row_key === claudeSelectionKey);
+                const hasCodex = request.windows.some((w) => w.row_key === codexSelectionKey);
+                if (hasClaude) {
+                  claudeUsageCall = { request, resolve };
+                } else if (hasCodex) {
+                  codexUsageCall = { request, resolve };
+                } else {
+                  resolve({ generated_at_ms: fakeNowMs, items: [] });
+                }
+              })
+          );
+
+          const makeUsageResponse = (
+            request: AccountWindowUsageRequestForTest,
+            totalTokens: number,
+            totalCost: number
+          ): AccountWindowUsageResponseForTest => ({
+            generated_at_ms: fakeNowMs,
+            items: request.windows.map((w) => ({
+              request_key: w.request_key,
+              row_key: w.row_key,
+              window_key: w.window_key,
+              provider_window_id: w.provider_window_id,
+              period: w.period,
+              from_ms: w.from_ms,
+              to_ms: w.to_ms,
+              matched: true,
+              total_requests: 10,
+              success_calls: 10,
+              failure_calls: 0,
+              total_tokens: totalTokens,
+              total_cost: totalCost,
+              success_rate: 1,
+              last_seen_ms: fakeNowMs - 60_000,
+              scope_match_status: 'complete',
+              unmatched_requests: 0,
+              sync_status: 'ready',
+            })),
+          });
+
+          const renderer = await renderAccountsPage();
+          await flushPromises();
+          await flushPromises();
+          expect(claudeUsageCall).not.toBeNull();
+          expect(codexUsageCall).toBeNull();
+
+          // Advance clock before Codex scope queries so Claude and Codex have distinct asOfMs.
+          fakeNowMs += 10_000;
+          await act(async () => {
+            resolveHeaders({
+              from_ms: fakeNowMs - 3_600_000,
+              to_ms: fakeNowMs,
+              generated_at_ms: fakeNowMs,
+              items: [],
+            });
+            await Promise.resolve();
+          });
+          await flushPromises();
+          await flushPromises();
+          expect(codexUsageCall).not.toBeNull();
+
+          const resolveClaude = async () => {
+            await act(async () => {
+              claudeUsageCall!.resolve(
+                makeUsageResponse(claudeUsageCall!.request, 12_500, 1.25)
+              );
+              await Promise.resolve();
+            });
+            await flushPromises();
+          };
+          const resolveCodex = async () => {
+            await act(async () => {
+              codexUsageCall!.resolve(makeUsageResponse(codexUsageCall!.request, 34_500, 3.45));
+              await Promise.resolve();
+            });
+            await flushPromises();
+          };
+
+          if (completionOrder === 'nonCodexFirst') {
+            await resolveClaude();
+            await resolveCodex();
+          } else {
+            await resolveCodex();
+            await resolveClaude();
+          }
+
+          const claudeCard = findAccountCardByKey(renderer, claudeSelectionKey);
+          expect(readText(claudeCard)).toContain('$1.25');
+          expect(readText(claudeCard)).toContain('12.5K');
+
+          const codexCard = findAccountCardByKey(renderer, codexSelectionKey);
+          expect(readText(codexCard)).toContain('$3.45');
+          expect(readText(codexCard)).toContain('34.5K');
+
+          await act(async () => {
+            renderer.unmount();
+          });
+        } finally {
+          nowSpy.mockRestore();
+        }
+      }
+    );
+
+    it('does not re-query Claude when deferred Codex headers arrive with non-empty header evidence on a mixed page', async () => {
+      const nowMs = Date.now();
+      const fetchedAtMs = nowMs - 120_000;
+      const headerTimestampMs = nowMs - 15_000;
+      const claudeFile: AuthFileItem = {
+        name: 'claude-mixed-nonempty-header.json',
+        type: 'claude',
+        provider: 'claude',
+        auth_index: 'auth-claude-mixed-nonempty',
+        email: 'claude-mixed-nonempty@example.com',
+      };
+      const codexFile = {
+        ...makeCodexFile(
+          'codex-mixed-nonempty-header.json',
+          'auth-codex-mixed-nonempty',
+          'codex-mixed-nonempty@example.com'
+        ),
+        disabled: true,
+      } as AuthFileItem;
+      const claudeSelectionKey = getAuthFileSelectionKey(claudeFile);
+      const codexSelectionKey = getAuthFileSelectionKey(codexFile);
+      mocks.files = [claudeFile, codexFile];
+      mocks.authFilesList.mockResolvedValue({ files: [claudeFile, codexFile] });
+      mocks.location = {
+        pathname: '/accounts',
+        search: '',
+      };
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: 'http://manager.local:18317',
+        requestMonitoringAvailable: true,
+        serverCodexInspectionAvailable: false,
+      };
+      mocks.quotaState.codexQuota = buildCredentialScopedQuotaRecord(codexFile, {
+        status: 'success',
+        fetchedAtMs,
+        quotaInventoryObserved: false,
+        windows: [
+          {
+            id: 'weekly',
+            label: 'Weekly',
+            usedPercent: 20,
+            resetLabel: new Date(fetchedAtMs + 7 * 24 * 3600 * 1000).toISOString(),
+            resetAtMs: fetchedAtMs + 7 * 24 * 3600 * 1000,
+            resetAccuracy: 'exact',
+            limitWindowSeconds: 7 * 24 * 3600,
+            modelScope: CODEX_MAIN_SCOPE,
+          },
+        ],
+      });
+
+      let resolveHeaders!: (value: HeaderSnapshotsResponseForTest) => void;
+      const deferredHeaders = new Promise<HeaderSnapshotsResponseForTest>((resolve) => {
+        resolveHeaders = resolve;
+      });
+      mocks.getHeaderSnapshots.mockImplementationOnce(() => deferredHeaders);
+      vi.mocked(accountQuotaSnapshotApi.query).mockClear();
+      vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue({
+        generated_at_ms: nowMs,
+        items: [],
+      });
+      vi.mocked(accountQuotaSnapshotApi.write).mockClear();
+      vi.mocked(accountQuotaSnapshotApi.write).mockResolvedValue({
+        observed_at_ms: nowMs,
+        items: [],
+      });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      await flushPromises();
+
+      expect(accountQuotaSnapshotApi.query).toHaveBeenCalledTimes(1);
+      expect(
+        (vi.mocked(accountQuotaSnapshotApi.query).mock.calls[0]?.[2] ?? []).map((a) => a.row_key)
+      ).toEqual([claudeSelectionKey]);
+
+      await act(async () => {
+        resolveHeaders({
+          from_ms: headerTimestampMs - 1_000,
+          to_ms: headerTimestampMs,
+          generated_at_ms: headerTimestampMs,
+          items: [
+            {
+              event_hash: 'mixed-codex-newer-header',
+              timestamp_ms: headerTimestampMs,
+              model: CODEX_MAIN_MODEL,
+              auth_file_snapshot: 'codex-mixed-nonempty-header.json',
+              auth_index: 'auth-codex-mixed-nonempty',
+              account_snapshot: 'codex-mixed-nonempty@example.com',
+              auth_provider_snapshot: 'codex',
+              header_quota_used_percent: 80,
+              header_quota_recover_at_ms: headerTimestampMs + 5 * 3600 * 1000,
+            },
+          ],
+        });
+        await Promise.resolve();
+      });
+      await flushPromises();
+      await flushPromises();
+
+      expect(accountQuotaSnapshotApi.query).toHaveBeenCalledTimes(2);
+      expect(
+        (vi.mocked(accountQuotaSnapshotApi.query).mock.calls[1]?.[2] ?? []).map((a) => a.row_key)
+      ).toEqual([codexSelectionKey]);
+      const claudeQueryCalls = vi
+        .mocked(accountQuotaSnapshotApi.query)
+        .mock.calls.filter((call) =>
+          (call[2] ?? []).some((account) => account.row_key === claudeSelectionKey)
+        );
+      expect(claudeQueryCalls).toHaveLength(1);
+
+      const writeEntries = vi
+        .mocked(accountQuotaSnapshotApi.write)
+        .mock.calls.flatMap((call) => call[2] ?? []);
+      const headerWriteEntry = writeEntries.find(
+        (entry) =>
+          entry.provider === 'codex' && entry.observation?.source === 'response_header'
+      );
+      expect(headerWriteEntry).toBeDefined();
+      expect(headerWriteEntry?.windows).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            source: 'response_header',
+            used_percent: 80,
+          }),
+        ])
+      );
+
+      await act(async () => {
+        renderer.unmount();
+      });
+    });
+
+    it('does not re-query Claude or drop its usage when a mixed page reorders under quota sort after Codex headers arrive', async () => {
+      const nowMs = 1_760_000_000_000;
+      const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+      try {
+        const fetchedAtMs = nowMs - 120_000;
+        const headerTimestampMs = nowMs - 15_000;
+        const fiveHourResetAtMs = nowMs + 4 * 3600 * 1000;
+        const fiveHourStartMs = fiveHourResetAtMs - 5 * 3600 * 1000;
+        const claudeFile: AuthFileItem = {
+          name: 'claude-sort-reorder.json',
+          type: 'claude',
+          provider: 'claude',
+          auth_index: 'auth-claude-sort-reorder',
+          email: 'claude-sort-reorder@example.com',
+        };
+        const codexFile = makeCodexFile(
+          'codex-sort-reorder.json',
+          'auth-codex-sort-reorder',
+          'codex-sort-reorder@example.com'
+        );
+        const claudeSelectionKey = getAuthFileSelectionKey(claudeFile);
+        const codexSelectionKey = getAuthFileSelectionKey(codexFile);
+        mocks.files = [claudeFile, codexFile];
+        mocks.authFilesList.mockResolvedValue({ files: [claudeFile, codexFile] });
+        mocks.location = {
+          pathname: '/accounts',
+          search: '?layout=grid',
+        };
+        mocks.panelFeatureAvailability = {
+          checking: false,
+          managerServiceBase: 'http://manager.local:18317',
+          requestMonitoringAvailable: true,
+          serverCodexInspectionAvailable: false,
+        };
+        mocks.quotaState.claudeQuota = buildCredentialScopedQuotaRecord(claudeFile, {
+          status: 'success',
+          fetchedAtMs,
+          quotaInventoryObserved: true,
+          windows: [
+            {
+              id: 'five-hour',
+              label: '5 hours',
+              usedPercent: 50,
+              resetLabel: new Date(fiveHourResetAtMs).toISOString(),
+              resetAtMs: fiveHourResetAtMs,
+              resetAccuracy: 'exact',
+              limitWindowSeconds: 5 * 3600,
+            },
+          ],
+        });
+        mocks.quotaState.codexQuota = {};
+
+        let resolveHeaders!: (value: HeaderSnapshotsResponseForTest) => void;
+        const deferredHeaders = new Promise<HeaderSnapshotsResponseForTest>((resolve) => {
+          resolveHeaders = resolve;
+        });
+        mocks.getHeaderSnapshots.mockImplementationOnce(() => deferredHeaders);
+        vi.mocked(accountQuotaSnapshotApi.query).mockClear();
+        vi.mocked(accountQuotaSnapshotApi.query).mockImplementation(async (_base, _key, accounts) => ({
+          generated_at_ms: nowMs,
+          items: accounts
+            .filter((account) => account.row_key === claudeSelectionKey)
+            .map((account) => ({
+              row_key: account.row_key,
+              account_key: 'claude:auth-claude-sort-reorder',
+              provider: 'claude',
+              windows: [
+                {
+                  provider_window_id: 'five-hour',
+                  window_label: '5 hours',
+                  window_kind: 'five_hour',
+                  window_mode: 'fixed',
+                  model_scope_kind: 'all',
+                  source: 'api_query',
+                  observed_at_ms: fetchedAtMs,
+                  cycle_start_ms: fiveHourStartMs,
+                  cycle_end_ms: fiveHourResetAtMs,
+                  duration_seconds: 5 * 3600,
+                  boundary_accuracy: 'exact',
+                  used_percent: 50,
+                  remaining_percent: 50,
+                  stale: false,
+                  availability: 'active' as const,
+                  current_cycle: {
+                    id: 1,
+                    activation_id: 1,
+                    cycle_key: `five-hour:${fiveHourStartMs}`,
+                    state: 'active' as const,
+                    scheduled_start_ms: fiveHourStartMs,
+                    scheduled_end_ms: fiveHourResetAtMs,
+                    actual_start_ms: fiveHourStartMs,
+                    actual_end_ms: undefined,
+                    duration_seconds: 5 * 3600,
+                    boundary_accuracy: 'exact' as const,
+                    forecast_eligible: true,
+                  },
+                },
+              ],
+            })),
+        }));
+        vi.mocked(accountQuotaSnapshotApi.write).mockClear();
+        vi.mocked(accountQuotaSnapshotApi.write).mockResolvedValue({
+          observed_at_ms: nowMs,
+          items: [],
+        });
+        mocks.getAccountWindowUsage.mockReset();
+        mocks.getAccountWindowUsage.mockImplementation(
+          async (_base, _key, request: AccountWindowUsageRequestForTest) => ({
+            generated_at_ms: nowMs,
+            items: request.windows.map((w) => ({
+              request_key: w.request_key,
+              row_key: w.row_key,
+              window_key: w.window_key,
+              provider_window_id: w.provider_window_id,
+              period: w.period,
+              from_ms: w.from_ms,
+              to_ms: w.to_ms,
+              matched: true,
+              total_requests: 10,
+              success_calls: 10,
+              failure_calls: 0,
+              total_tokens: w.row_key === claudeSelectionKey ? 12_500 : 34_500,
+              total_cost: w.row_key === claudeSelectionKey ? 1.25 : 3.45,
+              success_rate: 1,
+              last_seen_ms: nowMs - 60_000,
+              scope_match_status: 'complete',
+              unmatched_requests: 0,
+              sync_status: 'ready',
+            })),
+          })
+        );
+
+        const renderer = await renderAccountsPage();
+        await flushPromises();
+        await flushPromises();
+
+        // Switch list sorting to quota so Codex (80% rem) vs Claude (50% rem) orders by quota.
+        await act(async () => {
+          findHostButtonByAriaLabel(
+            renderer,
+            'accounts.sort_label: accounts.col_recent'
+          ).props.onClick();
+        });
+        await act(async () => {
+          findHostButtonByText(renderer, 'accounts.col_quota').props.onClick();
+        });
+        await flushPromises();
+
+        const readRenderedOrder = () =>
+          renderer.root
+            .findAll((node) => typeof node.props['data-account-card'] === 'string')
+            .map((node) => String(node.props['data-account-card']));
+
+        const orderBeforeHeaders = readRenderedOrder();
+        expect(orderBeforeHeaders).toEqual([claudeSelectionKey, codexSelectionKey]);
+
+        const claudeCardBefore = findAccountCardByKey(renderer, claudeSelectionKey);
+        expect(readText(claudeCardBefore)).toContain('$1.25');
+        expect(readText(claudeCardBefore)).toContain('12.5K');
+
+        // Resolve Codex headers with 80% used (20% remaining), flipping quota order to [Claude, Codex].
+        await act(async () => {
+          resolveHeaders({
+            from_ms: headerTimestampMs - 1_000,
+            to_ms: headerTimestampMs,
+            generated_at_ms: headerTimestampMs,
+            items: [
+              {
+                event_hash: 'sort-reorder-codex-header',
+                timestamp_ms: headerTimestampMs,
+                model: CODEX_MAIN_MODEL,
+                auth_file_snapshot: 'codex-sort-reorder.json',
+                auth_index: 'auth-codex-sort-reorder',
+                account_snapshot: 'codex-sort-reorder@example.com',
+                auth_provider_snapshot: 'codex',
+                header_quota_used_percent: 20,
+                header_quota_recover_at_ms: headerTimestampMs + 5 * 3600 * 1000,
+              },
+            ],
+          });
+          await Promise.resolve();
+        });
+        await flushPromises();
+        await flushPromises();
+
+        const orderAfterHeaders = readRenderedOrder();
+        expect(orderAfterHeaders).toEqual([codexSelectionKey, claudeSelectionKey]);
+
+        const claudeQueryCalls = vi
+          .mocked(accountQuotaSnapshotApi.query)
+          .mock.calls.filter((call) =>
+            (call[2] ?? []).some((account) => account.row_key === claudeSelectionKey)
+          );
+        expect(claudeQueryCalls).toHaveLength(1);
+
+        const claudeUsageCalls = mocks.getAccountWindowUsage.mock.calls.filter((call) =>
+          (call[2]?.windows ?? []).some((w: { row_key?: string }) => w.row_key === claudeSelectionKey)
+        );
+        expect(claudeUsageCalls).toHaveLength(1);
+
+        const claudeCardAfter = findAccountCardByKey(renderer, claudeSelectionKey);
+        expect(readText(claudeCardAfter)).toContain('$1.25');
+        expect(readText(claudeCardAfter)).toContain('12.5K');
+
+        await act(async () => {
+          renderer.unmount();
+        });
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it('aborts in-flight list window usage requests when the visible page becomes empty so late responses cannot repopulate state', async () => {
+      const nowMs = 1_760_000_000_000;
+      const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+      try {
+        const fiveHourResetAtMs = nowMs + 4 * 3600 * 1000;
+        const fiveHourStartMs = fiveHourResetAtMs - 5 * 3600 * 1000;
+        const claudeFile: AuthFileItem = {
+          name: 'claude-empty-abort.json',
+          type: 'claude',
+          provider: 'claude',
+          auth_index: 'auth-claude-empty-abort',
+          email: 'claude-empty-abort@example.com',
+        };
+        const claudeSelectionKey = getAuthFileSelectionKey(claudeFile);
+        mocks.files = [claudeFile];
+        mocks.authFilesList.mockResolvedValue({ files: [claudeFile] });
+        mocks.location = {
+          pathname: '/accounts',
+          search: '?layout=grid',
+        };
+        mocks.panelFeatureAvailability = {
+          checking: false,
+          managerServiceBase: 'http://manager.local:18317',
+          requestMonitoringAvailable: true,
+          serverCodexInspectionAvailable: false,
+        };
+        mocks.quotaState.claudeQuota = buildCredentialScopedQuotaRecord(claudeFile, {
+          status: 'success',
+          fetchedAtMs: nowMs - 30_000,
+          quotaInventoryObserved: true,
+          windows: [
+            {
+              id: 'five-hour',
+              label: '5 hours',
+              usedPercent: 30,
+              resetLabel: new Date(fiveHourResetAtMs).toISOString(),
+              resetAtMs: fiveHourResetAtMs,
+              resetAccuracy: 'exact',
+              limitWindowSeconds: 5 * 3600,
+            },
+          ],
+        });
+        vi.mocked(accountQuotaSnapshotApi.query).mockClear();
+        vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue({
+          generated_at_ms: nowMs,
+          items: [
+            {
+              row_key: claudeSelectionKey,
+              account_key: 'claude:auth-claude-empty-abort',
+              provider: 'claude',
+              windows: [
+                {
+                  provider_window_id: 'five-hour',
+                  window_label: '5 hours',
+                  window_kind: 'five_hour',
+                  window_mode: 'fixed',
+                  model_scope_kind: 'all',
+                  source: 'api_query',
+                  observed_at_ms: nowMs - 30_000,
+                  cycle_start_ms: fiveHourStartMs,
+                  cycle_end_ms: fiveHourResetAtMs,
+                  duration_seconds: 5 * 3600,
+                  boundary_accuracy: 'exact',
+                  used_percent: 30,
+                  remaining_percent: 70,
+                  stale: false,
+                  availability: 'active' as const,
+                  current_cycle: {
+                    id: 1,
+                    activation_id: 1,
+                    state: 'active' as const,
+                    scheduled_start_ms: fiveHourStartMs,
+                    scheduled_end_ms: fiveHourResetAtMs,
+                    actual_start_ms: fiveHourStartMs,
+                    actual_end_ms: undefined,
+                    duration_seconds: 5 * 3600,
+                    boundary_accuracy: 'exact' as const,
+                    forecast_eligible: true,
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        vi.mocked(accountQuotaSnapshotApi.write).mockClear();
+        vi.mocked(accountQuotaSnapshotApi.write).mockResolvedValue({
+          observed_at_ms: nowMs,
+          items: [],
+        });
+
+        let firstRequest: AccountWindowUsageRequestForTest | null = null;
+        let firstSignal: AbortSignal | undefined;
+        let resolveFirstUsage!: (value: AccountWindowUsageResponseForTest) => void;
+        let usageCallCount = 0;
+        mocks.getAccountWindowUsage.mockReset();
+        mocks.getAccountWindowUsage.mockImplementation(
+          (
+            _base,
+            _key,
+            request: AccountWindowUsageRequestForTest,
+            signal?: AbortSignal
+          ) => {
+            usageCallCount += 1;
+            if (usageCallCount === 1) {
+              firstRequest = request;
+              firstSignal = signal;
+              return new Promise<AccountWindowUsageResponseForTest>((resolve) => {
+                resolveFirstUsage = resolve;
+              });
+            }
+            return new Promise<AccountWindowUsageResponseForTest>(() => {});
+          }
+        );
+
+        const renderer = await renderAccountsPage();
+        await flushPromises();
+        await flushPromises();
+        expect(usageCallCount).toBe(1);
+        expect(firstSignal?.aborted).toBe(false);
+
+        // Page becomes empty while the first window-usage request is still in flight.
+        mocks.files = [];
+        await act(async () => {
+          renderer.update(<AccountsPage />);
+          await Promise.resolve();
+        });
+        await flushPromises();
+        expect(firstSignal?.aborted).toBe(true);
+
+        // Late resolution of the aborted request must be ignored and never repopulate state.
+        await act(async () => {
+          resolveFirstUsage({
+            generated_at_ms: nowMs,
+            items: firstRequest!.windows.map((w) => ({
+              request_key: w.request_key,
+              row_key: w.row_key,
+              window_key: w.window_key,
+              provider_window_id: w.provider_window_id,
+              period: w.period,
+              from_ms: w.from_ms,
+              to_ms: w.to_ms,
+              matched: true,
+              total_requests: 99,
+              success_calls: 99,
+              failure_calls: 0,
+              total_tokens: 99_900,
+              total_cost: 9.99,
+              success_rate: 1,
+              last_seen_ms: nowMs - 60_000,
+              scope_match_status: 'complete',
+              unmatched_requests: 0,
+              sync_status: 'ready',
+            })),
+          });
+          await Promise.resolve();
+        });
+        await flushPromises();
+
+        // Restoring the row starts a fresh request and must NOT display stale $9.99 usage.
+        mocks.files = [claudeFile];
+        await act(async () => {
+          renderer.update(<AccountsPage />);
+          await Promise.resolve();
+        });
+        await flushPromises();
+        await flushPromises();
+        expect(usageCallCount).toBe(2);
+        const restoredCard = findAccountCardByKey(renderer, claudeSelectionKey);
+        expect(readText(restoredCard)).not.toContain('$9.99');
+        expect(readText(restoredCard)).not.toContain('99.9K');
+
+        await act(async () => {
+          renderer.unmount();
+        });
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it('preserves newly committed Codex usage when a mixed page changes from [Claude A, Codex B] to [Claude A, Codex C] while Claude A is still in flight', async () => {
+      let fakeNowMs = 1_760_000_000_000;
+      const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeNowMs);
+      try {
+        const fiveHourResetAtMs = fakeNowMs + 4 * 3600 * 1000;
+        const fiveHourStartMs = fiveHourResetAtMs - 5 * 3600 * 1000;
+        const claudeA: AuthFileItem = {
+          name: 'claude-membership-a.json',
+          type: 'claude',
+          provider: 'claude',
+          auth_index: 'auth-claude-membership-a',
+          email: 'claude-a@example.com',
+        };
+        const codexB = makeCodexFile(
+          'codex-membership-b.json',
+          'auth-codex-membership-b',
+          'codex-b@example.com'
+        );
+        const codexC = makeCodexFile(
+          'codex-membership-c.json',
+          'auth-codex-membership-c',
+          'codex-c@example.com'
+        );
+        const claudeAKey = getAuthFileSelectionKey(claudeA);
+        const codexBKey = getAuthFileSelectionKey(codexB);
+        const codexCKey = getAuthFileSelectionKey(codexC);
+
+        mocks.files = [claudeA, codexB];
+        mocks.authFilesList.mockResolvedValue({ files: [claudeA, codexB] });
+        mocks.location = {
+          pathname: '/accounts',
+          search: '?layout=grid',
+        };
+        mocks.panelFeatureAvailability = {
+          checking: false,
+          managerServiceBase: 'http://manager.local:18317',
+          requestMonitoringAvailable: true,
+          serverCodexInspectionAvailable: false,
+        };
+        mocks.quotaState.claudeQuota = buildCredentialScopedQuotaRecord(claudeA, {
+          status: 'success',
+          fetchedAtMs: fakeNowMs - 30_000,
+          quotaInventoryObserved: true,
+          windows: [
+            {
+              id: 'five-hour',
+              label: '5 hours',
+              usedPercent: 30,
+              resetLabel: new Date(fiveHourResetAtMs).toISOString(),
+              resetAtMs: fiveHourResetAtMs,
+              resetAccuracy: 'exact',
+              limitWindowSeconds: 5 * 3600,
+            },
+          ],
+        });
+        mocks.quotaState.codexQuota = {
+          ...buildCredentialScopedQuotaRecord(codexB, {
+            status: 'success',
+            fetchedAtMs: fakeNowMs - 30_000,
+            quotaInventoryObserved: true,
+            windows: [
+              {
+                id: 'five-hour',
+                label: '5 hours',
+                usedPercent: 40,
+                resetLabel: new Date(fiveHourResetAtMs).toISOString(),
+                resetAtMs: fiveHourResetAtMs,
+                resetAccuracy: 'exact',
+                limitWindowSeconds: 5 * 3600,
+                modelScope: CODEX_MAIN_SCOPE,
+              },
+            ],
+          }),
+          ...buildCredentialScopedQuotaRecord(codexC, {
+            status: 'success',
+            fetchedAtMs: fakeNowMs - 30_000,
+            quotaInventoryObserved: true,
+            windows: [
+              {
+                id: 'five-hour',
+                label: '5 hours',
+                usedPercent: 55,
+                resetLabel: new Date(fiveHourResetAtMs).toISOString(),
+                resetAtMs: fiveHourResetAtMs,
+                resetAccuracy: 'exact',
+                limitWindowSeconds: 5 * 3600,
+                modelScope: CODEX_MAIN_SCOPE,
+              },
+            ],
+          }),
+        };
+
+        mocks.getHeaderSnapshots.mockResolvedValue({
+          from_ms: fakeNowMs - 3_600_000,
+          to_ms: fakeNowMs,
+          generated_at_ms: fakeNowMs,
+          items: [],
+        });
+        vi.mocked(accountQuotaSnapshotApi.query).mockClear();
+        vi.mocked(accountQuotaSnapshotApi.query).mockImplementation(async (_base, _key, accounts) => ({
+          generated_at_ms: fakeNowMs,
+          items: accounts
+            .filter((account) => account.row_key === claudeAKey)
+            .map((account) => ({
+              row_key: account.row_key,
+              account_key: 'claude:auth-claude-membership-a',
+              provider: 'claude',
+              windows: [
+                {
+                  provider_window_id: 'five-hour',
+                  window_label: '5 hours',
+                  window_kind: 'five_hour',
+                  window_mode: 'fixed',
+                  model_scope_kind: 'all',
+                  source: 'api_query',
+                  observed_at_ms: fakeNowMs - 30_000,
+                  cycle_start_ms: fiveHourStartMs,
+                  cycle_end_ms: fiveHourResetAtMs,
+                  duration_seconds: 5 * 3600,
+                  boundary_accuracy: 'exact',
+                  used_percent: 30,
+                  remaining_percent: 70,
+                  stale: false,
+                  availability: 'active' as const,
+                  current_cycle: {
+                    id: 1,
+                    activation_id: 1,
+                    state: 'active' as const,
+                    scheduled_start_ms: fiveHourStartMs,
+                    scheduled_end_ms: fiveHourResetAtMs,
+                    actual_start_ms: fiveHourStartMs,
+                    actual_end_ms: undefined,
+                    duration_seconds: 5 * 3600,
+                    boundary_accuracy: 'exact' as const,
+                    forecast_eligible: true,
+                  },
+                },
+              ],
+            })),
+        }));
+        vi.mocked(accountQuotaSnapshotApi.write).mockClear();
+        vi.mocked(accountQuotaSnapshotApi.write).mockResolvedValue({
+          observed_at_ms: fakeNowMs,
+          items: [],
+        });
+
+        type ScopedUsageCall = {
+          request: AccountWindowUsageRequestForTest;
+          signal?: AbortSignal;
+          resolve: (value: AccountWindowUsageResponseForTest) => void;
+        };
+        let claudeACall: ScopedUsageCall | null = null;
+        let codexBCall: ScopedUsageCall | null = null;
+        let codexCCall: ScopedUsageCall | null = null;
+        mocks.getAccountWindowUsage.mockReset();
+        mocks.getAccountWindowUsage.mockImplementation(
+          (_base, _key, request: AccountWindowUsageRequestForTest, signal?: AbortSignal) =>
+            new Promise<AccountWindowUsageResponseForTest>((resolve) => {
+              if (request.windows.some((w) => w.row_key === claudeAKey)) {
+                claudeACall = { request, signal, resolve };
+              } else if (request.windows.some((w) => w.row_key === codexBKey)) {
+                codexBCall = { request, signal, resolve };
+              } else if (request.windows.some((w) => w.row_key === codexCKey)) {
+                codexCCall = { request, signal, resolve };
+              } else {
+                resolve({ generated_at_ms: fakeNowMs, items: [] });
+              }
+            })
+        );
+
+        const makeUsageResponse = (
+          request: AccountWindowUsageRequestForTest,
+          totalTokens: number,
+          totalCost: number
+        ): AccountWindowUsageResponseForTest => ({
+          generated_at_ms: fakeNowMs,
+          items: request.windows.map((w) => ({
+            request_key: w.request_key,
+            row_key: w.row_key,
+            window_key: w.window_key,
+            provider_window_id: w.provider_window_id,
+            period: w.period,
+            from_ms: w.from_ms,
+            to_ms: w.to_ms,
+            matched: true,
+            total_requests: 10,
+            success_calls: 10,
+            failure_calls: 0,
+            total_tokens: totalTokens,
+            total_cost: totalCost,
+            success_rate: 1,
+            last_seen_ms: fakeNowMs - 60_000,
+            scope_match_status: 'complete',
+            unmatched_requests: 0,
+            sync_status: 'ready',
+          })),
+        });
+
+        const renderer = await renderAccountsPage();
+        await flushPromises();
+        await flushPromises();
+        expect(claudeACall).not.toBeNull();
+        expect(codexBCall).not.toBeNull();
+        expect(claudeACall!.signal?.aborted).toBe(false);
+
+        // Change visible page from [Claude A, Codex B] to [Claude A, Codex C] while Claude A is in flight.
+        fakeNowMs += 10_000;
+        mocks.files = [claudeA, codexC];
+        await act(async () => {
+          renderer.update(<AccountsPage />);
+          await Promise.resolve();
+        });
+        await flushPromises();
+        await flushPromises();
+
+        expect(claudeACall!.signal?.aborted).toBe(false);
+        expect(codexBCall!.signal?.aborted).toBe(true);
+        expect(codexCCall).not.toBeNull();
+
+        // Commit Codex C FIRST, then resolve the earlier in-flight Claude A request SECOND.
+        await act(async () => {
+          codexCCall!.resolve(makeUsageResponse(codexCCall!.request, 45_600, 4.56));
+          await Promise.resolve();
+        });
+        await flushPromises();
+
+        await act(async () => {
+          claudeACall!.resolve(makeUsageResponse(claudeACall!.request, 12_500, 1.25));
+          await Promise.resolve();
+        });
+        await flushPromises();
+
+        const claudeACard = findAccountCardByKey(renderer, claudeAKey);
+        expect(readText(claudeACard)).toContain('$1.25');
+        expect(readText(claudeACard)).toContain('12.5K');
+
+        const codexCCard = findAccountCardByKey(renderer, codexCKey);
+        expect(readText(codexCCard)).toContain('$4.56');
+        expect(readText(codexCCard)).toContain('45.6K');
+
+        await act(async () => {
+          renderer.unmount();
+        });
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it('cancels an emptied partition immediately even while loading is true', async () => {
+      const nowMs = 1_760_000_000_000;
+      const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+      try {
+        const fiveHourResetAtMs = nowMs + 4 * 3600 * 1000;
+        const fiveHourStartMs = fiveHourResetAtMs - 5 * 3600 * 1000;
+        const claudeFile: AuthFileItem = {
+          name: 'claude-busy-cancel.json',
+          type: 'claude',
+          provider: 'claude',
+          auth_index: 'auth-claude-busy-cancel',
+          email: 'claude-busy@example.com',
+        };
+        const codexFile = makeCodexFile(
+          'codex-busy-cancel.json',
+          'auth-codex-busy-cancel',
+          'codex-busy@example.com'
+        );
+        const claudeKey = getAuthFileSelectionKey(claudeFile);
+        mocks.files = [claudeFile, codexFile];
+        mocks.authFilesList.mockResolvedValue({ files: [claudeFile, codexFile] });
+        mocks.location = {
+          pathname: '/accounts',
+          search: '?layout=grid',
+        };
+        mocks.panelFeatureAvailability = {
+          checking: false,
+          managerServiceBase: 'http://manager.local:18317',
+          requestMonitoringAvailable: true,
+          serverCodexInspectionAvailable: false,
+        };
+        mocks.quotaState.claudeQuota = buildCredentialScopedQuotaRecord(claudeFile, {
+          status: 'success',
+          fetchedAtMs: nowMs - 30_000,
+          quotaInventoryObserved: true,
+          windows: [
+            {
+              id: 'five-hour',
+              label: '5 hours',
+              usedPercent: 30,
+              resetLabel: new Date(fiveHourResetAtMs).toISOString(),
+              resetAtMs: fiveHourResetAtMs,
+              resetAccuracy: 'exact',
+              limitWindowSeconds: 5 * 3600,
+            },
+          ],
+        });
+        vi.mocked(accountQuotaSnapshotApi.query).mockClear();
+        vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue({
+          generated_at_ms: nowMs,
+          items: [
+            {
+              row_key: claudeKey,
+              account_key: 'claude:auth-claude-busy-cancel',
+              provider: 'claude',
+              windows: [
+                {
+                  provider_window_id: 'five-hour',
+                  window_label: '5 hours',
+                  window_kind: 'five_hour',
+                  window_mode: 'fixed',
+                  model_scope_kind: 'all',
+                  source: 'api_query',
+                  observed_at_ms: nowMs - 30_000,
+                  cycle_start_ms: fiveHourStartMs,
+                  cycle_end_ms: fiveHourResetAtMs,
+                  duration_seconds: 5 * 3600,
+                  boundary_accuracy: 'exact',
+                  used_percent: 30,
+                  remaining_percent: 70,
+                  stale: false,
+                  availability: 'active' as const,
+                  current_cycle: {
+                    id: 1,
+                    activation_id: 1,
+                    state: 'active' as const,
+                    scheduled_start_ms: fiveHourStartMs,
+                    scheduled_end_ms: fiveHourResetAtMs,
+                    actual_start_ms: fiveHourStartMs,
+                    actual_end_ms: undefined,
+                    duration_seconds: 5 * 3600,
+                    boundary_accuracy: 'exact' as const,
+                    forecast_eligible: true,
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        vi.mocked(accountQuotaSnapshotApi.write).mockClear();
+        vi.mocked(accountQuotaSnapshotApi.write).mockResolvedValue({
+          observed_at_ms: nowMs,
+          items: [],
+        });
+
+        let claudeSignal: AbortSignal | undefined;
+        mocks.getAccountWindowUsage.mockReset();
+        mocks.getAccountWindowUsage.mockImplementation(
+          (_base, _key, request: AccountWindowUsageRequestForTest, signal?: AbortSignal) => {
+            if (request.windows.some((w) => w.row_key === claudeKey)) {
+              claudeSignal = signal;
+            }
+            return new Promise<AccountWindowUsageResponseForTest>(() => {});
+          }
+        );
+
+        const renderer = await renderAccountsPage();
+        await flushPromises();
+        await flushPromises();
+        expect(claudeSignal?.aborted).toBe(false);
+
+        // While loading is true, drop the Claude partition leaving only Codex on the page.
+        mocks.authFilesLoading = true;
+        mocks.files = [codexFile];
+        await act(async () => {
+          renderer.update(<AccountsPage />);
+          await Promise.resolve();
+        });
+        await flushPromises();
+        expect(claudeSignal?.aborted).toBe(true);
+
+        await act(async () => {
+          renderer.unmount();
+        });
+      } finally {
+        mocks.authFilesLoading = false;
+        nowSpy.mockRestore();
+      }
+    });
   });
 
   describe('scoped lookup trustworthiness and bounded fallback in real AccountsPage flow', () => {
@@ -27434,8 +29159,14 @@ describe('AccountsPage replacement flows', () => {
       }
     });
 
-    it('does not trigger list quota snapshot sync for non-Claude rows', async () => {
-      const file = makeCodexFile('codex-no-snap.json', 'auth-no-snap', 'nosnap@example.com');
+    it('does not trigger list quota snapshot sync for non-synced providers', async () => {
+      const file: AuthFileItem = {
+        name: 'kimi-no-snap.json',
+        type: 'kimi',
+        provider: 'kimi',
+        auth_index: 'auth-kimi-no-snap',
+        email: 'kimi-nosnap@example.com',
+      };
       mocks.files = [file];
       mocks.authFilesList.mockResolvedValue({ files: [file] });
       mocks.panelFeatureAvailability = {
@@ -27444,21 +29175,23 @@ describe('AccountsPage replacement flows', () => {
         requestMonitoringAvailable: true,
         serverCodexInspectionAvailable: false,
       };
-      mocks.quotaState.codexQuota = {
+      const nowMs = Date.now();
+      mocks.quotaState.kimiQuota = {
         ...buildCredentialScopedQuotaRecord(file, {
           status: 'success',
-          windows: [
+          fetchedAtMs: nowMs,
+          rows: buildKimiQuotaRows(
             {
-              id: 'five-hour',
-              label: '5h',
-              usedPercent: 20,
-              resetLabel: '3h',
-              resetAtMs: Date.now() + 3 * 3600 * 1000,
-              resetAccuracy: 'exact',
-              limitWindowSeconds: 5 * 3600,
-              modelScope: CODEX_MAIN_SCOPE,
+              usage: {
+                limit: 100,
+                used: 20,
+                remaining: 80,
+                resetTime: new Date(nowMs + 3 * 3600 * 1000).toISOString(),
+              },
+              limits: [],
             },
-          ],
+            { observedAtMs: nowMs }
+          ),
         }),
       };
       mocks.getAccountWindowUsage.mockResolvedValue({ generated_at_ms: Date.now(), items: [] });

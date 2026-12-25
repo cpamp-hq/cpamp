@@ -11,6 +11,7 @@ import {
 } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
+import { resolveContentLanguage } from '@/i18n/locale';
 import { useAuthStore } from '@/stores';
 import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
 import { Button } from '@/components/ui/Button';
@@ -297,7 +298,7 @@ export function ManagerUpdates({ children }: { children: ReactNode }) {
     if (tag)
       void managerUpdateRequest(base, key, '/dismiss', 'POST', { version: tag }).catch(() => {});
   };
-  const language = i18n.language.startsWith('zh') ? 'zh' : 'en';
+  const language = resolveContentLanguage(i18n.language);
   return (
     <Context.Provider
       value={{

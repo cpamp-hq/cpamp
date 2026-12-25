@@ -876,7 +876,10 @@ describe('FreshBootstrapPage product preview workflow', () => {
     expect(textOf(shell)).not.toContain('legacy-preflight');
 
     await act(async () => {
-      findByTestId(renderer.root, 'bootstrap-language').props.onChange({ target: { value: 'en' } });
+      findByTestId(renderer.root, 'bootstrap-language').props.onClick();
+    });
+    await act(async () => {
+      renderer.root.findByProps({ role: 'menuitemradio', 'data-locale': 'en' }).props.onClick();
     });
     expect(textOf(shell)).toContain(bootstrapJourneyText('pending', 'en'));
     expect(textOf(findByTestId(renderer.root, 'fresh-resume-instructions'))).toContain(
@@ -1067,9 +1070,10 @@ describe('FreshBootstrapPage product preview workflow', () => {
     assertCopyIn('zh-CN', before.detail);
 
     await act(async () => {
-      findByTestId(renderer.root, 'bootstrap-language').props.onChange({
-        target: { value: 'ru' },
-      });
+      findByTestId(renderer.root, 'bootstrap-language').props.onClick();
+    });
+    await act(async () => {
+      renderer.root.findByProps({ role: 'menuitemradio', 'data-locale': 'ru' }).props.onClick();
     });
 
     const after = {
@@ -1137,23 +1141,33 @@ describe('FreshBootstrapPage product preview workflow', () => {
     });
     // The menu offers every Console language once, in the Console's order, and
     // each entry names itself so a reader can find their own language.
-    const select = findByTestId(renderer.root, 'bootstrap-language');
-    const options = select.children.filter(
-      (child): child is ReactTestInstance => typeof child !== 'string'
+    const trigger = findByTestId(renderer.root, 'bootstrap-language');
+    expect(trigger.props['data-active-locale']).toBe('zh-CN');
+    await act(async () => {
+      trigger.props.onClick();
+    });
+    const options = renderer.root.findAll(
+      (node) => node.type === 'button' && node.props.role === 'menuitemradio'
     );
-    expect(options.map((option) => option.props.value)).toEqual(['zh-CN', 'zh-TW', 'en', 'ru']);
+    expect(options.map((option) => option.props['data-locale'])).toEqual([
+      'zh-CN',
+      'zh-TW',
+      'en',
+      'ru',
+    ]);
     const labels = options.map((option) => textOf(option));
     expect(labels.every((label) => label !== '')).toBe(true);
     expect(new Set(labels).size).toBe(labels.length);
-    expect(select.props.value).toBe('zh-CN');
     const before = textOf(findByTestId(renderer.root, 'fresh-setup-wizard'));
     expect(before).toMatch(CJK);
 
     await act(async () => {
-      select.props.onChange({ target: { value: 'ru' } });
+      renderer.root.findByProps({ role: 'menuitemradio', 'data-locale': 'ru' }).props.onClick();
     });
 
-    expect(findByTestId(renderer.root, 'bootstrap-language').props.value).toBe('ru');
+    expect(findByTestId(renderer.root, 'bootstrap-language').props['data-active-locale']).toBe(
+      'ru'
+    );
     const wizard = textOf(findByTestId(renderer.root, 'fresh-setup-wizard'));
     expect(wizard).not.toBe(before);
     // The wizard is a foreign component (#1181 owns its message state), so the
@@ -1161,8 +1175,11 @@ describe('FreshBootstrapPage product preview workflow', () => {
     // script instead of keeping the previous one.
     expect(wizard).toMatch(CYRILLIC);
     expect(wizard).not.toMatch(CJK);
-    // The same persisted store the Console header menu writes.
-    expect(JSON.parse(storage.get(FRESH_LANGUAGE_STORAGE_KEY) ?? '').state.language).toBe('ru');
+    // The dedicated v2 language preference key shared with the Console store.
+    expect(JSON.parse(storage.get(FRESH_LANGUAGE_STORAGE_KEY) ?? '')).toEqual({
+      version: 1,
+      selectedLocale: 'ru',
+    });
     await act(async () => renderer.unmount());
 
     // A fresh document starts on that stored choice, not the browser language.
@@ -1175,10 +1192,9 @@ describe('FreshBootstrapPage product preview workflow', () => {
   it('renders Traditional Chinese copy distinct from Simplified when the Console stores zh-TW', async () => {
     storage.set(
       FRESH_LANGUAGE_STORAGE_KEY,
-      JSON.stringify({ state: { language: 'zh-TW' }, version: 0 })
+      JSON.stringify({ version: 1, selectedLocale: 'zh-TW' })
     );
     expect(activateFreshLanguage()).toBe('zh-TW');
-
     const renderGate = async (language: 'zh-CN' | 'zh-TW') => {
       setFullWebLanguage(language);
       let renderer!: ReactTestRenderer;
@@ -1384,16 +1400,24 @@ describe('FreshBootstrapPage product preview workflow', () => {
 
     const { snapshot } = locateOwnershipGuidanceCard(renderer.root);
 
-    const switcher = findByTestId(renderer.root, 'bootstrap-language');
     const switchTo = async (language: Language) => {
-      await act(async () => switcher.props.onChange({ target: { value: language } }));
+      await act(async () => {
+        findByTestId(renderer.root, 'bootstrap-language').props.onClick();
+      });
+      await act(async () => {
+        renderer.root
+          .findByProps({ role: 'menuitemradio', 'data-locale': language })
+          .props.onClick();
+      });
       // The page's own control kept the choice and wrote the Console's store.
-      expect(findByTestId(renderer.root, 'bootstrap-language').props.value).toBe(language);
-      expect(JSON.parse(localStorage.getItem(FRESH_LANGUAGE_STORAGE_KEY) ?? 'null')).toMatchObject({
-        state: { language },
+      expect(findByTestId(renderer.root, 'bootstrap-language').props['data-active-locale']).toBe(
+        language
+      );
+      expect(JSON.parse(localStorage.getItem(FRESH_LANGUAGE_STORAGE_KEY) ?? 'null')).toEqual({
+        version: 1,
+        selectedLocale: language,
       });
     };
-
     const simplified = snapshot('zh-CN');
     await switchTo('zh-TW');
     const traditional = snapshot('zh-TW');

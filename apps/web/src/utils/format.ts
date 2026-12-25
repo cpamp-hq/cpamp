@@ -1,5 +1,5 @@
+import { formatLocaleDateTime, formatLocaleNumber } from '@/i18n/intlFormat';
 import { parseTimestamp } from './timestamp';
-
 /**
  * 格式化工具函数
  * 从原项目 src/utils/string.js 迁移
@@ -86,7 +86,7 @@ export function formatDateTime(date: string | Date, locale?: string): string {
   }
 
   const resolvedLocale = locale?.trim() || resolveDefaultLocale();
-  return d.toLocaleString(resolvedLocale, {
+  return formatLocaleDateTime(d, resolvedLocale, {
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
@@ -124,7 +124,8 @@ export function formatUnixTimestamp(value: unknown, locale?: string): string {
   })();
 
   if (Number.isNaN(date.getTime())) return '';
-  return locale ? date.toLocaleString(locale) : date.toLocaleString();
+  const resolvedLocale = locale?.trim() || resolveDefaultLocale();
+  return formatLocaleDateTime(date, resolvedLocale);
 }
 
 /**
@@ -132,7 +133,7 @@ export function formatUnixTimestamp(value: unknown, locale?: string): string {
  */
 export function formatNumber(num: number, locale?: string): string {
   const resolvedLocale = locale?.trim() || resolveDefaultLocale();
-  return num.toLocaleString(resolvedLocale);
+  return formatLocaleNumber(num, resolvedLocale);
 }
 
 /**

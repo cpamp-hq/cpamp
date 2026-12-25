@@ -1,4 +1,11 @@
 import type { TFunction } from 'i18next';
+import i18n from '@/i18n';
+import { translateWithInstance } from '@/i18n/coordinator';
+import {
+  formatLocaleDateTime,
+  formatLocaleNumber,
+  formatLocaleRelativeTime,
+} from '@/i18n/intlFormat';
 import { ANTIGRAVITY_CONFIG } from '@/components/quota';
 import {
   getQuotaWindowShortLabel,
@@ -171,7 +178,7 @@ export const formatMoney = (value: number | null | undefined) =>
 export const formatHistoryNumber = (value: number, locale: string) => {
   const numberValue = Number(value);
   if (!Number.isFinite(numberValue)) return '-';
-  return new Intl.NumberFormat(locale || undefined).format(numberValue);
+  return formatLocaleNumber(numberValue, locale);
 };
 
 export const formatHistorySuccessRate = (value: number | null | undefined, digits = 1) =>
@@ -232,14 +239,11 @@ export const formatTimestampTitle = (
 ): string | undefined => {
   const date = resolveValidTimestampDate(value);
   if (!date) return undefined;
-  try {
-    return new Intl.DateTimeFormat(locale, {
-      dateStyle: 'medium',
-      timeStyle: 'medium',
-    }).format(date);
-  } catch {
-    return undefined;
-  }
+  const formatted = formatLocaleDateTime(date, locale, {
+    dateStyle: 'medium',
+    timeStyle: 'medium',
+  });
+  return formatted || undefined;
 };
 
 export const formatQuotaResetTimestamp = (value: number | null | undefined, _locale?: string) => {
@@ -287,55 +291,20 @@ export interface QuotaResetRelativeOptions {
   style?: 'long' | 'short';
 }
 
-const normalizeQuotaResetLocale = (locale?: string): 'zh-CN' | 'zh-TW' | 'en' | 'ru' => {
-  if (!locale) return 'zh-CN';
-  const lower = locale.toLowerCase();
-  if (lower.startsWith('zh-tw') || lower.startsWith('zh-hk') || lower.startsWith('zh-hant')) {
-    return 'zh-TW';
-  }
-  if (lower.startsWith('zh')) {
-    return 'zh-CN';
-  }
-  if (lower.startsWith('en')) {
-    return 'en';
-  }
-  if (lower.startsWith('ru')) {
-    return 'ru';
-  }
-  return 'zh-CN';
+const RELATIVE_TIME_UNIT_BY_CODE: Record<'d' | 'h' | 'm', Intl.RelativeTimeFormatUnit> = {
+  d: 'day',
+  h: 'hour',
+  m: 'minute',
 };
 
-const formatRelativeUnit = (
-  count: number,
-  unit: 'd' | 'h' | 'm',
-  localeType: 'zh-CN' | 'zh-TW' | 'en' | 'ru'
-): string => {
-  if (localeType === 'zh-CN') {
-    if (unit === 'd') return `${count} 天后`;
-    if (unit === 'h') return `${count} 小时后`;
-    return `${count} 分钟后`;
-  }
-  if (localeType === 'zh-TW') {
-    if (unit === 'd') return `${count} 天後`;
-    if (unit === 'h') return `${count} 小時後`;
-    return `${count} 分鐘後`;
-  }
-  if (localeType === 'en') {
-    if (unit === 'd') return `in ${count} ${count === 1 ? 'day' : 'days'}`;
-    if (unit === 'h') return `in ${count} ${count === 1 ? 'hour' : 'hours'}`;
-    return `in ${count} ${count === 1 ? 'minute' : 'minutes'}`;
-  }
-  if (unit === 'd') return `через ${count} дн.`;
-  if (unit === 'h') return `через ${count} ч.`;
-  return `через ${count} мин.`;
-};
+const formatRelativeUnit = (count: number, unit: 'd' | 'h' | 'm', locale?: string): string =>
+  formatLocaleRelativeTime(count, RELATIVE_TIME_UNIT_BY_CODE[unit], locale, {
+    numeric: 'always',
+    style: 'long',
+  });
 
-const formatSubMinuteRelative = (localeType: 'zh-CN' | 'zh-TW' | 'en' | 'ru'): string => {
-  if (localeType === 'zh-CN') return '<1 分钟后';
-  if (localeType === 'zh-TW') return '<1 分鐘後';
-  if (localeType === 'en') return 'in <1 min';
-  return '< 1 мин.';
-};
+const formatSubMinuteRelative = (locale?: string): string =>
+  translateWithInstance(i18n, 'accounts.quota_reset_under_minute', locale);
 
 export function formatQuotaResetRelative(
   resetAtMs: number | null | undefined,
@@ -363,7 +332,7 @@ export function formatQuotaResetRelative(
     resolvedLocaleOrOptions = nowMsOrLocale;
   }
 
-  let locale = 'zh-CN';
+  let locale: string | undefined;
   let style: 'long' | 'short' = 'long';
   if (typeof resolvedLocaleOrOptions === 'string') {
     locale = resolvedLocaleOrOptions;
@@ -372,8 +341,7 @@ export function formatQuotaResetRelative(
     if (resolvedLocaleOrOptions.style) style = resolvedLocaleOrOptions.style;
   }
 
-  const localeType = normalizeQuotaResetLocale(locale);
-
+  const effectiveLocale = locale || i18n.resolvedLanguage || i18n.language || 'en';
   let targetMs: number | null = null;
   if (typeof resetAtMs === 'number' && Number.isFinite(resetAtMs) && resetAtMs > 0) {
     targetMs = resetAtMs;
@@ -394,7 +362,7 @@ export function formatQuotaResetRelative(
         if (style === 'short') {
           return `${count}${unit}`;
         }
-        return formatRelativeUnit(count, unit, localeType);
+        return formatRelativeUnit(count, unit, effectiveLocale);
       }
     }
     return '';
@@ -407,20 +375,20 @@ export function formatQuotaResetRelative(
 
   if (diffMs >= QUOTA_RESET_DAY_MS) {
     const days = Math.floor(diffMs / QUOTA_RESET_DAY_MS);
-    return style === 'short' ? `${days}d` : formatRelativeUnit(days, 'd', localeType);
+    return style === 'short' ? `${days}d` : formatRelativeUnit(days, 'd', effectiveLocale);
   }
 
   if (diffMs >= QUOTA_RESET_HOUR_MS) {
     const hours = Math.floor(diffMs / QUOTA_RESET_HOUR_MS);
-    return style === 'short' ? `${hours}h` : formatRelativeUnit(hours, 'h', localeType);
+    return style === 'short' ? `${hours}h` : formatRelativeUnit(hours, 'h', effectiveLocale);
   }
 
   if (diffMs >= QUOTA_RESET_MINUTE_MS) {
     const minutes = Math.floor(diffMs / QUOTA_RESET_MINUTE_MS);
-    return style === 'short' ? `${minutes}m` : formatRelativeUnit(minutes, 'm', localeType);
+    return style === 'short' ? `${minutes}m` : formatRelativeUnit(minutes, 'm', effectiveLocale);
   }
 
-  return style === 'short' ? '<1m' : formatSubMinuteRelative(localeType);
+  return style === 'short' ? '<1m' : formatSubMinuteRelative(effectiveLocale);
 }
 
 export interface QuotaRemainingPercentParts {
@@ -428,20 +396,12 @@ export interface QuotaRemainingPercentParts {
   percent: string;
 }
 
-export const getQuotaRemainingPercentLabel = (locale?: string): string => {
-  const localeType = normalizeQuotaResetLocale(locale);
-  switch (localeType) {
-    case 'zh-TW':
-      return '剩餘';
-    case 'en':
-      return 'Rem';
-    case 'ru':
-      return 'Ост.';
-    case 'zh-CN':
-    default:
-      return '剩余';
-  }
-};
+export const getQuotaRemainingPercentLabel = (locale?: string): string =>
+  translateWithInstance(
+    i18n,
+    'accounts.quota_remaining_prefix',
+    locale || i18n.resolvedLanguage || i18n.language || 'en'
+  );
 
 export const formatQuotaRemainingPercentParts = (
   percentText: string,

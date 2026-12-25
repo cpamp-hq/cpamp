@@ -1,4 +1,5 @@
 import { fullWebLanguage } from '../i18n/fullweb';
+import { formatLocaleDateTime, formatLocaleTime } from '../i18n/intlFormat';
 import { keyWorkspaceText as k } from '../i18n/freshKeyWorkspace';
 
 // Real per-key usage as read from the Fresh canonical identity projection.
@@ -544,7 +545,7 @@ export function usageTimeText(value: number | null | undefined): string | null {
   if (value === null || value === undefined) return null;
   const date = new Date(value);
   if (!Number.isFinite(date.getTime())) return null;
-  return date.toLocaleString(fullWebLanguage(), {
+  return formatLocaleDateTime(date, fullWebLanguage(), {
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
@@ -567,14 +568,14 @@ export function usageCompactTimeText(
     sameYear && date.getMonth() === now.getMonth() && date.getDate() === now.getDate();
   const locale = fullWebLanguage();
   if (mode === 'recent' && sameDay) {
-    return date.toLocaleTimeString(locale, {
+    return formatLocaleTime(date, locale, {
       hour: '2-digit',
       minute: '2-digit',
       hour12: false,
     });
   }
   if (sameYear) {
-    return date.toLocaleString(locale, {
+    return formatLocaleDateTime(date, locale, {
       month: '2-digit',
       day: '2-digit',
       hour: '2-digit',

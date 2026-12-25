@@ -28,8 +28,7 @@ const mocks = vi.hoisted(() => {
       ) => Promise<AccountProcessingPolicy>
     >(),
     showNotification: vi.fn(),
-    t: (key: string, options?: { returnObjects?: boolean; defaultValue?: string }) =>
-      options?.returnObjects ? [] : (options?.defaultValue ?? key),
+    t: (key: string, options?: { defaultValue?: string }) => options?.defaultValue ?? key,
   };
 });
 

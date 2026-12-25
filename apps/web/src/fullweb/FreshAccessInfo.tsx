@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { fullWebLanguage, subscribeFullWebLanguage } from '../i18n/fullweb';
+import { useFullWebLanguage } from './useFullWebLanguage';
 import { accessInfoText as a, type FreshAccessInfoTextKey } from '../i18n/freshAccessInfo';
 import { Button } from '../components/ui/Button';
 import { SegmentedTabs } from '../components/ui/SegmentedTabs';
@@ -421,7 +421,7 @@ export function AccessInfoSummary({
   visible = true,
   hideRestartNotice = false,
 }: AccessInfoSummaryProps) {
-  const [language, setLanguage] = useState(fullWebLanguage);
+  const language = useFullWebLanguage();
   const [fetched, setFetched] = useState<AccessInfo | null>(null);
   const [loading, setLoading] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
@@ -454,10 +454,6 @@ export function AccessInfoSummary({
       setForegroundRetry((n) => n + 1);
     }
   }, [visible]);
-
-  useEffect(() => {
-    return subscribeFullWebLanguage(() => setLanguage(fullWebLanguage()));
-  }, []);
 
   useEffect(() => {
     activeRef.current = true;

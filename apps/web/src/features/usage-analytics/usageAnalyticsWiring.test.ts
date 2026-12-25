@@ -173,7 +173,7 @@ describe('usage analytics app wiring', () => {
     }
   });
 
-  it('keeps all usage_analytics i18n keys identical across en, zh-CN, zh-TW, and ru locales', () => {
+  it('keeps all usage_analytics i18n keys identical across maintained locales (en, zh-CN)', () => {
     const enKeys = Object.keys(en.usage_analytics).sort();
     expect(enKeys).toContain('tab_insights');
     expect(enKeys).toContain('tab_performance');
@@ -187,7 +187,7 @@ describe('usage analytics app wiring', () => {
     expect(enClientCategories.length).toBe(20);
     expect(enClientCategories).toContain('other');
 
-    for (const [localeName, locale] of Object.entries({ ru, zhCN, zhTW })) {
+    for (const [localeName, locale] of Object.entries({ zhCN })) {
       const localeKeys = Object.keys(locale.usage_analytics).sort();
       expect(localeKeys, `${localeName} keys mismatch`).toEqual(enKeys);
       expect(

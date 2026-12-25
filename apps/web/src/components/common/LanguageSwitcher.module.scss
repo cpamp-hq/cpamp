@@ -1,0 +1,294 @@
+@use '../../styles/variables' as *;
+
+.menu {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.menuOpen {
+  z-index: 10040;
+}
+
+.trigger {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  transition:
+    background-color $transition-fast,
+    border-color $transition-fast,
+    color $transition-fast,
+    transform $transition-fast;
+
+  &:focus-visible {
+    outline: 2px solid var(--app-input-border-focus);
+    outline-offset: 2px;
+  }
+}
+
+.triggerNavbar {
+  height: var(--control-height-sm);
+  min-width: var(--control-height-sm);
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--app-radius-sm);
+  background: transparent;
+  color: var(--app-text-regular);
+
+  &:hover {
+    background: var(--app-accent-soft);
+    color: var(--primary-text);
+  }
+}
+
+.triggerLogin {
+  width: var(--control-height-md);
+  height: var(--control-height-md);
+  padding: 0;
+  border: 1px solid var(--border-primary);
+  border-radius: var(--app-radius-sm);
+  background: var(--app-surface);
+  color: var(--text-primary);
+
+  &:hover {
+    background: var(--app-surface-strong);
+    transform: translateY(-1px);
+  }
+}
+
+.triggerFullweb {
+  min-height: var(--control-height-md);
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: var(--app-radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+
+  &:hover {
+    background: var(--surface-subtle-hover);
+    border-color: var(--border-subtle);
+    color: var(--text-primary);
+  }
+}
+
+.triggerLabel {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.degradedDot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--status-graphic-warning);
+  border: 1px solid var(--floating-surface);
+  pointer-events: none;
+}
+
+.popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 10050;
+  width: max-content;
+  min-width: 188px;
+  max-width: min(300px, calc(100vw - 24px));
+  padding: 6px;
+  border: 1px solid color-mix(in srgb, var(--primary-color) 22%, var(--border-primary));
+  border-radius: var(--app-radius-md);
+  background: var(--floating-surface);
+  /* floating layer: elevation allowed */
+  box-shadow: var(--floating-shadow-lg);
+  backdrop-filter: var(--glass-backdrop-filter);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+:global([data-theme='dark']) .popover {
+  border-color: color-mix(in srgb, var(--primary-color) 30%, var(--border-primary));
+}
+
+.degradedNotice {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-bottom: 4px;
+  padding: 7px 9px;
+  border-radius: var(--app-radius-sm);
+  border: 1px solid var(--data-badge-warning-border);
+  background: var(--data-badge-warning-bg);
+  color: var(--data-badge-warning-text);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.degradedNoticeIcon {
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.option {
+  width: 100%;
+  border: 0;
+  border-radius: var(--app-radius-sm);
+  background: transparent;
+  color: var(--app-text-primary);
+  cursor: pointer;
+  padding: 8px 10px;
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  white-space: nowrap;
+  transition:
+    background-color $transition-fast,
+    color $transition-fast;
+
+  &:hover {
+    background: var(--app-accent-soft);
+    color: var(--primary-text);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--app-input-border-focus);
+    outline-offset: -2px;
+  }
+}
+
+.optionActive {
+  background: var(--app-accent-soft);
+  color: var(--primary-text);
+  font-weight: 600;
+}
+
+.optionMain {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.optionName {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sourceTag {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--app-radius-pill);
+  border: 1px solid var(--data-badge-neutral-border);
+  background: var(--data-badge-neutral-bg);
+  color: var(--data-badge-neutral-text);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.sourceTagCommunity {
+  border-color: var(--data-badge-info-border);
+  background: var(--data-badge-info-bg);
+  color: var(--data-badge-info-text);
+}
+
+.sourceTagWarning {
+  border-color: var(--data-badge-warning-border);
+  background: var(--data-badge-warning-bg);
+  color: var(--data-badge-warning-text);
+}
+
+.divider {
+  height: 1px;
+  margin: 4px 2px;
+  background: var(--border-color);
+}
+
+.manageAction {
+  width: 100%;
+  border: 0;
+  border-radius: var(--app-radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  padding: 8px 10px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.3;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+  white-space: nowrap;
+  transition:
+    background-color $transition-fast,
+    color $transition-fast;
+
+  &:hover {
+    background: var(--surface-subtle-hover);
+    color: var(--text-primary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--app-input-border-focus);
+    outline-offset: -2px;
+  }
+}
+
+.manageActionLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.loadErrorBox {
+  margin-top: 4px;
+  padding: 8px 10px;
+  border-radius: var(--app-radius-sm);
+  border: 1px solid var(--data-badge-danger-border);
+  background: var(--data-badge-danger-bg);
+  color: var(--data-badge-danger-text);
+  font-size: 12px;
+  line-height: 1.4;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.loadErrorActions {
+  display: flex;
+  gap: 6px;
+}
+
+.loadErrorBtn {
+  min-height: var(--control-height-xs);
+  padding: 0 8px;
+  border-radius: var(--app-radius-xs);
+  border: 1px solid var(--data-badge-danger-border);
+  background: var(--app-surface-strong);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}

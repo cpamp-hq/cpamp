@@ -4,8 +4,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import en from '@/i18n/locales/en.json';
 import { CPA_UPDATE_MAX_UPLOAD_BYTES } from './cpaUpdateApi';
 import zhCN from '@/i18n/locales/zh-CN.json';
-import zhTW from '@/i18n/locales/zh-TW.json';
-import ru from '@/i18n/locales/ru.json';
 import { CPAUpdateCard } from './CPAUpdateCard';
 import { formatDateTime } from '@/utils/format';
 import type { CPAUpdateFlow } from './useCPAUpdateFlow';
@@ -305,7 +303,7 @@ describe('CPA update product controls', () => {
     expect(text(renderer!.root)).not.toContain('private runtime path and token');
   });
 
-  it('has complete, nonempty matching translation keys in all four locales', () => {
+  it('has complete, nonempty matching translation keys in maintained locales (en, zh-CN)', () => {
     const flatten = (source: Record<string, unknown>, prefix = ''): Record<string, string> =>
       Object.fromEntries(
         Object.entries(source).flatMap(([key, value]) =>
@@ -316,7 +314,7 @@ describe('CPA update product controls', () => {
       );
     const reference = flatten(en.cpa_updates);
     const managerRef = flatten(en.manager_updates);
-    for (const locale of [zhCN, zhTW, en, ru]) {
+    for (const locale of [zhCN, en]) {
       const entries = flatten(locale.cpa_updates);
       expect(Object.keys(entries).sort()).toEqual(Object.keys(reference).sort());
       expect(Object.values(entries).every((value) => value.trim().length > 0)).toBe(true);
@@ -1156,12 +1154,10 @@ describe('CPA update product controls', () => {
     expect(setTimeoutSpy).not.toHaveBeenCalled();
     setTimeoutSpy.mockRestore();
   });
-  it('keeps cpa_updates locale keys and placeholders aligned across en, zh-CN, zh-TW, and ru and matches CPAMP source tab labels', () => {
+  it('keeps cpa_updates locale keys and placeholders aligned across en and zh-CN and matches CPAMP source tab labels', () => {
     const locales = [
       ['en', en],
       ['zh-CN', zhCN],
-      ['zh-TW', zhTW],
-      ['ru', ru],
     ] as const;
     const extractPlaceholders = (value: string) =>
       Array.from(value.matchAll(/\{\{[^}]+\}\}/g), (match) => match[0]).sort();

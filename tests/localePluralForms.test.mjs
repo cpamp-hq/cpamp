@@ -5,9 +5,13 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 // A counted message needs every plural category its language uses. When one is
-// missing i18next silently answers with the fallback language (zh-CN), so the
-// Russian Console printed "2 个配置字段" instead of a Russian form.
-const LOCALES = ['zh-CN', 'zh-TW', 'en', 'ru'];
+// missing i18next falls back via the transitional fallback chain, so incomplete
+// plural sets leak fallback text instead of the active language's form.
+// Under I18N-0, zh-CN and en are release-blocking for every counted family;
+// frozen zh-TW and ru are validated only for families they already declare.
+const REQUIRED_LOCALES = ['zh-CN', 'en'];
+const FROZEN_LOCALES = ['zh-TW', 'ru'];
+const LOCALES = [...REQUIRED_LOCALES, ...FROZEN_LOCALES];
 const PLURAL_SUFFIXES = ['_zero', '_one', '_two', '_few', '_many', '_other'];
 const REQUIRED_CATEGORIES = {
   'zh-CN': ['_other'],
@@ -68,11 +72,11 @@ const collectPluralFamilies = (locale) => {
 
 const locales = new Map(LOCALES.map((code) => [code, readLocale(code)]));
 
-// Every family any locale counts, whichever locale declared it: a family deleted
-// from one file stays in scope because the other files still declare it.
-const countedFamilies = () => {
+// Every family declared by either maintained locale (zh-CN or en): both
+// maintained locales must define their full category set for every family.
+const maintainedCountedFamilies = () => {
   const families = new Set();
-  for (const code of LOCALES) {
+  for (const code of REQUIRED_LOCALES) {
     for (const base of collectPluralFamilies(locales.get(code)).keys()) families.add(base);
   }
   return [...families];
@@ -80,13 +84,19 @@ const countedFamilies = () => {
 
 const missingCategories = () => {
   const gaps = [];
-  for (const base of countedFamilies()) {
-    for (const code of LOCALES) {
+  for (const base of maintainedCountedFamilies()) {
+    for (const code of REQUIRED_LOCALES) {
       const suffixes = collectPluralFamilies(locales.get(code)).get(base);
       if (!suffixes) {
         gaps.push(`${code}: ${base} is missing entirely`);
         continue;
       }
+      const missing = REQUIRED_CATEGORIES[code].filter((suffix) => !suffixes.has(suffix));
+      if (missing.length) gaps.push(`${code}: ${base} is missing ${missing.join(', ')}`);
+    }
+  }
+  for (const code of FROZEN_LOCALES) {
+    for (const [base, suffixes] of collectPluralFamilies(locales.get(code)).entries()) {
       const missing = REQUIRED_CATEGORIES[code].filter((suffix) => !suffixes.has(suffix));
       if (missing.length) gaps.push(`${code}: ${base} is missing ${missing.join(', ')}`);
     }
@@ -110,10 +120,11 @@ const createRussianTranslator = () => {
   instance.init({
     resources: {
       ru: { translation: locales.get('ru') },
+      en: { translation: locales.get('en') },
       'zh-CN': { translation: locales.get('zh-CN') },
     },
     lng: 'ru',
-    fallbackLng: 'zh-CN',
+    fallbackLng: 'en',
     initAsync: false,
     interpolation: { escapeValue: false },
   });
@@ -123,7 +134,7 @@ const createRussianTranslator = () => {
 const pluralProbeLeaks = () => {
   const translate = createRussianTranslator();
   const leaked = [];
-  for (const base of countedFamilies()) {
+  for (const base of collectPluralFamilies(locales.get('ru')).keys()) {
     for (const count of RUSSIAN_PROBE_COUNTS) {
       const text = translate(base, count);
       if (text === base || CJK_PATTERN.test(text)) leaked.push(`${base} count=${count}: ${text}`);

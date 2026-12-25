@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from 'react';
 import { useTranslation } from 'react-i18next';
+import { resolveContentLanguage } from '@/i18n/locale';
 import { Button } from '@/components/ui/Button';
 import { Drawer } from '@/components/ui/Drawer';
 import { Input } from '@/components/ui/Input';
@@ -452,7 +453,7 @@ function DrawerReleaseDetails({
       ? `${matchedImage.name}:${matchedImage.tag}@${matchedImage.digest}`
       : `${matchedImage.name}:${matchedImage.tag}`
     : `${registryRepo}:${fallbackTag}`;
-  const language = i18n.language.startsWith('zh') ? 'zh' : 'en';
+  const language = resolveContentLanguage(i18n.language);
   const summaryText = (info.content.summary[language] || info.content.summary.en || '').trim();
   const releaseNotes = (info.content.notes[language] || info.content.notes.en || '').trim();
   const isSingleLineNotesUrl = /^https?:\/\/\S+$/i.test(releaseNotes);

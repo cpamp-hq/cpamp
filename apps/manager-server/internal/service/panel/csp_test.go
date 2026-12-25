@@ -40,7 +40,9 @@ func TestServeManagementHTMLCarriesNonceCSP(t *testing.T) {
 	if strings.Contains(policy, "script-src 'self'") || strings.Contains(policy, "script-src 'unsafe-inline'") {
 		t.Fatalf("policy allows script by source: %q", policy)
 	}
-
+	if !strings.HasSuffix(policy, "; connect-src 'self' https://cpamp-hq.github.io") {
+		t.Fatalf("legacy panel CSP connect-src drifted: %q", policy)
+	}
 	body := first.Body.String()
 	nonce := strings.TrimSuffix(strings.TrimPrefix(strings.SplitN(policy, "'", 3)[1], "nonce-"), "'")
 	if nonce == "" {

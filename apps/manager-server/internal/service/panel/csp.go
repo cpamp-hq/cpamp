@@ -18,9 +18,11 @@ import (
 // injected per response into a copy of the document. A document whose script
 // elements cannot all be stamped is served with `script-src 'none'` instead.
 const (
-	legacyPanelStyleSources = "'self' 'unsafe-inline'"
-	legacyPanelImageSources = "'self' data:"
-	legacyPanelFontSources  = "'self' data:"
+	legacyPanelStyleSources             = "'self' 'unsafe-inline'"
+	legacyPanelImageSources             = "'self' data:"
+	legacyPanelFontSources              = "'self' data:"
+	communityLanguagePackRegistryOrigin = "https://cpamp-hq.github.io"
+	legacyPanelConnectSources           = "'self' " + communityLanguagePackRegistryOrigin
 )
 
 // legacyPanelFailClosedCSP refuses all script execution. It is served instead of
@@ -58,7 +60,7 @@ func legacyPanelCSP(nonce string) string {
 	policy.WriteString("style-src " + legacyPanelStyleSources + "; ")
 	policy.WriteString("img-src " + legacyPanelImageSources + "; ")
 	policy.WriteString("font-src " + legacyPanelFontSources + "; ")
-	policy.WriteString("connect-src 'self'")
+	policy.WriteString("connect-src " + legacyPanelConnectSources)
 	return policy.String()
 }
 

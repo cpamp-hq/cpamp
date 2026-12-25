@@ -9,6 +9,8 @@ import zhTW from './locales/zh-TW.json';
 import en from './locales/en.json';
 import ru from './locales/ru.json';
 import { getInitialLanguage } from '@/utils/language';
+import { TRANSITIONAL_FALLBACK_LNG } from './fallback';
+import { registerI18nInstance } from './coordinator';
 
 i18n.use(initReactI18next).init({
   resources: {
@@ -18,25 +20,23 @@ i18n.use(initReactI18next).init({
     ru: { translation: ru }
   },
   lng: getInitialLanguage(),
-  fallbackLng: 'zh-CN',
+  load: 'currentOnly',
+  fallbackLng: TRANSITIONAL_FALLBACK_LNG,
   interpolation: {
-    escapeValue: false // React 已经转义
+    escapeValue: false
   },
   react: {
-    useSuspense: false
+    useSuspense: false,
+    bindI18n: 'languageChanged loaded',
+    bindI18nStore: 'added removed'
   }
 });
 
+// Single authority for `<html lang>`, external pack replay, and cross-entry
+// language synchronization lives in `coordinator.ts`.
+registerI18nInstance({
+  id: 'console',
+  instance: i18n,
+});
+
 export default i18n;
-
-// index.html ships a static `lang`, and the language menu never touched it, so
-// the document kept claiming Chinese for every locale. Keep the attribute on
-// the language the UI actually renders in.
-function applyDocumentLanguage() {
-  if (typeof document !== 'undefined' && document.documentElement) {
-    document.documentElement.lang = i18n.resolvedLanguage || 'zh-CN';
-  }
-}
-
-applyDocumentLanguage();
-i18n.on('languageChanged', applyDocumentLanguage);

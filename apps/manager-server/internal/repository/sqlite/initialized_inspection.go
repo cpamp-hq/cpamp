@@ -600,7 +600,7 @@ func InspectInitializedSource(
 			result.validatedWALWitness = nil
 			result.Consistency = "changed"
 			result.Issues = append(result.Issues, "source-changed")
-			changeErr := errors.New("source changed during inspection")
+			changeErr := ErrInspectionSourceChanged
 			if err == ErrInitializedInspectionFallback {
 				err = changeErr
 			} else {

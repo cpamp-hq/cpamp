@@ -20,6 +20,9 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
 )
 
+// ErrInspectionSourceChanged indicates that the inspected file set was not stable.
+var ErrInspectionSourceChanged = errors.New("source changed during inspection")
+
 // Empty optional locations mean not-inspected, never missing.
 type InspectionPaths struct{ Database, Config, DataKey, Archives string }
 type InspectionOptions struct {
@@ -210,7 +213,7 @@ func inspectLegacySource(ctx context.Context, paths InspectionPaths, options Ins
 			result.validatedWALWitness = nil
 			result.Consistency = "changed"
 			result.Issues = append(result.Issues, "source-changed")
-			err = errors.Join(err, errors.New("source changed during inspection"))
+			err = errors.Join(err, ErrInspectionSourceChanged)
 		} else if err != nil {
 			result.validatedWALWitness = nil
 		}

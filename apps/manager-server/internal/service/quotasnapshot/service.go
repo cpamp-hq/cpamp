@@ -215,6 +215,7 @@ type Cycle struct {
 	EndReason        string `json:"end_reason,omitempty"`
 	ParentCycleID    *int64 `json:"parent_cycle_id,omitempty"`
 	ForecastEligible bool   `json:"forecast_eligible"`
+	HistoryOnly      bool   `json:"history_only,omitempty"`
 }
 
 type QueryItem struct {

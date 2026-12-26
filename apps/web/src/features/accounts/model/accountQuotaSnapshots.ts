@@ -1098,6 +1098,10 @@ export const mergeAccountQuotaSnapshotWindows = (
             ...(definition.forecastSegment !== undefined && snapshot.forecast_segment === undefined
               ? { forecastSegment: undefined }
               : {}),
+            ...(definition.previousCycle?.historyOnly === true &&
+            snapshot.previous_cycle === undefined
+              ? { previousCycle: undefined }
+              : {}),
             ...snapshotLifecycleDefinition(snapshot),
           }
         : quotaChanged && definition.forecastSegment !== undefined
@@ -1249,6 +1253,7 @@ const snapshotCycleDefinition = (
         endReason: cycle.end_reason ?? '',
         parentCycleId: cycle.parent_cycle_id ?? null,
         forecastEligible: cycle.forecast_eligible,
+        ...(cycle.history_only === true ? { historyOnly: true } : {}),
       }
     : null;
 

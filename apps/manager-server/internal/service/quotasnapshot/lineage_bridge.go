@@ -222,6 +222,7 @@ func (s *Service) historyOnlyQuotaCycles(
 			if anc.ContainsTimestamp(at) && at >= cycle.ActualStartMS && at < *cycle.ActualEndMS {
 				previous := quotaCycleResponse(cycle, false)
 				previous.ForecastEligible = false
+				previous.HistoryOnly = true
 				patches = append(patches, historyQuotaCyclePatch{index: i, cycle: previous})
 				break
 			}

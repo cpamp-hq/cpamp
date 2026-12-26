@@ -106,7 +106,7 @@ func TestQueryHistoryAutolinkOnlyBorrowsProvenClosedQuotaCycle(t *testing.T) {
 		mismatch := window("scope-mismatch", "family", age.observed, age.start, age.end, 90)
 		mismatch.ModelScopeKey = "gemini"
 		write(old, age.id, age.observed,
-			window("matched", "all", age.observed, age.start, age.end, 90),
+			window("gemini-matched", "all", age.observed, age.start, age.end, 90),
 			window("outside-era", "all", age.observed, outsideStart, age.end, 90),
 			window("old-only", "all", age.observed, age.start, age.end, 90), mismatch)
 	}
@@ -143,20 +143,24 @@ func TestQueryHistoryAutolinkOnlyBorrowsProvenClosedQuotaCycle(t *testing.T) {
 
 	observed, start, end := base+5*hour+10*minute, base+5*hour, base+9*hour
 	write(live, "live-1", observed,
-		window("matched", "all", observed, start, end, 17),
+		window("gemini-matched", "all", observed, start, end, 17),
 		window("outside-era", "all", observed, start, end, 17),
 		window("scope-mismatch", "all", observed, start, end, 17))
 	rowCounts := quotaTableRowCounts(t, db)
 	linked := query(live)
-	matched := linked["matched"]
+	matched := linked["gemini-matched"]
+	if matched.AccountingCycle == nil || matched.AccountingCycle.PreviousStartMS != nil || matched.AccountingCycle.PreviousEndMS != nil {
+		t.Fatalf("native accounting must not borrow a history-only period: %+v", matched.AccountingCycle)
+	}
 	if len(linked) != 3 || linked["outside-era"].PreviousCycle != nil || linked["scope-mismatch"].PreviousCycle != nil ||
-		matched.PreviousCycle == nil || matched.PreviousCycle.State != "closed" || matched.PreviousCycle.ActualStartMS != base ||
+		matched.PreviousCycle == nil || !matched.PreviousCycle.HistoryOnly || matched.PreviousCycle.ForecastEligible ||
+		matched.PreviousCycle.State != "closed" || matched.PreviousCycle.ActualStartMS != base ||
 		matched.PreviousCycle.ActualEndMS == nil || *matched.PreviousCycle.ActualEndMS != base+2*hour {
 		t.Fatalf("only the matching, bounded closed cycle should be borrowed: %+v", linked)
 	}
 	wrongProvider := live
 	wrongProvider.AuthProviderSnapshot = "claude"
-	if got := query(wrongProvider)["matched"].PreviousCycle; got != nil {
+	if got := query(wrongProvider)["gemini-matched"].PreviousCycle; got != nil {
 		t.Fatalf("conflicting provider evidence should disallow history: %+v", got)
 	}
 
@@ -174,7 +178,7 @@ func TestQueryHistoryAutolinkOnlyBorrowsProvenClosedQuotaCycle(t *testing.T) {
 	st.QuotaSnapshots = original
 	after := query(live)
 	matched.PreviousCycle = nil
-	linked["matched"] = matched
+	linked["gemini-matched"] = matched
 	if !revoked || !reflect.DeepEqual(during, linked) || !reflect.DeepEqual(after, linked) {
 		t.Fatalf("only the borrowed cycle should disappear on concurrent or prior revoke; during=%+v after=%+v", during, after)
 	}

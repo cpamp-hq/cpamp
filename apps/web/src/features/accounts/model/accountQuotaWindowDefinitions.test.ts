@@ -482,4 +482,105 @@ describe('accountQuotaWindowDefinitions', () => {
       { period: 'current', fromMs: startMs, toMs: 30_000_000 },
     ]);
   });
+
+  it('queries history_only previousCycle when accountingCycle lacks native previous, enforces reliable boundaries, and preserves native priority', () => {
+    const startMs = 20_000_000;
+    const endMs = 38_000_000;
+    const histStartMs = 2_000_000;
+    const histEndMs = 19_000_000;
+    const nativePrevStartMs = 4_000_000;
+
+    const [linked] = buildAccountQuotaWindowDefinitions([makeWindow({})], 30_000_000);
+    linked.currentCycle = makeCycle({
+      actualStartMs: startMs,
+      scheduledStartMs: startMs,
+      scheduledEndMs: endMs,
+    });
+    linked.accountingCycle = {
+      startMs,
+      endMs,
+      refillCount: 0,
+      complete: true,
+    };
+    linked.previousCycle = makeCycle({
+      id: 1,
+      state: 'closed',
+      scheduledStartMs: histStartMs,
+      scheduledEndMs: histEndMs,
+      actualStartMs: histStartMs,
+      actualEndMs: histEndMs,
+      boundaryAccuracy: 'derived',
+      endReason: 'scheduled',
+      forecastEligible: false,
+      historyOnly: true,
+    });
+    expect(buildAccountQuotaUsageRanges(linked, 30_000_000)).toEqual([
+      { period: 'current', fromMs: startMs, toMs: 30_000_000 },
+      { period: 'previous', fromMs: histStartMs, toMs: histEndMs },
+    ]);
+
+    // Valid native accounting previous takes priority over historyOnly previousCycle.
+    linked.accountingCycle = {
+      ...linked.accountingCycle,
+      previousStartMs: nativePrevStartMs,
+      previousEndMs: startMs,
+    };
+    expect(buildAccountQuotaUsageRanges(linked, 30_000_000)).toEqual([
+      { period: 'current', fromMs: startMs, toMs: 30_000_000 },
+      { period: 'previous', fromMs: nativePrevStartMs, toMs: startMs },
+    ]);
+
+    // Unreliable boundary on historyOnly previousCycle is rejected.
+    linked.accountingCycle = { startMs, endMs, refillCount: 0, complete: true };
+    linked.previousCycle = { ...linked.previousCycle, boundaryAccuracy: 'estimated' };
+    expect(buildAccountQuotaUsageRanges(linked, 30_000_000)).toEqual([
+      { period: 'current', fromMs: startMs, toMs: 30_000_000 },
+    ]);
+
+    // Ordinary lifecycle previousCycle without historyOnly never overrides accountingCycle.
+    linked.previousCycle = {
+      ...linked.previousCycle,
+      boundaryAccuracy: 'exact',
+      historyOnly: false,
+    };
+    expect(buildAccountQuotaUsageRanges(linked, 30_000_000)).toEqual([
+      { period: 'current', fromMs: startMs, toMs: 30_000_000 },
+    ]);
+
+    // Refill current/observed/segment ranges stay intact alongside display-only history previous.
+    const refillAtMs = 24_000_000;
+    const obsMs = 27_000_000;
+    linked.currentCycle = makeCycle({
+      actualStartMs: refillAtMs,
+      scheduledStartMs: startMs,
+      scheduledEndMs: endMs,
+    });
+    linked.accountingCycle = {
+      startMs,
+      endMs,
+      refillCount: 1,
+      complete: true,
+      lastRefillAtMs: refillAtMs,
+    };
+    linked.forecastSegment = {
+      startMs: refillAtMs,
+      baselineObservedAtMs: refillAtMs,
+      baselineUsedPercent: 4,
+      observedAtMs: obsMs,
+      usedPercent: 18,
+      transitionKind: 'quota_refill',
+      eligible: true,
+    };
+    linked.previousCycle = {
+      ...linked.previousCycle,
+      boundaryAccuracy: 'exact',
+      historyOnly: true,
+    };
+    expect(buildAccountQuotaUsageRanges(linked, 30_000_000)).toEqual([
+      { period: 'current', fromMs: startMs, toMs: 30_000_000 },
+      { period: 'current', fromMs: startMs, toMs: obsMs + 1, variant: 'observed' },
+      { period: 'current', fromMs: refillAtMs + 1, toMs: obsMs + 1, variant: 'segment' },
+      { period: 'previous', fromMs: histStartMs, toMs: histEndMs },
+    ]);
+  });
 });

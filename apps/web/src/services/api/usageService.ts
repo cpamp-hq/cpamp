@@ -1343,6 +1343,7 @@ export interface AccountQuotaSnapshotCycle {
   end_reason?: string;
   parent_cycle_id?: number;
   forecast_eligible: boolean;
+  history_only?: boolean;
 }
 
 export type AccountQuotaSnapshotForecastTransitionKind =

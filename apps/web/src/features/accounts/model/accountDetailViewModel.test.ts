@@ -8,12 +8,19 @@ import type {
   MonitoringAccountHistoryItem,
   MonitoringAccountWindowUsageItem,
 } from '@/services/api';
+import type { AccountQuotaSnapshotWindow } from '@/services/api/usageService';
 import type { AccountRow } from './accountRows';
 import {
   buildAccountDetailViewModel,
   type AccountDetailQuotaWindowInput,
 } from './accountDetailViewModel';
-import { accountWindowUsageRequestKey } from './accountWindowUsageRows';
+import {
+  accountWindowUsageRequestKey,
+  buildAccountWindowUsageByKey,
+  buildAccountWindowUsageTargetEntries,
+  filterAccountWindowUsageByTargetRanges,
+} from './accountWindowUsageRows';
+import { mergeAccountQuotaSnapshotWindows } from './accountQuotaSnapshots';
 import type { UsageValueRow } from './usageValueRows';
 
 const CODEX_MAIN_SCOPE = { kind: 'family', key: 'codex_main', complete: true } as const;
@@ -3560,5 +3567,180 @@ describe('pending_absent folding and generalized multi-group overview capacity',
     expect(incompleteWindow.forecast).toBeNull();
     expect(incompleteWindow.forecastRemaining).toBeNull();
     expect(incompleteWindow.forecastObservedAtMs).toBeNull();
+  });
+
+  it('surfaces history_only previous usage through the snapshot->target->detail consumer pipeline, blocks forecast fallback, and drops it after revocation', () => {
+    const row = makeRow({
+      fileName: 'claude-linked.json',
+      provider: 'claude',
+      accountLabel: 'linked@example.com',
+    });
+    const startMs = Date.parse('2026-12-20T00:00:00Z');
+    const endMs = Date.parse('2026-12-27T00:00:00Z');
+    const histStartMs = Date.parse('2026-12-13T00:00:00Z');
+    const histEndMs = Date.parse('2026-12-20T00:00:00Z');
+    const obsMs = Date.parse('2026-12-20T02:00:00Z');
+    const nowMs = Date.parse('2026-12-20T03:00:00Z');
+
+    const baseSnapshot: AccountQuotaSnapshotWindow = {
+      provider_window_id: 'seven-day',
+      window_kind: 'weekly',
+      window_mode: 'fixed',
+      model_scope_kind: 'all',
+      source: 'api_query',
+      observed_at_ms: obsMs,
+      boundary_accuracy: 'exact',
+      cycle_start_ms: startMs,
+      cycle_end_ms: endMs,
+      duration_seconds: 7 * 24 * 3600,
+      used_percent: 0,
+      remaining_percent: 100,
+      stale: false,
+      availability: 'active',
+      current_cycle: {
+        id: 2,
+        activation_id: 1,
+        state: 'active',
+        scheduled_start_ms: startMs,
+        scheduled_end_ms: endMs,
+        actual_start_ms: startMs,
+        duration_seconds: 7 * 24 * 3600,
+        boundary_accuracy: 'exact',
+        forecast_eligible: true,
+      },
+      accounting_cycle: {
+        start_ms: startMs,
+        end_ms: endMs,
+        refill_count: 0,
+        complete: true,
+      },
+      forecast_segment: {
+        start_ms: startMs,
+        baseline_observed_at_ms: startMs,
+        baseline_used_percent: 0,
+        observed_at_ms: obsMs,
+        used_percent: 0,
+        transition_kind: 'scheduled',
+        eligible: true,
+      },
+    };
+    const linkedSnapshot: AccountQuotaSnapshotWindow = {
+      ...baseSnapshot,
+      previous_cycle: {
+        id: 1,
+        activation_id: 9,
+        state: 'closed',
+        scheduled_start_ms: histStartMs,
+        scheduled_end_ms: histEndMs,
+        actual_start_ms: histStartMs,
+        actual_end_ms: histEndMs,
+        duration_seconds: 7 * 24 * 3600,
+        boundary_accuracy: 'exact',
+        end_reason: 'early_reset',
+        forecast_eligible: false,
+        history_only: true,
+      },
+    };
+
+    const [linkedDef] = mergeAccountQuotaSnapshotWindows([], [linkedSnapshot], {
+      provider: 'claude',
+    });
+    const linkedTargets = buildAccountWindowUsageTargetEntries(
+      [row],
+      new Map([[row.selectionKey, [linkedDef]]]),
+      nowMs
+    );
+    const linkedPrevTarget = linkedTargets.find((entry) => entry.period === 'previous');
+    expect(linkedPrevTarget?.target.from_ms).toBe(histStartMs);
+    expect(linkedPrevTarget?.target.to_ms).toBe(histEndMs);
+
+    const linkedUsageItems: MonitoringAccountWindowUsageItem[] = linkedTargets.map((entry) =>
+      makeWindowUsage({
+        request_key: entry.requestKey,
+        row_key: row.selectionKey,
+        window_key: entry.windowKey,
+        provider_window_id: entry.providerWindowId,
+        period: entry.period,
+        from_ms: entry.target.from_ms,
+        to_ms: entry.target.to_ms,
+        total_requests: entry.period === 'previous' ? 240 : 0,
+        total_tokens: entry.period === 'previous' ? 2_400_000 : 0,
+        total_cost: entry.period === 'previous' ? 24 : 0,
+        last_seen_ms: entry.period === 'previous' ? histEndMs - 1_000 : null,
+      })
+    );
+    const linkedUsageByKey = filterAccountWindowUsageByTargetRanges(
+      linkedTargets,
+      buildAccountWindowUsageByKey(linkedTargets, linkedUsageItems)
+    );
+    const toDetailWindowInput = (
+      def: typeof linkedDef
+    ): AccountDetailQuotaWindowInput => ({
+      ...def.display,
+      key: def.key,
+      providerWindowId: def.providerWindowId,
+      fromMs: def.cycleStartMs,
+      toMs: def.cycleEndMs,
+      observationSource: def.observationSource,
+      observedAtMs: def.observedAtMs,
+      quotaProgressObservedAtMs: def.quotaProgressObservedAtMs,
+      windowMode: def.windowMode,
+      cycleStartMs: def.cycleStartMs,
+      cycleEndMs: def.cycleEndMs,
+      limitWindowSeconds: def.durationSeconds,
+      modelScope: def.modelScope,
+      boundaryAccuracy: def.boundaryAccuracy,
+      stale: def.stale,
+      availability: def.availability,
+      currentCycle: def.currentCycle,
+      previousCycle: def.previousCycle,
+      accountingCycle: def.accountingCycle,
+      forecastSegment: def.forecastSegment,
+    });
+
+    const linkedDetailWindow = buildAccountDetailViewModel(row, {
+      quotaWindows: [toDetailWindowInput(linkedDef)],
+      windowUsageByKey: linkedUsageByKey,
+    }).quota.windows[0];
+    expect(linkedDetailWindow.previousUsage).toMatchObject({
+      fromMs: histStartMs,
+      toMs: histEndMs,
+      totalRequests: 240,
+      totalTokens: 2_400_000,
+      totalCost: 24,
+    });
+    expect(linkedDetailWindow.forecast).toBeNull();
+    expect(linkedDetailWindow.forecastState).toBe('insufficient_evidence');
+
+    // Revoke link: snapshot omits previous_cycle even at the same observed_at_ms.
+    const [revokedDef] = mergeAccountQuotaSnapshotWindows([linkedDef], [baseSnapshot], {
+      provider: 'claude',
+    });
+    expect(revokedDef.previousCycle).toBeNull();
+    const revokedTargets = buildAccountWindowUsageTargetEntries(
+      [row],
+      new Map([[row.selectionKey, [revokedDef]]]),
+      nowMs
+    );
+    expect(revokedTargets.some((entry) => entry.period === 'previous')).toBe(false);
+
+    const revokedFilteredUsage = filterAccountWindowUsageByTargetRanges(
+      revokedTargets,
+      linkedUsageByKey
+    );
+    const revokedDetailWindow = buildAccountDetailViewModel(row, {
+      quotaWindows: [toDetailWindowInput(revokedDef)],
+      windowUsageByKey: revokedFilteredUsage,
+    }).quota.windows[0];
+    expect(revokedDetailWindow.previousUsage).toBeNull();
+    expect(revokedDetailWindow.forecast).toBeNull();
+
+    // Even with an unfiltered stale cache map, revoked previous usage must stay hidden.
+    const revokedStaleCacheDetailWindow = buildAccountDetailViewModel(row, {
+      quotaWindows: [toDetailWindowInput(revokedDef)],
+      windowUsageByKey: linkedUsageByKey,
+    }).quota.windows[0];
+    expect(revokedStaleCacheDetailWindow.previousUsage).toBeNull();
+    expect(revokedStaleCacheDetailWindow.forecast).toBeNull();
   });
 });

@@ -245,10 +245,12 @@ import {
   type AccountHistoryTargetEntry,
 } from '@/features/accounts/model/accountHistoryRows';
 import { mapWithConcurrency } from '@/features/accounts/model/asyncPool';
+import { accountWindowUsageBatches } from '@/features/accounts/model/accountWindowUsageBatches';
 import {
   buildAccountWindowUsageByKey,
   buildAccountWindowUsageTargetEntries,
   filterAccountWindowUsageByTargetRanges,
+  type AccountWindowUsageTargetEntry,
 } from '@/features/accounts/model/accountWindowUsageRows';
 import {
   buildAccountQuotaDisplayWindows,
@@ -565,6 +567,26 @@ const renderAccountDetailTrigger = ({
 const MAX_CONCURRENT_QUOTA_REFRESHES_PER_PROVIDER = 1;
 const MAX_CONCURRENT_QUOTA_REFRESH_PROVIDERS = 3;
 const MAX_CONCURRENT_ACCOUNT_HISTORY_REQUESTS = 2;
+
+// Keep measurements for a window in the same read. Publish only after all
+// batches finish, so changing pages cannot mix two different as-of times.
+const loadWindowUsage = async (
+  base: string,
+  key: string | undefined,
+  entries: AccountWindowUsageTargetEntry[],
+  signal: AbortSignal
+) => {
+  const items: MonitoringAccountWindowUsageItem[] = [];
+  for (const windows of accountWindowUsageBatches(entries)) {
+    if (signal.aborted) return [];
+    const response = await monitoringAnalyticsApi.getAccountWindowUsage(
+      base, key, { windows }, signal
+    );
+    items.push(...(response.items ?? []));
+  }
+  return items;
+};
+
 const PASSIVE_ACCOUNTS_EVIDENCE_REFRESH_MS = 60_000;
 const CREDENTIAL_EVIDENCE_UNIQUE_FILE_NAME_BOUNDARY_PREFIX = 'unique-file-name\u0000';
 const ACCOUNT_HISTORY_SWR_PREFIX = 'accounts-history-map';
@@ -7742,12 +7764,10 @@ export function AccountsPage() {
         setAccountWindowUsageByKey(new Map());
         return;
       }
-      const response = await monitoringAnalyticsApi.getAccountWindowUsage(
+      const items = await loadWindowUsage(
         featureAvailability.managerServiceBase,
         managementKey,
-        {
-          windows: entries.map((entry) => entry.target),
-        },
+        entries,
         controller.signal
       );
       if (!isCurrentRequest()) return;
@@ -7756,7 +7776,7 @@ export function AccountsPage() {
         identitySignature: selectedRowIdentitySignature,
         asOfMs: queryAsOfMs,
       });
-      setAccountWindowUsageByKey(buildAccountWindowUsageByKey(entries, response.items ?? []));
+      setAccountWindowUsageByKey(buildAccountWindowUsageByKey(entries, items));
     } catch (err: unknown) {
       if (!isCurrentRequest()) return;
       setAccountWindowUsageError(
@@ -10443,16 +10463,14 @@ export function AccountsPage() {
           return;
         }
 
-        const response = await monitoringAnalyticsApi.getAccountWindowUsage(
+        const items = await loadWindowUsage(
           featureAvailability.managerServiceBase,
           managementKey,
-          {
-            windows: queryTargets.map((entry) => entry.target),
-          },
+          queryTargets,
           controller.signal
         );
         if (!isCurrentRequest()) return;
-        commitScopedUsage(queryTargets, response.items ?? [], queryAsOfMs);
+        commitScopedUsage(queryTargets, items, queryAsOfMs);
       } catch {
         // Keep the last successful usage while this refresh fails. The existing
         // target-range and identity filters still reject changed credentials or
@@ -14842,6 +14860,8 @@ export function AccountsPage() {
             stale: quotaDefinition.stale,
             currentCycle: quotaDefinition.currentCycle,
             previousCycle: quotaDefinition.previousCycle,
+            accountingCycle: quotaDefinition.accountingCycle,
+            forecastSegment: quotaDefinition.forecastSegment,
             snapshotUnavailable: quotaDefinition.snapshotUnavailable,
           }
         : window,
@@ -14887,6 +14907,17 @@ export function AccountsPage() {
         ? `${t('accounts.quota_forecast_short')} ${formatCompactUsd(
             windowUsageData.forecastCost!
           )} (${formatCompactNumber(windowUsageData.forecastTokens!)} ${t('accounts.history_tokens', { defaultValue: 'tokens' })})`
+        : '',
+      quotaDefinition?.accountingCycle?.complete === false || windowUsageData.currentUsage?.coverageIncomplete
+        ? t('accounts.detail_forecast_incomplete')
+        : '',
+      quotaDefinition?.accountingCycle?.refillCount
+        ? t('accounts.detail_quota_refill_count', { refills: quotaDefinition.accountingCycle.refillCount })
+        : '',
+      hasForecast && windowUsageData.forecastObservedAtMs
+        ? t('accounts.detail_forecast_observed', {
+            time: formatDateTime(new Date(windowUsageData.forecastObservedAtMs), i18n.language),
+          })
         : '',
       !hasForecast && degradedForecastDetail
         ? `${t('accounts.quota_forecast_short')}: ${degradedForecastDetail}`
@@ -14987,9 +15018,7 @@ export function AccountsPage() {
           {hasForecast ? (
             <span
               className={styles.quotaForecastGroup}
-              title={`${t('accounts.quota_forecast_short')}: ${formatCompactUsd(
-                windowUsageData.forecastCost!
-              )} (${formatCompactNumber(windowUsageData.forecastTokens!)} tokens)`}
+              title={cardTitle}
             >
               <span
                 className={styles.quotaForecastIcon}
@@ -15006,6 +15035,11 @@ export function AccountsPage() {
               <span className={styles.quotaWindowTokenPredictedCompact}>
                 {formatCompactNumber(windowUsageData.forecastTokens!)}
               </span>
+            </span>
+          ) : showDegradedForecast && windowUsageData.forecastState === 'recalibrating' &&
+            quotaDefinition?.forecastSegment ? (
+            <span className={styles.quotaForecastLabel} title={degradedForecastDetail ?? undefined}>
+              {t('accounts.quota_forecast_state_recalibrating')}
             </span>
           ) : (
             <span className={styles.quotaSlotEmpty} aria-hidden="true" />
@@ -16439,6 +16473,8 @@ export function AccountsPage() {
       deactivatedAtMs: definition.deactivatedAtMs,
       currentCycle: definition.currentCycle,
       previousCycle: definition.previousCycle,
+      accountingCycle: definition.accountingCycle,
+      forecastSegment: definition.forecastSegment,
       snapshotUnavailable: definition.snapshotUnavailable,
     }));
     const selectedQuotaCooldown = quotaCooldownsByRowKey.get(selectedRow.selectionKey)?.[0] ?? null;

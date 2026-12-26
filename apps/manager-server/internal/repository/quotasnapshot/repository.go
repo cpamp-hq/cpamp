@@ -70,6 +70,7 @@ type Repository interface {
 	ListLegacyCodexWorkspaceWindowStates(ctx context.Context, accountKey, provider string) ([]model.AccountQuotaWindowState, error)
 	ListCyclePlanEvidence(ctx context.Context, cycleIDs []int64) (map[int64]CyclePlanEvidence, error)
 	ListEligibleClosedCyclesByWindow(ctx context.Context, queries []EligibleClosedCycleQuery) (map[int64]model.AccountQuotaCycle, error)
+	ProjectQuotaWindows(ctx context.Context, queries []QuotaProjectionQuery) (map[QuotaProjectionQuery]QuotaProjection, error)
 	LatestCompleteObservationAtByInventoryScope(ctx context.Context, accountKey, provider string) (map[string]int64, error)
 	LatestCompleteObservationAtByInventoryScopeBounded(ctx context.Context, accountKey, provider string, minObservedMS, maxObservedMS *int64) (map[string]int64, error)
 }

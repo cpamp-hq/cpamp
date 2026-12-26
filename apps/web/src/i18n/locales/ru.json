@@ -2743,7 +2743,13 @@
     "reauth_select_oauth_entry": "Для этого провайдера доступно несколько вариантов OAuth входа — выберите нужный на странице OAuth",
     "quota_forecast_state_recalibrating": "Калибровка",
     "quota_forecast_state_insufficient_evidence": "Недостаточно данных",
-    "detail_forecast_state_recalibrating": "После досрочного сброса идёт калибровка; прогноз по проценту приостановлен",
+    "detail_forecast_basis_segment": "По расходу квоты после последней калибровки",
+    "detail_quota_refill_count": "Пополнений за период: {{refills}}. Учтён расход до пополнения.",
+    "detail_quota_refill_time": "Последнее пополнение обнаружено: {{time}}",
+    "detail_forecast_observed": "Замер квоты для прогноза: {{time}}",
+    "detail_forecast_remaining": "Оценка остатка: {{cost}} / токенов: {{tokens}} / запросов: {{requests}}",
+    "detail_forecast_incomplete": "История неполная: показан только подтверждённый расход",
+    "detail_forecast_state_recalibrating": "Калибровка: ожидаются согласованные данные о квоте и расходе",
     "detail_forecast_state_insufficient_evidence": "Недостаточно данных наблюдения или они не согласованы; прогноз не показывается"
   },
   "auth_files": {

@@ -1219,6 +1219,7 @@ export interface MonitoringAccountWindowUsageItem {
   sync_status: 'ready' | 'empty' | string;
   scope_match_status?: 'complete' | 'partial' | 'unmatched' | string;
   unmatched_requests?: number;
+  coverage_incomplete?: boolean;
 }
 
 export interface MonitoringAccountWindowUsageResponse {
@@ -1335,6 +1336,35 @@ export interface AccountQuotaSnapshotCycle {
   forecast_eligible: boolean;
 }
 
+export type AccountQuotaSnapshotForecastTransitionKind =
+  | 'scheduled'
+  | 'early_reset'
+  | 'quota_refill'
+  | 'counter_discontinuity'
+  | 'counter_correction'
+  | 'provisional';
+
+export interface AccountQuotaSnapshotAccountingCycle {
+  start_ms: number;
+  end_ms: number;
+  refill_count: number;
+  complete: boolean;
+  last_refill_at_ms?: number;
+  previous_start_ms?: number;
+  previous_end_ms?: number;
+}
+
+export interface AccountQuotaSnapshotForecastSegment {
+  start_ms: number;
+  baseline_observed_at_ms: number;
+  baseline_used_percent: number;
+  observed_at_ms: number;
+  used_percent: number;
+  transition_kind: AccountQuotaSnapshotForecastTransitionKind;
+  eligible: boolean;
+  reason?: string;
+}
+
 export interface AccountQuotaSnapshotWindow extends AccountQuotaSnapshotWindowInput {
   stale: boolean;
   field_sources?: Record<string, { source: AccountQuotaSnapshotSource; observed_at_ms: number }>;
@@ -1347,6 +1377,8 @@ export interface AccountQuotaSnapshotWindow extends AccountQuotaSnapshotWindowIn
   deactivated_at_ms?: number;
   current_cycle?: AccountQuotaSnapshotCycle;
   previous_cycle?: AccountQuotaSnapshotCycle;
+  accounting_cycle?: AccountQuotaSnapshotAccountingCycle;
+  forecast_segment?: AccountQuotaSnapshotForecastSegment;
 }
 
 export interface AccountQuotaSnapshotQueryAccount {

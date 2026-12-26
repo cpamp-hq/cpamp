@@ -1213,6 +1213,12 @@ func downgradeRollbackColumns(t *testing.T, databasePath string) {
 			source_fingerprint_before, source_fingerprint_after, backup_manifest_sha256,
 			reconciliation, manual_items, error_code, error_detail, created_at_ms, updated_at_ms
 		from upgrade_operations`,
+		// The older schema predates these triggers. Their references to
+		// upgrade_operations would be dangling during the table rename.
+		`drop trigger if exists cred_history_binding_insert`,
+		`drop trigger if exists cred_history_binding_update`,
+		`drop trigger if exists cred_history_binding_delete`,
+		`drop trigger if exists cred_history_usage_insert`,
 		`drop table upgrade_operations`,
 		`alter table upgrade_operations_previous rename to upgrade_operations`,
 	} {

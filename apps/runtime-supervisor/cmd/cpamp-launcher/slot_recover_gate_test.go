@@ -100,8 +100,13 @@ func TestColdRecoveryGateProbesManagerMarkerWithoutRetainingIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	in := ColdStartArbitrationInput{DataDir: t.TempDir()}
-	if err := checkRecoveryDatabases(in, SlotState{}, map[string]string{"USAGE_DB_PATH": db}); err == nil || !strings.Contains(err.Error(), "ownership lock") {
+	if err := checkRecoveryDatabases(in, SlotState{State: SlotStateDecided}, map[string]string{recoveryDBEnv: db}); err == nil || !strings.Contains(err.Error(), "ownership lock") {
 		t.Fatalf("busy configured Manager DB accepted: %v", err)
+	}
+	for _, unresolved := range []string{"", "relative.db"} {
+		if err := checkRecoveryDatabases(in, SlotState{}, map[string]string{recoveryDBEnv: unresolved}); err == nil {
+			t.Fatal("accepted unresolved database override")
+		}
 	}
 	if err := unix.Flock(fd, unix.LOCK_UN); err != nil {
 		t.Fatal(err)
@@ -140,9 +145,17 @@ func TestColdRecoveryGateProbesSnapshotTargetEvenWhenDatabaseOverrideDiffers(t *
 		t.Fatal(err)
 	}
 	in := ColdStartArbitrationInput{DataDir: data, ManagerUID: os.Geteuid()}
-	env := map[string]string{"USAGE_DB_PATH": filepath.Join(data, "other.sqlite")}
+	env := map[string]string{recoveryDBEnv: filepath.Join(data, "other.sqlite")}
 	if err := checkRecoveryDatabases(in, SlotState{SnapshotDir: snapshot}, env); err == nil || !strings.Contains(err.Error(), "ownership lock") {
 		t.Fatalf("busy snapshot target accepted: %v", err)
+	}
+	other := filepath.Join(t.TempDir(), "external.sqlite")
+	if err := os.Rename(marker, other+".manager.lock"); err != nil {
+		t.Fatal(err)
+	}
+	env[recoveryDBEnv] = other
+	if err := checkRecoveryDatabases(in, SlotState{SnapshotDir: snapshot}, env); err == nil || !strings.Contains(err.Error(), "ownership lock") {
+		t.Fatalf("busy secondary database accepted: %v", err)
 	}
 }
 

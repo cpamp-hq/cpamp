@@ -84,7 +84,7 @@ func runSlotRecovery(args, environ []string, hooks launcherRuntimeHooks) error {
 		if err != nil {
 			return err
 		}
-		if dir := firstNonEmptyString(env["USAGE_DATA_DIR"], env["CPAMP_DATA_DIR"]); dir != "" && filepath.Clean(dir) != paths.DataDir {
+		if dir := recoveryDataDir(env); dir != "" && filepath.Clean(dir) != filepath.Clean(paths.DataDir) {
 			return errors.New("Manager data directory conflicts with the native recovery instance; supply the original CPAMP_NATIVE_DATA_DIR")
 		}
 		layout = ResolveRuntimeLayout(paths.DataDir, paths.RuntimeRoot, paths.TokenFile)

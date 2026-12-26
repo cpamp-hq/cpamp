@@ -188,16 +188,9 @@ func checkRecoveryDatabases(in ColdStartArbitrationInput, state SlotState, env m
 			return err
 		}
 	}
-	db := strings.TrimSpace(env["USAGE_DB_PATH"])
-	if db == "" {
-		dir := firstNonEmptyString(strings.TrimSpace(env["USAGE_DATA_DIR"]), strings.TrimSpace(env["CPAMP_DATA_DIR"]))
-		if dir == "" {
-			if targetDB != "" && strings.TrimSpace(env["CPAMP_CONFIG"]) == "" && strings.TrimSpace(env["CPA_MANAGER_CONFIG"]) == "" {
-				return nil // The verified manifest supplied and probed the original target.
-			}
-			return errors.New("slot recovery requires the original effective absolute USAGE_DB_PATH or Manager data directory environment")
-		}
-		db = filepath.Join(dir, "usage.sqlite")
+	db, err := recoveryDatabasePath(env, targetDB)
+	if err != nil {
+		return err
 	}
 	if db == targetDB {
 		return nil

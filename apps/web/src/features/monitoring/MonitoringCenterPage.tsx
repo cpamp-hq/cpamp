@@ -773,6 +773,8 @@ export function MonitoringCenterPage() {
     ]
   );
 
+  const isMonitoringActive =
+    isCurrentLayer && documentVisible && connectionStatus === 'connected';
   const {
     loading: monitoringLoading,
     error: monitoringError,
@@ -793,6 +795,7 @@ export function MonitoringCenterPage() {
     isTransitioningScope: monitoringScopeTransitioning,
     hasPresentationSnapshot: hasMonitoringPresentationSnapshot,
     refreshMeta,
+    refreshInvalidatedAnalytics,
     loadMoreEvents,
   } = useMonitoringData({
     config,
@@ -807,6 +810,7 @@ export function MonitoringCenterPage() {
     activeDataTab,
     language: i18n.language,
     suspendAnalytics: awaitingApiKeyIdResolution || apiKeyIdResolutionFailed,
+    paused: !isMonitoringActive,
   });
 
   const loadHeaderSnapshots = useHeaderSnapshotsLoader({
@@ -855,6 +859,7 @@ export function MonitoringCenterPage() {
 
   const lastAutoRefreshAtRef = useRef<number | null>(null);
   const previousCurrentLayerRef = useRef(isCurrentLayer);
+  const previousMonitoringActiveRef = useRef(isMonitoringActive);
 
   const refreshAll = useCallback(async () => {
     lastAutoRefreshAtRef.current = Date.now();
@@ -1046,8 +1051,11 @@ export function MonitoringCenterPage() {
   );
   useEffect(() => {
     const becameCurrentLayer = isCurrentLayer && !previousCurrentLayerRef.current;
+    const becameMonitoringActive =
+      isMonitoringActive && !previousMonitoringActiveRef.current;
     previousCurrentLayerRef.current = isCurrentLayer;
-    if (!isCurrentLayer) return;
+    previousMonitoringActiveRef.current = isMonitoringActive;
+    if (!isMonitoringActive) return;
     const now = Date.now();
     if (lastAutoRefreshAtRef.current === null) {
       lastAutoRefreshAtRef.current = now;
@@ -1056,15 +1064,23 @@ export function MonitoringCenterPage() {
     const refreshIntervalMs = Number(autoRefreshMs);
     if (
       becameCurrentLayer &&
-      documentVisible &&
-      connectionStatus === 'connected' &&
       refreshIntervalMs > 0 &&
       now - lastAutoRefreshAtRef.current >= refreshIntervalMs
     ) {
       lastAutoRefreshAtRef.current = now;
       void refreshAll().catch(() => {});
+      return;
     }
-  }, [autoRefreshMs, connectionStatus, documentVisible, isCurrentLayer, refreshAll]);
+    if (becameMonitoringActive) {
+      void refreshInvalidatedAnalytics().catch(() => {});
+    }
+  }, [
+    autoRefreshMs,
+    isCurrentLayer,
+    isMonitoringActive,
+    refreshAll,
+    refreshInvalidatedAnalytics,
+  ]);
 
   useEffect(() => {
     if (!isCurrentLayer || !requestMonitoringAvailability.serviceBase) return;

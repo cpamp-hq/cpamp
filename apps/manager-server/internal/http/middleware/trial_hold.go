@@ -46,6 +46,11 @@ const (
 const (
 	DatabaseMaintenanceRunPath    = "/usage-service/database-maintenance/run"
 	DatabaseMaintenanceCancelPath = "/usage-service/database-maintenance/cancel"
+
+	CredentialHistoryPath        = "/usage-service/credential-history"
+	CredentialHistoryConfirmPath = "/usage-service/credential-history/confirm"
+	CredentialHistoryRevokePath  = "/usage-service/credential-history/revoke"
+	CredentialHistoryRescanPath  = "/usage-service/credential-history/rescan"
 )
 
 var (

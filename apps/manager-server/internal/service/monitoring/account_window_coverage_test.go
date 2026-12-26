@@ -9,6 +9,7 @@ import (
 	"time"
 
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
+	usageevent "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageevent"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 )
@@ -37,13 +38,30 @@ func TestAccountWindowCoverageIncompleteRanges(t *testing.T) {
 		{"invalid mark", store.UsageArchiveRawCoverage{IncompleteDays: []store.UsageArchiveCoverageIncompleteDay{{Day: "invalid"}}}, nil, true, []bool{true, true, true, true, true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := accountWindowCoverageIncomplete(windows, tc.coverage, tc.err, tc.projection)
+			got := accountWindowCoverageIncomplete(windows, tc.coverage, tc.err, tc.projection, nil)
 			for i := range tc.want {
 				if got[i] != tc.want[i] {
 					t.Errorf("window %d: got %v, want %v", i, got[i], tc.want[i])
 				}
 			}
 		})
+	}
+}
+
+func TestProjectedWindowCoverageChecksOnlyRawHistorySlices(t *testing.T) {
+	windows := make([]AccountWindowUsageTarget, 3)
+	for i := range windows {
+		windows[i] = AccountWindowUsageTarget{FromMS: 1, ToMS: 100}
+	}
+	coverage := store.UsageArchiveRawCoverage{RawDeletedEventCount: 1, MinDeletedTimestampMS: 30, MaxDeletedTimestampMS: 30}
+	queries := []store.AccountWindowUsageQuery{
+		{RequestIndex: 0, FromMS: 1, ToMS: 100},
+		{RequestIndex: 1, FromMS: 1, ToMS: 30, HistoryScope: &usageevent.CredentialScopeLocator{}},
+		{RequestIndex: 2, FromMS: 30, ToMS: 50, HistoryScope: &usageevent.CredentialScopeLocator{}},
+	}
+	got := accountWindowCoverageIncomplete(windows, coverage, nil, true, queries)
+	if got[0] || got[1] || !got[2] {
+		t.Fatalf("only the overlapping raw history slice should be incomplete: %v", got)
 	}
 }
 

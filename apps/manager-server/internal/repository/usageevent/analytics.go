@@ -284,6 +284,10 @@ type AccountWindowUsageQuery struct {
 	// IncludeRawFirstSeen is used by lifetime history, which reads exact event
 	// timestamps rather than daily rows that only retain the last timestamp.
 	IncludeRawFirstSeen bool
+	// HistoryScope adds only raw, scanner-matching events. ExcludedAccountKeys
+	// are keys already included by lifetime history's normal rollup read.
+	HistoryScope        *CredentialScopeLocator
+	ExcludedAccountKeys []string
 	// LegacyAccountKey is populated only after the shared Codex identity
 	// compatibility check. LegacyAccountKeyChecked distinguishes an explicitly
 	// blocked check from a non-Codex/legacy target that needs no compatibility
@@ -309,7 +313,7 @@ type AccountWindowModelStat struct {
 	CacheReadTokens     int64
 	CacheCreationTokens int64
 	TotalTokens         int64
-	FirstSeenMS          int64
+	FirstSeenMS         int64
 	LastSeenMS          int64
 }
 
@@ -1777,11 +1781,15 @@ func (r *repository) AccountWindowModelStats(ctx context.Context, windows []Acco
 	if err != nil {
 		return nil, err
 	}
+	ordinary, history := SplitHistoryAccountWindows(resolvedWindows)
 	grouped := make(AccountWindowStatsAccumulator)
-	for batch := range slices.Chunk(CoalesceLineageAccountWindows(resolvedWindows), AccountWindowTargetBatchSize) {
+	for batch := range slices.Chunk(CoalesceLineageAccountWindows(ordinary), AccountWindowTargetBatchSize) {
 		if err := mergeRawAccountWindowStats(ctx, tx, batch, grouped); err != nil {
 			return nil, err
 		}
+	}
+	if err := MergeHistoryAccountWindowStats(ctx, tx, history, ordinary, grouped); err != nil {
+		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -1806,11 +1814,17 @@ func mergeRawAccountWindowStats(ctx context.Context, tx *sql.Tx, windows []Accou
 		)
 	}
 
-	rows, err := tx.QueryContext(ctx, pricingBandedUsageEventsCTE+`, window_targets(
-	request_index, from_ms, to_ms, account_key, legacy_account_key, include_first_seen
-) as (
-	values `+strings.Join(values, ",")+`
-)
+	targets := `, window_targets(request_index, from_ms, to_ms, account_key, legacy_account_key, include_first_seen) as (
+		values ` + strings.Join(values, ",") + `
+	)`
+	join := `from window_targets w join banded_usage_events e
+		on e.timestamp_ms >= w.from_ms and e.timestamp_ms < w.to_ms
+		and ` + usageidentity.SQLAccountKeyExpression("e") + ` in (w.account_key, w.legacy_account_key)`
+	return scanRawAccountWindowStats(ctx, tx, targets, join, args, grouped)
+}
+
+func scanRawAccountWindowStats(ctx context.Context, tx *sql.Tx, targets, join string, args []any, grouped AccountWindowStatsAccumulator) error {
+	rows, err := tx.QueryContext(ctx, pricingBandedUsageEventsCTE+targets+`
 select
 	w.request_index,
 		e.analytics_model_value as model,
@@ -1834,11 +1848,7 @@ select
 	coalesce(sum(`+longCacheCreationExpr+`), 0),
 	coalesce(sum(e.total_tokens), 0),
 	min(case when w.include_first_seen then e.timestamp_ms else 0 end), max(e.timestamp_ms)
-from window_targets w
-	join banded_usage_events e
-		on e.timestamp_ms >= w.from_ms
-		and e.timestamp_ms < w.to_ms
-		and `+usageidentity.SQLAccountKeyExpression("e")+` in (w.account_key, w.legacy_account_key)
+`+join+`
 	group by w.request_index, e.analytics_model_value, billing_model, e.pricing_model_value, e.context_threshold_tokens_value, coalesce(e.service_tier, '')
 order by w.request_index, max(e.timestamp_ms) desc`, args...)
 	if err != nil {
@@ -1846,6 +1856,68 @@ order by w.request_index, max(e.timestamp_ms) desc`, args...)
 	}
 	defer rows.Close()
 	return grouped.Scan(rows)
+}
+
+// SplitHistoryAccountWindows keeps history-only branches out of derived data.
+func SplitHistoryAccountWindows(windows []AccountWindowUsageQuery) (ordinary, history []AccountWindowUsageQuery) {
+	for _, w := range windows {
+		if w.HistoryScope != nil {
+			history = append(history, w)
+		}
+	}
+	if len(history) == 0 {
+		return windows, nil
+	}
+	ordinary = make([]AccountWindowUsageQuery, 0, len(windows)-len(history))
+	for _, w := range windows {
+		if w.HistoryScope == nil {
+			ordinary = append(ordinary, w)
+		}
+	}
+	return ordinary, history
+}
+
+// MergeHistoryAccountWindowStats reads the exact raw era in the same snapshot
+// as its fence. Exclude any event already counted by a normal account key.
+func MergeHistoryAccountWindowStats(ctx context.Context, tx *sql.Tx, history, ordinary []AccountWindowUsageQuery, grouped AccountWindowStatsAccumulator) error {
+	if len(history) == 0 {
+		return nil
+	}
+	normal := make(map[int][][]any)
+	for _, w := range ordinary {
+		key, legacy := accountWindowQueryKeys(w)
+		normal[w.RequestIndex] = append(normal[w.RequestIndex], []any{w.FromMS, w.ToMS, key, legacy})
+	}
+	targets := make([][]any, 0, len(history))
+	for _, w := range history {
+		s := w.HistoryScope
+		targets = append(targets, []any{w.RequestIndex, w.FromMS, w.ToMS, w.IncludeRawFirstSeen,
+			s.AuthFile, s.AuthIndex, s.Provider, s.HistoryKey, s.MinTimestampMS, s.MaxTimestampMS,
+			w.ExcludedAccountKeys, normal[w.RequestIndex]})
+	}
+	encoded, _ := json.Marshal(targets)
+	accountKey := usageidentity.SQLAccountKeyExpression("e")
+	cte := `, history_targets as (
+		select value ->> '$[0]' as request_index, value ->> '$[1]' as from_ms, value ->> '$[2]' as to_ms,
+			value ->> '$[3]' as include_first_seen, value ->> '$[4]' as file, value ->> '$[5]' as idx,
+			value ->> '$[6]' as provider, value ->> '$[7]' as pair_key, value ->> '$[8]' as old_first_ms,
+			value ->> '$[9]' as old_last_ms, value -> '$[10]' as excluded, value -> '$[11]' as ordinary
+		from json_each(?)
+	), history_events as (
+		select t.request_index, e.id, max(t.include_first_seen) as include_first_seen
+		from history_targets t join usage_events e
+			on e.timestamp_ms >= t.from_ms and e.timestamp_ms < t.to_ms
+			and e.timestamp_ms >= t.old_first_ms and e.timestamp_ms <= t.old_last_ms
+			and e.auth_file_snapshot collate nocase = t.file
+			and ` + exactHistoryEventMatchSQL("e.", "t.file", "t.idx", "t.provider") + `
+		where ` + historyReadFenceSQL("t.file", "t.pair_key", "t.old_first_ms", "t.old_last_ms") + `
+		and not exists(select 1 from json_each(t.excluded) x where x.value = ` + accountKey + `)
+		and not exists(select 1 from json_each(t.ordinary) o
+			where e.timestamp_ms >= o.value ->> '$[0]' and e.timestamp_ms < o.value ->> '$[1]'
+			and ` + accountKey + ` in (o.value ->> '$[2]', o.value ->> '$[3]'))
+		group by t.request_index, e.id
+	)`
+	return scanRawAccountWindowStats(ctx, tx, cte, `from history_events w join banded_usage_events e on e.id = w.id`, []any{string(encoded)}, grouped)
 }
 
 // ResolveAccountWindowLegacyKeys prepares account-window targets with the
@@ -1866,6 +1938,9 @@ func ResolveAccountWindowLegacyKeys(
 	legacyConflicts := make(map[string]struct{})
 	for index := range resolved {
 		window := &resolved[index]
+		if window.HistoryScope != nil {
+			continue
+		}
 		if !codexLegacyWindowTarget(*window) {
 			continue
 		}
@@ -2975,7 +3050,7 @@ var headerSnapshotColumns = `
 	event_hash,
 	timestamp_ms,
 	coalesce(model, '') as model,
-	`+usageidentity.SQLRequestAnalyticsModelExpression("model", "requested_model")+` as analytics_model,
+	` + usageidentity.SQLRequestAnalyticsModelExpression("model", "requested_model") + ` as analytics_model,
 	coalesce(requested_model, '') as requested_model,
 	coalesce(resolved_model, '') as resolved_model,
 	coalesce(auth_file_snapshot, '') as auth_file_snapshot,
@@ -3050,24 +3125,34 @@ func (r *repository) LatestHeaderSnapshotsForScopes(ctx context.Context, fromMS 
 	if err != nil {
 		return nil, err
 	}
-	match := ` and e.auth_index collate nocase = t.auth_index
-		and e.timestamp_ms >= t.from_ms and e.timestamp_ms <= t.until_ms
-		and ` + NormalizedEventProviderSQL("e.") + ` = t.provider
+	compatible := `e.auth_index collate nocase = t.auth_index and ` + NormalizedEventProviderSQL("e.") + ` = t.provider`
+	snapshotMatch := compatible
+	if slices.ContainsFunc(scopes, func(s CredentialScopeLocator) bool { return s.HistoryKey != "" }) {
+		exact := exactHistoryEventMatchSQL("e.", "t.file", "t.auth_index", "t.provider")
+		fence := historyReadFenceSQL("t.file", "t.history_key", "t.old_first_ms", "t.until_ms")
+		snapshotMatch = `(case when t.history_key is not null then ` + exact + ` and ` + fence + ` else ` + compatible + ` end)`
+	}
+	match := ` and e.timestamp_ms >= t.from_ms and e.timestamp_ms <= t.until_ms
 		and ` + headerBearingSQL + ` order by e.timestamp_ms desc, e.id desc limit 1)`
 	rows, err := r.db.QueryContext(ctx, `with scope_targets as (
 		select key as scope_id, value ->> '$.file' as file, value ->> '$.index' as auth_index,
-			`+NormalizedProviderCaseSQL("value ->> '$.provider'")+` as provider,
+			case when value ->> '$.history_key' is not null then value ->> '$.provider'
+				else `+NormalizedProviderCaseSQL("value ->> '$.provider'")+` end as provider,
+			value ->> '$.history_key' as history_key, value ->> '$.min_ms' as old_first_ms,
+			value ->> '$.legacy_source' as legacy_source,
 			max(?, coalesce(value ->> '$.min_ms', 0)) as from_ms,
 			coalesce(value ->> '$.max_ms', 9223372036854775807) as until_ms
 		from json_each(?)
 	), candidates as (
 		select t.scope_id, (select e.id from usage_events e
-			where e.auth_file_snapshot collate nocase = t.file and e.auth_file_snapshot = t.file`+match+` as id
+			where e.auth_file_snapshot collate nocase = t.file and e.auth_file_snapshot collate binary = t.file
+			and `+snapshotMatch+match+` as id
 		from scope_targets t
 		union all
 		select t.scope_id, (select e.id from usage_events e
 			where e.source collate nocase = t.file and e.source = t.file
-			and coalesce(e.auth_file_snapshot, '') = ''`+match+` as id
+			and t.history_key is null and t.legacy_source = 1
+			and coalesce(e.auth_file_snapshot, '') = '' and `+compatible+match+` as id
 		from scope_targets t
 	), ranked as (
 		select e.id, row_number() over (partition by c.scope_id order by e.timestamp_ms desc, e.id desc) as rn

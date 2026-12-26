@@ -215,6 +215,7 @@ type Cycle struct {
 	EndReason        string `json:"end_reason,omitempty"`
 	ParentCycleID    *int64 `json:"parent_cycle_id,omitempty"`
 	ForecastEligible bool   `json:"forecast_eligible"`
+	HistoryOnly      bool   `json:"history_only,omitempty"`
 }
 
 type QueryItem struct {
@@ -553,7 +554,7 @@ func (s *Service) Query(ctx context.Context, req QueryRequest) (QueryResponse, e
 			providers = append(providers, provider)
 		}
 	}
-	var scopes []credentiallineage.CredentialHistoryScope
+	var scopes, usageScopes []credentiallineage.CredentialHistoryScope
 	if s.store.CredentialLineage != nil {
 		graph, err := s.store.LoadActiveCredentialLineageGraph(ctx, providers...)
 		if err != nil {
@@ -561,10 +562,16 @@ func (s *Service) Query(ctx context.Context, req QueryRequest) (QueryResponse, e
 		}
 		if !graph.Empty() {
 			scopes = graph.ResolveScopesBatch(scopeTargets)
+			usageScopes = graph.ResolveUsageScopesBatch(scopeTargets)
 		}
 	}
 
 	items := make([]QueryItem, 0, len(validated))
+	type pendingHistory struct {
+		ancestor credentiallineage.ScopeLocator
+		cycles   []historyQuotaCyclePatch
+	}
+	var pending map[int]pendingHistory
 	for index, target := range validated {
 		account := target.account
 		provider := target.provider
@@ -612,6 +619,22 @@ func (s *Service) Query(ctx context.Context, req QueryRequest) (QueryResponse, e
 		} else {
 			windows = mergeLifecycleWindows(selected, states, nowMS, req.IncludeInactive)
 		}
+		if index < len(usageScopes) && len(windows) > 0 &&
+			(strings.TrimSpace(account.Account.AuthProviderSnapshot) == "" ||
+				credentiallineage.NormalizeProvider(account.Account.AuthProviderSnapshot) == provider) {
+			if anc, ok := historyOnlyQuotaAncestor(usageScopes[index], scopeTargets[index], accountKey); ok {
+				cycles, historyErr := s.historyOnlyQuotaCycles(ctx, anc, accountKey, windows, candidates, states, nowMS)
+				if historyErr != nil {
+					return QueryResponse{}, historyErr
+				}
+				if len(cycles) > 0 {
+					if pending == nil {
+						pending = make(map[int]pendingHistory)
+					}
+					pending[index] = pendingHistory{ancestor: anc, cycles: cycles}
+				}
+			}
+		}
 		items = append(items, QueryItem{
 			RowKey: account.RowKey, AccountKey: accountKey, Provider: provider,
 			Windows: windows,
@@ -619,6 +642,23 @@ func (s *Service) Query(ctx context.Context, req QueryRequest) (QueryResponse, e
 	}
 	if err := s.projectQuotaWindows(ctx, items, nowMS); err != nil {
 		return QueryResponse{}, err
+	}
+	if len(pending) > 0 {
+		// Recheck after all quota reads: a revoke, conflicting claim or binding
+		// change during the query must not publish history from the old graph.
+		graph, err := s.store.LoadActiveCredentialLineageGraph(ctx, providers...)
+		if err != nil {
+			return QueryResponse{}, err
+		}
+		fresh := graph.ResolveUsageScopesBatch(scopeTargets)
+		for index, patch := range pending {
+			if anc, ok := historyOnlyQuotaAncestor(fresh[index], scopeTargets[index], validated[index].accountKey); ok &&
+				sameHistoryQuotaAncestor(anc, patch.ancestor) {
+				for _, cycle := range patch.cycles {
+					items[index].Windows[cycle.index].PreviousCycle = cycle.cycle
+				}
+			}
+		}
 	}
 	return QueryResponse{GeneratedAtMS: nowMS, Items: items}, nil
 }

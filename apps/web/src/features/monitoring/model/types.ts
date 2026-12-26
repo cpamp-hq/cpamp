@@ -394,6 +394,7 @@ export interface UseMonitoringDataParams {
   activeDataTab?: MonitoringDataTab;
   language?: string;
   suspendAnalytics?: boolean;
+  paused?: boolean;
 }
 
 export interface UseMonitoringDataReturn {
@@ -430,5 +431,6 @@ export interface UseMonitoringDataReturn {
   isTransitioningScope: boolean;
   hasPresentationSnapshot: boolean;
   refreshMeta: (showLoading?: boolean) => Promise<MonitoringMetaPayload | null>;
+  refreshInvalidatedAnalytics: () => Promise<void>;
   loadMoreEvents: () => void;
 }

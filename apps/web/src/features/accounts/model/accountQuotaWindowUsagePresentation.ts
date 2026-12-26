@@ -17,6 +17,8 @@ import type { AccountRow } from './accountRows';
 import {
   QUOTA_BOUNDARY_JITTER_MS,
   hasValidAccountingPreviousRange,
+  hasReliablePreviousCycleRange,
+  resolveAccountingPreviousUsageRange,
   isAccountingCycleConsistentWithCurrentCycle,
   isForecastSegmentConsistentWithAccounting,
   isInclusiveStartForecastSegment,
@@ -180,7 +182,7 @@ export const resolveAccountQuotaWindowUsageAndForecast = (
       : window.windowMode === 'fixed' || window.windowMode === 'calendar'
         ? ('previous' as const)
         : null;
-  const previousUsage = previousPeriod
+  const rawPreviousUsage = previousPeriod
     ? toWindowUsageSummary(
         windowUsageByKey.get(
           accountWindowUsageRequestKey(
@@ -203,6 +205,28 @@ export const resolveAccountQuotaWindowUsageAndForecast = (
   const lifecycleActive = window.availability === undefined || window.availability === 'active';
   const currentCycle = window.currentCycle ?? null;
   const previousCycle = window.previousCycle ?? null;
+  const lifecyclePreviousCycle = previousCycle?.historyOnly === true ? null : previousCycle;
+  const accountingPreviousRange = hasAccountingCycleField
+    ? resolveAccountingPreviousUsageRange(window.accountingCycle, currentCycle, previousCycle)
+    : null;
+  const previousUsage =
+    previousPeriod === 'previous' && hasAccountingCycleField
+      ? accountingPreviousRange !== null &&
+        rawPreviousUsage !== null &&
+        rawPreviousUsage.fromMs === accountingPreviousRange.fromMs &&
+        rawPreviousUsage.toMs === accountingPreviousRange.toMs
+        ? rawPreviousUsage
+        : null
+      : previousPeriod === 'previous' && window.previousCycle === null
+        ? null
+        : previousPeriod === 'previous' && previousCycle?.historyOnly === true
+          ? hasReliablePreviousCycleRange(previousCycle) &&
+            rawPreviousUsage !== null &&
+            rawPreviousUsage.fromMs === previousCycle.actualStartMs &&
+            rawPreviousUsage.toMs === previousCycle.actualEndMs
+            ? rawPreviousUsage
+            : null
+          : rawPreviousUsage;
   const accountingCycleObj = isValidAccountingCycle(window.accountingCycle)
     ? window.accountingCycle
     : null;
@@ -261,6 +285,7 @@ export const resolveAccountQuotaWindowUsageAndForecast = (
     : !hasLifecycleEvidence && !requiresLifecycleEvidence;
   const hasCompleteScheduledPreviousCycle = (cycle: AccountQuotaCycleDefinition): boolean => {
     if (
+      cycle.historyOnly === true ||
       cycle.forecastEligible !== true ||
       cycle.endReason !== 'scheduled' ||
       !isReliableLifecycleAccuracy(cycle.boundaryAccuracy)
@@ -378,7 +403,7 @@ export const resolveAccountQuotaWindowUsageAndForecast = (
   const earlyResetRecalibrating =
     !hasForecastSegmentField &&
     hasLifecycleEvidence &&
-    isEarlyResetTransition(previousCycle?.endReason) &&
+    isEarlyResetTransition(lifecyclePreviousCycle?.endReason) &&
     (requiresLifecycleEvidence ||
       progressAtBoundary ||
       resetStartNotProviderScheduled ||
@@ -394,7 +419,7 @@ export const resolveAccountQuotaWindowUsageAndForecast = (
       forecastSegmentObj.transitionKind === 'counter_discontinuity' ||
       forecastSegmentObj.transitionKind === 'counter_correction' ||
       (forecastSegmentObj.transitionKind === 'provisional' &&
-        isEarlyResetTransition(previousCycle?.endReason)));
+        isEarlyResetTransition(lifecyclePreviousCycle?.endReason)));
   const lifecycleAllowsForecast = requiresLifecycleEvidence
     ? hasConfirmedCurrentCycle && currentForecastEligible && !snapshotUnavailable
     : !snapshotUnavailable &&
@@ -492,11 +517,11 @@ export const resolveAccountQuotaWindowUsageAndForecast = (
           return false;
         }
         if (
-          previousCycle !== null &&
-          previousCycle.scheduledEndMs !== null &&
-          Math.abs(previousCycle.scheduledEndMs - accountingCycleObj.previousEndMs) <=
+          lifecyclePreviousCycle !== null &&
+          lifecyclePreviousCycle.scheduledEndMs !== null &&
+          Math.abs(lifecyclePreviousCycle.scheduledEndMs - accountingCycleObj.previousEndMs) <=
             QUOTA_BOUNDARY_JITTER_MS &&
-          !hasCompleteScheduledPreviousCycle(previousCycle)
+          !hasCompleteScheduledPreviousCycle(lifecyclePreviousCycle)
         ) {
           return false;
         }

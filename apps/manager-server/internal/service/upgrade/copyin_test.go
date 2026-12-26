@@ -112,6 +112,13 @@ func newLegacyVolume(t *testing.T) legacyVolume {
 }
 
 func stripV2SchemaForLegacyFixture(ctx context.Context, conn *sql.Conn) error {
+	// These v2 triggers belong to the shared usage_events table and outlive
+	// dropping the v2-only tables referenced by their bodies.
+	for _, event := range []string{"insert", "update", "delete"} {
+		if _, err := conn.ExecContext(ctx, `drop trigger if exists cred_history_usage_`+event); err != nil {
+			return fmt.Errorf("drop history %s trigger: %w", event, err)
+		}
+	}
 	for _, pattern := range []string{
 		`gateway\_%`,
 		`fresh\_%`,

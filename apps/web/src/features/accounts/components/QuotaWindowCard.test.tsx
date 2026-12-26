@@ -105,11 +105,12 @@ const makeWindow = (overrides: Partial<AccountDetailQuotaWindow> = {}): AccountD
 
 const renderCard = (
   window: AccountDetailQuotaWindow,
-  mode?: 'standard' | 'model' | 'other'
+  mode?: 'standard' | 'model' | 'other',
+  nowMs?: number
 ): ReactTestRenderer => {
   let renderer!: ReactTestRenderer;
   act(() => {
-    renderer = create(<QuotaWindowCard window={window} mode={mode} locale="en-US" />);
+    renderer = create(<QuotaWindowCard window={window} mode={mode} locale="en-US" nowMs={nowMs} />);
   });
   return renderer;
 };
@@ -343,7 +344,7 @@ describe('QuotaWindowCard', () => {
     expect(readText(previous)).toContain(formatDisplayRange(previousStartMs, previousEndMs));
   });
 
-  it('shows scheduled previous-cycle bounds while retaining actual usage bounds', () => {
+  it('shows actual usage dates after early reset and retains the planned range in a tip', () => {
     const scheduledStartMs = Date.parse('2026-08-09T00:28:00Z');
     const scheduledEndMs = Date.parse('2026-08-16T00:28:00Z');
     const actualEndMs = Date.parse('2026-08-11T00:00:00Z');
@@ -370,8 +371,11 @@ describe('QuotaWindowCard', () => {
       const previous = renderer.root.findByProps({ 'data-quota-usage-period': 'previous' });
       const previousText = readText(previous);
 
-      expect(previousText).toContain(formatDisplayRange(scheduledStartMs, scheduledEndMs));
-      expect(previousText).not.toContain(formatDisplayRange(scheduledStartMs, actualEndMs));
+      expect(previousText).toContain(formatDisplayRange(scheduledStartMs, actualEndMs));
+      expect(previousText).not.toContain(formatDisplayRange(scheduledStartMs, scheduledEndMs));
+      expect(
+        previous.findByProps({ ariaLabel: 'accounts.detail_quota_planned_range' })
+      ).toBeTruthy();
       expect(window.previousUsage).toMatchObject({
         fromMs: scheduledStartMs,
         toMs: actualEndMs,
@@ -396,9 +400,55 @@ describe('QuotaWindowCard', () => {
     expect(text).toContain('accounts.detail_rolling_estimated_recovery');
     expect(text).toContain('accounts.quota_boundary_estimated');
     expect(text).toContain('accounts.detail_quota_snapshot_stale');
-    expect(text).toContain('accounts.detail_forecast_unavailable');
+    expect(text).toContain('accounts.detail_quota_history');
+    expect(text).toContain('accounts.detail_quota_observed_usage');
+    expect(text).not.toContain('accounts.detail_current_forecast');
     expect(renderer.root.findAllByProps({ 'data-quota-usage-forecast': 'true' })).toHaveLength(0);
   });
+
+  it.each([null, emptyUsage()])(
+    'does not warn about missing stats on confirmed empty periods',
+    (previousUsage) => {
+      const renderer = renderCard(
+        makeWindow({
+          previousPeriod: previousUsage ? 'previous' : null,
+          previousUsage,
+          currentUsage: emptyUsage(),
+          usage: emptyUsage(),
+          forecast: null,
+          forecastState: 'recalibrating',
+        }),
+        'standard'
+      );
+      expect(renderer.root.findAllByProps({ role: 'alert' })).toHaveLength(0);
+      expect(readText(renderer.root)).toContain('accounts.quota_forecast_state_recalibrating');
+    }
+  );
+
+  it.each(['standard', 'model'] as const)(
+    'keeps expired %s data in history without presenting a live balance',
+    (mode) => {
+      const renderer = renderCard(
+        makeWindow({
+          stale: false,
+          source: 'antigravity',
+          description: 'It will fully refresh in 2 hours.',
+          currentUsage: null,
+          usage: null,
+          forecast: null,
+        }),
+        mode,
+        20_000
+      );
+      const text = readText(renderer.root);
+      expect(text).not.toContain('fully refresh');
+      expect(text).toContain('accounts.detail_quota_expired_at');
+      expect(text).toContain('accounts.detail_quota_last_remaining');
+      expect(text).not.toContain('accounts.detail_quota_reset_at');
+      expect(text).not.toContain('accounts.detail_current_forecast');
+      expect(readText(renderer.root.findByType('details'))).toContain('$100.00');
+    }
+  );
 
   it('renders lifecycle, reset, reopening, and subwindow evidence', () => {
     const renderer = renderCard(
@@ -917,6 +967,31 @@ describe('QuotaWindowCard', () => {
     expect(details).toContain('accounts.detail_forecast_remaining');
     expect(details).toContain('accounts.detail_forecast_observed');
     expect(readText(renderer.root)).toContain('accounts.detail_forecast_basis_segment');
+  });
+
+  it('retains refill evidence but hides remaining capacity when a window expires in the drawer', () => {
+    const endMs = 20_000;
+    const renderer = renderCard(
+      makeWindow({
+        accountingCycle: {
+          startMs: 1_000,
+          endMs,
+          complete: true,
+          refillCount: 1,
+          lastRefillAtMs: 5_000,
+        },
+        forecast: { basis: 'segment_delta', requests: 160, tokens: 1_600_000, cost: 160 },
+        forecastRemaining: { requests: 60, tokens: 600_000, cost: 60 },
+        forecastObservedAtMs: 8_000,
+      }),
+      'model',
+      endMs
+    );
+    const text = readText(renderer.root);
+    expect(text).toContain('accounts.detail_quota_refill_count');
+    expect(text).toContain('accounts.detail_quota_history');
+    expect(text).not.toContain('accounts.detail_forecast_remaining');
+    expect(text).not.toContain('accounts.detail_forecast_observed');
   });
 
   it('surfaces recalibrating and insufficient_evidence forecast states without changing the column title', () => {

@@ -4200,4 +4200,180 @@ describe('account quota snapshots', () => {
       remainingPercent: 86,
     });
   });
+
+  it('normalizes accounting_cycle and forecast_segment, fails closed on malformed fields, and clears stale values across updates', () => {
+    const startMs = Date.parse('2026-12-20T00:00:00Z');
+    const refillAtMs = Date.parse('2026-12-22T12:00:00Z');
+    const obsMs = Date.parse('2026-12-22T14:00:00Z');
+    const endMs = Date.parse('2026-12-27T00:00:00Z');
+    const [normalized] = mergeAccountQuotaSnapshotWindows(
+      [],
+      [
+        makeSnapshot({
+          provider_window_id: 'seven-day',
+          window_kind: 'weekly',
+          observed_at_ms: obsMs,
+          used_percent: 18,
+          remaining_percent: 82,
+          boundary_accuracy: 'exact',
+          current_cycle: makeSnapshotCycle({
+            id: 2,
+            scheduled_start_ms: startMs,
+            scheduled_end_ms: endMs,
+            actual_start_ms: refillAtMs,
+          }),
+          accounting_cycle: {
+            start_ms: startMs,
+            end_ms: endMs,
+            refill_count: 1,
+            complete: true,
+            last_refill_at_ms: refillAtMs,
+            previous_start_ms: startMs - 7 * 24 * 3600 * 1000,
+            previous_end_ms: startMs,
+          },
+          forecast_segment: {
+            start_ms: refillAtMs,
+            baseline_observed_at_ms: refillAtMs,
+            baseline_used_percent: 3,
+            observed_at_ms: obsMs,
+            used_percent: 18,
+            transition_kind: 'quota_refill',
+            eligible: true,
+            reason: 'same_end_drop',
+          },
+        }),
+      ],
+      { provider: 'claude' }
+    );
+    expect(normalized.cycleStartMs).toBe(refillAtMs);
+    expect(normalized.accountingCycle).toEqual({
+      startMs,
+      endMs,
+      refillCount: 1,
+      complete: true,
+      lastRefillAtMs: refillAtMs,
+      previousStartMs: startMs - 7 * 24 * 3600 * 1000,
+      previousEndMs: startMs,
+    });
+    expect(normalized.forecastSegment).toEqual({
+      startMs: refillAtMs,
+      baselineObservedAtMs: refillAtMs,
+      baselineUsedPercent: 3,
+      observedAtMs: obsMs,
+      usedPercent: 18,
+      transitionKind: 'quota_refill',
+      eligible: true,
+      reason: 'same_end_drop',
+    });
+
+    // Newer snapshot without optional fields clears stale accountingCycle/forecastSegment.
+    const [cleared] = mergeAccountQuotaSnapshotWindows(
+      [normalized],
+      [
+        makeSnapshot({
+          provider_window_id: 'seven-day',
+          window_kind: 'weekly',
+          observed_at_ms: obsMs + 60_000,
+          used_percent: 22,
+          remaining_percent: 78,
+          boundary_accuracy: 'exact',
+          current_cycle: makeSnapshotCycle({
+            id: 2,
+            scheduled_start_ms: startMs,
+            scheduled_end_ms: endMs,
+            actual_start_ms: refillAtMs,
+          }),
+        }),
+      ],
+      { provider: 'claude' }
+    );
+    expect(cleared.accountingCycle).toBeUndefined();
+    expect(cleared.forecastSegment).toBeUndefined();
+
+    // Newer quota-only update clears stale forecastSegment.
+    const [quotaCleared] = mergeAccountQuotaSnapshotWindows(
+      [normalized],
+      [
+        makeSnapshot({
+          provider_window_id: 'seven-day',
+          window_kind: 'weekly',
+          observed_at_ms: obsMs - 1_000,
+          cycle_start_ms: startMs,
+          cycle_end_ms: endMs,
+          duration_seconds: 7 * 24 * 3600,
+          used_percent: 25,
+          remaining_percent: 75,
+          field_sources: {
+            quota: { source: 'response_header', observed_at_ms: obsMs + 30_000 },
+          },
+        }),
+      ],
+      { provider: 'claude' }
+    );
+    expect(quotaCleared.usedPercent).toBe(25);
+    expect(quotaCleared.forecastSegment).toBeUndefined();
+
+    // Malformed accounting_cycle and unsupported transition_kind normalize to null (not undefined).
+    const [malformed] = mergeAccountQuotaSnapshotWindows(
+      [],
+      [
+        makeSnapshot({
+          provider_window_id: 'seven-day',
+          window_kind: 'weekly',
+          observed_at_ms: obsMs,
+          boundary_accuracy: 'exact',
+          current_cycle: makeSnapshotCycle({
+            id: 2,
+            scheduled_start_ms: startMs,
+            scheduled_end_ms: endMs,
+            actual_start_ms: startMs,
+          }),
+          accounting_cycle: {
+            start_ms: endMs,
+            end_ms: startMs,
+            refill_count: 0,
+            complete: true,
+          },
+          forecast_segment: {
+            start_ms: startMs,
+            baseline_observed_at_ms: startMs,
+            baseline_used_percent: 0,
+            observed_at_ms: obsMs,
+            used_percent: 10,
+            transition_kind: 'unknown_future_kind' as never,
+            eligible: true,
+          },
+        }),
+      ],
+      { provider: 'claude' }
+    );
+    expect(malformed.accountingCycle).toBeNull();
+    expect(malformed.forecastSegment).toBeNull();
+
+    // Provisional sliding idle zero with accounting_cycle/forecast_segment stays unconfirmed.
+    const [provisional] = mergeAccountQuotaSnapshotWindows(
+      [makeDefinition()],
+      [
+        makeSnapshot({
+          observed_at_ms: obsMs,
+          boundary_accuracy: 'unknown',
+          used_percent: 0,
+          current_cycle: null as unknown as AccountQuotaSnapshotCycle,
+          forecast_segment: {
+            start_ms: startMs,
+            baseline_observed_at_ms: startMs,
+            baseline_used_percent: 0,
+            observed_at_ms: obsMs,
+            used_percent: 0,
+            transition_kind: 'provisional',
+            eligible: false,
+          },
+        }),
+      ],
+      { provider: 'codex' }
+    );
+    expect(provisional.cycleStartMs).toBeNull();
+    expect(provisional.cycleEndMs).toBeNull();
+    expect(provisional.display.resetAtMs).toBeNull();
+  });
 });

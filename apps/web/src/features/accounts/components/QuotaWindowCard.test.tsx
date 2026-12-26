@@ -279,13 +279,16 @@ describe('QuotaWindowCard', () => {
       renderCard({ ...sliding, availability: undefined, currentCycle: undefined }).root
     );
     const unknownAvailabilityText = readText(
-      renderCard({ ...sliding, availability: 'unknown', currentCycle: null, previousCycle: null }).root
+      renderCard({ ...sliding, availability: 'unknown', currentCycle: null, previousCycle: null })
+        .root
     );
     expect(idleText).toContain('accounts.detail_current_window_boundary_unconfirmed');
     expect(idleText).not.toContain('accounts.detail_quota_reset_at');
     expect(liveText).toContain('accounts.detail_quota_reset_at');
     expect(unknownAvailabilityText).toContain('accounts.detail_quota_reset_at');
-    expect(unknownAvailabilityText).not.toContain('accounts.detail_current_window_boundary_unconfirmed');
+    expect(unknownAvailabilityText).not.toContain(
+      'accounts.detail_current_window_boundary_unconfirmed'
+    );
   });
 
   it('does not present a provisional current candidate as a confirmed range', () => {
@@ -890,6 +893,30 @@ describe('QuotaWindowCard', () => {
     expect(readText(card)).not.toContain('accounts.detail_used');
     expect(readText(card)).not.toContain('accounts.detail_quota_remaining_label');
     expect(renderer.root.findAllByProps({ role: 'progressbar' })).toHaveLength(0);
+  });
+
+  it('shows cumulative usage boundaries and remaining capacity after a refill', () => {
+    const startMs = Date.UTC(2026, 11, 21, 7);
+    const endMs = startMs + 7 * 86_400_000;
+    const lastRefillAtMs = startMs + 3 * 86_400_000;
+    const renderer = renderCard(
+      makeWindow({
+        cycleStartMs: lastRefillAtMs,
+        cycleEndMs: endMs,
+        accountingCycle: { startMs, endMs, complete: true, refillCount: 2, lastRefillAtMs },
+        forecast: { basis: 'segment_delta', requests: 160, tokens: 1_600_000, cost: 160 },
+        forecastRemaining: { requests: 60, tokens: 600_000, cost: 60 },
+        forecastObservedAtMs: lastRefillAtMs + 3_600_000,
+      })
+    );
+    const current = renderer.root.findByProps({ 'data-quota-usage-period': 'current' });
+    expect(readText(current)).toContain(formatDisplayRange(startMs, endMs));
+    const details = readText(renderer.root.findByProps({ 'data-quota-accounting': 'true' }));
+    expect(details).toContain('accounts.detail_quota_refill_count');
+    expect(details).toContain('accounts.detail_quota_refill_time');
+    expect(details).toContain('accounts.detail_forecast_remaining');
+    expect(details).toContain('accounts.detail_forecast_observed');
+    expect(readText(renderer.root)).toContain('accounts.detail_forecast_basis_segment');
   });
 
   it('surfaces recalibrating and insufficient_evidence forecast states without changing the column title', () => {

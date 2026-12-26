@@ -265,6 +265,7 @@ func (s *Service) bridgeLineageQuotaHistory(
 				}
 				_, hasBounded := maxObservedByKey[key]
 				ancState, hasState := ancStateByKey[key]
+				fenceQuotaProjection(&ancWindow, anc)
 				if hasState {
 					effectiveLastSeenMS := ancState.LastSeenAtMS
 					if !anc.ContainsTimestamp(effectiveLastSeenMS) {
@@ -343,6 +344,15 @@ func (s *Service) bridgeLineageQuotaHistory(
 		sortWindows(merged)
 	}
 	return merged, nil
+}
+
+func fenceQuotaProjection(window *Window, era credentiallineage.ScopeLocator) {
+	if era.ValidFromMS != nil {
+		window.projectionQuery.ValidFromMS = *era.ValidFromMS
+	}
+	if era.ValidUntilMS != nil {
+		window.projectionQuery.ValidUntilMS = *era.ValidUntilMS
+	}
 }
 
 func mergeCompleteWatermarks(dst, src map[string]int64) {

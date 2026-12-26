@@ -2469,5 +2469,144 @@
       }
     },
     "digest": "sha256:69b04bbb1a98072a56970c9d0907281c6aca0f34c450858ce75261333b134970"
+  },
+  "v2.0.0-rc.5": {
+    "info": {
+      "schema_version": 2,
+      "release": {
+        "version": "v2.0.0-rc.5",
+        "stage": "rc",
+        "source_commit": "0b7a8c15a198f840da35a5f7fcde92069b270585"
+      },
+      "content": {
+        "summary": {
+          "zh": "CPAMP v2.0.0-rc.5 是 v2 第五个发布候选版（Release Candidate），Beta 与 RC 更新通道均可收到此版本，生产 1.x 稳定版不受影响。本次新增存量托管升级的历史用量自动关联与「账号关联」维护页面，支持在不改写原始事件的前提下找回跨代账号历史统计并按需复核或撤销；改进配额周期在提前补充与微小时间抖动下的累计用量保留及剩余容量预测，并统一凭据配额页的窗口标题、活跃预测与过期历史展示；增强 Linux 原生更新的端口监听交接、Slot 恢复一致性与启动等待诊断；同时优化用量归档分批清理的写锁占用时长。",
+          "en": "CPAMP v2.0.0-rc.5 is the fifth v2 release candidate (delivered to both Beta and RC channels while leaving 1.x Stable untouched). It adds background historical usage linking and an Account Links maintenance tab for existing managed upgrades so older account statistics stay connected without rewriting raw events; preserves cumulative period usage and recalibrates remaining capacity forecasts across mid-period quota refills and minor Codex window jitter; unifies credential Quota tab headings, active forecasts, and expired history views; strengthens Linux native update listener handoff, slot recovery durability, and startup wait diagnostics; and lowers SQLite write-lock time during batched usage archive deletion.",
+          "ja": "CPAMP v2.0.0-rc.5 は v2 第 5 リリース候補版（RC）であり、Beta・RC 両チャネルへ配信されます（1.x 安定版には影響しません）。既存の管理下アップグレード環境向けに履歴利用量の自動関連付けと「アカウント関連付け」メンテナンス画面を追加し、生データを書き換えずに旧履歴の参照・確認・取り消しを行えるようにしました。また、クォータ途中補充や微小な時刻揺らぎに伴う消費累計の保持・残量予測の再校正、認証クォータ画面の見出しと期限切れ履歴表示の統一、Linux ネイティブ更新時のリスナー引き継ぎ・Slot 復旧整合性・起動待機診断の強化、アーカイブ分割削除時の書き込みロック時間短縮を実施しています。"
+        },
+        "notes": {
+          "zh": "https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.5/docs/release-notes/v2.0.0-rc.5-zh.md",
+          "en": "https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.5/docs/release-notes/v2.0.0-rc.5-en.md",
+          "ja": "https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.5/docs/release-notes/v2.0.0-rc.5-ja.md"
+        }
+      },
+      "update": {
+        "breaking": false,
+        "migration_required": false,
+        "minimum_direct_upgrade_version": "v2.0.0-beta.1",
+        "upgrade_guide_url": "https://cpamp-docs.seakee.dev/next/"
+      },
+      "distribution": {
+        "docker": {
+          "version_tag": "2.0.0-rc.5",
+          "images": [
+            {
+              "role": "slim",
+              "name": "seakee/cpamp",
+              "tag": "2.0.0-rc.5",
+              "digest": "sha256:2d64af5d93ef26e5ad775afab9f7319a7161d689a2d3a37d74bd2b0576d40d0d",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            },
+            {
+              "role": "full",
+              "name": "seakee/cpamp",
+              "tag": "2.0.0-rc.5-full",
+              "digest": "sha256:8a4cb03b92ff918dd765ad69816292a07a9c185e0bfad316482cf34d7eb50176",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            },
+            {
+              "role": "slim",
+              "name": "ghcr.io/cpamp-hq/cpamp",
+              "tag": "2.0.0-rc.5",
+              "digest": "sha256:2d64af5d93ef26e5ad775afab9f7319a7161d689a2d3a37d74bd2b0576d40d0d",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            },
+            {
+              "role": "full",
+              "name": "ghcr.io/cpamp-hq/cpamp",
+              "tag": "2.0.0-rc.5-full",
+              "digest": "sha256:8a4cb03b92ff918dd765ad69816292a07a9c185e0bfad316482cf34d7eb50176",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            }
+          ]
+        },
+        "native": {
+          "assets": [
+            "cpamp-native-v2_v2.0.0-rc.5_linux_amd64.tar.gz",
+            "cpamp-native-v2_v2.0.0-rc.5_linux_arm64.tar.gz",
+            "cpamp-native-v2_v2.0.0-rc.5_darwin_amd64.tar.gz",
+            "cpamp-native-v2_v2.0.0-rc.5_darwin_arm64.tar.gz",
+            "cpamp-native-v2_v2.0.0-rc.5_windows_amd64.zip",
+            "cpamp-native-v2_v2.0.0-rc.5_windows_arm64.zip"
+          ]
+        },
+        "compose": {
+          "filename": "docker-compose.v2-embedded.yml",
+          "sha256": "sha256:250dff3ea4a28cf0b3c914e59a6749ab5d8bbaab18e6c852a0e25903525a665c"
+        },
+        "slot": {
+          "assets": [
+            {
+              "name": "cpamp-slot_v2.0.0-rc.5_linux_amd64.tar.gz",
+              "platform": "linux/amd64",
+              "sha256": "sha256:f5027651059436038cb82cf0c76e73068f659e9111166979e8117546aa395b71",
+              "size": 30881807,
+              "min_base_epoch": 1,
+              "schema_generation": 1
+            },
+            {
+              "name": "cpamp-slot_v2.0.0-rc.5_linux_arm64.tar.gz",
+              "platform": "linux/arm64",
+              "sha256": "sha256:66a801f1030f2be3a6d012375f4a892baba54ec8dd0874d781de2b7a6b481ad5",
+              "size": 28491805,
+              "min_base_epoch": 1,
+              "schema_generation": 1
+            }
+          ]
+        }
+      },
+      "compatibility": {
+        "minimum_cpa_version": "v8.1.29"
+      },
+      "supported_modes": [
+        "docker",
+        "native",
+        "panel-only"
+      ],
+      "supported_platforms": {
+        "docker": [
+          "linux/amd64",
+          "linux/arm64"
+        ],
+        "native": [
+          "linux/amd64",
+          "linux/arm64",
+          "darwin/amd64",
+          "darwin/arm64",
+          "windows/amd64",
+          "windows/arm64"
+        ]
+      },
+      "pairing": {
+        "filename": "embedded-release-pairing.json",
+        "source_commit": "0b7a8c15a198f840da35a5f7fcde92069b270585",
+        "fullweb_manifest_sha256": "sha256:f58047f61e717dc33716f2cc31c10c51c3307afdff0b77899238638f7612063e",
+        "api_contract_sha256": "sha256:3c58e25f608451675f2ab7c68f5dcfcc410680e0d4fcf355de9352d442cbd8d5",
+        "compose_sha256": "sha256:250dff3ea4a28cf0b3c914e59a6749ab5d8bbaab18e6c852a0e25903525a665c"
+      }
+    },
+    "digest": "sha256:eb96e198670c63dd18700d2f3aa3de46c53b35b3d0bd3c48991d8e1244c176e5"
   }
 }

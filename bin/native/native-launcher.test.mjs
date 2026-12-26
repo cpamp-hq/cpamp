@@ -977,6 +977,20 @@ describe('v2 Native linux/amd64 3-process launcher, ctl, and packaging', () => {
     const ingressDump = JSON.parse(
       readFileSync(path.join(envDumpDir, 'ingress-env.json'), 'utf8')
     );
+    if (process.platform === 'linux') {
+      const probe = spawnSync('bash', ['-c', 'exec 9<"$1"; flock -n 9', 'probe', dataDir], { encoding: 'utf8' });
+      assert.notEqual(probe.status, 0, 'Bash launcher must retain the instance lock while running');
+      const dataStat = statSync(dataDir);
+      for (const child of [runtimeDump, managerDump, ingressDump]) {
+        const fdDir = `/proc/${child.pid}/fd`;
+        for (const fd of readdirSync(fdDir)) {
+          let descriptor;
+          try { descriptor = statSync(path.join(fdDir, fd)); } catch { continue; }
+          assert.ok(descriptor.dev !== dataStat.dev || descriptor.ino !== dataStat.ino, `service ${child.pid} inherited the instance directory`);
+        }
+      }
+    }
+
 
     // Verify Runtime Supervisor env wiring
     assert.equal(runtimeDump.env.CPAMP_RUNTIME_ADDR, `127.0.0.1:${ports.runtimePort}`);
@@ -5555,6 +5569,110 @@ describe('v2 Native linux/amd64 3-process launcher, ctl, and packaging', () => {
     }
   });
 
+  it('guards both Bash engine paths against slot state before starting services', async () => {
+    const base = makeTempDir('cpamp-bash-slot-guard-');
+    const { homeDir, binDir } = createMockNativeHome(base);
+    const runtimeRoot = path.join(base, 'custom-runtime');
+    const slotDir = path.join(runtimeRoot, 'cpamp');
+    const slotFile = path.join(slotDir, 'slot-state.json');
+    mkdirSync(slotDir, { recursive: true, mode: 0o700 });
+    // The missing binary makes accepted cases exit immediately, before spawning services.
+    rmSync(path.join(binDir, 'cpamp-runtime-supervisor'));
+    const env = { ...process.env, CPAMP_HOME: homeDir, CPAMP_RUNTIME_DATA_DIR: path.join(base, 'different-runtime'), CPAMP_RUNTIME_JOURNAL_PATH: path.join(runtimeRoot, 'supervisor/operations.sqlite') };
+    const invoke = (mode, extraEnv = {}) => spawnSync('bash', [path.join(binDir, 'cpamp-native-launcher'), `--engine=${mode}`], { env: { ...env, ...extraEnv }, encoding: 'utf8' });
+    for (const mode of ['bash', 'auto']) {
+      assert.match(invoke(mode, { CPAMP_RUNTIME_JOURNAL_PATH: 'operations.sqlite' }).stderr, /CPAMP_RUNTIME_JOURNAL_PATH must be absolute/);
+      for (const state of [
+        { schema_version: 1, state: 'trial', active_slot: 'v2.0.0-rc.3' },
+        { schema_version: 1, state: 'recovery_required', active_slot: 'v2.0.0-rc.3' },
+        { schema_version: 2, state: 'awaiting_group_exit', active_slot: 'v2.0.0-rc.3', pending_supervisor_pgid: 123 },
+        { schema_version: 2, state: 'decided', outcome: 'rollback' },
+        { schema_version: 1, state: 'committed', active_slot: 'v2.0.0-rc.3' },
+        { schema_version: 1, state: 'rolled_back', active_slot: 'v2.0.0-rc.3' },
+      ]) {
+        writeFileSync(slotFile, JSON.stringify(state), { mode: 0o600 });
+        const res = invoke(mode);
+        assert.notEqual(res.status, 0, `${mode}: ${state.state}`);
+        assert.match(res.stderr, /Refusing Bash launcher/);
+        assert.doesNotMatch(res.stderr, /Binary for runtime-supervisor/);
+      }
+      writeFileSync(slotFile, '{broken', { mode: 0o600 });
+      assert.match(invoke(mode).stderr, /invalid slot-state\.json/);
+      for (const state of [null, { schema_version: 1, state: 'none' }, { schema_version: 1, state: 'rolled_back' }]) {
+        rmSync(slotFile, { force: true });
+        if (state) writeFileSync(slotFile, JSON.stringify(state), { mode: 0o600 });
+        const res = invoke(mode);
+        assert.match(res.stderr, /Binary for runtime-supervisor is missing or not executable/, `${mode}: ${JSON.stringify(state)}: ${res.stderr}`);
+      }
+      rmSync(slotFile, { force: true });
+      symlinkSync(path.join(base, 'missing'), slotFile);
+      assert.match(invoke(mode).stderr, /slot-state path is a symlink/);
+      rmSync(slotFile);
+    }
+    const alias = path.join(base, 'runtime-alias');
+    symlinkSync(runtimeRoot, alias);
+    for (const mode of ['bash', 'auto']) {
+      assert.match(invoke(mode, { CPAMP_RUNTIME_JOURNAL_PATH: path.join(alias, 'supervisor/operations.sqlite') }).stderr, /runtime path component is a symlink/);
+      assert.match(invoke(mode, { CPAMP_RUNTIME_JOURNAL_PATH: `${runtimeRoot}/../custom-runtime/supervisor/operations.sqlite` }).stderr, /unsafe runtime path component/);
+    }
+    // A custom home cannot substitute its own checker for the wrapper's checker.
+    const customHome = path.join(base, 'custom-home');
+    mkdirSync(customHome);
+    const called = path.join(base, 'untrusted-checker-called');
+    writeFileSync(path.join(customHome, 'cpampctl'), `#!/bin/sh\ntouch '${called}'\n`, { mode: 0o755 });
+    writeFileSync(slotFile, '{bad', { mode: 0o600 });
+    assert.match(invoke('bash', { CPAMP_HOME: customHome }).stderr, /invalid slot-state\.json/);
+    assert.equal(existsSync(called), false);
+    // A holder using the directory inode (the Go launcher's lock target) must
+    // block both entry points even when the persisted state is otherwise safe.
+    writeFileSync(slotFile, JSON.stringify({ schema_version: 1, state: 'none' }), { mode: 0o600 });
+    const held = path.join(base, 'lock-held');
+    const dataDir = path.join(homeDir, 'data');
+    const holder = process.platform === 'darwin'
+      ? spawn('python3', ['-c', 'import fcntl, os, sys; fd=os.open(sys.argv[1], os.O_RDONLY); fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB); open(sys.argv[2], "w").close(); sys.stdin.read()', dataDir, held], { stdio: ['pipe', 'ignore', 'ignore'] })
+      : spawn('bash', ['-c', 'exec 9<"$1"; flock -n 9 || exit 1; : > "$2"; read -r _ || true', 'lock-holder', dataDir, held], { stdio: ['pipe', 'ignore', 'ignore'] });
+    activeProcesses.push(holder);
+    const holderExit = waitForExit(holder);
+    try {
+      assert.equal(await waitForFile(held), true, 'instance lock holder must be ready');
+      for (const mode of ['bash', 'auto']) {
+        const blocked = invoke(mode);
+        assert.match(blocked.stderr, /cannot exclusively lock instance data directory/);
+        assert.doesNotMatch(blocked.stderr, /Binary for runtime-supervisor/);
+      }
+    } finally {
+      holder.stdin.end();
+      await holderExit;
+    }
+    for (const mode of ['bash', 'auto']) {
+      assert.match(invoke(mode).stderr, /Binary for runtime-supervisor is missing or not executable/);
+      const notDir = path.join(base, `not-a-dir-${mode}`);
+      writeFileSync(notDir, 'file');
+      assert.match(invoke(mode, { USAGE_DATA_DIR: notDir }).stderr, /non-directory runtime path/);
+      const newDir = path.join(base, `new-data-${mode}`);
+      assert.match(invoke(mode, { USAGE_DATA_DIR: newDir }).stderr, /Binary for runtime-supervisor is missing or not executable/);
+      assert.equal(statSync(newDir).isDirectory(), true);
+    }
+    const noParserPath = path.join(base, 'no-parser');
+    mkdirSync(noParserPath);
+    for (const tool of ['bash', 'dirname', 'basename', 'realpath', 'readlink', 'uname', 'id', 'chmod', ...(process.platform === 'linux' ? ['flock'] : [])]) {
+      const found = spawnSync('which', [tool], { encoding: 'utf8' }).stdout.trim();
+      if (found && existsSync(found)) symlinkSync(found, path.join(noParserPath, tool));
+    }
+    writeFileSync(slotFile, JSON.stringify({ schema_version: 1, state: 'none' }), { mode: 0o600 });
+    for (const mode of ['bash', 'auto']) {
+      assert.match(invoke(mode, { PATH: noParserPath }).stderr, process.platform === 'darwin' ? /instance locking requires python3/ : /strict JSON parser unavailable/);
+    }
+    if (process.platform === 'linux') {
+      rmSync(path.join(noParserPath, 'flock'), { force: true });
+      for (const mode of ['bash', 'auto']) {
+        assert.match(invoke(mode, { PATH: noParserPath }).stderr, /instance locking requires flock/);
+      }
+    }
+    rmSync(path.join(homeDir, 'cpampctl'));
+    assert.match(invoke('bash').stderr, /checker is missing or unsafe/);
+  });
+
   it('hands off cpamp-native-launcher to cpamp-launcher in go engine mode and resets superseded slot-state.json on cpampctl upgrade', async () => {
     // 1. Native launcher --engine=go / CPAMP_NATIVE_ENGINE=go execs bin/cpamp-launcher --mode=native --home=<home> preserving PID
     {
@@ -8370,6 +8488,34 @@ describe('v2 Native linux/amd64 3-process launcher, ctl, and packaging', () => {
       }
 
       for (const parserEnv of [{ label: 'default', env: {} }, { label: 'node-fallback', env: { PATH: nodeOnlyPathDir } }]) {
+        for (const state of [
+          { schema_version: 1, state: 'awaiting_group_exit', active_slot: 'v2.0.0-beta.2', pending_supervisor_pgid: 123 },
+          { schema_version: 2, state: 'trial', active_slot: 'v2.0.0-beta.2' },
+          { schema_version: 2, state: 'awaiting_group_exit', active_slot: 'v2.0.0-beta.2', pending_supervisor_pgid: 123 },
+          { schema_version: 2, state: 'recovery_required', active_slot: 'v2.0.0-beta.2' },
+          { schema_version: 2, state: 'decided', outcome: 'commit', active_slot: 'v2.0.0-beta.2', snapshot_dir: '/tmp/snapshot' },
+          { schema_version: 2, state: 'decided', outcome: 'rollback', active_slot: '', snapshot_dir: '/tmp/snapshot' },
+        ]) {
+          const scenario = await runRawSlotState(JSON.stringify(state), parserEnv.env);
+          assert.notEqual(scenario.res.status, 0, `${parserEnv.label}/${state.state} must block upgrade`);
+          assert.doesNotMatch(scenario.res.stderr, /malformed or invalid slot-state/);
+          assert.match(scenario.res.stderr, /recover-slot --confirm-stopped/);
+          if (state.state === 'decided') assert.doesNotMatch(scenario.res.stderr, /restore-pre-migrate/);
+          assert.equal(JSON.parse(readFileSync(path.join(scenario.targetHome, 'data/runtime/cpamp/slot-state.json'), 'utf8')).state, state.state);
+          assert.equal(JSON.parse(readFileSync(path.join(scenario.targetHome, 'share/cpamp/provenance.json'), 'utf8')).version, 'v2.0.0-beta.1');
+        }
+        for (const state of [
+          { schema_version: 2, state: 'committed', active_slot: 'v2.0.0-beta.2' },
+          { schema_version: 1, state: 'decided', outcome: 'commit', active_slot: 'v2.0.0-beta.2' },
+          { schema_version: 2, state: 'decided', outcome: 'unknown', active_slot: '' },
+          { schema_version: 2, state: 'trial', outcome: 'rollback', active_slot: 'v2.0.0-beta.2' },
+          { schema_version: 2, state: 'awaiting_group_exit', pending_supervisor_pgid: 1, active_slot: 'v2.0.0-beta.2' },
+          { schema_version: 2, state: 'trial', pending_supervisor_pgid: 123, active_slot: 'v2.0.0-beta.2' },
+        ]) {
+          const scenario = await runRawSlotState(JSON.stringify(state), parserEnv.env);
+          assert.notEqual(scenario.res.status, 0);
+          assert.match(scenario.res.stderr, /malformed or invalid slot-state/);
+        }
         // Truncated JSON -> fails closed
         const trunc = await runRawSlotState('{"schema_version": 1, "state": "committed", "active_slot": "v2.0.0-beta.2"', parserEnv.env);
         assert.notEqual(trunc.res.status, 0, `${parserEnv.label}: truncated JSON must fail closed`);
@@ -9372,5 +9518,74 @@ describe('v2 Native linux/amd64 3-process launcher, ctl, and packaging', () => {
     assert.equal(wsFallthroughDump.CPAMP_INGRESS_CONTROL_URL, 'http://127.0.0.1:18391');
     assert.equal(wsFallthroughDump.CPAMP_INGRESS_CONTROL_ADDR, '127.0.0.1:18391');
     assert.equal(wsFallthroughDump.CPAMP_INGRESS_CONTROL_TOKEN, 'caller-configured-token');
+  });
+
+  function recoveryFixture(home) {
+    const tools = path.join(home, 'tools');
+    const launcher = path.join(home, 'launcher');
+    mkdirSync(tools);
+    const realStat = spawnSync('which', ['stat'], { encoding: 'utf8' }).stdout.trim();
+    writeFileSync(path.join(tools, 'stat'), `#!/bin/sh\nif [ "$2" = '%u:%g:%a' ]; then echo 0:0:755; else exec '${realStat}' "$@"; fi\n`, { mode: 0o755 });
+    writeFileSync(path.join(tools, 'uname'), '#!/bin/sh\necho Darwin\n', { mode: 0o755 });
+    return { launcher, env: { ...process.env, PATH: `${tools}:${process.env.PATH}` } };
+  }
+
+  it('forwards the effective CPA upstream to offline slot recovery', () => {
+    const home = makeTempDir('cpamp-slot-recover-gateway-');
+    const { launcher, env } = recoveryFixture(home);
+    const output = path.join(home, 'gateway');
+    writeFileSync(launcher, `#!/bin/sh\nif [ "\${1:-}" = --help ]; then echo slot-recover; else printf '%s' "\${CPAMP_GATEWAY_URL:-}" > '${output}'; fi\n`, { mode: 0o755 });
+    writeFileSync(path.join(home, 'cpamp.env'), 'CPA_UPSTREAM_URL=http://127.0.0.1:8123\n');
+    const invoke = (overrides) => spawnSync('bash', [ctlScript, 'recover-slot', '--home', home, '--confirm-stopped', '--launcher', launcher], { env: { ...env, CPA_UPSTREAM_URL: '', CPAMP_GATEWAY_URL: '', ...overrides }, encoding: 'utf8' });
+    let res = invoke({});
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(readFileSync(output, 'utf8'), 'http://127.0.0.1:8123');
+    res = invoke({ CPA_UPSTREAM_URL: 'http://127.0.0.1:8124', CPAMP_GATEWAY_URL: 'http://127.0.0.1:8125' });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(readFileSync(output, 'utf8'), 'http://127.0.0.1:8125');
+    writeFileSync(launcher, `#!/bin/sh\nif [ "\${1:-}" = --help ]; then echo slot-recover; else printf '%s|%s|%s|%s' "\${USAGE_DATA_DIR:-}" "\${CPAMP_CONFIG:-}" "\${CPA_MANAGER_CONFIG:-}" "\${CPAMP_CPA_EXECUTABLE:-}" > '${output}'; fi\n`, { mode: 0o755 });
+    const defaults = { USAGE_DATA_DIR: '', CPAMP_DATA_DIR: '', CPAMP_NATIVE_DATA_DIR: '', USAGE_DB_PATH: '', CPAMP_CONFIG: '', CPA_MANAGER_CONFIG: '', CPAMP_CPA_EXECUTABLE: '' };
+    res = invoke(defaults);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(readFileSync(output, 'utf8'), `${home}/data|||`);
+    writeFileSync(path.join(home, 'cpamp.env'), 'CPAMP_CONFIG=/custom/a\nCPA_MANAGER_CONFIG=/custom/b\nCPAMP_CPA_EXECUTABLE=/custom/cpa\n');
+    res = invoke(defaults);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(readFileSync(output, 'utf8'), '|/custom/a|/custom/b|/custom/cpa');
+  });
+
+  it('refuses unsafe or unconfirmed offline slot recovery without invoking a launcher', () => {
+    const home = makeTempDir('cpamp-slot-recover-');
+    const launcher = path.join(home, 'launcher');
+    const called = path.join(home, 'called');
+    writeFileSync(launcher, `#!/bin/sh\ntouch '${called}'\n`, { mode: 0o755 });
+    const invoke = (...args) => spawnSync('bash', [ctlScript, 'recover-slot', '--home', home, ...args], { encoding: 'utf8' });
+
+    const unconfirmed = invoke('--launcher', launcher);
+    assert.notEqual(unconfirmed.status, 0);
+    assert.match(unconfirmed.stderr, /--confirm-stopped/);
+    const relative = invoke('--confirm-stopped', '--launcher=relative');
+    assert.notEqual(relative.status, 0);
+    assert.match(relative.stderr, /absolute path/);
+    const untrusted = invoke('--confirm-stopped', '--launcher', launcher);
+    assert.notEqual(untrusted.status, 0);
+    assert.match(untrusted.stderr, /root-owned|group\/world writable/);
+    assert.equal(existsSync(called), false);
+    assert.equal(existsSync(path.join(home, '.upgrade.lock')), false);
+  });
+
+  it('keeps recovery from racing an existing upgrade lock', () => {
+    const home = makeTempDir('cpamp-slot-recover-lock-');
+    const lock = path.join(home, '.upgrade.lock');
+    mkdirSync(lock);
+    writeFileSync(path.join(lock, 'pid'), `${process.pid}\n`);
+    const { launcher, env } = recoveryFixture(home);
+    const called = path.join(home, 'called');
+    writeFileSync(launcher, `#!/bin/sh\ntouch '${called}'\n`, { mode: 0o755 });
+    const res = spawnSync('bash', [ctlScript, 'recover-slot', `--home=${home}`, '--confirm-stopped', `--launcher=${launcher}`], { env, encoding: 'utf8' });
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /another upgrade is active/);
+    assert.equal(existsSync(called), false);
+    assert.equal(readFileSync(path.join(lock, 'pid'), 'utf8'), `${process.pid}\n`);
   });
 });

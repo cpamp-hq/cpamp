@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -32,17 +33,20 @@ const (
 	MaxSlotUncompressedBytes int64 = 512 << 20 // 512 MiB uncompressed
 	MaxSlotMemberCount       int   = 4096
 
-	SlotStateNone             = "none"
-	SlotStateTrial            = "trial"
-	SlotStateCommitted        = "committed"
-	SlotStateRolledBack       = "rolled_back"
-	SlotStateRecoveryRequired = "recovery_required"
+	SlotStateNone              = "none"
+	SlotStateTrial             = "trial"
+	SlotStateCommitted         = "committed"
+	SlotStateRolledBack        = "rolled_back"
+	SlotStateRecoveryRequired  = "recovery_required"
+	SlotStateAwaitingGroupExit = "awaiting_group_exit"
+	SlotStateDecided           = "decided"
 )
 
 // SlotState persists slot transition state in <runtimeRoot>/cpamp/slot-state.json.
 type SlotState struct {
 	SchemaVersion            int    `json:"schema_version"`
 	State                    string `json:"state"`
+	Outcome                  string `json:"outcome,omitempty"`
 	ActiveSlot               string `json:"active_slot"`
 	PreviousSlot             string `json:"previous_slot"`
 	BaseVersionAtSwitch      string `json:"base_version_at_switch"`
@@ -51,6 +55,7 @@ type SlotState struct {
 	ActiveAttemptID          string `json:"active_attempt_id,omitempty"`
 	LastAttemptID            string `json:"last_attempt_id,omitempty"`
 	SnapshotDir              string `json:"snapshot_dir"`
+	PendingSupervisorPGID    int    `json:"pending_supervisor_pgid,omitempty"`
 	SchemaGeneration         int    `json:"schema_generation"`
 	PreviousSchemaGeneration int    `json:"previous_schema_generation"`
 	LastFailureCode          string `json:"last_failure_code"`
@@ -69,13 +74,35 @@ func DefaultSlotState() SlotState {
 }
 
 func validateSlotStateStruct(st SlotState) error {
-	if st.SchemaVersion != 1 {
-		return fmt.Errorf("unsupported slot-state schema_version %d", st.SchemaVersion)
+	unfinished := isUnfinishedSlotState(st.State)
+	if st.SchemaVersion != 1 && st.SchemaVersion != 2 ||
+		st.SchemaVersion == 1 && st.State == SlotStateDecided ||
+		st.SchemaVersion == 2 && !unfinished {
+		return fmt.Errorf("unsupported slot-state schema_version %d for state %q", st.SchemaVersion, st.State)
 	}
 	switch st.State {
-	case SlotStateNone, SlotStateTrial, SlotStateCommitted, SlotStateRolledBack, SlotStateRecoveryRequired:
+	case SlotStateNone, SlotStateTrial, SlotStateCommitted, SlotStateRolledBack, SlotStateRecoveryRequired, SlotStateAwaitingGroupExit, SlotStateDecided:
 	default:
 		return fmt.Errorf("unsupported slot-state state %q", st.State)
+	}
+	if st.State == SlotStateDecided {
+		if st.TrialID != "" || st.ActiveAttemptID != "" || st.TrialBootCount != 0 || st.SnapshotDir != "" {
+			return errors.New("decided slot-state must not contain trial or replay fields")
+		}
+		switch st.Outcome {
+		case slotOutcomeCommit:
+			if st.ActiveSlot == "" || st.LastFailureCode != "" {
+				return errors.New("commit decision requires active_slot and no failure code")
+			}
+		case slotOutcomeRollback:
+			if st.LastRolledBackSlot == "" || st.PreviousSlot != "" {
+				return errors.New("rollback decision requires last_rolled_back_slot and no previous_slot")
+			}
+		default:
+			return fmt.Errorf("invalid slot-state decision outcome %q", st.Outcome)
+		}
+	} else if st.Outcome != "" {
+		return errors.New("slot-state outcome outside decided")
 	}
 	if st.ActiveSlot != "" {
 		if err := ValidateCanonicalSlotVersion(st.ActiveSlot); err != nil {
@@ -91,6 +118,13 @@ func validateSlotStateStruct(st SlotState) error {
 		if err := ValidateCanonicalSlotVersion(st.LastRolledBackSlot); err != nil {
 			return fmt.Errorf("invalid last_rolled_back_slot: %w", err)
 		}
+	}
+	if st.State == SlotStateAwaitingGroupExit {
+		if st.PendingSupervisorPGID <= 1 || st.PendingSupervisorPGID > 1<<31-1 || st.ActiveSlot == "" {
+			return errors.New("awaiting_group_exit requires a valid supervisor process group and active slot")
+		}
+	} else if st.PendingSupervisorPGID != 0 {
+		return errors.New("pending_supervisor_pgid outside awaiting_group_exit")
 	}
 	if (st.State == SlotStateTrial || st.State == SlotStateCommitted || st.State == SlotStateRecoveryRequired) && st.ActiveSlot == "" {
 		return fmt.Errorf("slot-state %q requires non-empty active_slot", st.State)
@@ -112,6 +146,8 @@ type SlotStore struct {
 	ExpectedPlatform string
 	Keyring          map[string]ed25519.PublicKey
 
+	slotTxnMu           sync.Mutex
+	slotStateMu         sync.Mutex
 	afterRenameSyncHook func() error
 }
 
@@ -267,7 +303,6 @@ func syncIgnoreEINVAL(fd int) error {
 	return nil
 }
 
-
 // VerifyStoreDirs verifies <cpampRoot> and <slotsDir> exist as trusted owner-only-writable directories.
 func (s *SlotStore) VerifyStoreDirs() error {
 	cpampFD, cpampSt, err := openNoFollowDirFD(s.CPAMPRoot)
@@ -394,6 +429,35 @@ func (s *SlotStore) ReadSlotStateIfExists() (SlotState, bool, error) {
 
 // WriteSlotState atomically writes slot-state.json (0600, fsync file + parent dir).
 func (s *SlotStore) WriteSlotState(state SlotState) error {
+	s.slotStateMu.Lock()
+	defer s.slotStateMu.Unlock()
+	return s.writeSlotState(state, nil)
+}
+
+// replaceSlotState refuses to overwrite a state other than the one the caller
+// verified. The launcher lifetime lock serializes across processes.
+func (s *SlotStore) replaceSlotState(expected, state SlotState, beforeRename func() error) error {
+	s.slotStateMu.Lock()
+	defer s.slotStateMu.Unlock()
+	current, _, err := s.ReadSlotStateIfExists()
+	if err != nil {
+		return err
+	}
+	if current != expected {
+		return fmt.Errorf("slot-state changed during transition (expected %q, found %q)", expected.State, current.State)
+	}
+	return s.writeSlotState(state, beforeRename)
+}
+
+type slotStateRenameUncertainError struct{ cause error }
+
+func (e *slotStateRenameUncertainError) Error() string {
+	return fmt.Sprintf("renamed slot-state.json but directory sync failed; durability is uncertain: %v", e.cause)
+}
+
+func (e *slotStateRenameUncertainError) Unwrap() error { return e.cause }
+
+func (s *SlotStore) writeSlotState(state SlotState, beforeRename func() error) error {
 	if state.SchemaVersion == 0 {
 		state.SchemaVersion = 1
 	}
@@ -411,6 +475,17 @@ func (s *SlotStore) WriteSlotState(state SlotState) error {
 	}
 	if err := s.EnsureStoreDirs(); err != nil {
 		return err
+	}
+	// EnsureStoreDirs may have just created CPAMPRoot. Persist that directory
+	// entry as well as the state file entry below.
+	parentFD, _, err := openNoFollowDirFD(filepath.Dir(s.CPAMPRoot))
+	if err != nil {
+		return fmt.Errorf("open parent of slot-state directory: %w", err)
+	}
+	parentSyncErr := unix.Fsync(parentFD)
+	_ = unix.Close(parentFD)
+	if parentSyncErr != nil {
+		return fmt.Errorf("sync parent of slot-state directory: %w", parentSyncErr)
 	}
 
 	payload, err := json.MarshalIndent(state, "", "  ")
@@ -449,7 +524,7 @@ func (s *SlotStore) WriteSlotState(state SlotState) error {
 		if _, err := f.Write(payload); err != nil {
 			return err
 		}
-		return syncIgnoreEINVAL(int(f.Fd()))
+		return unix.Fsync(int(f.Fd()))
 	}()
 	closeErr := f.Close()
 	if writeErr != nil {
@@ -461,16 +536,25 @@ func (s *SlotStore) WriteSlotState(state SlotState) error {
 		return closeErr
 	}
 
+	if beforeRename != nil {
+		if err := beforeRename(); err != nil {
+			_ = os.Remove(tmpPath)
+			return err
+		}
+	}
 	if err := os.Rename(tmpPath, s.SlotStatePath); err != nil {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("rename slot-state.json: %w", err)
 	}
 	if s.afterRenameSyncHook != nil {
 		if err := s.afterRenameSyncHook(); err != nil {
-			return err
+			return &slotStateRenameUncertainError{cause: err}
 		}
 	}
-	return syncIgnoreEINVAL(cpampFD)
+	if err := unix.Fsync(cpampFD); err != nil {
+		return &slotStateRenameUncertainError{cause: err}
+	}
+	return nil
 }
 
 const slotCapabilitiesFileName = "slot-capabilities.json"

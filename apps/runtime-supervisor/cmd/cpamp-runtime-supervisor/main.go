@@ -25,6 +25,7 @@ import (
 const (
 	defaultRuntimeAddr = "127.0.0.1:18318"
 	defaultCPAAddr     = "127.0.0.1:8317"
+	runtimeListenFDEnv = "CPAMP_RUNTIME_LISTEN_FD"
 	shutdownTimeout    = 10 * time.Second
 	// Keep ordinary server deadlines short. Update mutations and streaming
 	// uploads extend transport budgets only inside their authenticated handlers
@@ -51,15 +52,47 @@ type config struct {
 type generationSource func() (uint64, error)
 
 func main() {
+	if err := runSupervisor(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func runSupervisor() error {
+	listener, err := runtimeListenerFromEnvironment()
+	if err != nil {
+		return fmt.Errorf("configure runtime supervisor listener: %w", err)
+	}
+	if listener != nil {
+		defer listener.Close()
+	}
 	cfg, err := loadConfig(os.Getenv, randomRuntimeGeneration)
 	if err != nil {
-		log.Fatalf("configure runtime supervisor: %v", err)
+		return fmt.Errorf("configure runtime supervisor: %w", err)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, cfg); err != nil {
-		log.Fatalf("runtime supervisor: %v", err)
+	if err := run(ctx, cfg, listener); err != nil {
+		return fmt.Errorf("runtime supervisor: %w", err)
 	}
+	return nil
+}
+
+func runtimeListenerFromEnvironment() (net.Listener, error) {
+	marker, present := os.LookupEnv(runtimeListenFDEnv)
+	if !present {
+		return nil, nil
+	}
+	if marker != "3" {
+		return nil, errors.New(runtimeListenFDEnv + " must be unset or 3")
+	}
+	listener, err := adoptRuntimeListener(strings.TrimSpace(os.Getenv("CPAMP_RUNTIME_ADDR")), os.Getenv("CPAMP_PRIVATE_CONFIG_AUTHORITY") == "1")
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Unsetenv(runtimeListenFDEnv); err != nil {
+		return nil, errors.Join(err, listener.Close())
+	}
+	return listener, nil
 }
 
 func loadConfig(getenv func(string) string, nextGeneration generationSource) (config, error) {
@@ -158,7 +191,14 @@ func randomRuntimeGeneration() (uint64, error) {
 	return binary.BigEndian.Uint64(encoded[:]), nil
 }
 
-func run(ctx context.Context, cfg config) (err error) {
+// run borrows an inherited listener from runSupervisor. The no-handoff path
+// still binds only after setting up the runtime handler.
+func run(ctx context.Context, cfg config, listener net.Listener) (err error) {
+	if listener != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	constructor := newRuntimeHandler
 	if cfg.privateConfiguration {
 		constructor = newPrivateRuntimeHandler
@@ -171,9 +211,11 @@ func run(ctx context.Context, cfg config) (err error) {
 	if err := enableArtifactRoutes(cfg, handler); err != nil {
 		return err
 	}
-	listener, err := net.Listen("tcp", cfg.addr)
-	if err != nil {
-		return fmt.Errorf("listen on %s: %w", cfg.addr, err)
+	if listener == nil {
+		listener, err = net.Listen("tcp", cfg.addr)
+		if err != nil {
+			return fmt.Errorf("listen on %s: %w", cfg.addr, err)
+		}
 	}
 	log.Printf("cpamp-runtime-supervisor listening on %s", listener.Addr())
 	return serve(ctx, listener, handler)

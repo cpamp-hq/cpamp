@@ -329,7 +329,7 @@ func runServerWithOptions(options legacypreflight.Options) {
 		// A competing host initializer may still hold this exact admission.
 		// Keep discovery unavailable and retry ownership validation after it
 		// releases the fence; never project this Fresh store as a legacy source.
-		await := startFreshStoreAwaiter(ctx, cfg, paths, startupHandler)
+		await := startFreshStoreAwaiter(ctx, cfg, paths, startupHandler, openErr)
 		defer await.Close()
 		waitForFreshShutdown(ctx, server, serverResult, startupHandler, await, nil)
 		return
@@ -342,7 +342,7 @@ func runServerWithOptions(options legacypreflight.Options) {
 	if !options.Initialize {
 		if _, statErr := os.Lstat(paths.Database); os.IsNotExist(statErr) {
 			startupHandler.EnableReadOnlyDiscovery(paths, options, inspectionTimeout)
-			await := startFreshStoreAwaiter(ctx, cfg, paths, startupHandler)
+			await := startFreshStoreAwaiter(ctx, cfg, paths, startupHandler, nil)
 			defer await.Close()
 			log.Printf("Manager source has no database; serving read-only Bootstrap discovery pending a later authorized initializer")
 			waitForFreshShutdown(ctx, server, serverResult, startupHandler, await, nil)

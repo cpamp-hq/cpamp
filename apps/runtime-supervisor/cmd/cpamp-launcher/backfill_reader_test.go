@@ -374,10 +374,10 @@ func TestSupervisorAndIngressEnvsStripBackfillVars(t *testing.T) {
 	}
 
 	stripped := map[string]string{
-		"PATH":                                "/usr/bin",
-		"CPAMP_BACKFILL_READER_SOCKET":        backfillReaderSocket,
-		"cpamp_backfill_allowed_source_root":  "/upgrade/source",
-		"CPAMP_BACKFILL_SOURCE_PATH":          "/upgrade/source/legacy.db",
+		"PATH":                               "/usr/bin",
+		"CPAMP_BACKFILL_READER_SOCKET":       backfillReaderSocket,
+		"cpamp_backfill_allowed_source_root": "/upgrade/source",
+		"CPAMP_BACKFILL_SOURCE_PATH":         "/upgrade/source/legacy.db",
 	}
 	stripBackfillEnvMap(stripped)
 	if stripped["PATH"] != "/usr/bin" || len(stripped) != 1 {
@@ -427,15 +427,15 @@ func TestBackfillReaderSelfRetiresOnCleanExitZeroWithoutRestartOrFailure(t *test
 		Stdout:               &bytes.Buffer{},
 		Stderr:               safeStderr,
 		Timings: TimingConfig{
-			ReadinessPollInterval:            15 * time.Millisecond,
-			BackfillReaderReadyTimeout:       3 * time.Second,
-			InitialBackoff:                   20 * time.Millisecond,
-			MaxBackoff:                       50 * time.Millisecond,
-			DrainTimeout:                     100 * time.Millisecond,
-			IngressDrainGraceExtra:           100 * time.Millisecond,
-			ManagerShutdownTimeout:           100 * time.Millisecond,
-			SupervisorShutdownTimeout:        100 * time.Millisecond,
-			SIGKILLReapWait:                  100 * time.Millisecond,
+			ReadinessPollInterval:      15 * time.Millisecond,
+			BackfillReaderReadyTimeout: 3 * time.Second,
+			InitialBackoff:             20 * time.Millisecond,
+			MaxBackoff:                 50 * time.Millisecond,
+			DrainTimeout:               100 * time.Millisecond,
+			IngressDrainGraceExtra:     100 * time.Millisecond,
+			ManagerShutdownTimeout:     100 * time.Millisecond,
+			SupervisorShutdownTimeout:  100 * time.Millisecond,
+			SIGKILLReapWait:            100 * time.Millisecond,
 		},
 		OnChildStart: func(name string, _ int) {
 			if name == "backfill-reader" {
@@ -545,15 +545,15 @@ func TestBackfillReaderStartupFailureProceedsDegradedWithoutBlockingManager(t *t
 		Stdout:               &bytes.Buffer{},
 		Stderr:               safeStderr,
 		Timings: TimingConfig{
-			ReadinessPollInterval:            15 * time.Millisecond,
-			BackfillReaderReadyTimeout:       1 * time.Second,
-			InitialBackoff:                   15 * time.Millisecond,
-			MaxBackoff:                       30 * time.Millisecond,
-			DrainTimeout:                     100 * time.Millisecond,
-			IngressDrainGraceExtra:           100 * time.Millisecond,
-			ManagerShutdownTimeout:           100 * time.Millisecond,
-			SupervisorShutdownTimeout:        100 * time.Millisecond,
-			SIGKILLReapWait:                  100 * time.Millisecond,
+			ReadinessPollInterval:      15 * time.Millisecond,
+			BackfillReaderReadyTimeout: 1 * time.Second,
+			InitialBackoff:             15 * time.Millisecond,
+			MaxBackoff:                 30 * time.Millisecond,
+			DrainTimeout:               100 * time.Millisecond,
+			IngressDrainGraceExtra:     100 * time.Millisecond,
+			ManagerShutdownTimeout:     100 * time.Millisecond,
+			SupervisorShutdownTimeout:  100 * time.Millisecond,
+			SIGKILLReapWait:            100 * time.Millisecond,
 		},
 		OnAllReady: func() {
 			close(allReady)
@@ -620,13 +620,13 @@ func TestBackfillReaderStopsCleanlyOnLauncherShutdown(t *testing.T) {
 		Stdout:               &bytes.Buffer{},
 		Stderr:               &bytes.Buffer{},
 		Timings: TimingConfig{
-			ReadinessPollInterval:            15 * time.Millisecond,
-			BackfillReaderReadyTimeout:       3 * time.Second,
-			DrainTimeout:                     100 * time.Millisecond,
-			IngressDrainGraceExtra:           100 * time.Millisecond,
-			ManagerShutdownTimeout:           100 * time.Millisecond,
-			SupervisorShutdownTimeout:        100 * time.Millisecond,
-			SIGKILLReapWait:                  100 * time.Millisecond,
+			ReadinessPollInterval:      15 * time.Millisecond,
+			BackfillReaderReadyTimeout: 3 * time.Second,
+			DrainTimeout:               100 * time.Millisecond,
+			IngressDrainGraceExtra:     100 * time.Millisecond,
+			ManagerShutdownTimeout:     100 * time.Millisecond,
+			SupervisorShutdownTimeout:  100 * time.Millisecond,
+			SIGKILLReapWait:            100 * time.Millisecond,
 		},
 		OnAllReady: func() {
 			close(allReady)
@@ -703,15 +703,15 @@ func TestBackfillReaderNonZeroExitRestartsUntilCleanRetire(t *testing.T) {
 		Stdout:               &bytes.Buffer{},
 		Stderr:               safeStderr,
 		Timings: TimingConfig{
-			ReadinessPollInterval:            15 * time.Millisecond,
-			BackfillReaderReadyTimeout:       3 * time.Second,
-			InitialBackoff:                   20 * time.Millisecond,
-			MaxBackoff:                       40 * time.Millisecond,
-			DrainTimeout:                     100 * time.Millisecond,
-			IngressDrainGraceExtra:           100 * time.Millisecond,
-			ManagerShutdownTimeout:           100 * time.Millisecond,
-			SupervisorShutdownTimeout:        100 * time.Millisecond,
-			SIGKILLReapWait:                  100 * time.Millisecond,
+			ReadinessPollInterval:      15 * time.Millisecond,
+			BackfillReaderReadyTimeout: 3 * time.Second,
+			InitialBackoff:             20 * time.Millisecond,
+			MaxBackoff:                 40 * time.Millisecond,
+			DrainTimeout:               100 * time.Millisecond,
+			IngressDrainGraceExtra:     100 * time.Millisecond,
+			ManagerShutdownTimeout:     100 * time.Millisecond,
+			SupervisorShutdownTimeout:  100 * time.Millisecond,
+			SIGKILLReapWait:            100 * time.Millisecond,
 		},
 		OnChildStart: func(name string, _ int) {
 			if name == "backfill-reader" {
@@ -807,6 +807,9 @@ func TestBackfillReaderSelfRetiresDuringTrialWithoutAbortingTrial(t *testing.T) 
 		State:                    SlotStateTrial,
 		ActiveSlot:               "v2.0.0-beta.2",
 		BaseVersionAtSwitch:      "v2.0.0-beta.1",
+		SnapshotDir:              writeVerifiedSnapshotDir(t, fx.DataDir, "pre-backfill", []byte("db"), []byte("key")),
+		TrialID:                  "attempt-0123456789abcdef",
+		ActiveAttemptID:          "attempt-0123456789abcdef",
 		SchemaGeneration:         1,
 		PreviousSchemaGeneration: 1,
 	}); err != nil {
@@ -819,17 +822,17 @@ func TestBackfillReaderSelfRetiresDuringTrialWithoutAbortingTrial(t *testing.T) 
 	safeStderr := &lockedTestWriter{mu: &mu, buf: &stderrBuf}
 
 	timings := TimingConfig{
-		ReadinessPollInterval:            15 * time.Millisecond,
-		BackfillReaderReadyTimeout:       3 * time.Second,
-		TrialWatchdogTimeout:             8 * time.Second,
-		TrialStabilizationWindow:         250 * time.Millisecond,
-		TrialEmbeddedReadyTimeout:        2 * time.Second,
-		TrialEmbeddedReadyPollInterval:   20 * time.Millisecond,
-		DrainTimeout:                     100 * time.Millisecond,
-		IngressDrainGraceExtra:           100 * time.Millisecond,
-		ManagerShutdownTimeout:           100 * time.Millisecond,
-		SupervisorShutdownTimeout:        100 * time.Millisecond,
-		SIGKILLReapWait:                  100 * time.Millisecond,
+		ReadinessPollInterval:          15 * time.Millisecond,
+		BackfillReaderReadyTimeout:     3 * time.Second,
+		TrialWatchdogTimeout:           8 * time.Second,
+		TrialStabilizationWindow:       250 * time.Millisecond,
+		TrialEmbeddedReadyTimeout:      2 * time.Second,
+		TrialEmbeddedReadyPollInterval: 20 * time.Millisecond,
+		DrainTimeout:                   100 * time.Millisecond,
+		IngressDrainGraceExtra:         100 * time.Millisecond,
+		ManagerShutdownTimeout:         100 * time.Millisecond,
+		SupervisorShutdownTimeout:      100 * time.Millisecond,
+		SIGKILLReapWait:                100 * time.Millisecond,
 	}
 
 	cfg := buildTrialSupervisorTestConfig(t, fx, store, "v2.0.0-beta.2", "trial-token", safeStderr)

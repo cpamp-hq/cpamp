@@ -32,6 +32,7 @@ import { CLAUDE_COOLDOWN_OWNER } from '@/features/accounts/model/claudeCooldownS
 import { useInterval } from '@/hooks/useInterval';
 import { formatCompactNumber, formatUsd } from '@/utils/usage';
 import { QuotaWindowCard } from '../QuotaWindowCard';
+import { getQuotaWindowHeading } from '../../model/quotaWindowHeading';
 import styles from '@/features/accounts/AccountsPage.module.scss';
 import claudeResetStyles from '../ClaudeQuotaReset.module.scss';
 
@@ -237,9 +238,17 @@ export function AccountQuotaTab({
   const standardWindows = activeWindows.filter(
     (window) => getAccountQuotaSemanticGroup(window) === 'standard'
   );
-  const modelWindows = activeWindows.filter(
-    (window) => getAccountQuotaSemanticGroup(window) === 'model'
-  );
+  // Sort the drawer only. The shared definitions also drive list priority and requests.
+  const modelWindows = activeWindows
+    .filter((window) => getAccountQuotaSemanticGroup(window) === 'model')
+    .map((window) => ({ window, group: getQuotaWindowHeading(window, t).group }))
+    .sort(
+      (left, right) =>
+        Number(!left.group) - Number(!right.group) ||
+        left.group.localeCompare(right.group, i18n.language) ||
+        (left.window.limitWindowSeconds ?? Number.MAX_SAFE_INTEGER) -
+          (right.window.limitWindowSeconds ?? Number.MAX_SAFE_INTEGER)
+    );
   const otherQuotaItems = activeWindows.filter(
     (window) => getAccountQuotaSemanticGroup(window) === 'other'
   );
@@ -282,7 +291,16 @@ export function AccountQuotaTab({
     : resetCount !== null ||
       detailView.quota.resetCreditExpiries.length > 0 ||
       Boolean(hasPendingResetIntent);
-  useInterval(() => setNowMs(Date.now()), shouldShowResetRecords ? 60_000 : null);
+  const hasTimedWindows = activeWindows.some(
+    (window) =>
+      (window.windowMode === 'fixed' || window.windowMode === 'calendar') &&
+      window.resetAtMs != null &&
+      window.resetAtMs > nowMs
+  );
+  useInterval(
+    () => setNowMs(Date.now()),
+    shouldShowResetRecords || hasTimedWindows ? 60_000 : null
+  );
 
   return (
     <div
@@ -392,6 +410,7 @@ export function AccountQuotaTab({
                   key={window.key}
                   window={window}
                   mode="standard"
+                  nowMs={nowMs}
                   locale={i18n.language}
                 />
               ))}
@@ -413,11 +432,12 @@ export function AccountQuotaTab({
           dataAttributes={{ 'data-quota-window-group': 'model' }}
         >
           <div className={styles.quotaCardList}>
-            {modelWindows.map((window) => (
+            {modelWindows.map(({ window }) => (
               <QuotaWindowCard
                 key={window.key}
                 window={window}
                 mode="model"
+                nowMs={nowMs}
                 locale={i18n.language}
               />
             ))}
@@ -441,6 +461,7 @@ export function AccountQuotaTab({
                 key={window.key}
                 window={window}
                 mode="other"
+                nowMs={nowMs}
                 locale={i18n.language}
               />
             ))}

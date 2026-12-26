@@ -35,7 +35,6 @@ const (
 	FailureCodeRollbackTargetInvalid   = "rollback_target_invalid"
 )
 
-
 // TrialWatchdogConfig configures the 60s Trial readiness watchdog and rollback path.
 type TrialWatchdogConfig struct {
 	Store                  *SlotStore
@@ -53,40 +52,8 @@ type TrialWatchdogConfig struct {
 	BaseEnviron            []string
 	SnapshotRestoreTimeout time.Duration
 	TrialReleaseTimeout    time.Duration
-}
-
-// persistCommittedTrialState durably writes state="committed" to slot-state.json
-// after verifying an optional preWriteCheck immediately prior to WriteSlotState.
-func persistCommittedTrialState(cfg TrialWatchdogConfig, preWriteCheck func() error) (SlotState, error) {
-	if cfg.Store == nil {
-		return SlotState{}, errors.New("slot store is required for trial commit")
-	}
-	state, exists, err := cfg.Store.ReadSlotStateIfExists()
-	if err != nil {
-		return SlotState{}, fmt.Errorf("read slot-state before trial commit: %w", err)
-	}
-	if !exists {
-		state = DefaultSlotState()
-		state.ActiveSlot = cfg.ActiveSlot
-	}
-	lastAttempt := firstNonEmptyString(state.LastAttemptID, state.ActiveAttemptID, state.TrialID)
-	state.State = SlotStateCommitted
-	state.TrialID = ""
-	state.TrialBootCount = 0
-	state.ActiveAttemptID = ""
-	state.LastAttemptID = lastAttempt
-	state.SnapshotDir = ""
-	state.LastFailureCode = ""
-	state.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	if preWriteCheck != nil {
-		if err := preWriteCheck(); err != nil {
-			return SlotState{}, err
-		}
-	}
-	if err := cfg.Store.WriteSlotState(state); err != nil {
-		return SlotState{}, fmt.Errorf("write committed slot-state: %w", err)
-	}
-	return state, nil
+	baseInstallation       BaseInstallationInfo
+	trialAttemptID         string
 }
 
 func finalizeCommittedTrialRelease(ctx context.Context, cfg TrialWatchdogConfig, state SlotState, logOut io.Writer) bool {
@@ -105,16 +72,6 @@ func finalizeCommittedTrialRelease(ctx context.Context, cfg TrialWatchdogConfig,
 		_, _ = fmt.Fprintf(logOut, "[launcher] trial %s committed and write-hold released\n", state.ActiveSlot)
 	}
 	return released
-}
-
-// CommitActiveTrial marks slot-state.json as committed, calls Manager POST /internal/v1/trial/release,
-// and prunes staged slots other than active_slot and previous_slot.
-func CommitActiveTrial(ctx context.Context, cfg TrialWatchdogConfig, logOut io.Writer) (bool, error) {
-	state, err := persistCommittedTrialState(cfg, nil)
-	if err != nil {
-		return false, err
-	}
-	return finalizeCommittedTrialRelease(ctx, cfg, state, logOut), nil
 }
 
 func releaseManagerTrialHold(parentCtx context.Context, managerAddr, launcherToken string, timeout time.Duration) bool {
@@ -236,46 +193,50 @@ func ExecuteTrialRollback(
 	failureCode string,
 	logOut io.Writer,
 ) (*ExecTransition, SlotState, error) {
+	return rollbackAfterShutdown(cfg, fallbackState, failureCode, logOut, nil)
+}
+
+type pendingSupervisorGroup struct{ pgid int }
+
+func (g *pendingSupervisorGroup) Error() string {
+	return fmt.Sprintf("cannot confirm Supervisor process group %d exited", g.pgid)
+}
+
+func confirmSupervisorGroupExit(state SlotState) error {
+	// Never signal a persisted ID. Reuse, access denial or any uncertainty
+	// must block recovery; only ESRCH proves the group is absent.
+	pgid := state.PendingSupervisorPGID
+	if pgid <= 1 || pgid > 1<<31-1 || !errors.Is(unix.Kill(-pgid, 0), unix.ESRCH) {
+		return &pendingSupervisorGroup{pgid: pgid}
+	}
+	return nil
+}
+
+func rollbackAfterShutdown(cfg TrialWatchdogConfig, fallbackState SlotState, failureCode string, logOut io.Writer, shutdownErr error) (*ExecTransition, SlotState, error) {
 	logOut = newBoundedRollbackLogWriter(logOut, rollbackLogWriteBudget)
 	if cfg.Store == nil {
 		return nil, SlotState{}, errors.New("slot store is required for trial rollback")
 	}
-	rawState, exists, err := cfg.Store.ReadSlotStateIfExists()
-	onDiskExists := exists && err == nil
-	onDiskState := rawState
-	state := rawState
-	if !onDiskExists {
-		state = fallbackState
-	} else {
-		state.SnapshotDir = firstNonEmptyString(state.SnapshotDir, fallbackState.SnapshotDir)
-		if state.PreviousSlot == "" {
-			state.PreviousSlot = fallbackState.PreviousSlot
-		}
-		if state.PreviousSchemaGeneration <= 0 {
-			state.PreviousSchemaGeneration = fallbackState.PreviousSchemaGeneration
-		}
-		if state.SchemaGeneration <= 0 {
-			state.SchemaGeneration = fallbackState.SchemaGeneration
-		}
-		if state.BaseVersionAtSwitch == "" {
-			state.BaseVersionAtSwitch = fallbackState.BaseVersionAtSwitch
-		}
-		if state.TrialID == "" {
-			state.TrialID = fallbackState.TrialID
-		}
-		if state.TrialBootCount <= 0 {
-			state.TrialBootCount = fallbackState.TrialBootCount
-		}
+	if !cfg.Store.slotTxnMu.TryLock() {
+		return nil, SlotState{}, errors.New("another slot transaction is already in progress")
 	}
-	failedSlot := firstNonEmptyString(state.ActiveSlot, fallbackState.ActiveSlot, cfg.ActiveSlot)
-	lastAttempt := firstNonEmptyString(
-		state.LastAttemptID,
-		state.ActiveAttemptID,
-		state.TrialID,
-		fallbackState.LastAttemptID,
-		fallbackState.ActiveAttemptID,
-		fallbackState.TrialID,
-	)
+	defer cfg.Store.slotTxnMu.Unlock()
+	state, exists, err := cfg.Store.ReadSlotStateIfExists()
+	if err != nil {
+		return nil, SlotState{}, fmt.Errorf("read slot-state before trial rollback: %w", err)
+	}
+	if !exists || (state.State != SlotStateTrial && state.State != SlotStateRecoveryRequired && state.State != SlotStateAwaitingGroupExit) {
+		return nil, state, fmt.Errorf("refusing trial rollback from slot-state %q", state.State)
+	}
+	failedSlot := state.ActiveSlot
+	lastAttempt := slotTrialAttemptID(state)
+	if expected := firstNonEmptyString(fallbackState.ActiveSlot, cfg.ActiveSlot); expected != "" && expected != failedSlot {
+		return nil, state, errors.New("active trial slot changed before rollback")
+	}
+	if expected := slotTrialAttemptID(fallbackState); expected != "" && expected != lastAttempt {
+		return nil, state, errors.New("slot trial attempt changed before rollback")
+	}
+	diskState := state
 	if failureCode == "" {
 		failureCode = FailureCodeTrialTimeout
 	}
@@ -293,14 +254,14 @@ func ExecuteTrialRollback(
 			prevSchema = 1
 		}
 		recState := SlotState{
-			SchemaVersion:            1,
+			SchemaVersion:            2,
 			State:                    SlotStateRecoveryRequired,
 			ActiveSlot:               failedSlot,
 			PreviousSlot:             state.PreviousSlot,
 			BaseVersionAtSwitch:      state.BaseVersionAtSwitch,
 			TrialID:                  state.TrialID,
 			TrialBootCount:           state.TrialBootCount,
-			ActiveAttemptID:          "",
+			ActiveAttemptID:          state.ActiveAttemptID,
 			LastAttemptID:            lastAttempt,
 			SnapshotDir:              state.SnapshotDir,
 			SchemaGeneration:         curSchema,
@@ -309,8 +270,19 @@ func ExecuteTrialRollback(
 			LastRolledBackSlot:       state.LastRolledBackSlot,
 			UpdatedAt:                time.Now().UTC().Format(time.RFC3339),
 		}
-		restoreCmd := formatRestorePreMigrateCommand(state.SnapshotDir)
-		if writeErr := cfg.Store.WriteSlotState(recState); writeErr != nil {
+		var pending *pendingSupervisorGroup
+		if errors.As(cause, &pending) {
+			// Older base Launchers must reject this state rather than
+			// automatically restoring an ordinary recovery_required snapshot.
+			recState.State = SlotStateAwaitingGroupExit
+			recState.PendingSupervisorPGID = pending.pgid
+			if err := cfg.Store.replaceSlotState(diskState, recState, nil); err != nil {
+				return nil, SlotState{}, fmt.Errorf("%v; failed persisting awaiting_group_exit (snapshot %q): %w", cause, state.SnapshotDir, err)
+			}
+			return nil, recState, fmt.Errorf("trial rollback paused: %w; restart with a compatible Launcher after group exit", cause)
+		}
+		restoreCmd := slotRecoveryUsage
+		if writeErr := cfg.Store.replaceSlotState(diskState, recState, nil); writeErr != nil {
 			return nil, SlotState{}, fmt.Errorf(
 				"trial rollback for %s failed (%s: %v) and failed writing recovery_required slot-state: %w; run `%s`",
 				failedSlot,
@@ -322,7 +294,7 @@ func ExecuteTrialRollback(
 		}
 		_, _ = fmt.Fprintf(
 			logOut,
-			"[launcher] ERROR: trial rollback for %s failed (%s: %v); persisted state=recovery_required. Restore manually with `%s` before starting manager.\n",
+			"[launcher] ERROR: trial rollback for %s failed (%s: %v); persisted state=recovery_required. For Native, stop the service before running `%s`.\n",
 			failedSlot,
 			recFailCode,
 			cause,
@@ -337,15 +309,19 @@ func ExecuteTrialRollback(
 		)
 	}
 
-	if compatErr := verifyBaseRollbackTargetCompatibility(cfg.BaseVersion, state); compatErr != nil {
-		if onDiskExists &&
-			(onDiskState.State == SlotStateTrial || onDiskState.State == SlotStateRecoveryRequired) &&
-			strings.TrimSpace(onDiskState.SnapshotDir) == strings.TrimSpace(state.SnapshotDir) &&
-			strings.TrimSpace(onDiskState.BaseVersionAtSwitch) == strings.TrimSpace(state.BaseVersionAtSwitch) {
-			_, _ = fmt.Fprintf(logOut, "%s\n", compatErr.Error())
-			return nil, SlotState{}, compatErr
+	// Keep the original snapshot and attempt, but do not restore while the
+	// outgoing Supervisor process group could still access the data directory.
+	if shutdownErr != nil {
+		return enterRecoveryRequired(failureCode, shutdownErr)
+	}
+	if state.State == SlotStateAwaitingGroupExit {
+		if err := confirmSupervisorGroupExit(state); err != nil {
+			return nil, state, err
 		}
-		return enterRecoveryRequired(FailureCodeRollbackTargetInvalid, compatErr)
+	}
+
+	if compatErr := verifyBaseRollbackTargetCompatibility(cfg.BaseVersion, state); compatErr != nil {
+		return nil, state, compatErr
 	}
 
 	_, _ = fmt.Fprintf(
@@ -363,12 +339,29 @@ func ExecuteTrialRollback(
 	if snapDir == "" {
 		return enterRecoveryRequired(FailureCodeSnapshotRestoreFailed, errors.New("trial state is missing required snapshot_dir"))
 	}
+	// Strictly protect even a legacy first trial before invoking the restore
+	// driver. An older launcher must not run against data being restored.
+	state.SchemaVersion = 2
+	state.State = SlotStateRecoveryRequired
+	state.PendingSupervisorPGID = 0
+	state.LastFailureCode = failureCode
+	state.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	if err := cfg.Store.replaceSlotState(diskState, state, nil); err != nil {
+		return nil, SlotState{}, fmt.Errorf("persist protected state before restore: %w", err)
+	}
+	diskState = state
+	if err := syncTrialSnapshot(cfg, snapDir, false); err != nil {
+		return enterRecoveryRequired(FailureCodeSnapshotRestoreFailed, fmt.Errorf("sync snapshot before restore: %w", err))
+	}
 
 	restoreCfg := cfg
 	restoreCfg.RollbackLauncherExe = targetLauncherExe
 	restoreCfg.RollbackManagerExe = targetManagerExe
 	if restoreErr := runManagerSnapshotRestore(restoreCfg, snapDir, logOut); restoreErr != nil {
 		return enterRecoveryRequired(FailureCodeSnapshotRestoreFailed, restoreErr)
+	}
+	if err := syncTrialSnapshot(restoreCfg, snapDir, true); err != nil {
+		return enterRecoveryRequired(FailureCodeSnapshotRestoreFailed, fmt.Errorf("sync restored data: %w", err))
 	}
 
 	prevGen := state.PreviousSchemaGeneration
@@ -380,7 +373,7 @@ func ExecuteTrialRollback(
 		State:                    SlotStateRolledBack,
 		ActiveSlot:               state.PreviousSlot,
 		PreviousSlot:             "",
-		BaseVersionAtSwitch:      state.BaseVersionAtSwitch,
+		BaseVersionAtSwitch:      firstNonEmptyString(state.BaseVersionAtSwitch, cfg.BaseVersion),
 		TrialID:                  "",
 		TrialBootCount:           0,
 		ActiveAttemptID:          "",
@@ -392,8 +385,13 @@ func ExecuteTrialRollback(
 		LastRolledBackSlot:       failedSlot,
 		UpdatedAt:                time.Now().UTC().Format(time.RFC3339),
 	}
-	if err := cfg.Store.WriteSlotState(rolledBackState); err != nil {
-		return nil, SlotState{}, fmt.Errorf("failed to write rolled_back slot-state.json: %w", err)
+	decision := slotDecision(rolledBackState, slotOutcomeRollback)
+	if err := cfg.Store.replaceSlotState(diskState, decision, nil); err != nil {
+		return nil, SlotState{}, &slotDecisionError{phase: "persist rollback decision", cause: err}
+	}
+	rolledBackState, err = publishSlotDecision(cfg.Store, decision)
+	if err != nil {
+		return nil, SlotState{}, err
 	}
 
 	tr := &ExecTransition{
@@ -411,15 +409,7 @@ func verifyRollbackTargetExecutables(cfg TrialWatchdogConfig, previousSlot strin
 			return "", "", code, fmt.Errorf("previous slot %s failed verification: %w", previousSlot, err)
 		}
 		prevRoot := filepath.Join(cfg.Store.SlotsDir, previousSlot)
-		launcherExe := strings.TrimSpace(cfg.RollbackLauncherExe)
-		if launcherExe == "" {
-			launcherExe = filepath.Join(prevRoot, "bin", "cpamp-launcher")
-		}
-		managerExe := strings.TrimSpace(cfg.RollbackManagerExe)
-		if managerExe == "" {
-			managerExe = filepath.Join(prevRoot, "bin", "cpamp")
-		}
-		return launcherExe, managerExe, "", nil
+		return filepath.Join(prevRoot, "bin", "cpamp-launcher"), filepath.Join(prevRoot, "bin", "cpamp"), "", nil
 	}
 
 	launcherExe := strings.TrimSpace(cfg.RollbackLauncherExe)
@@ -536,9 +526,22 @@ func runManagerSnapshotRestore(cfg TrialWatchdogConfig, snapshotDir string, logO
 
 // WriteSwitchSlotState writes slot-state.json immediately prior to unix.Exec for an online activate or rollback.
 func WriteSwitchSlotState(store *SlotStore, baseVersion, currentActiveSlot string, action SlotSwitchAction) error {
+	if store == nil {
+		return errors.New("slot store is required for slot switch")
+	}
+	if !store.slotTxnMu.TryLock() {
+		return errors.New("another slot transaction is already in progress")
+	}
+	defer store.slotTxnMu.Unlock()
 	now := time.Now().UTC().Format(time.RFC3339)
-	prevState, _, _ := store.ReadSlotStateIfExists()
-	prevLastAttempt := firstNonEmptyString(prevState.LastAttemptID, prevState.ActiveAttemptID, prevState.TrialID)
+	current, _, err := store.ReadSlotStateIfExists()
+	if err != nil {
+		return err
+	}
+	if isUnfinishedSlotState(current.State) || current.ActiveSlot != currentActiveSlot {
+		return fmt.Errorf("slot switch is no longer valid for state %q on %q", current.State, current.ActiveSlot)
+	}
+	prevLastAttempt := firstNonEmptyString(current.LastAttemptID, current.ActiveAttemptID, current.TrialID)
 
 	switch action.Kind {
 	case SlotSwitchActivate:
@@ -553,8 +556,8 @@ func WriteSwitchSlotState(store *SlotStore, baseVersion, currentActiveSlot strin
 			}
 			attemptID = "attempt-" + suffix
 		}
-		return store.WriteSlotState(SlotState{
-			SchemaVersion:            1,
+		return store.replaceSlotState(current, SlotState{
+			SchemaVersion:            2,
 			State:                    SlotStateTrial,
 			ActiveSlot:               action.TargetVersion,
 			PreviousSlot:             currentActiveSlot,
@@ -569,12 +572,12 @@ func WriteSwitchSlotState(store *SlotStore, baseVersion, currentActiveSlot strin
 			LastFailureCode:          "",
 			LastRolledBackSlot:       "",
 			UpdatedAt:                now,
-		})
+		}, nil)
 
 	case SlotSwitchRollback:
 		lastAttempt := firstNonEmptyString(strings.TrimSpace(action.AttemptID), prevLastAttempt)
 		if action.RollbackTargetSlot != "" {
-			return store.WriteSlotState(SlotState{
+			return store.replaceSlotState(current, SlotState{
 				SchemaVersion:            1,
 				State:                    SlotStateCommitted,
 				ActiveSlot:               action.RollbackTargetSlot,
@@ -590,9 +593,9 @@ func WriteSwitchSlotState(store *SlotStore, baseVersion, currentActiveSlot strin
 				LastFailureCode:          "",
 				LastRolledBackSlot:       "",
 				UpdatedAt:                now,
-			})
+			}, nil)
 		}
-		return store.WriteSlotState(SlotState{
+		return store.replaceSlotState(current, SlotState{
 			SchemaVersion:            1,
 			State:                    SlotStateNone,
 			ActiveSlot:               "",
@@ -608,12 +611,11 @@ func WriteSwitchSlotState(store *SlotStore, baseVersion, currentActiveSlot strin
 			LastFailureCode:          "",
 			LastRolledBackSlot:       "",
 			UpdatedAt:                now,
-		})
+		}, nil)
 	default:
 		return fmt.Errorf("unknown slot switch action %d", action.Kind)
 	}
 }
-
 
 func formatRestorePreMigrateCommand(snapshotDir string) string {
 	trimmed := strings.TrimSpace(snapshotDir)

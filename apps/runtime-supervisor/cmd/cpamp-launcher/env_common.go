@@ -22,24 +22,24 @@ const (
 	SupervisorShortRunWindow              = 10 * time.Second
 	SupervisorMaxConsecutiveShortFailures = 5
 
-	DefaultDrainTimeout                     = 90 * time.Second
-	IngressDrainGraceExtra                  = 5 * time.Second
-	ManagerShutdownTimeout                  = 15 * time.Second
-	SupervisorShutdownTimeout               = 15 * time.Second
-	ProcessGroupKillGrace                   = 5 * time.Second
-	SIGKILLReapWait                         = 500 * time.Millisecond
-	ChildIODrainTimeout                     = 1 * time.Second
-	DefaultReadinessPollInterval            = 100 * time.Millisecond
-	ReadinessLogInterval                    = 15 * time.Second
-	UpgradeWorkerReadyTimeout               = 30 * time.Second
-	UpgradeWorkerMaxInitialFailures         = 3
-	BackfillReaderReadyTimeout              = 30 * time.Second
-	CPAQuiescenceTimeout                    = 5 * time.Second
-	CPAQuiescencePollInterval               = 10 * time.Millisecond
-	DefaultTrialWatchdogTimeout             = 60 * time.Second
-	DefaultTrialStabilizationWindow         = 5 * time.Second
-	DefaultTrialEmbeddedReadyTimeout        = 30 * time.Second
-	DefaultTrialEmbeddedReadyPoll           = 250 * time.Millisecond
+	DefaultDrainTimeout              = 90 * time.Second
+	IngressDrainGraceExtra           = 5 * time.Second
+	ManagerShutdownTimeout           = 15 * time.Second
+	SupervisorShutdownTimeout        = 15 * time.Second
+	ProcessGroupKillGrace            = 5 * time.Second
+	SIGKILLReapWait                  = 500 * time.Millisecond
+	ChildIODrainTimeout              = 1 * time.Second
+	DefaultReadinessPollInterval     = 100 * time.Millisecond
+	ReadinessLogInterval             = 15 * time.Second
+	UpgradeWorkerReadyTimeout        = 30 * time.Second
+	UpgradeWorkerMaxInitialFailures  = 3
+	BackfillReaderReadyTimeout       = 30 * time.Second
+	CPAQuiescenceTimeout             = 5 * time.Second
+	CPAQuiescencePollInterval        = 10 * time.Millisecond
+	DefaultTrialWatchdogTimeout      = 60 * time.Second
+	DefaultTrialStabilizationWindow  = 5 * time.Second
+	DefaultTrialEmbeddedReadyTimeout = 30 * time.Second
+	DefaultTrialEmbeddedReadyPoll    = 250 * time.Millisecond
 
 	DefaultTrialProbeTimeout                = 1500 * time.Millisecond
 	DefaultTrialPreCommitRecheckBudget      = 5 * time.Second
@@ -270,9 +270,11 @@ var supervisorForwardedProxyEnvKeys = [...]string{
 	"no_proxy",
 }
 
+const runtimeListenFDEnv = "CPAMP_RUNTIME_LISTEN_FD"
+
 func stripLauncherOnlyEnvVars(env map[string]string) {
 	for k := range env {
-		if strings.HasPrefix(k, "CPAMP_LAUNCHER_") || strings.HasPrefix(k, "CPAMP_BACKFILL_") {
+		if strings.HasPrefix(k, "CPAMP_LAUNCHER_") || strings.HasPrefix(k, "CPAMP_BACKFILL_") || strings.EqualFold(k, runtimeListenFDEnv) {
 			delete(env, k)
 		}
 	}

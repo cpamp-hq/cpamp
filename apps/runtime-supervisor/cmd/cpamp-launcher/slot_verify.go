@@ -13,8 +13,8 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"os"
 	"net/http"
+	"os"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -39,20 +39,20 @@ const (
 	SlotSignatureFileName    = "slot-manifest.json.sig"
 	MaxSlotMetadataBytes     = 4 << 20 // 4 MiB
 
-	SlotCodeInvalidRequest          = "invalid_request"
-	SlotCodeUnauthorized            = "unauthorized"
-	SlotCodeArchiveTooLarge         = "archive_too_large"
-	SlotCodeSlotBusy                = "slot_busy"
-	SlotCodeSlotNotStaged           = "slot_not_staged"
-	SlotCodeVersionConflict         = "version_conflict"
+	SlotCodeInvalidRequest                = "invalid_request"
+	SlotCodeUnauthorized                  = "unauthorized"
+	SlotCodeArchiveTooLarge               = "archive_too_large"
+	SlotCodeSlotBusy                      = "slot_busy"
+	SlotCodeSlotNotStaged                 = "slot_not_staged"
+	SlotCodeVersionConflict               = "version_conflict"
 	SlotCodeSchemaRollbackForbidden       = "schema_rollback_forbidden"
 	SlotCodePluginDirRollbackIncompatible = "plugin_dir_rollback_incompatible"
 	SlotCodeBaseEpochIncompatible         = "base_epoch_incompatible"
-	SlotCodeSignatureInvalid        = "signature_invalid"
-	SlotCodeArchiveInvalid          = "archive_invalid"
-	SlotCodeSnapshotInvalid         = "snapshot_invalid"
-	SlotCodeDownloadFailed          = "download_failed"
-	SlotCodeInternalError           = "internal_error"
+	SlotCodeSignatureInvalid              = "signature_invalid"
+	SlotCodeArchiveInvalid                = "archive_invalid"
+	SlotCodeSnapshotInvalid               = "snapshot_invalid"
+	SlotCodeDownloadFailed                = "download_failed"
+	SlotCodeInternalError                 = "internal_error"
 )
 
 var requiredSlotBinaries = []string{
@@ -716,6 +716,18 @@ func ValidateManagerDataSnapshotDir(snapshotDir, dataDir string, expectedManager
 }
 
 func readValidatedManagerSnapshotManifest(snapshotDir, dataDir string, expectedManagerUID int) (*managerSnapshotManifest, error) {
+	return inspectSlotSnapshot(snapshotDir, dataDir, expectedManagerUID, false, false)
+}
+
+// The restore tool may be a previous Manager that did not propagate directory
+// sync failures. Confirm both the image and its materialized targets before
+// recording a rollback decision that permanently disables further replay.
+func syncSlotSnapshot(snapshotDir, dataDir string, managerUID int, restored bool) error {
+	_, err := inspectSlotSnapshot(snapshotDir, dataDir, managerUID, true, restored)
+	return err
+}
+
+func inspectSlotSnapshot(snapshotDir, dataDir string, expectedManagerUID int, durable, restored bool) (*managerSnapshotManifest, error) {
 	rawSnap := strings.TrimSpace(snapshotDir)
 	rawData := strings.TrimSpace(dataDir)
 	if rawSnap == "" || rawData == "" || !filepath.IsAbs(rawSnap) || !filepath.IsAbs(rawData) {
@@ -787,8 +799,10 @@ func readValidatedManagerSnapshotManifest(snapshotDir, dataDir string, expectedM
 	if err := validateSnapshotTargetFilePath(dataFD, cleanData, cleanSnap, sm.TargetDataKeyPath, "target_data_key_path"); err != nil {
 		return nil, err
 	}
-	if sm.TargetDBPath == sm.TargetDataKeyPath {
-		return nil, newSlotError(SlotCodeSnapshotInvalid, http.StatusUnprocessableEntity, "target_db_path and target_data_key_path must be distinct", nil)
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		if sm.TargetDBPath+suffix == sm.TargetDataKeyPath {
+			return nil, newSlotError(SlotCodeSnapshotInvalid, http.StatusUnprocessableEntity, "snapshot database and key targets overlap", nil)
+		}
 	}
 
 	allowedEntries := make(map[string]struct{}, len(requiredSnapshotManifestKeys)+1)
@@ -815,24 +829,32 @@ func readValidatedManagerSnapshotManifest(snapshotDir, dataDir string, expectedM
 		if entry.Size < 0 || entry.Mode&0o600 != 0o600 || entry.Mode&0o077 != 0 || !isValidCommitSHA64(entry.SHA256) {
 			return nil, newSlotError(SlotCodeSnapshotInvalid, http.StatusUnprocessableEntity, fmt.Sprintf("snapshot manifest entry %q has invalid metadata", key), nil)
 		}
-		var (
-			digest string
-			size   int64
-			hErr   error
-		)
-		if key == "data-key" {
-			if entry.Size > MaxSlotMetadataBytes {
-				return nil, newSlotError(SlotCodeSnapshotInvalid, http.StatusUnprocessableEntity, "snapshot data-key exceeds metadata size bound", nil)
-			}
-			digest, size, hErr = hashSnapshotFileAtNoFollow(dirFD, key, entry.Size, expectedManagerUID)
-		} else {
-			digest, size, hErr = hashSnapshotFileAtNoFollow(dirFD, key, entry.Size, expectedManagerUID)
+		if key == "data-key" && entry.Size > MaxSlotMetadataBytes {
+			return nil, newSlotError(SlotCodeSnapshotInvalid, http.StatusUnprocessableEntity, "snapshot data-key exceeds metadata size bound", nil)
 		}
+		digest, size, hErr := hashSnapshotFileAtNoFollow(dirFD, key, entry.Size, expectedManagerUID, durable)
 		if hErr != nil {
 			return nil, newSlotError(SlotCodeSnapshotInvalid, http.StatusUnprocessableEntity, fmt.Sprintf("snapshot file %q missing or unreadable", key), hErr)
 		}
 		if size != entry.Size || digest != entry.SHA256 {
 			return nil, newSlotError(SlotCodeSnapshotInvalid, http.StatusUnprocessableEntity, fmt.Sprintf("snapshot file %q failed size/sha256 check", key), nil)
+		}
+	}
+	if durable {
+		digest, _, err := hashSnapshotFileAtNoFollow(dirFD, "manifest.json", int64(len(rawManifest)), expectedManagerUID, true)
+		if err != nil {
+			return nil, fmt.Errorf("sync snapshot manifest: %w", err)
+		}
+		if digest != fmt.Sprintf("%x", sha256.Sum256(rawManifest)) {
+			return nil, errors.New("snapshot manifest changed during verification")
+		}
+		if err := syncSnapshotDirs(cleanData, cleanSnap); err != nil {
+			return nil, err
+		}
+	}
+	if restored {
+		if err := sm.confirmRestoredFiles(cleanData, expectedManagerUID); err != nil {
+			return nil, err
 		}
 	}
 	return &sm, nil
@@ -894,12 +916,12 @@ func verifyNoExtraSnapshotEntries(dirFD int, allowed map[string]struct{}) error 
 	return nil
 }
 
-func hashSnapshotFileAtNoFollow(dirFD int, name string, expectedSize int64, expectedManagerUID int) (string, int64, error) {
+func hashSnapshotFileAtNoFollow(dirFD int, name string, expectedSize int64, expectedManagerUID int, durable bool) (string, int64, error) {
 	if expectedSize < 0 {
 		return "", 0, fmt.Errorf("%s expected size %d is negative", name, expectedSize)
 	}
 	var st unix.Stat_t
-	fd, err := unix.Openat(dirFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	fd, err := unix.Openat(dirFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return "", 0, err
 	}
@@ -943,6 +965,11 @@ func hashSnapshotFileAtNoFollow(dirFD int, name string, expectedSize int64, expe
 	if n != expectedSize {
 		return "", 0, fmt.Errorf("%s size changed while hashing (%d != %d)", name, n, expectedSize)
 	}
+	if durable {
+		if err := f.Sync(); err != nil {
+			return "", 0, fmt.Errorf("sync %s: %w", name, err)
+		}
+	}
 	return hex.EncodeToString(h.Sum(nil)), n, nil
 }
 
@@ -957,4 +984,74 @@ func isValidCommitSHA64(s string) bool {
 		}
 	}
 	return true
+}
+
+func (sm *managerSnapshotManifest) confirmRestoredFiles(root string, uid int) error {
+	for _, key := range requiredSnapshotManifestKeys {
+		target := sm.TargetDBPath + strings.TrimPrefix(key, "database")
+		if key == "data-key" {
+			target = sm.TargetDataKeyPath
+		}
+		if err := confirmRestoredFile(target, uid, sm.Files[key]); err != nil {
+			return fmt.Errorf("confirm restored %s: %w", key, err)
+		}
+	}
+	if err := syncSnapshotDirs(root, filepath.Dir(sm.TargetDBPath)); err != nil {
+		return err
+	}
+	if filepath.Dir(sm.TargetDataKeyPath) != filepath.Dir(sm.TargetDBPath) {
+		return syncSnapshotDirs(root, filepath.Dir(sm.TargetDataKeyPath))
+	}
+	return nil
+}
+
+func confirmRestoredFile(target string, uid int, entry managerSnapshotManifestFile) error {
+	fd, _, err := openNoFollowDirFD(filepath.Dir(target))
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	name := filepath.Base(target)
+	if !entry.Existed {
+		var st unix.Stat_t
+		err := unix.Fstatat(fd, name, &st, unix.AT_SYMLINK_NOFOLLOW)
+		if errors.Is(err, unix.ENOENT) {
+			return nil
+		}
+		if err == nil {
+			return errors.New("unexpected file after restore")
+		}
+		return err
+	}
+	hash, _, err := hashSnapshotFileAtNoFollow(fd, name, entry.Size, uid, true)
+	if err != nil {
+		return err
+	}
+	if hash != entry.SHA256 {
+		return errors.New("restored contents differ from snapshot")
+	}
+	return nil
+}
+
+// Persist child entries before their parents, including newly created snapshot
+// directories. Unlike general cache writes, these syncs cannot be best-effort.
+func syncSnapshotDirs(root, dir string) error {
+	for {
+		fd, _, err := openNoFollowDirFD(dir)
+		if err != nil {
+			return err
+		}
+		err = unix.Fsync(fd)
+		_ = unix.Close(fd)
+		if err != nil {
+			return fmt.Errorf("sync directory %s: %w", dir, err)
+		}
+		if dir == root {
+			return nil
+		}
+		if filepath.Dir(dir) == dir {
+			return errors.New("snapshot path outside data directory")
+		}
+		dir = filepath.Dir(dir)
+	}
 }

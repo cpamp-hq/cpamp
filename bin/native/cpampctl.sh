@@ -136,6 +136,7 @@ Usage: $(basename "$0") <command> [args...]
 Commands:
   install [opts]         Install systemd unit and initialize v2 native directories
   upgrade [opts]         Atomically upgrade an existing v2 native installation
+  recover-slot [opts]    Recover an unfinished slot transaction while stopped
   migrate-from-v1 [opts] Migrate a stopped 1.x Native installation to v2 Native
   start [args...]        Start cpamp in the background
   stop                   Stop the background process(es)
@@ -160,6 +161,15 @@ upgrade options:
   --unit-dir DIR        systemd unit directory, default: /etc/systemd/system
   --no-systemctl        Skip systemctl stop/daemon-reload/start
   --no-restart          Do not restart the service after upgrading
+
+recover-slot options:
+  --home DIR            Installation root, default: ${home_dir}
+  --confirm-stopped     Confirm the service and its processes are stopped (required)
+  --service-name NAME   Unit name to check, default: cpamp.service
+  --launcher ABS_PATH   Trusted compatible launcher, default: HOME/bin/cpamp-launcher
+  Runtime paths from HOME/cpamp.env and the caller environment are preserved.
+  Export matching settings from custom systemd Environment/EnvironmentFile
+  directives and drop-ins before recovery; they are not discovered here.
 
 migrate-from-v1 options:
   --from-home DIR       1.x Native installation root, default: /opt/cpa-manager-plus
@@ -4672,6 +4682,8 @@ ALLOWED_FIELDS = {
     "previous_schema_generation": "int",
     "last_failure_code": "str",
     "last_rolled_back_slot": "str",
+    "pending_supervisor_pgid": "int",
+    "outcome": "str",
     "updated_at": "str",
 }
 SLOT_VER_RE = re.compile(r"^v2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$", re.ASCII)
@@ -4754,11 +4766,21 @@ try:
             if has_ctrl(v):
                 raise ValueError("control character in slot-state field: " + k)
     sv = doc.get("schema_version")
-    if type(sv) is not int or sv != 1:
-        raise ValueError("schema_version must be integer 1")
+    if type(sv) is not int or sv not in (1, 2):
+        raise ValueError("schema_version must be integer 1 or 2")
     st = doc.get("state")
-    if type(st) is not str or st not in ("none", "trial", "committed", "rolled_back", "recovery_required"):
+    if type(st) is not str or st not in ("none", "trial", "committed", "rolled_back", "recovery_required", "awaiting_group_exit", "decided"):
         raise ValueError("invalid state")
+    if sv == 2 and st not in ("trial", "awaiting_group_exit", "recovery_required", "decided"):
+        raise ValueError("invalid schema_version 2 state")
+    if sv == 1 and st == "decided":
+        raise ValueError("decided requires schema_version 2")
+    outcome = doc.get("outcome", "")
+    if (st == "decided" and outcome not in ("commit", "rollback")) or (st != "decided" and outcome != ""):
+        raise ValueError("invalid outcome")
+    pgid = doc.get("pending_supervisor_pgid", 0)
+    if (st == "awaiting_group_exit" and pgid <= 1) or (st != "awaiting_group_exit" and pgid != 0):
+        raise ValueError("invalid pending_supervisor_pgid")
     active = doc.get("active_slot", "")
     prev = doc.get("previous_slot", "")
     last_rb = doc.get("last_rolled_back_slot", "")
@@ -4768,7 +4790,7 @@ try:
         raise ValueError("invalid previous_slot: " + prev)
     if last_rb != "" and not is_valid_canonical_slot_version(last_rb):
         raise ValueError("invalid last_rolled_back_slot: " + last_rb)
-    if st in ("trial", "committed", "recovery_required") and active == "":
+    if (st in ("trial", "committed", "recovery_required", "awaiting_group_exit") or (st == "decided" and outcome == "commit")) and active == "":
         raise ValueError("active_slot is required for state " + st)
     if st == "none" and active != "":
         raise ValueError("active_slot must be empty for state none")
@@ -4800,6 +4822,8 @@ const ALLOWED_FIELDS = Object.assign(Object.create(null), {
   previous_schema_generation: 'int',
   last_failure_code: 'str',
   last_rolled_back_slot: 'str',
+  pending_supervisor_pgid: 'int',
+  outcome: 'str',
   updated_at: 'str',
 });
 const SLOT_VER_RE = /^v2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/;
@@ -4985,17 +5009,23 @@ for (const k of Object.keys(root)) {
   }
 }
 const sv = root.schema_version;
-if (!sv || typeof sv !== 'object' || sv.__num !== true || sv.isFloat || sv.val !== 1) fail('schema_version must be integer 1');
+if (!sv || typeof sv !== 'object' || sv.__num !== true || sv.isFloat || ![1, 2].includes(sv.val)) fail('schema_version must be integer 1 or 2');
 const st = root.state;
-const validStates = new Set(['none', 'trial', 'committed', 'rolled_back', 'recovery_required']);
+const validStates = new Set(['none', 'trial', 'committed', 'rolled_back', 'recovery_required', 'awaiting_group_exit', 'decided']);
 if (typeof st !== 'string' || !validStates.has(st)) fail('invalid state');
+if (sv.val === 2 && !['trial', 'awaiting_group_exit', 'recovery_required', 'decided'].includes(st)) fail('invalid schema_version 2 state');
+if (sv.val === 1 && st === 'decided') fail('decided requires schema_version 2');
+const outcome = root.outcome === undefined ? '' : root.outcome;
+if ((st === 'decided' && !['commit', 'rollback'].includes(outcome)) || (st !== 'decided' && outcome !== '')) fail('invalid outcome');
+const pgid = root.pending_supervisor_pgid === undefined ? 0 : root.pending_supervisor_pgid.val;
+if ((st === 'awaiting_group_exit' && pgid <= 1) || (st !== 'awaiting_group_exit' && pgid !== 0)) fail('invalid pending_supervisor_pgid');
 const active = Object.prototype.hasOwnProperty.call(root, 'active_slot') ? root.active_slot : '';
 const prev = Object.prototype.hasOwnProperty.call(root, 'previous_slot') ? root.previous_slot : '';
 const lastRb = Object.prototype.hasOwnProperty.call(root, 'last_rolled_back_slot') ? root.last_rolled_back_slot : '';
 if (active !== '' && !isValidCanonicalSlotVersion(active)) fail('invalid active_slot: ' + active);
 if (prev !== '' && !isValidCanonicalSlotVersion(prev)) fail('invalid previous_slot: ' + prev);
 if (lastRb !== '' && !isValidCanonicalSlotVersion(lastRb)) fail('invalid last_rolled_back_slot: ' + lastRb);
-if ((st === 'trial' || st === 'committed' || st === 'recovery_required') && active === '') fail('active_slot required');
+if ((['trial', 'committed', 'recovery_required', 'awaiting_group_exit'].includes(st) || (st === 'decided' && outcome === 'commit')) && active === '') fail('active_slot required');
 if (st === 'none' && active !== '') fail('active_slot must be empty for none');
 const snap = Object.prototype.hasOwnProperty.call(root, 'snapshot_dir') ? root.snapshot_dir : '';
 process.stdout.write('1:' + st + '\n2:' + active + '\n3:' + snap + '\n');
@@ -5362,6 +5392,48 @@ EOF
   _parsed_snapshot_dir="${line3#3:}"
 }
 
+_check_bash_slot_state() {
+  if [ "$#" -ne 4 ]; then
+    echo "Refusing Bash launcher: invalid slot-state check arguments." >&2
+    return 1
+  fi
+  # The launcher's shell paths are not whitespace-trimmed. Do not let the
+  # upgrade resolver normalize a different path or hide a symlink behind '..'.
+  local path_arg
+  for path_arg in "$2" "$3" "$4"; do
+    if [ "${path_arg}" != "$(_trim_ws "${path_arg}")" ]; then
+      echo "Refusing Bash launcher: unsafe whitespace in runtime path." >&2
+      return 1
+    fi
+    case "/${path_arg}/" in
+      */../*) echo "Refusing Bash launcher: unsafe runtime path component '..'." >&2; return 1 ;;
+    esac
+  done
+  # A relative journal can resolve via a symlink before Bash takes dirname,
+  # while the slot resolver takes dirname first. Never check a different root.
+  if [ -n "$4" ] && [[ "$4" != /* ]]; then
+    echo "Refusing Bash launcher: CPAMP_RUNTIME_JOURNAL_PATH must be absolute." >&2
+    return 1
+  fi
+  _resolve_canonical_runtime_root "$1" "$2" "$3" "$4" || return 1
+  if [ ! -e "${_eff_slot_state_file}" ] && [ ! -L "${_eff_slot_state_file}" ]; then
+    return 0
+  fi
+  local payload _parsed_slot_state="" _parsed_active_slot="" _parsed_snapshot_dir=""
+  if ! payload="$(_parse_slot_state_json_strict "${_eff_slot_state_file}")"; then
+    echo "Refusing Bash launcher: invalid slot-state.json at ${_eff_slot_state_file}." >&2
+    return 1
+  fi
+  _read_parsed_slot_state_lines "${payload}"
+  case "${_parsed_slot_state}" in
+    none|rolled_back)
+      if [ -z "${_parsed_active_slot}" ]; then return 0; fi
+      ;;
+  esac
+  echo "Refusing Bash launcher: slot-state.json has state ${_parsed_slot_state} or an active slot." >&2
+  return 1
+}
+
 _check_upgrade_slot_state_preflight() {
   local target_home="$1"
   local eff_data_dir="$2"
@@ -5424,8 +5496,16 @@ _check_upgrade_slot_state_preflight() {
   fi
 
   case "${prev_slot_state}" in
+    decided)
+      echo "Refusing upgrade: slot transaction is decided but not yet published (${phase_note}). Stop the service, then run cpampctl recover-slot --confirm-stopped with a compatible launcher; do not restore a snapshot." >&2
+      exit 1
+      ;;
+    awaiting_group_exit)
+      echo "Refusing upgrade: slot transaction is awaiting_group_exit (${phase_note}). Stop the service, ensure the old process group is gone, then run cpampctl recover-slot --confirm-stopped with a compatible launcher." >&2
+      exit 1
+      ;;
     recovery_required)
-      echo "Refusing upgrade: slot-state.json is in recovery_required for slot ${prev_active_slot:-<unknown>} (${phase_note}). Preserving slot-state.json, slots/, and snapshot untouched. Recover first (${restore_guidance}) before running cpampctl upgrade." >&2
+      echo "Refusing upgrade: slot-state.json is in recovery_required for slot ${prev_active_slot:-<unknown>} (${phase_note}). Preserving slot-state.json, slots/, and snapshot untouched. Stop the service and run cpampctl recover-slot --confirm-stopped with a compatible launcher; do not restore snapshots manually unless recovery instructions require it (${restore_guidance})." >&2
       exit 1
       ;;
     trial)
@@ -5433,7 +5513,7 @@ _check_upgrade_slot_state_preflight() {
       # staged bundle version is below, equal to, above, empty, or non-SemVer
       # relative to active_slot. A full-package upgrade must never stop an
       # active trial or overwrite its base rollback target.
-      echo "Refusing upgrade: unfinished slot trial ${prev_active_slot:-<unknown>} cannot be silently reset, pruned, or interrupted by full-package upgrade (staged bundle version ${staged_bundle_version:-<unknown>}; ${phase_note}). Preserving slot-state.json, slots/, and snapshot untouched. Complete or roll back the active trial first, or recover via: ${restore_guidance}" >&2
+      echo "Refusing upgrade: unfinished slot trial ${prev_active_slot:-<unknown>} cannot be silently reset, pruned, or interrupted by full-package upgrade (staged bundle version ${staged_bundle_version:-<unknown>}; ${phase_note}). Preserving slot-state.json, slots/, and snapshot untouched. Stop the service and run cpampctl recover-slot --confirm-stopped with a compatible launcher; manual snapshot restore only if recovery instructions require it: ${restore_guidance}" >&2
       exit 1
       ;;
     none|committed|rolled_back)
@@ -7678,7 +7758,7 @@ upgrade_app() {
     _read_parsed_slot_state_lines "${reset_parsed_payload}"
     local prev_slot_state="${_parsed_slot_state}"
     local prev_active_slot="${_parsed_active_slot}"
-    if [ "${prev_slot_state}" = "trial" ] || [ "${prev_slot_state}" = "recovery_required" ]; then
+    if [ "${prev_slot_state}" = "trial" ] || [ "${prev_slot_state}" = "recovery_required" ] || [ "${prev_slot_state}" = "awaiting_group_exit" ] || [ "${prev_slot_state}" = "decided" ]; then
       rollback_and_fail "Upgrade failed: slot-state.json transitioned to ${prev_slot_state} before reset; rolling back"
     fi
     if { [ "${prev_slot_state}" = "committed" ] || [ "${prev_slot_state}" = "rolled_back" ]; } &&
@@ -11014,17 +11094,149 @@ EOF
   trap - EXIT
 }
 
+recover_slot() {
+  local target_home="${home_dir}" launcher="" service_name="cpamp.service" confirmed=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --confirm-stopped) confirmed=1; shift ;;
+      --home=*|--launcher=*|--service-name=*)
+        if [ -z "${1#*=}" ]; then
+          echo "Refusing slot recovery: ${1%%=*} requires a value" >&2
+          return 1
+        fi
+        case "${1%%=*}" in
+          --home) target_home="${1#*=}" ;;
+          --launcher) launcher="${1#*=}" ;;
+          --service-name) service_name="${1#*=}" ;;
+        esac
+        shift
+        ;;
+      --home|--launcher|--service-name)
+        if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+          echo "Refusing slot recovery: $1 requires a value" >&2
+          return 1
+        fi
+        case "$1" in
+          --home) target_home="$2" ;;
+          --launcher) launcher="$2" ;;
+          --service-name) service_name="$2" ;;
+        esac
+        shift 2
+        ;;
+      *) echo "Refusing slot recovery: unknown option $1" >&2; return 1 ;;
+    esac
+  done
+  if [ "${confirmed}" -ne 1 ]; then
+    echo "Refusing slot recovery: stop the service and pass --confirm-stopped; recovery never stops or starts it." >&2
+    return 1
+  fi
+  if [ ! -d "${target_home}" ] || [ -L "${target_home}" ]; then
+    echo "Refusing slot recovery: invalid installation home ${target_home}" >&2
+    return 1
+  fi
+  target_home="$(cd "${target_home}" && pwd -P)"
+  [ -n "${launcher}" ] || launcher="${target_home}/bin/cpamp-launcher"
+  case "${launcher}" in
+    /*) ;;
+    *) echo "Refusing slot recovery: launcher must be an absolute path" >&2; return 1 ;;
+  esac
+  case "${launcher}/" in
+    *//*|*/./*|*/../*) echo "Refusing slot recovery: unsafe launcher path ${launcher}" >&2; return 1 ;;
+  esac
+  # A privileged recovery must not execute a replaceable file or follow symlinks.
+  local component="" part info owner mode rest="${launcher#/}/"
+  while [ -n "${rest}" ]; do
+    part="${rest%%/*}"
+    rest="${rest#*/}"
+    [ -n "${part}" ] || continue
+    component="${component}/${part}"
+    if [ -L "${component}" ] || [ ! -e "${component}" ]; then
+      echo "Refusing slot recovery: unsafe launcher path component ${component}" >&2
+      return 1
+    fi
+    if [ "${component}" != "${launcher}" ] && [ ! -d "${component}" ]; then
+      echo "Refusing slot recovery: launcher path component is not a directory: ${component}" >&2
+      return 1
+    fi
+    if ! info="$(path_owner_and_mode "${component}")"; then
+      echo "Refusing slot recovery: cannot inspect ${component}" >&2
+      return 1
+    fi
+    owner="${info%%:*}"; info="${info#*:}"; mode="${info#*:}"
+    if [ "${owner}" != 0 ] || is_group_or_world_writable_mode "${mode}"; then
+      echo "Refusing slot recovery: launcher path must be root-owned and not group/world writable: ${component}" >&2
+      return 1
+    fi
+  done
+  if [ ! -f "${launcher}" ] || [ ! -x "${launcher}" ]; then
+    echo "Refusing slot recovery: launcher is not a regular executable: ${launcher}" >&2
+    return 1
+  fi
+  acquire_upgrade_lock "${target_home}/.upgrade.lock"
+  if [ "$(uname -s)" = Linux ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    inspect_systemd_unit_state "$(command -v systemctl)" "${service_name}"
+    if [ "${_systemd_unit_state}" != stopped ]; then
+      echo "Refusing slot recovery: ${service_name} is active or transitioning; stop it first." >&2
+      return 1
+    fi
+  fi
+  local launcher_help
+  if ! launcher_help="$("${launcher}" --help 2>&1)" || [[ "${launcher_help}" != *slot-recover* ]]; then
+    echo "Refusing slot recovery: launcher does not advertise slot-recover; use --launcher with a compatible offline binary." >&2
+    return 1
+  fi
+  echo "Slot recovery uses cpamp.env and caller environment; export any custom systemd unit or drop-in path settings before continuing." >&2
+  (
+    # Match the native wrapper's environment without sourcing shell code.
+    # Caller overrides remain authoritative, as in the upgrade path.
+    local key value
+    # Include Manager config and the original CPA name in the stop checks.
+    for key in CPAMP_CONFIG CPA_MANAGER_CONFIG CPAMP_CPA_EXECUTABLE USAGE_DB_PATH USAGE_DATA_DIR CPAMP_DATA_DIR \
+      CPAMP_RUN_DIR CPAMP_LOG_DIR CPAMP_PID_FILE CPAMP_LOG_FILE CPAMP_BIN_DIR \
+      CPAMP_NATIVE_BIN_DIR CPAMP_NATIVE_DATA_DIR CPAMP_NATIVE_RUN_DIR CPAMP_NATIVE_LOG_DIR CPAMP_NATIVE_PID_FILE CPAMP_NATIVE_LOG_FILE \
+      CPAMP_RUNTIME_DATA_DIR CPAMP_RUNTIME_JOURNAL_PATH CPAMP_RUNTIME_TOKEN_FILE \
+      HTTP_ADDR PORT CPAMP_PUBLIC_PORT CPAMP_INGRESS_ADDR CPAMP_RUNTIME_ADDR CPAMP_RUNTIME_PORT CPAMP_RUNTIME_URL \
+      CPAMP_MANAGER_ADDR CPAMP_MANAGER_PORT CPAMP_MANAGER_URL CPAMP_INGRESS_CONTROL_ADDR CPAMP_INGRESS_CONTROL_PORT \
+      CPAMP_INGRESS_CONTROL_URL CPAMP_RUNTIME_CPA_ADDR CPAMP_CPA_PORT CPAMP_GATEWAY_URL CPA_UPSTREAM_URL CPAMP_LAUNCHER_CONTROL_ADDR; do
+      if [ -z "${!key:-}" ]; then
+        value="$(_read_env_file_key "${target_home}/cpamp.env" "${key}")" || exit 1
+        if [ -n "${value}" ]; then export "${key}=${value}"; fi
+      fi
+    done
+    if [ -z "${CPAMP_GATEWAY_URL:-}" ] && [ -n "${CPA_UPSTREAM_URL:-}" ]; then
+      export CPAMP_GATEWAY_URL="${CPA_UPSTREAM_URL}"
+    fi
+    export CPAMP_NATIVE_BIN_DIR="${CPAMP_NATIVE_BIN_DIR:-${CPAMP_BIN_DIR:-${target_home}/bin}}"
+    export CPAMP_NATIVE_DATA_DIR="${CPAMP_NATIVE_DATA_DIR:-${USAGE_DATA_DIR:-${CPAMP_DATA_DIR:-${target_home}/data}}}"
+    if [ -z "${USAGE_DB_PATH:-}${USAGE_DATA_DIR:-}${CPAMP_DATA_DIR:-}${CPAMP_CONFIG:-}${CPA_MANAGER_CONFIG:-}" ]; then
+      export USAGE_DATA_DIR="${CPAMP_NATIVE_DATA_DIR}"
+    fi
+    export CPAMP_NATIVE_RUN_DIR="${CPAMP_NATIVE_RUN_DIR:-${CPAMP_RUN_DIR:-${target_home}/run}}"
+    export CPAMP_NATIVE_LOG_DIR="${CPAMP_NATIVE_LOG_DIR:-${CPAMP_LOG_DIR:-${target_home}/logs}}"
+    export CPAMP_NATIVE_PID_FILE="${CPAMP_NATIVE_PID_FILE:-${CPAMP_PID_FILE:-${CPAMP_NATIVE_RUN_DIR}/${app_name}.pid}}"
+    export CPAMP_NATIVE_LOG_FILE="${CPAMP_NATIVE_LOG_FILE:-${CPAMP_LOG_FILE:-${CPAMP_NATIVE_LOG_DIR}/${app_name}.log}}"
+    cd "${target_home}"
+    "${launcher}" slot-recover --mode=native "--home=${target_home}" --confirm-stopped
+  )
+}
+
 command="${1:-status}"
 if [ "$#" -gt 0 ]; then
   shift
 fi
 
 case "${command}" in
+  _check-bash-slot-state)
+    _check_bash_slot_state "$@"
+    ;;
   install)
     install_service "$@"
     ;;
   upgrade)
     upgrade_app "$@"
+    ;;
+  recover-slot)
+    recover_slot "$@"
     ;;
   migrate-from-v1)
     migrate_from_v1 "$@"

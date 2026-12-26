@@ -25,6 +25,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/router"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/httpapi"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/processlock"
 	keyrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshkeys"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/setting"
@@ -2059,11 +2060,49 @@ type freshStoreAwaiter struct {
 	closeOnce sync.Once
 }
 
-func startFreshStoreAwaiter(ctx context.Context, cfg config.Config, paths sqliterepo.InspectionPaths, h *startupHTTPHandler) *freshStoreAwaiter {
-	return startFreshStoreAwaiterWithInterval(ctx, cfg, paths, h, time.Second)
+// Keep the retry loop's diagnostics local to one admission attempt sequence.
+// Never pass error text (which can contain paths and configuration) to the logger.
+type freshStartupLog struct {
+	first, last time.Time
+	failures    int
+	logger      *log.Logger
 }
 
-func startFreshStoreAwaiterWithInterval(ctx context.Context, cfg config.Config, paths sqliterepo.InspectionPaths, h *startupHTTPHandler, pollInterval time.Duration) *freshStoreAwaiter {
+func (l *freshStartupLog) failed(now time.Time, err error) {
+	l.failures++
+	if l.failures == 1 {
+		l.first = now
+	} else if now.Sub(l.last) < 15*time.Second {
+		return
+	}
+	l.last = now
+	var reason string
+	switch {
+	case errors.Is(err, sqliterepo.ErrInspectionSourceChanged):
+		reason = "source_changed"
+	case errors.Is(err, fresh.ErrStoreLockedInProgress):
+		reason = "locked"
+	case errors.Is(err, freshstore.ErrConflict):
+		reason = "store_conflict"
+	case errors.Is(err, context.DeadlineExceeded):
+		reason = "timeout"
+	default:
+		reason = string(processlock.ClassifyError(err))
+	}
+	l.logger.Printf("[startup] Fresh admission waiting reason=%s failures=%d elapsed=%s", reason, l.failures, now.Sub(l.first).Truncate(time.Second))
+}
+
+func (l *freshStartupLog) recovered(now time.Time) {
+	if l.failures > 0 {
+		l.logger.Printf("[startup] Fresh admission recovered failures=%d elapsed=%s", l.failures, now.Sub(l.first).Truncate(time.Second))
+	}
+}
+
+func startFreshStoreAwaiter(ctx context.Context, cfg config.Config, paths sqliterepo.InspectionPaths, h *startupHTTPHandler, initialErr error) *freshStoreAwaiter {
+	return startFreshStoreAwaiterWithInterval(ctx, cfg, paths, h, time.Second, initialErr)
+}
+
+func startFreshStoreAwaiterWithInterval(ctx context.Context, cfg config.Config, paths sqliterepo.InspectionPaths, h *startupHTTPHandler, pollInterval time.Duration, initialErr error) *freshStoreAwaiter {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -2074,6 +2113,10 @@ func startFreshStoreAwaiterWithInterval(ctx context.Context, cfg config.Config, 
 	var stopShutdownWatch func() bool
 	if h != nil && h.shutdownCtx != nil {
 		stopShutdownWatch = context.AfterFunc(h.shutdownCtx, cancelAwait)
+	}
+	diagnostics := freshStartupLog{logger: log.Default()}
+	if initialErr != nil && awaitCtx.Err() == nil {
+		diagnostics.failed(time.Now(), initialErr)
 	}
 	awaiter := &freshStoreAwaiter{
 		handler:     h,
@@ -2101,8 +2144,12 @@ func startFreshStoreAwaiterWithInterval(ctx context.Context, cfg config.Config, 
 			}
 			admitted, err := serveExistingFresh(awaitCtx, cfg, paths, h)
 			if err != nil {
+				if awaitCtx.Err() == nil {
+					diagnostics.failed(time.Now(), err)
+				}
 				continue
 			}
+			diagnostics.recovered(time.Now())
 			awaiter.mu.Lock()
 			awaiter.opened = admitted
 			awaiter.mu.Unlock()
@@ -2168,7 +2215,7 @@ func (a *freshStoreAwaiter) Close() {
 }
 
 func startAwaitFreshStore(ctx context.Context, cfg config.Config, paths sqliterepo.InspectionPaths, h *startupHTTPHandler) func() {
-	return startFreshStoreAwaiter(ctx, cfg, paths, h).Close
+	return startFreshStoreAwaiter(ctx, cfg, paths, h, nil).Close
 }
 
 func waitForFreshShutdown(

@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/credentiallineage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usageidentity"
 )
 
@@ -71,6 +72,8 @@ type LatestAccountRequestQuery struct {
 	MatchProvider bool
 	// RequireAuthIndex prevents a lineage locator from matching blank event indices.
 	RequireAuthIndex bool
+	// HistoryKey scopes this branch to the evidence of one history-only edge.
+	HistoryKey string
 }
 
 // LatestAccountRequest contains the safe diagnostics needed by the credential
@@ -150,6 +153,24 @@ func (r *repository) recentAccountRequestsIndexed(
 		authFileSnapshot := strings.TrimSpace(target.AuthFileSnapshot)
 		authIndex := strings.TrimSpace(target.AuthIndex)
 		provider := normalizeLatestRequestProvider(target.Provider)
+		if target.HistoryKey != "" {
+			provider = credentiallineage.NormalizeProvider(target.Provider)
+			if authFileSnapshot == "" || authIndex == "" || provider == "" || target.MinTimestampMS == nil || target.MaxTimestampMS == nil {
+				continue
+			}
+			predicates := []latestRequestPredicate{{
+				sql: `e.auth_file_snapshot collate nocase = ? and ` + exactHistoryEventMatchSQL("e.", "?", "?", "?") +
+					` and ` + historyReadFenceSQL("?", "?", "?", "?"),
+				args: []any{authFileSnapshot, authFileSnapshot, strings.ToLower(authIndex), provider,
+					authFileSnapshot, target.HistoryKey, *target.MinTimestampMS, *target.MaxTimestampMS},
+			}}
+			rows, err := r.recentAccountRequestsByPredicates(ctx, target.RequestIndex, limit, withLatestRequestBounds(predicates, target))
+			if err != nil {
+				return nil, err
+			}
+			requests.add(target.RequestIndex, limit, rows)
+			continue
+		}
 		if authFileSnapshot == "" {
 			if authIndex == "" || provider == "" {
 				continue
@@ -517,6 +538,13 @@ func buildLatestRequestTargetValues(targets []LatestAccountRequestQuery) (string
 		authFileSnapshot := strings.TrimSpace(target.AuthFileSnapshot)
 		authIndex := strings.TrimSpace(target.AuthIndex)
 		provider := normalizeLatestRequestProvider(target.Provider)
+		if target.HistoryKey != "" {
+			provider = credentiallineage.NormalizeProvider(target.Provider)
+			authIndex = strings.ToLower(authIndex)
+			if authFileSnapshot == "" || authIndex == "" || provider == "" {
+				continue
+			}
+		}
 		if authFileSnapshot == "" && (authIndex == "" || provider == "") {
 			continue
 		}
@@ -545,6 +573,7 @@ func buildLatestRequestTargetValues(targets []LatestAccountRequestQuery) (string
 			target.MaxTimestampMS,
 			target.MatchProvider,
 			target.RequireAuthIndex,
+			target.HistoryKey,
 		})
 	}
 	encoded, _ := json.Marshal(values)
@@ -558,7 +587,7 @@ const latestRequestTargetsCTE = `with credential_targets as (
 		json_extract(value, '$[5]') as member, json_extract(value, '$[6]') as project_id,
 		json_extract(value, '$[7]') as identity_mode, json_extract(value, '$[8]') as min_timestamp_ms,
 		json_extract(value, '$[9]') as max_timestamp_ms, json_extract(value, '$[10]') as match_provider,
-		json_extract(value, '$[11]') as require_auth_index
+		json_extract(value, '$[11]') as require_auth_index, json_extract(value, '$[12]') as history_key
 	from json_each(?)
 )`
 
@@ -567,6 +596,20 @@ const latestRequestBatchedBounds = `(t.min_timestamp_ms is null or e.timestamp_m
 
 func latestRequestBatchedFileFilters() string {
 	return latestRequestBatchedBounds + " and (t.match_provider = 0 or " + NormalizedEventProviderSQL("e.") + " = t.provider) and " + latestRequestBatchedIdentityPredicate("t", "e")
+}
+
+func latestRequestSnapshotFilter(compatibleIndex string, history bool) string {
+	compatible := "(" + compatibleIndex + ") and " + latestRequestBatchedFileFilters()
+	if !history {
+		return compatible
+	}
+	exact := exactHistoryEventMatchSQL("e.", "t.auth_file_snapshot", "t.auth_index", "t.provider")
+	fence := historyReadFenceSQL("t.auth_file_snapshot", "t.history_key", "t.min_timestamp_ms", "t.max_timestamp_ms")
+	return `(case when t.history_key <> '' then ` + exact + ` and ` + fence + ` else ` + compatible + ` end) and ` + latestRequestBatchedBounds
+}
+
+func hasLatestRequestHistory(targets []LatestAccountRequestQuery) bool {
+	return slices.ContainsFunc(targets, func(t LatestAccountRequestQuery) bool { return t.HistoryKey != "" })
 }
 
 func (r *repository) recentAccountRequestsBatched(
@@ -613,8 +656,7 @@ func (r *repository) recentAccountRequestsBatch(ctx context.Context, targets []L
 	join usage_events e
 		on t.auth_file_snapshot <> ''
 		and e.auth_file_snapshot collate nocase = t.auth_file_snapshot
-		and coalesce(e.auth_index, '') collate nocase = t.auth_index
-		and `+latestRequestBatchedFileFilters()+`
+		and `+latestRequestSnapshotFilter("coalesce(e.auth_index, '') collate nocase = t.auth_index", hasLatestRequestHistory(targets))+`
 ), legacy_source_candidates as (
 	select
 		t.request_index,
@@ -629,6 +671,7 @@ func (r *repository) recentAccountRequestsBatch(ctx context.Context, targets []L
 	from credential_targets t
 	join usage_events e
 		on t.auth_file_snapshot <> ''
+		and t.history_key = ''
 		and coalesce(e.auth_file_snapshot, '') = ''
 		and e.source collate nocase = t.auth_file_snapshot
 		and coalesce(e.auth_index, '') collate nocase = t.auth_index
@@ -647,6 +690,7 @@ func (r *repository) recentAccountRequestsBatch(ctx context.Context, targets []L
 	from credential_targets t
 	join usage_events e
 		on t.auth_file_snapshot = ''
+		and t.history_key = ''
 		and t.auth_index <> ''
 		and coalesce(e.auth_file_snapshot, '') = ''
 		and coalesce(trim(e.auth_account_id_snapshot), '') = ''
@@ -846,12 +890,9 @@ func (r *repository) recentAccountRequestBucketsBatch(
 		and e.timestamp_ms >= ?
 		and e.timestamp_ms < ?
 		and e.auth_file_snapshot collate nocase = t.auth_file_snapshot
-		and (
-			t.auth_index = ''
+		and ` + latestRequestSnapshotFilter(`t.auth_index = ''
 			or (t.require_auth_index = 0 and coalesce(e.auth_index, '') = '')
-			or e.auth_index collate nocase = t.auth_index
-		)
-		and ` + fileFilters + `
+			or e.auth_index collate nocase = t.auth_index`, hasLatestRequestHistory(targets)) + `
 ), legacy_source_candidates as (
 	select
 		t.request_index,
@@ -861,6 +902,7 @@ func (r *repository) recentAccountRequestBucketsBatch(
 	from credential_targets t
 	join usage_events e
 		on t.auth_file_snapshot <> ''
+		and t.history_key = ''
 		and e.timestamp_ms >= ?
 		and e.timestamp_ms < ?
 		and coalesce(e.auth_file_snapshot, '') = ''
@@ -882,6 +924,7 @@ func (r *repository) recentAccountRequestBucketsBatch(
 	from credential_targets t
 	join usage_events e
 		on t.auth_file_snapshot = ''
+		and t.history_key = ''
 		and t.auth_index <> ''
 		and e.timestamp_ms >= ?
 		and e.timestamp_ms < ?

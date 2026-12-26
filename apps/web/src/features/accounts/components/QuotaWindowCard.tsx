@@ -5,6 +5,8 @@
  * compact 变体仍供列表型调用方使用；drawer 变体按详情抽屉的三列额度方案渲染。
  */
 import { useTranslation } from 'react-i18next';
+import { InfoTooltip } from '@/components/ui/InfoTooltip';
+import { getQuotaWindowHeading } from '../model/quotaWindowHeading';
 import type { JSX } from 'react';
 import {
   IconCalendar,
@@ -46,11 +48,12 @@ interface QuotaWindowCardProps {
   /** 渲染风格：抽屉用 drawer（更紧凑），列表用 compact（单行）。 */
   variant?: 'drawer' | 'compact';
   locale?: string;
+  nowMs?: number;
 }
 
 type MetricTone = 'blue' | 'green' | 'teal' | 'amber';
 
-type ModelWarningReason =
+type WindowWarningReason =
   | 'scope_unknown'
   | 'boundary_incomplete'
   | 'scope_incomplete'
@@ -119,8 +122,10 @@ const formatCurrentWindowRange = (
     return unconfirmedLabel;
   }
 
-  const cycleStartMs = window.cycleStartMs;
-  const cycleEndMs = window.cycleEndMs;
+  const cycleStartMs = window.accountingCycle?.complete
+    ? window.accountingCycle.startMs
+    : window.cycleStartMs;
+  const cycleEndMs = window.accountingCycle?.endMs ?? window.cycleEndMs;
   if (
     (window.windowMode === 'fixed' || window.windowMode === 'calendar') &&
     typeof cycleStartMs === 'number' &&
@@ -139,19 +144,21 @@ const formatPreviousWindowRange = (
   usage: AccountDetailWindowUsageSummary | null | undefined,
   locale: string
 ): string => {
-  const scheduledStartMs = window.previousCycle?.scheduledStartMs;
-  const scheduledEndMs = window.previousCycle?.scheduledEndMs;
-  if (
-    (window.windowMode === 'fixed' || window.windowMode === 'calendar') &&
-    typeof scheduledStartMs === 'number' &&
-    Number.isFinite(scheduledStartMs) &&
-    typeof scheduledEndMs === 'number' &&
-    Number.isFinite(scheduledEndMs) &&
-    scheduledStartMs < scheduledEndMs
-  ) {
-    return formatRange(scheduledStartMs, scheduledEndMs, locale);
+  if (window.accountingCycle) {
+    return formatRange(usage?.fromMs, usage?.toMs, locale);
   }
-  return formatRange(usage?.fromMs, usage?.toMs, locale);
+  const cycle = window.previousCycle;
+  if (cycle?.endReason === 'early_reset' || cycle?.endReason === 'provider_reset') {
+    return formatRange(
+      usage?.fromMs ?? cycle.actualStartMs,
+      usage?.toMs ?? cycle.actualEndMs,
+      locale
+    );
+  }
+  const planned = formatRange(cycle?.scheduledStartMs, cycle?.scheduledEndMs, locale);
+  return planned !== '-' && window.windowMode !== 'rolling'
+    ? planned
+    : formatRange(usage?.fromMs, usage?.toMs, locale);
 };
 
 const formatObservedAt = (value: number, locale: string): string =>
@@ -290,6 +297,7 @@ const QuotaProgress = ({
 const UsageColumn = ({
   title,
   subtitle,
+  plannedRange,
   period,
   usage,
   labels,
@@ -298,6 +306,7 @@ const UsageColumn = ({
 }: {
   title: string;
   subtitle: string;
+  plannedRange?: string;
   period: 'current' | 'previous';
   usage: AccountDetailWindowUsageSummary | null | undefined;
   labels: UsageLabels;
@@ -305,12 +314,13 @@ const UsageColumn = ({
   unavailableMessage?: string;
 }): JSX.Element => {
   const explicitEmpty = usage?.matched === false && usage.syncStatus === 'empty';
-  const columnMessage = explicitEmpty
-    ? emptyMessage
-    : (unavailableMessage ?? emptyMessage);
+  const columnMessage = explicitEmpty ? emptyMessage : (unavailableMessage ?? emptyMessage);
   return (
     <div className={styles.compareColumn} data-quota-usage-period={period}>
-      <div className={styles.compareColumnTitle}>{title}</div>
+      <div className={styles.compareColumnTitle}>
+        {title}
+        {plannedRange && <InfoTooltip ariaLabel={plannedRange} content={plannedRange} />}
+      </div>
       <div className={styles.compareColumnSubtitle}>{subtitle || '\u00a0'}</div>
       {usage?.matched ? (
         <UsageMetricList usage={usage} labels={labels} />
@@ -391,6 +401,7 @@ export const QuotaWindowCard = ({
   mode,
   variant = 'drawer',
   locale,
+  nowMs,
 }: QuotaWindowCardProps): JSX.Element => {
   const { t, i18n } = useTranslation();
   const resolvedLocale = locale ?? i18n.language;
@@ -420,9 +431,23 @@ export const QuotaWindowCard = ({
           time: resetDisplay,
         })
       : resetDisplay;
-  const compactTitle = [q.groupLabel, q.label, q.amountLabel, q.description]
-    .filter(Boolean)
-    .join(' · ');
+  const { title } = getQuotaWindowHeading(q, t);
+  const lifecycleUnavailable = q.availability === 'pending_absent' || q.availability === 'inactive';
+  const expired =
+    !lifecycleUnavailable &&
+    (q.windowMode === 'fixed' || q.windowMode === 'calendar') &&
+    resetTimestamp !== null &&
+    nowMs != null &&
+    resetTimestamp <= nowMs;
+  const stale = (Boolean(q.stale) || expired) && !lifecycleUnavailable;
+  const resetText = expired
+    ? t('accounts.detail_quota_expired_at', { time: resetDisplay })
+    : q.windowMode === 'rolling'
+      ? boundaryDisplay
+      : t('accounts.detail_quota_reset_at', { time: resetDisplay });
+  const showDescriptionTip =
+    q.source === 'antigravity' || (q.source === 'generic' && resolvedMode !== 'other');
+  const compactTitle = [title, q.amountLabel, q.description].filter(Boolean).join(' · ');
   const usageLabels: UsageLabels = {
     requests: t('accounts.detail_usage_requests', {
       defaultValue: '请求数',
@@ -452,9 +477,11 @@ export const QuotaWindowCard = ({
         ? t('accounts.detail_forecast_basis_quota', {
             defaultValue: '基于 Provider 已用额度比例',
           })
-        : !q.forecast && forecastStateShortLabel
-          ? forecastStateShortLabel
-          : '';
+        : q.forecast?.basis === 'segment_delta'
+          ? t('accounts.detail_forecast_basis_segment')
+          : !q.forecast && forecastStateShortLabel
+            ? forecastStateShortLabel
+            : '';
   const forecastEmptyMessage =
     forecastStateMessage ||
     t('accounts.detail_forecast_unavailable', {
@@ -477,68 +504,47 @@ export const QuotaWindowCard = ({
     (total, item) => (hasUsageScopeWarning(item) ? total + (item?.unmatchedRequests ?? 0) : total),
     0
   );
-  const modelHasUsableUsage =
-    resolvedMode === 'model' &&
+  const hasInterval =
+    q.windowMode === 'fixed' || q.windowMode === 'calendar' || q.windowMode === 'rolling';
+  const hasStats =
     q.modelScope?.complete !== false &&
-    Boolean(usage?.matched || previousUsage?.matched || q.forecast);
-  const modelCurrentUsageConfirmed =
-    resolvedMode === 'model' &&
-    q.modelScope?.complete !== false &&
-    Boolean(
-      usage?.matched ||
-        (usage?.matched === false && usage.syncStatus === 'empty' && !hasUsageScopeWarning(usage))
-    );
-  const modelBoundaryIncomplete = resolvedMode === 'model' && q.windowMode === 'unknown';
-  const modelWindowStatsUnavailable = resolvedMode === 'model' && !modelHasUsableUsage;
-  const lifecycleUnavailable = q.availability === 'pending_absent' || q.availability === 'inactive';
+    Boolean(usage?.matched || previousUsage?.matched || (!stale && q.forecast));
+  const currentConfirmed =
+    usage?.matched ||
+    (usage?.matched === false && usage.syncStatus === 'empty' && !hasUsageScopeWarning(usage));
   const reopened = q.availability === 'active' && (q.activationGeneration ?? 0) > 1;
-  const previousEndReason = q.previousCycle?.endReason ?? '';
+  const accounting = q.accountingCycle;
+  const previousEndReason = accounting?.refillCount ? '' : (q.previousCycle?.endReason ?? '');
   const hasEarlyReset = previousEndReason === 'early_reset';
   const hasProviderReset = previousEndReason === 'provider_reset';
   const hasLifecycleNotice = lifecycleUnavailable || reopened || hasEarlyReset || hasProviderReset;
-  const modelWindowHasInterval =
-    q.windowMode === 'fixed' || q.windowMode === 'calendar' || q.windowMode === 'rolling';
-  const modelWindowEmptyUsage =
-    resolvedMode === 'model' &&
-    q.modelScope?.complete === true &&
-    modelWindowHasInterval &&
-    q.previousPeriod !== null &&
-    !modelBoundaryIncomplete &&
-    !q.stale &&
+  const empty =
+    hasInterval &&
+    !stale &&
     !lifecycleUnavailable &&
     !hasScopeWarning &&
-    !q.forecast &&
-    usage?.matched === false &&
-    usage.syncStatus === 'empty' &&
-    previousUsage?.matched === false &&
-    previousUsage.syncStatus === 'empty';
-  const modelWarningReason: ModelWarningReason =
-    resolvedMode !== 'model' || modelWindowEmptyUsage
-      ? null
-      : q.modelScope?.complete === false
-        ? 'scope_unknown'
-        : modelBoundaryIncomplete
-          ? 'boundary_incomplete'
-          : !modelHasUsableUsage || !modelCurrentUsageConfirmed
-            ? hasScopeWarning
-              ? 'scope_incomplete'
-              : q.stale && !lifecycleUnavailable
-                ? 'stale'
-                : 'usage_unavailable'
-            : null;
-  const showStaleSourceMeta =
-    Boolean(q.stale) && !lifecycleUnavailable && modelWarningReason !== 'stale';
+    !hasStats &&
+    usage?.syncStatus === 'empty' &&
+    (!previousUsage || previousUsage.syncStatus === 'empty');
+  const warningReason = (): WindowWarningReason => {
+    if (resolvedMode === 'other' || lifecycleUnavailable || empty) return null;
+    if (q.modelScope?.complete === false) return 'scope_unknown';
+    if (!hasInterval) return 'boundary_incomplete';
+    if (hasScopeWarning && (!hasStats || !currentConfirmed)) return 'scope_incomplete';
+    if (stale) return 'stale';
+    if (!hasStats || !currentConfirmed) return 'usage_unavailable';
+    return null;
+  };
+  const reason = warningReason();
+  const showStaleSourceMeta = stale && reason !== 'stale';
   const showScopeSourceMeta =
-    hasScopeWarning &&
-    !modelWindowStatsUnavailable &&
-    modelWarningReason !== 'scope_unknown' &&
-    modelWarningReason !== 'scope_incomplete';
+    hasScopeWarning && reason !== 'scope_unknown' && reason !== 'scope_incomplete';
   const hasSourceWarnings = showStaleSourceMeta || hasLifecycleNotice || showScopeSourceMeta;
 
   if (variant === 'compact') {
     return (
       <div className={styles.compactCard} title={compactTitle || q.label}>
-        <span className={styles.compactLabel}>{q.label}</span>
+        <span className={styles.compactLabel}>{title}</span>
         <QuotaProgress className={styles.compactBar} percent={q.remainingPercent} />
         <span className={styles.compactValue}>{formatPercent(q.remainingPercent)}</span>
         <span className={styles.compactReset}>{q.amountLabel ?? boundaryDisplay}</span>
@@ -605,8 +611,46 @@ export const QuotaWindowCard = ({
     </div>
   ) : null;
 
+  const incomplete = accounting?.complete === false || usage?.coverageIncomplete === true;
+  const showForecast = !stale && Boolean(q.forecast);
   const sourceMeta = (
     <div className={styles.sourceMeta}>
+      {accounting?.refillCount ||
+      incomplete ||
+      (showForecast && (q.forecastRemaining || q.forecastObservedAtMs)) ? (
+        <div className={styles.meta} data-quota-accounting="true">
+          {incomplete ? (
+            <span>{t('accounts.detail_forecast_incomplete')}</span>
+          ) : accounting?.refillCount ? (
+            <span>
+              {t('accounts.detail_quota_refill_count', { refills: accounting.refillCount })}
+            </span>
+          ) : null}
+          {accounting?.lastRefillAtMs ? (
+            <span>
+              {t('accounts.detail_quota_refill_time', {
+                time: formatObservedAt(accounting.lastRefillAtMs, resolvedLocale),
+              })}
+            </span>
+          ) : null}
+          {showForecast && q.forecastRemaining ? (
+            <span className={styles.amountLabel}>
+              {t('accounts.detail_forecast_remaining', {
+                cost: formatMoney(q.forecastRemaining.cost),
+                tokens: formatCompactNumber(q.forecastRemaining.tokens),
+                requests: formatCompactNumber(q.forecastRemaining.requests),
+              })}
+            </span>
+          ) : null}
+          {showForecast && q.forecastObservedAtMs ? (
+            <span>
+              {t('accounts.detail_forecast_observed', {
+                time: formatObservedAt(q.forecastObservedAtMs, resolvedLocale),
+              })}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
       <div className={styles.sourceMetaMain}>
         <span className={styles.sourceMetaItem}>
           <IconDatabaseZap size={14} />
@@ -648,8 +692,8 @@ export const QuotaWindowCard = ({
     </div>
   );
 
-  const modelWarningTitle = (() => {
-    switch (modelWarningReason) {
+  const warningTitle = (() => {
+    switch (reason) {
       case 'scope_unknown':
         return t('accounts.detail_scope_unknown');
       case 'boundary_incomplete':
@@ -668,30 +712,31 @@ export const QuotaWindowCard = ({
         return '';
     }
   })();
-  const modelWarningDescription =
-    modelWarningReason === 'usage_unavailable'
+  const warningDescription =
+    reason === 'usage_unavailable'
       ? t('accounts.detail_model_window_usage_unavailable_desc')
       : null;
-  const modelWarning =
-    modelWarningReason !== null ? (
+  const warning =
+    reason !== null ? (
       <div
         className={styles.modelWarning}
-        data-quota-model-warning="true"
-        data-quota-window-warning-reason={modelWarningReason}
+        data-quota-model-warning={resolvedMode === 'model' ? 'true' : undefined}
+        data-quota-window-warning-reason={reason}
         role="alert"
       >
         <span className={styles.warningIcon} aria-hidden="true">
           <IconTriangleAlert size={13} />
         </span>
         <div>
-          <strong>{modelWarningTitle}</strong>
-          {modelWarningDescription ? <p>{modelWarningDescription}</p> : null}
+          <strong>{warningTitle}</strong>
+          {warningDescription ? <p>{warningDescription}</p> : null}
         </div>
       </div>
     ) : null;
-  const modelEmptyUsage = modelWindowEmptyUsage ? (
+  const emptyUsage = empty ? (
     <div className={styles.modelEmptyUsage} data-quota-window-empty="true">
       {t('accounts.detail_model_window_empty_usage')}
+      {forecastStateShortLabel && <span> · {forecastStateShortLabel}</span>}
     </div>
   ) : null;
 
@@ -707,27 +752,28 @@ export const QuotaWindowCard = ({
           {windowIconForKind(q.kind, resolvedMode)}
         </span>
         <div className={styles.headerLabel}>
-          {q.groupLabel ? <span className={styles.groupLabel}>{q.groupLabel}</span> : null}
           <div className={styles.titleRow}>
-            <strong className={styles.titleLabel} title={q.label}>
-              {q.label}
+            <strong className={styles.titleLabel} title={title}>
+              {title}
             </strong>
-            {resetDisplay !== '-' ? (
-              <span className={styles.resetBadge}>
-                {t('accounts.detail_quota_reset_at', {
-                  defaultValue: '重置于 {{time}}',
-                  time: resetDisplay,
-                })}
-              </span>
-            ) : null}
+            {showDescriptionTip && q.description && (
+              <InfoTooltip
+                ariaLabel={t('accounts.detail_quota_info', { title })}
+                content={
+                  <>
+                    {t('accounts.detail_quota_observed_note')}
+                    <br />
+                    {q.description}
+                  </>
+                }
+              />
+            )}
+            {resetDisplay !== '-' && <span className={styles.resetBadge}>{resetText}</span>}
           </div>
-          {q.description ? (
+          {!showDescriptionTip && q.description ? (
             <span className={styles.subtitle} title={q.description}>
               {q.description}
             </span>
-          ) : (resolvedMode === 'other' || q.windowMode === 'rolling') &&
-            boundaryDisplay !== '-' ? (
-            <span className={styles.subtitle}>{boundaryDisplay}</span>
           ) : null}
         </div>
       </div>
@@ -738,7 +784,11 @@ export const QuotaWindowCard = ({
           </div>
         ) : (
           <div className={styles.remaining}>
-            <span>{t('accounts.detail_quota_remaining_label', { defaultValue: '剩余' })}</span>
+            <span>
+              {stale
+                ? t('accounts.detail_quota_last_remaining')
+                : t('accounts.detail_quota_remaining_label')}
+            </span>
             <strong>{formatPercent(q.remainingPercent)}</strong>
           </div>
         )}
@@ -753,6 +803,7 @@ export const QuotaWindowCard = ({
       <div
         className={`${styles.card} ${styles.otherCard}`}
         data-quota-window-mode={q.windowMode ?? 'unknown'}
+        data-quota-stale={stale || undefined}
         data-quota-window-availability={q.availability ?? 'unknown'}
         data-quota-card-mode="other"
         data-quota-metric-only={isMetricOnly ? 'true' : undefined}
@@ -777,99 +828,50 @@ export const QuotaWindowCard = ({
     );
   }
 
-  if (resolvedMode === 'model') {
-    return (
+  const previousRange = formatPreviousWindowRange(q, previousUsage, resolvedLocale);
+  const scheduledRange = formatRange(
+    q.previousCycle?.scheduledStartMs,
+    q.previousCycle?.scheduledEndMs,
+    resolvedLocale
+  );
+  const plannedRange =
+    (hasEarlyReset || hasProviderReset) &&
+    scheduledRange !== '-' &&
+    scheduledRange !== previousRange
+      ? t('accounts.detail_quota_planned_range', { range: scheduledRange })
+      : undefined;
+  const columnMessages = {
+    labels: usageLabels,
+    emptyMessage: t('accounts.detail_model_window_empty_usage'),
+    unavailableMessage: t('accounts.detail_model_window_usage_unavailable'),
+  };
+  const comparison =
+    hasInterval && hasStats ? (
       <div
-        className={`${styles.card} ${styles.modelCard}`}
-        data-quota-window-mode={q.windowMode ?? 'unknown'}
-        data-quota-window-availability={q.availability ?? 'unknown'}
-        data-quota-card-mode="model"
+        className={styles.compareColumns}
+        data-quota-model-comparison={resolvedMode === 'model' ? 'true' : undefined}
+        data-quota-standard-comparison={resolvedMode === 'standard' ? 'true' : undefined}
       >
-        {header}
-        {progress}
-        {modelWarning}
-        {modelEmptyUsage}
-        {modelHasUsableUsage && !modelBoundaryIncomplete ? (
-          <div className={styles.compareColumns} data-quota-model-comparison="true">
-            <UsageColumn
-              title={
-                q.previousPeriod === 'previous_equal_range'
-                  ? t('accounts.detail_previous_equal_range', { defaultValue: '前一等长区间' })
-                  : t('accounts.detail_previous_usage', { defaultValue: '上个窗口用量' })
-              }
-              subtitle={formatPreviousWindowRange(q, previousUsage, resolvedLocale)}
-              period="previous"
-              usage={previousUsage}
-              labels={usageLabels}
-              emptyMessage={t('accounts.detail_model_window_empty_usage')}
-              unavailableMessage={t('accounts.detail_model_window_usage_unavailable')}
-            />
-            <UsageColumn
-              title={t('accounts.detail_current_used', { defaultValue: '当前窗口已用' })}
-              subtitle={formatCurrentWindowRange(
-                q,
-                usage,
-                resolvedLocale,
-                currentWindowBoundaryUnconfirmed
-              )}
-              period="current"
-              usage={usage}
-              labels={usageLabels}
-              emptyMessage={t('accounts.detail_model_window_empty_usage')}
-              unavailableMessage={t('accounts.detail_model_window_usage_unavailable')}
-            />
-            <ForecastColumn
-              forecast={q.forecast}
-              forecastState={q.forecastState}
-              title={forecastColumnTitle}
-              subtitle={forecastSubtitle}
-              labels={{
-                requests: t('accounts.detail_forecast_requests', { defaultValue: '预计请求' }),
-                tokens: t('accounts.detail_forecast_tokens', { defaultValue: '预计 Token' }),
-                cost: t('accounts.detail_forecast_cost', { defaultValue: '预计花费' }),
-              }}
-              unavailableMessage={t('accounts.detail_forecast_success_rate_unavailable', {
-                defaultValue: '暂不预测成功率',
-              })}
-              emptyMessage={forecastEmptyMessage}
-            />
-          </div>
-        ) : null}
-        {sourceMeta}
-        {modelBoundaryIncomplete && modelWarningReason !== 'boundary_incomplete' ? (
-          <div className={styles.emptyState}>{t('accounts.detail_window_boundary_incomplete')}</div>
-        ) : null}
-      </div>
-    );
-  }
-
-  return (
-    <div
-      className={`${styles.card} ${styles.standardCard}`}
-      data-quota-window-mode={q.windowMode ?? 'unknown'}
-      data-quota-window-availability={q.availability ?? 'unknown'}
-      data-quota-card-mode="standard"
-    >
-      {header}
-      {progress}
-      {q.windowMode !== 'unknown' ? (
-        <div className={styles.compareColumns} data-quota-standard-comparison="true">
+        {(!stale || previousUsage?.matched) && (
           <UsageColumn
+            {...columnMessages}
             title={
               q.previousPeriod === 'previous_equal_range'
-                ? t('accounts.detail_previous_equal_range', { defaultValue: '前一等长区间' })
-                : t('accounts.detail_previous_usage', { defaultValue: '上个窗口用量' })
+                ? t('accounts.detail_previous_equal_range')
+                : t('accounts.detail_previous_usage')
             }
-            subtitle={formatPreviousWindowRange(q, previousUsage, resolvedLocale)}
+            subtitle={previousRange}
+            plannedRange={plannedRange}
             period="previous"
             usage={previousUsage}
-            labels={usageLabels}
-            emptyMessage={t('accounts.detail_window_stats_empty', {
-              defaultValue: '窗口统计暂未采集',
-            })}
           />
+        )}
+        {(!stale || usage?.matched) && (
           <UsageColumn
-            title={t('accounts.detail_current_used', { defaultValue: '当前窗口已用' })}
+            {...columnMessages}
+            title={
+              stale ? t('accounts.detail_quota_observed_usage') : t('accounts.detail_current_used')
+            }
             subtitle={formatCurrentWindowRange(
               q,
               usage,
@@ -878,32 +880,46 @@ export const QuotaWindowCard = ({
             )}
             period="current"
             usage={usage}
-            labels={usageLabels}
-            emptyMessage={t('accounts.detail_window_stats_empty', {
-              defaultValue: '窗口统计暂未采集',
-            })}
           />
+        )}
+        {!stale && (
           <ForecastColumn
             forecast={q.forecast}
             forecastState={q.forecastState}
             title={forecastColumnTitle}
             subtitle={forecastSubtitle}
             labels={{
-              requests: t('accounts.detail_forecast_requests', { defaultValue: '预计请求' }),
-              tokens: t('accounts.detail_forecast_tokens', { defaultValue: '预计 Token' }),
-              cost: t('accounts.detail_forecast_cost', { defaultValue: '预计花费' }),
+              requests: t('accounts.detail_forecast_requests'),
+              tokens: t('accounts.detail_forecast_tokens'),
+              cost: t('accounts.detail_forecast_cost'),
             }}
-            unavailableMessage={t('accounts.detail_forecast_success_rate_unavailable', {
-              defaultValue: '暂不预测成功率',
-            })}
+            unavailableMessage={t('accounts.detail_forecast_success_rate_unavailable')}
             emptyMessage={forecastEmptyMessage}
           />
-        </div>
-      ) : null}
+        )}
+      </div>
+    ) : null;
+  return (
+    <div
+      className={styles.card}
+      data-quota-window-mode={q.windowMode ?? 'unknown'}
+      data-quota-window-availability={q.availability ?? 'unknown'}
+      data-quota-card-mode={resolvedMode}
+      data-quota-stale={stale || undefined}
+    >
+      {header}
+      {progress}
+      {warning}
+      {emptyUsage}
+      {stale && comparison ? (
+        <details className={styles.history}>
+          <summary>{t('accounts.detail_quota_history')}</summary>
+          {comparison}
+        </details>
+      ) : (
+        comparison
+      )}
       {sourceMeta}
-      {q.windowMode === 'unknown' ? (
-        <div className={styles.emptyState}>{t('accounts.detail_window_boundary_incomplete')}</div>
-      ) : null}
     </div>
   );
 };

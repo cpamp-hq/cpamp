@@ -40,8 +40,10 @@ import {
 import {
   AccountQuotaBoundaryAccuracy,
   AccountQuotaCycleDefinition,
+  type AccountQuotaAccountingCycleDefinition,
+  type AccountQuotaForecastSegmentDefinition,
 } from './accountQuotaWindowDefinitions';
-import type { WindowUsageForecast } from './estimateWindowUsage';
+import type { WindowUsageForecast, WindowUsageForecastMetrics } from './estimateWindowUsage';
 import {
   resolveAccountQuotaWindowUsageAndForecast,
   type AccountQuotaForecastState,
@@ -127,6 +129,8 @@ export interface AccountDetailQuotaWindowInput extends Omit<
   deactivatedAtMs?: number | null;
   currentCycle?: AccountQuotaCycleDefinition | null;
   previousCycle?: AccountQuotaCycleDefinition | null;
+  accountingCycle?: AccountQuotaAccountingCycleDefinition | null;
+  forecastSegment?: AccountQuotaForecastSegmentDefinition | null;
   snapshotUnavailable?: boolean;
 }
 
@@ -144,6 +148,7 @@ export interface AccountDetailWindowUsageSummary {
   syncStatus: string;
   scopeMatchStatus: string;
   unmatchedRequests: number;
+  coverageIncomplete?: boolean;
 }
 
 export interface AccountDetailQuotaWindow extends Omit<
@@ -158,6 +163,8 @@ export interface AccountDetailQuotaWindow extends Omit<
   previousPeriod: 'previous' | 'previous_equal_range' | null;
   forecast: WindowUsageForecast | null;
   forecastState: AccountQuotaForecastState;
+  forecastRemaining?: WindowUsageForecastMetrics | null;
+  forecastObservedAtMs?: number | null;
 }
 
 export interface AccountDetailResetCreditExpiry {
@@ -660,6 +667,8 @@ const buildQuotaWindows = (
       previousUsage: usagePresentation.previousUsage,
       previousPeriod: usagePresentation.previousPeriod,
       forecast: usagePresentation.forecast,
+      forecastRemaining: usagePresentation.forecastRemaining,
+      forecastObservedAtMs: usagePresentation.forecastObservedAtMs,
       forecastState: usagePresentation.forecastState,
     };
   });

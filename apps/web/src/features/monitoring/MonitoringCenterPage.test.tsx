@@ -1358,6 +1358,7 @@ describe('MonitoringCenterPage hot route URL re-sync', () => {
           isTransitioningScope: false,
           hasPresentationSnapshot: true,
           refreshMeta: vi.fn(),
+          refreshInvalidatedAnalytics: vi.fn(async () => undefined),
           loadMoreEvents: vi.fn(),
         };
       },

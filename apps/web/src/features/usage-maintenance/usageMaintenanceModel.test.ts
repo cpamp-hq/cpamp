@@ -196,6 +196,7 @@ describe('usage maintenance model', () => {
     expect(isArchiveRunActiveStatus('archiving')).toBe(true);
     expect(isArchiveRunActiveStatus('completed')).toBe(false);
     expect(parseUsageMaintenanceTab('transfer')).toBe('transfer');
+    expect(parseUsageMaintenanceTab('account-links')).toBe('account-links');
     expect(parseUsageMaintenanceTab('diagnostics')).toBe('diagnostics');
     expect(parseUsageMaintenanceTab('other')).toBe('archives');
   });

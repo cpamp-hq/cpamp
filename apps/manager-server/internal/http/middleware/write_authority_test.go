@@ -99,3 +99,56 @@ func TestMaintenanceControlAdmissionAndIndependentRelease(t *testing.T) {
 		t.Fatal("stale lease changed new holder")
 	}
 }
+
+func TestCredentialHistoryMutationsBlockedDuringHolds(t *testing.T) {
+	gate := middleware.NewTrialHoldGate(false, "")
+	middleware.SetProcessTrialHoldGate(gate)
+	t.Cleanup(func() { middleware.SetProcessTrialHoldGate(nil) })
+
+	handler := gate.Wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	call := func(method, path string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, nil)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w
+	}
+
+	postPaths := []string{
+		middleware.CredentialHistoryConfirmPath,
+		middleware.CredentialHistoryRevokePath,
+		middleware.CredentialHistoryRescanPath,
+		"/control/api/v2/cpamp" + middleware.CredentialHistoryConfirmPath,
+		"/control/api/v2/cpamp" + middleware.CredentialHistoryRevokePath,
+		"/control/api/v2/cpamp" + middleware.CredentialHistoryRescanPath,
+	}
+
+	lease, ok := middleware.TryAcquireDatabaseMaintenance(nil)
+	if !ok || !lease.SetMaintenanceHold(true) {
+		t.Fatal("could not engage maintenance hold")
+	}
+	defer lease.Release()
+
+	if w := call(http.MethodGet, middleware.CredentialHistoryPath); w.Code != http.StatusOK {
+		t.Fatalf("GET credential history during maintenance hold = %d, want 200", w.Code)
+	}
+	for _, path := range postPaths {
+		w := call(http.MethodPost, path)
+		if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), `"code":"database_maintenance_active"`) {
+			t.Fatalf("POST %s during maintenance hold = %d %s", path, w.Code, w.Body.String())
+		}
+	}
+
+	gate.Engage()
+	defer gate.Release()
+	for _, path := range postPaths {
+		w := call(http.MethodPost, path)
+		if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), middleware.TrialHoldErrorCode) {
+			t.Fatalf("POST %s during trial hold = %d %s", path, w.Code, w.Body.String())
+		}
+	}
+	if w := call(http.MethodGet, middleware.CredentialHistoryPath); w.Code != http.StatusOK {
+		t.Fatalf("GET credential history during trial hold = %d, want 200", w.Code)
+	}
+}

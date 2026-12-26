@@ -76,22 +76,22 @@ const (
 	usageAccountModelSourceLegacy             = "usage_account_model_rollups_legacy_source_recovery"
 	usagePricingAccountSourceLegacy           = "usage_pricing_account_rollups_v1_legacy_source_recovery"
 
-	GatewayAPIKeyIdentitiesTable             = "gateway_api_key_identities"
-	GatewayAPIKeyMutationIntentsTable        = "gateway_api_key_mutation_intents"
-	GatewayCredentialIdentitiesTable         = "gateway_credential_identities"
-	GatewayAPIKeySourceBindingsTable         = "gateway_api_key_source_bindings"
-	GatewayCredentialSourceBindingsTable     = "gateway_credential_source_bindings"
-	GatewayCredentialDeleteIntentsTable      = "gateway_credential_delete_intents"
-	GatewayCredentialDeleteIntentItemsTable  = "gateway_credential_delete_intent_items"
-	GatewayUsageIdentityProjectionTable      = "gateway_usage_identity_projection_v1"
-	GatewayUsageIdentityProjectionStateTable = "gateway_usage_identity_projection_state"
+	GatewayAPIKeyIdentitiesTable              = "gateway_api_key_identities"
+	GatewayAPIKeyMutationIntentsTable         = "gateway_api_key_mutation_intents"
+	GatewayCredentialIdentitiesTable          = "gateway_credential_identities"
+	GatewayAPIKeySourceBindingsTable          = "gateway_api_key_source_bindings"
+	GatewayCredentialSourceBindingsTable      = "gateway_credential_source_bindings"
+	GatewayCredentialDeleteIntentsTable       = "gateway_credential_delete_intents"
+	GatewayCredentialDeleteIntentItemsTable   = "gateway_credential_delete_intent_items"
+	GatewayUsageIdentityProjectionTable       = "gateway_usage_identity_projection_v1"
+	GatewayUsageIdentityProjectionStateTable  = "gateway_usage_identity_projection_state"
 	GatewayUsageIdentityLegacyArchiveGapTable = "gateway_usage_identity_legacy_archive_gap"
-	GatewayQuotaPoliciesTable                = "gateway_quota_policies"
-	GatewayQuotaPolicyRulesTable             = "gateway_quota_policy_rules"
-	GatewayAPIKeyPolicyBindingsTable         = "gateway_api_key_policy_bindings"
-	GatewayQuotaDecisionEventsTable          = "gateway_quota_decision_events_v1"
-	FreshClientAPIKeyRotationsTable          = "fresh_client_api_key_rotations"
-	FreshClientAPIKeySecretHistoryTable      = "fresh_client_api_key_secret_history"
+	GatewayQuotaPoliciesTable                 = "gateway_quota_policies"
+	GatewayQuotaPolicyRulesTable              = "gateway_quota_policy_rules"
+	GatewayAPIKeyPolicyBindingsTable          = "gateway_api_key_policy_bindings"
+	GatewayQuotaDecisionEventsTable           = "gateway_quota_decision_events_v1"
+	FreshClientAPIKeyRotationsTable           = "fresh_client_api_key_rotations"
+	FreshClientAPIKeySecretHistoryTable       = "fresh_client_api_key_secret_history"
 
 	createUsageAccountModelRollupsTable = `create table if not exists usage_account_model_rollups (
 		account_key text not null,
@@ -1779,6 +1779,11 @@ func Migrate(db *sql.DB) error {
 		createUpgradeCredentialLineageLinksActiveOldIndex,
 		createUpgradeCredentialLineageLinksActiveNewIndex,
 		createUpgradeCredentialLineageLinksStatusIndex,
+		createHistoryRuns,
+		createHistoryCandidates,
+		createHistoryCandidateScopeIndex,
+		createHistoryLinks,
+		createHistoryActiveLinksIndex,
 		// A UTC day the v2 Upgrade reconciliation permanently marked incomplete:
 		// the source can never be read again for it, so its covered numbers stay
 		// a lower bound for the life of this store. The row is evidence, not a
@@ -1924,6 +1929,10 @@ func MigrateUpgradeOperations(db *sql.DB) error {
 		createUpgradeCredentialLineageLinksActiveOldIndex,
 		createUpgradeCredentialLineageLinksActiveNewIndex,
 		createUpgradeCredentialLineageLinksStatusIndex,
+		createHistoryCandidates,
+		createHistoryCandidateScopeIndex,
+		createHistoryLinks,
+		createHistoryActiveLinksIndex,
 		createUsageCoverageIncompleteDaysTable,
 	}
 	if err := execStatementsInImmediateTx(context.Background(), db, statements); err != nil {

@@ -184,7 +184,6 @@ type SlotControlConfig struct {
 	ArchiveProxy      func(*http.Request) (*url.URL, error)
 }
 
-
 // SlotControlServer serves /v1/launcher/slot/* over an authenticated loopback listener.
 type SlotControlServer struct {
 	cfg        SlotControlConfig
@@ -193,17 +192,18 @@ type SlotControlServer struct {
 	boundAddr  string
 	switchCh   chan SlotSwitchAction
 
-	mu                   sync.Mutex
-	busy                 bool
-	switching            bool
-	pendingSwitch        *SlotSwitchAction
-	trialDeadline        time.Time
-	abortedAttempts      map[string]struct{}
-	abortedAttemptsOrder []string
-	prepOp               *SlotPrepareOperation
-	prepReceived         atomic.Int64
-	dlCancel             context.CancelFunc
-	dlWG                 sync.WaitGroup
+	mu                      sync.Mutex
+	busy                    bool
+	switching               bool
+	pendingSwitch           *SlotSwitchAction
+	trialDeadline           time.Time
+	trialPublicationPending bool
+	abortedAttempts         map[string]struct{}
+	abortedAttemptsOrder    []string
+	prepOp                  *SlotPrepareOperation
+	prepReceived            atomic.Int64
+	dlCancel                context.CancelFunc
+	dlWG                    sync.WaitGroup
 
 	beforeActivateReserveHook func()
 	afterActivateReserveHook  func(http.ResponseWriter) bool
@@ -247,10 +247,11 @@ func StartSlotControlServer(cfg SlotControlConfig) (*SlotControlServer, error) {
 	}
 
 	s := &SlotControlServer{
-		cfg:       cfg,
-		listener:  ln,
-		boundAddr: ln.Addr().String(),
-		switchCh:  make(chan SlotSwitchAction, 1),
+		cfg:                     cfg,
+		listener:                ln,
+		boundAddr:               ln.Addr().String(),
+		switchCh:                make(chan SlotSwitchAction, 1),
+		trialPublicationPending: cfg.TrialHold,
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/launcher/slot/status", s.withAuth(s.handleStatus))
@@ -343,6 +344,15 @@ func (s *SlotControlServer) ClearTrialDeadline() {
 	s.mu.Unlock()
 }
 
+func (s *SlotControlServer) setTrialPublicationPending(pending bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.trialPublicationPending = pending
+	s.mu.Unlock()
+}
+
 func (s *SlotControlServer) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !isLoopbackPeerAddr(r.RemoteAddr) {
@@ -432,6 +442,9 @@ func (s *SlotControlServer) handleStatus(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *SlotControlServer) buildStatusResponse() (slotStatusResponse, error) {
+	s.mu.Lock()
+	publicationPending := s.trialPublicationPending
+	s.mu.Unlock()
 	state, _, err := s.cfg.Store.ReadSlotStateIfExists()
 	if err != nil {
 		return slotStatusResponse{}, err
@@ -453,6 +466,21 @@ func (s *SlotControlServer) buildStatusResponse() (slotStatusResponse, error) {
 	}
 	trialDeadline := s.trialDeadline
 	s.mu.Unlock()
+	if publicationPending && (state.State == SlotStateCommitted || state.State == SlotStateDecided && state.Outcome == slotOutcomeCommit) {
+		// Rename is observable before directory sync. Do not report success
+		// (and let Manager self-release its hold) until publication returns.
+		state.State = SlotStateTrial
+		state.ActiveAttemptID = state.LastAttemptID
+	}
+	if publicationPending && state.State == SlotStateRolledBack {
+		state.State = SlotStateRecoveryRequired
+		state.ActiveAttemptID = state.LastAttemptID
+		state.LastRolledBackSlot = ""
+	}
+	if state.State == SlotStateDecided {
+		state.ActiveAttemptID = state.LastAttemptID
+		state.LastRolledBackSlot = ""
+	}
 	if hasPending && pending.Kind == SlotSwitchActivate && state.State != SlotStateTrial {
 		state.State = SlotStateTrial
 		state.ActiveAttemptID = pending.AttemptID
@@ -566,6 +594,11 @@ func (s *SlotControlServer) validatePrepareTargetVersion(targetVersion string) e
 }
 
 func (s *SlotControlServer) tryAcquireBusy() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.trialPublicationPending || s.busy || s.switching {
+		return newSlotError(SlotCodeSlotBusy, http.StatusConflict, "another slot operation is already in progress", nil)
+	}
 	state, _, err := s.cfg.Store.ReadSlotStateIfExists()
 	if err != nil {
 		return newSlotError(SlotCodeInternalError, http.StatusInternalServerError, err.Error(), nil)
@@ -573,13 +606,8 @@ func (s *SlotControlServer) tryAcquireBusy() error {
 	if state.State == SlotStateTrial {
 		return newSlotError(SlotCodeSlotBusy, http.StatusConflict, "slot trial is currently in progress", nil)
 	}
-	if state.State == SlotStateRecoveryRequired {
+	if isUnfinishedSlotState(state.State) {
 		return newSlotError(SlotCodeSlotBusy, http.StatusConflict, "slot recovery is required before new slot operations", nil)
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.busy || s.switching {
-		return newSlotError(SlotCodeSlotBusy, http.StatusConflict, "another slot operation is already in progress", nil)
 	}
 	s.busy = true
 	return nil
@@ -1000,7 +1028,7 @@ func (s *SlotControlServer) handleActivate(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	if err := ValidateManagerDataSnapshotDir(snapshotDir, s.cfg.DataDir, s.cfg.ManagerUID); err != nil {
+	if err := syncSlotSnapshot(snapshotDir, s.cfg.DataDir, s.cfg.ManagerUID, false); err != nil {
 		writeSlotErr(w, err, http.StatusUnprocessableEntity, SlotCodeSnapshotInvalid)
 		return
 	}
@@ -1324,7 +1352,7 @@ func (s *SlotControlServer) handleDeleteStaged(w http.ResponseWriter, r *http.Re
 	}
 
 	s.mu.Lock()
-	if s.busy || s.switching || s.pendingSwitch != nil {
+	if s.trialPublicationPending || s.busy || s.switching || s.pendingSwitch != nil {
 		s.mu.Unlock()
 		writeSlotJSONError(w, http.StatusConflict, SlotCodeSlotConflict, "another slot operation is already in progress")
 		return
@@ -1342,7 +1370,7 @@ func (s *SlotControlServer) handleDeleteStaged(w http.ResponseWriter, r *http.Re
 		writeSlotJSONError(w, http.StatusInternalServerError, SlotCodeInternalError, err.Error())
 		return
 	}
-	if state.State == SlotStateTrial || state.State == SlotStateRecoveryRequired {
+	if isUnfinishedSlotState(state.State) {
 		writeSlotJSONError(w, http.StatusConflict, SlotCodeSlotConflict, fmt.Sprintf("cannot delete staged slot while state is %s", state.State))
 		return
 	}

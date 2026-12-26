@@ -10247,9 +10247,16 @@ describe('AccountsPage replacement flows', () => {
     });
 
     const modelQuotaGroup = renderer.root.findByProps({ 'data-quota-window-group': 'model' });
-    expect(modelQuotaGroup.findAllByType(QuotaWindowCard)).toHaveLength(4);
-    expect(readText(modelQuotaGroup)).toContain('antigravity_quota.group_claude_gpt_models');
-    expect(readText(modelQuotaGroup)).toContain('antigravity_quota.group_gemini_models');
+    expect(
+      modelQuotaGroup.findAllByType(QuotaWindowCard).map((card) => card.props.window.key)
+    ).toEqual([
+      'claude-gpt-models:3p-5h',
+      'claude-gpt-models:3p-weekly',
+      'gemini-models:gemini-5h',
+      'gemini-models:gemini-weekly',
+    ]);
+    expect(readText(modelQuotaGroup)).toContain('Claude · ');
+    expect(readText(modelQuotaGroup)).toContain('Gemini · ');
     expect(renderer.root.findAllByProps({ 'data-quota-window-group': 'standard' })).toHaveLength(0);
   });
 
@@ -10434,8 +10441,8 @@ describe('AccountsPage replacement flows', () => {
 
     const modelQuotaGroup = renderer.root.findByProps({ 'data-quota-window-group': 'model' });
     expect(modelQuotaGroup.findAllByType(QuotaWindowCard)).toHaveLength(2);
-    expect(readText(modelQuotaGroup)).toContain('antigravity_quota.group_claude_gpt_models');
-    expect(readText(modelQuotaGroup)).toContain('antigravity_quota.group_gemini_models');
+    expect(readText(modelQuotaGroup)).toContain('Claude · ');
+    expect(readText(modelQuotaGroup)).toContain('Gemini · ');
     expect(renderer.root.findAllByProps({ 'data-quota-window-group': 'standard' })).toHaveLength(0);
   });
 
@@ -11286,9 +11293,9 @@ describe('AccountsPage replacement flows', () => {
     expect(standardGroup.findAllByType(QuotaWindowCard)).toHaveLength(3);
     expect(modelGroup.findAllByType(QuotaWindowCard)).toHaveLength(1);
     expect(otherGroup.findAllByType(QuotaWindowCard)).toHaveLength(1);
-    expect(readText(standardGroup)).toContain('Five hours');
-    expect(readText(standardGroup)).toContain('Weekly');
-    expect(readText(standardGroup)).toContain('Monthly');
+    expect(
+      standardGroup.findAllByType(QuotaWindowCard).map((card) => card.props.window.key)
+    ).toEqual(['five-hour', 'weekly', 'monthly']);
     expect(readText(modelGroup)).toContain('Spark model quota');
     expect(readText(otherGroup)).toContain('Billing credits');
   });
@@ -29626,7 +29633,7 @@ describe('AccountsPage replacement flows', () => {
       return { file, selectionKey };
     };
 
-    it('recalibrates Antigravity Gemini weekly after a same-natural-cycle reset while keeping 5h and Claude weekly ready', async () => {
+    it.each([false, true])('keeps Gemini weekly separate from 5h and Claude after a refill (accounting evidence: %s)', async (hasEvidence) => {
       vi.useFakeTimers();
       try {
         const nowMs = Date.parse('2026-12-25T10:00:00Z');
@@ -29716,6 +29723,17 @@ describe('AccountsPage replacement flows', () => {
                   used_percent: 1.6,
                   stale: false,
                   availability: 'active',
+                  ...(hasEvidence ? {
+                    accounting_cycle: {
+                      start_ms: weeklyStartMs, end_ms: weeklyResetAtMs, complete: true,
+                      refill_count: 1, last_refill_at_ms: resetDetectedAtMs,
+                    },
+                    forecast_segment: {
+                      start_ms: resetDetectedAtMs, baseline_observed_at_ms: resetDetectedAtMs,
+                      baseline_used_percent: 0.4, observed_at_ms: nowMs, used_percent: 1.6,
+                      eligible: true, transition_kind: 'quota_refill' as const,
+                    },
+                  } : {}),
                   current_cycle: {
                     id: 21,
                     activation_id: 2,
@@ -29785,6 +29803,17 @@ describe('AccountsPage replacement flows', () => {
         mocks.getAccountWindowUsage.mockImplementation(async (_base, _key, request) => ({
           generated_at_ms: nowMs,
           items: request.windows.map((w) => {
+            if (hasEvidence && w.provider_window_id === 'gemini-models:gemini-models-weekly') {
+              const cumulative = w.from_ms === weeklyStartMs;
+              return {
+                ...w, matched: true, total_requests: cumulative ? 100 : 5,
+                success_calls: cumulative ? 100 : 5, failure_calls: 0,
+                total_tokens: cumulative ? 10_000_000 : 500_000,
+                total_cost: cumulative ? 120 : 12, success_rate: 1,
+                last_seen_ms: nowMs - 1_000, scope_match_status: 'complete',
+                unmatched_requests: 0, sync_status: 'ready',
+              };
+            }
             if (w.provider_window_id === 'gemini-models:gemini-models-5h') {
               return {
                 request_key: w.request_key,
@@ -29866,7 +29895,7 @@ describe('AccountsPage replacement flows', () => {
             item.provider_window_id === 'gemini-models:gemini-models-weekly' &&
             item.period === 'current'
         );
-        expect(geminiWeeklyCurrent?.from_ms).toBe(resetDetectedAtMs);
+        expect(geminiWeeklyCurrent?.from_ms).toBe(hasEvidence ? weeklyStartMs : resetDetectedAtMs);
 
         const card = findAccountCardByKey(renderer, selectionKey);
         const geminiWeeklyCard = card.findByProps({
@@ -29878,10 +29907,16 @@ describe('AccountsPage replacement flows', () => {
         const claudeWeeklyCard = card.findByProps({
           'data-account-quota-window': 'claude-and-gpt-models:claude-and-gpt-models-weekly',
         });
-        expect(geminiWeeklyCard.props['data-quota-forecast-state']).toBe('recalibrating');
-        expect(readText(geminiWeeklyCard)).toContain('$3.20');
-        expect(readText(geminiWeeklyCard)).not.toContain('$200');
-        expect(readText(geminiWeeklyCard)).not.toContain('61.50K');
+        if (hasEvidence) {
+          expect(geminiWeeklyCard.props['data-quota-forecast-state']).toBe('ready');
+          expect(readText(geminiWeeklyCard)).toContain('$120');
+          expect(readText(geminiWeeklyCard)).toContain('$1.10K');
+        } else {
+          expect(geminiWeeklyCard.props['data-quota-forecast-state']).toBe('recalibrating');
+          expect(readText(geminiWeeklyCard)).toContain('$3.20');
+          expect(readText(geminiWeeklyCard)).not.toContain('$200');
+          expect(readText(geminiWeeklyCard)).not.toContain('61.50K');
+        }
         expect(gemini5hCard.props['data-quota-forecast-state']).toBe('ready');
         expect(claudeWeeklyCard.props['data-quota-forecast-state']).toBe('ready');
 

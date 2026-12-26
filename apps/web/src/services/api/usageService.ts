@@ -11,6 +11,14 @@ import type {
   AnalyticsTpsMode,
 } from './usageServiceIdentity';
 import type { UsageServiceHistoricalBackfillStatus } from './historicalBackfill';
+import {
+  isValidCredentialHistoryActionRequest,
+  normalizeCredentialHistoryActionResponse,
+  normalizeCredentialHistoryStatus,
+  type CredentialHistoryActionRequest,
+  type CredentialHistoryActionResponse,
+  type CredentialHistoryStatus,
+} from './credentialHistory';
 
 const USAGE_SERVICE_ERROR_CODES = new Set([
   'request_failed',
@@ -73,6 +81,7 @@ const USAGE_SERVICE_ERROR_CODES = new Set([
   'insufficient_disk_space',
   'startup_write_freeze',
   'operation_mismatch',
+  'history_stale',
 ]);
 
 export interface UsageServiceApiError extends Error {
@@ -1219,6 +1228,7 @@ export interface MonitoringAccountWindowUsageItem {
   sync_status: 'ready' | 'empty' | string;
   scope_match_status?: 'complete' | 'partial' | 'unmatched' | string;
   unmatched_requests?: number;
+  coverage_incomplete?: boolean;
 }
 
 export interface MonitoringAccountWindowUsageResponse {
@@ -1333,6 +1343,36 @@ export interface AccountQuotaSnapshotCycle {
   end_reason?: string;
   parent_cycle_id?: number;
   forecast_eligible: boolean;
+  history_only?: boolean;
+}
+
+export type AccountQuotaSnapshotForecastTransitionKind =
+  | 'scheduled'
+  | 'early_reset'
+  | 'quota_refill'
+  | 'counter_discontinuity'
+  | 'counter_correction'
+  | 'provisional';
+
+export interface AccountQuotaSnapshotAccountingCycle {
+  start_ms: number;
+  end_ms: number;
+  refill_count: number;
+  complete: boolean;
+  last_refill_at_ms?: number;
+  previous_start_ms?: number;
+  previous_end_ms?: number;
+}
+
+export interface AccountQuotaSnapshotForecastSegment {
+  start_ms: number;
+  baseline_observed_at_ms: number;
+  baseline_used_percent: number;
+  observed_at_ms: number;
+  used_percent: number;
+  transition_kind: AccountQuotaSnapshotForecastTransitionKind;
+  eligible: boolean;
+  reason?: string;
 }
 
 export interface AccountQuotaSnapshotWindow extends AccountQuotaSnapshotWindowInput {
@@ -1347,6 +1387,8 @@ export interface AccountQuotaSnapshotWindow extends AccountQuotaSnapshotWindowIn
   deactivated_at_ms?: number;
   current_cycle?: AccountQuotaSnapshotCycle;
   previous_cycle?: AccountQuotaSnapshotCycle;
+  accounting_cycle?: AccountQuotaSnapshotAccountingCycle;
+  forecast_segment?: AccountQuotaSnapshotForecastSegment;
 }
 
 export interface AccountQuotaSnapshotQueryAccount {
@@ -2596,11 +2638,18 @@ const parseContentDispositionFilename = (value: string): string => {
   return plainMatch?.[1]?.trim() || '';
 };
 
-const runUsageAxiosRequest = async <T>(operation: () => Promise<T>): Promise<T> => {
+const runUsageAxiosRequest = async <T>(
+  operation: () => Promise<T>,
+  options?: { clearCacheOnUnauthorized?: boolean }
+): Promise<T> => {
   try {
     return await operation();
   } catch (error) {
-    if (axios.isAxiosError(error) && error.response?.status === 401) {
+    if (
+      options?.clearCacheOnUnauthorized !== false &&
+      axios.isAxiosError(error) &&
+      error.response?.status === 401
+    ) {
       clearSwrCache();
     }
     throw error;
@@ -2608,11 +2657,24 @@ const runUsageAxiosRequest = async <T>(operation: () => Promise<T>): Promise<T> 
 };
 
 const usageAxios = {
-  get: <T = unknown>(url: string, config?: AxiosRequestConfig) =>
-    runUsageAxiosRequest(() => axios.get<T>(url, withSameOriginEdgeAuthAxiosConfig(url, config))),
-  post: <T = unknown>(url: string, data?: unknown, config?: AxiosRequestConfig) =>
-    runUsageAxiosRequest(() =>
-      axios.post<T>(url, data, withSameOriginEdgeAuthAxiosConfig(url, config))
+  get: <T = unknown>(
+    url: string,
+    config?: AxiosRequestConfig,
+    options?: { clearCacheOnUnauthorized?: boolean }
+  ) =>
+    runUsageAxiosRequest(
+      () => axios.get<T>(url, withSameOriginEdgeAuthAxiosConfig(url, config)),
+      options
+    ),
+  post: <T = unknown>(
+    url: string,
+    data?: unknown,
+    config?: AxiosRequestConfig,
+    options?: { clearCacheOnUnauthorized?: boolean }
+  ) =>
+    runUsageAxiosRequest(
+      () => axios.post<T>(url, data, withSameOriginEdgeAuthAxiosConfig(url, config)),
+      options
     ),
   put: <T = unknown>(url: string, data?: unknown, config?: AxiosRequestConfig) =>
     runUsageAxiosRequest(() =>
@@ -2626,6 +2688,49 @@ const usageAxios = {
     runUsageAxiosRequest(() =>
       axios.delete<T>(url, withSameOriginEdgeAuthAxiosConfig(url, config))
     ),
+};
+
+const createCredentialHistoryApiError = (message: string, status: number): UsageServiceApiError => {
+  const apiError = new Error(message) as UsageServiceApiError;
+  apiError.name = 'UsageServiceApiError';
+  apiError.status = status;
+  apiError.code = 'request_failed';
+  return apiError;
+};
+
+const buildCredentialHistoryUrl = (base: string, path: string): string => {
+  const normalized = normalizeUsageServiceBase(base).replace(/\/+$/, '');
+  if (!normalized || normalized.includes('?') || normalized.includes('#')) {
+    throw createCredentialHistoryApiError('Invalid manager service base URL', 400);
+  }
+  return `${normalized}${path}`;
+};
+
+const postCredentialHistoryAction = async (
+  base: string,
+  path: string,
+  payload: Record<string, unknown>,
+  managementKey?: string,
+  signal?: AbortSignal
+): Promise<CredentialHistoryActionResponse> => {
+  const response = await usageAxios.post<unknown>(
+    buildCredentialHistoryUrl(base, path),
+    payload,
+    {
+      timeout: USAGE_SERVICE_TIMEOUT_MS,
+      headers: authHeaders(managementKey),
+      signal,
+    },
+    { clearCacheOnUnauthorized: false }
+  );
+  const normalized = normalizeCredentialHistoryActionResponse(response.data);
+  if (!normalized) {
+    throw createCredentialHistoryApiError(
+      'Invalid credential history action response',
+      response.status
+    );
+  }
+  return normalized;
 };
 
 export const usageServiceApi = {
@@ -3589,6 +3694,88 @@ export const usageServiceApi = {
       );
       return response.data;
     });
+  },
+
+  getCredentialHistory: async (
+    base: string,
+    managementKey?: string,
+    signal?: AbortSignal
+  ): Promise<CredentialHistoryStatus> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.get<unknown>(
+        buildCredentialHistoryUrl(base, '/usage-service/credential-history'),
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+          signal,
+        },
+        { clearCacheOnUnauthorized: false }
+      );
+      const normalized = normalizeCredentialHistoryStatus(response.data);
+      if (!normalized) {
+        throw createCredentialHistoryApiError(
+          'Invalid credential history response',
+          response.status
+        );
+      }
+      return normalized;
+    });
+  },
+
+  confirmCredentialHistory: async (
+    base: string,
+    request: CredentialHistoryActionRequest,
+    managementKey?: string,
+    signal?: AbortSignal
+  ): Promise<CredentialHistoryActionResponse> => {
+    return withUsageServiceError(async () => {
+      if (!isValidCredentialHistoryActionRequest(request)) {
+        throw createCredentialHistoryApiError('Invalid credential history action request', 400);
+      }
+      return postCredentialHistoryAction(
+        base,
+        '/usage-service/credential-history/confirm',
+        { id: request.id.trim(), revision: request.revision },
+        managementKey,
+        signal
+      );
+    });
+  },
+
+  revokeCredentialHistory: async (
+    base: string,
+    request: CredentialHistoryActionRequest,
+    managementKey?: string,
+    signal?: AbortSignal
+  ): Promise<CredentialHistoryActionResponse> => {
+    return withUsageServiceError(async () => {
+      if (!isValidCredentialHistoryActionRequest(request)) {
+        throw createCredentialHistoryApiError('Invalid credential history action request', 400);
+      }
+      return postCredentialHistoryAction(
+        base,
+        '/usage-service/credential-history/revoke',
+        { id: request.id.trim(), revision: request.revision },
+        managementKey,
+        signal
+      );
+    });
+  },
+
+  rescanCredentialHistory: async (
+    base: string,
+    managementKey?: string,
+    signal?: AbortSignal
+  ): Promise<CredentialHistoryActionResponse> => {
+    return withUsageServiceError(async () =>
+      postCredentialHistoryAction(
+        base,
+        '/usage-service/credential-history/rescan',
+        {},
+        managementKey,
+        signal
+      )
+    );
   },
 };
 

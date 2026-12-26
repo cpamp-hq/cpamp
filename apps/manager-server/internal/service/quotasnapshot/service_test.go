@@ -342,6 +342,10 @@ func TestQueryBridgesLegacyCodexPreviousCycleOnlyForConsistentPersonalPlan(t *te
 				t.Fatalf("previous cycle bridged = %v, want %v: %#v", gotBridge, test.wantBridge, window.PreviousCycle)
 			}
 			if test.wantBridge {
+				if c := window.AccountingCycle; c == nil || c.PreviousStartMS == nil || c.PreviousEndMS == nil ||
+					*c.PreviousStartMS != previousStartMS || *c.PreviousEndMS != currentStartMS {
+					t.Fatalf("missing vetted period in accounting: %+v", c)
+				}
 				if window.CurrentCycle == nil || window.PreviousCycle.ActualStartMS != previousStartMS ||
 					window.PreviousCycle.ActualEndMS == nil || *window.PreviousCycle.ActualEndMS != currentStartMS ||
 					window.PreviousCycle.EndReason != "scheduled" ||
@@ -7442,6 +7446,13 @@ func TestAntigravityPartialModelsFallbackPreservesWeeklyContinuityAndIndependent
 	}
 	if claudeWeekly.PreviousCycle == nil || claudeWeekly.PreviousCycle.EndReason != "provider_reset" || claudeWeekly.CurrentCycle == nil || claudeWeekly.CurrentCycle.ActualStartMS != t4 {
 		t.Fatalf("claudeWeekly lifecycle = prev:%#v curr:%#v, want provider_reset -> actualStart=%d", claudeWeekly.PreviousCycle, claudeWeekly.CurrentCycle, t4)
+	}
+	for _, weekly := range []Window{geminiWeekly, claudeWeekly} {
+		c, f := weekly.AccountingCycle, weekly.ForecastSegment
+		if c == nil || !c.Complete || c.StartMS != mondayMS || c.RefillCount != 1 || f == nil ||
+			f.TransitionKind != "quota_refill" || f.BaselineObservedAtMS != t4 || f.Eligible {
+			t.Fatalf("%s: simultaneous refill lost period: %+v %+v", weekly.ProviderWindowID, c, f)
+		}
 	}
 	if gemini5h.Availability != "active" || gemini5h.PreviousCycle != nil || gemini5h.CurrentCycle == nil || gemini5h.CurrentCycle.ActualStartMS != fiveHourStartMS || !gemini5h.CurrentCycle.ForecastEligible {
 		t.Fatalf("gemini5h lifecycle = prev:%#v curr:%#v, want untouched active 5h cycle", gemini5h.PreviousCycle, gemini5h.CurrentCycle)

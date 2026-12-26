@@ -729,7 +729,7 @@ func buildWindowsSupervisorEnv(cfg windowsSupervisorConfig) []string {
 func buildWindowsManagerEnv(cfg windowsSupervisorConfig) []string {
 	env := make(map[string]string, len(cfg.EnvMap)+12)
 	for k, v := range cfg.EnvMap {
-		if k != "" {
+		if k != "" && !strings.EqualFold(k, runtimeListenFDEnv) {
 			env[k] = v
 		}
 	}

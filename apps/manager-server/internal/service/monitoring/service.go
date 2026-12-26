@@ -460,24 +460,25 @@ type AccountWindowUsageResponse struct {
 }
 
 type AccountWindowUsageItem struct {
-	RequestKey        string   `json:"request_key"`
-	RowKey            string   `json:"row_key"`
-	WindowKey         string   `json:"window_key,omitempty"`
-	ProviderWindowID  string   `json:"provider_window_id"`
-	Period            string   `json:"period"`
-	FromMS            int64    `json:"from_ms"`
-	ToMS              int64    `json:"to_ms"`
-	Matched           bool     `json:"matched"`
-	TotalRequests     int64    `json:"total_requests"`
-	SuccessCalls      int64    `json:"success_calls"`
-	FailureCalls      int64    `json:"failure_calls"`
-	TotalTokens       int64    `json:"total_tokens"`
-	TotalCost         float64  `json:"total_cost"`
-	SuccessRate       *float64 `json:"success_rate"`
-	LastSeenMS        *int64   `json:"last_seen_ms"`
-	SyncStatus        string   `json:"sync_status"`
-	ScopeMatchStatus  string   `json:"scope_match_status"`
-	UnmatchedRequests int64    `json:"unmatched_requests"`
+	RequestKey         string   `json:"request_key"`
+	RowKey             string   `json:"row_key"`
+	WindowKey          string   `json:"window_key,omitempty"`
+	ProviderWindowID   string   `json:"provider_window_id"`
+	Period             string   `json:"period"`
+	FromMS             int64    `json:"from_ms"`
+	ToMS               int64    `json:"to_ms"`
+	Matched            bool     `json:"matched"`
+	TotalRequests      int64    `json:"total_requests"`
+	SuccessCalls       int64    `json:"success_calls"`
+	FailureCalls       int64    `json:"failure_calls"`
+	TotalTokens        int64    `json:"total_tokens"`
+	TotalCost          float64  `json:"total_cost"`
+	SuccessRate        *float64 `json:"success_rate"`
+	LastSeenMS         *int64   `json:"last_seen_ms"`
+	SyncStatus         string   `json:"sync_status"`
+	ScopeMatchStatus   string   `json:"scope_match_status"`
+	CoverageIncomplete bool     `json:"coverage_incomplete,omitempty"`
+	UnmatchedRequests  int64    `json:"unmatched_requests"`
 }
 
 type Summary struct {
@@ -2125,7 +2126,7 @@ func (s *Service) accountHistory(ctx context.Context, req AccountHistoryRequest)
 				requireAuthIndex = true
 			} else {
 				for _, anc := range scopes[index].Ancestors {
-					if strings.EqualFold(file, anc.FileName) && !strings.EqualFold(authIndex, anc.AuthIndex) {
+					if anc.ExactProvider == "" && strings.EqualFold(file, anc.FileName) && !strings.EqualFold(authIndex, anc.AuthIndex) {
 						requireAuthIndex = true
 						break
 					}
@@ -2145,13 +2146,20 @@ func (s *Service) accountHistory(ctx context.Context, req AccountHistoryRequest)
 	}
 	for index, scope := range scopes {
 		for _, anc := range scope.Ancestors {
-			latestRequestTargets = append(latestRequestTargets, store.LatestAccountRequestQuery{
+			target := store.LatestAccountRequestQuery{
 				RequestIndex: index, AuthFileSnapshot: anc.FileName, AuthIndex: anc.AuthIndex,
 				Provider: anc.Provider, AuthAccountIDSnapshot: anc.AccountIDSnapshot,
 				AuthProjectIDSnapshot: anc.IdentityFields().AuthProjectIDSnapshot, AccountSnapshot: anc.AccountSnapshot,
 				MinTimestampMS: anc.ValidFromMS, MaxTimestampMS: anc.ValidUntilMS, MatchProvider: true,
 				RequireAuthIndex: true,
-			})
+			}
+			if anc.ExactProvider != "" {
+				if scope.Ambiguous {
+					continue
+				}
+				target.Provider, target.HistoryKey = anc.ExactProvider, anc.LineageKey
+			}
+			latestRequestTargets = append(latestRequestTargets, target)
 		}
 	}
 	if len(apiKeyTargets) > 0 {
@@ -2198,6 +2206,13 @@ func (s *Service) accountHistory(ctx context.Context, req AccountHistoryRequest)
 		}
 		mergeAliasedAccountHistoryTotals(totals, apiKeyAliases)
 		partial, err := s.foldLineageHistoryTotals(ctx, totals, core, snapshot.Prices, lineageAliases, includeLegacy, latestID <= checkpoint.LastEventID)
+		if err == nil {
+			var allowedLegacy map[string]string
+			if includeLegacy {
+				allowedLegacy = legacyAliases
+			}
+			err = s.foldHistoryEvidenceTotals(ctx, totals, snapshot.Prices, targetKeys, scopes, allowedLegacy, apiKeyAliases)
+		}
 		return totals, partial, err
 	}
 	totals, partial, err := loadTotals(keys, true)
@@ -2438,8 +2453,19 @@ func (s *Service) accountWindowUsage(ctx context.Context, req AccountWindowUsage
 		}
 		for _, anc := range scope.Ancestors {
 			fromMS, toMS, intersects := anc.IntersectsRange(canonical.FromMS, canonical.ToMS)
+			if !intersects {
+				continue
+			}
+			if anc.ExactProvider != "" {
+				if scope.Ambiguous {
+					continue
+				}
+				loc := historyEvidenceScope(anc)
+				queries = append(queries, store.AccountWindowUsageQuery{RequestIndex: index, FromMS: fromMS, ToMS: toMS, HistoryScope: &loc})
+				continue
+			}
 			key, valid := anc.AccountKey()
-			if !intersects || !valid {
+			if !valid {
 				continue
 			}
 			// Keep every clipped locator until the read snapshot resolves legacy
@@ -2467,6 +2493,16 @@ func (s *Service) accountWindowUsage(ctx context.Context, req AccountWindowUsage
 		return AccountWindowUsageResponse{}, err
 	}
 
+	// Read coverage once for the union of requested ranges. Upgrade marks apply
+	// even with a projection. History-only slices always read raw events.
+	fromMS, toMS := req.Windows[0].FromMS, req.Windows[0].ToMS
+	for _, window := range req.Windows[1:] {
+		fromMS = min(fromMS, window.FromMS)
+		toMS = max(toMS, window.ToMS)
+	}
+	coverage, coverageErr := s.store.UsageArchives.RawCoverage(ctx, fromMS, toMS)
+	incomplete := accountWindowCoverageIncomplete(req.Windows, coverage, coverageErr, available, queries)
+
 	totals, scopeResults := buildScopedAccountWindowUsageTotals(stats, req.Windows, prices)
 	items := make([]AccountWindowUsageItem, 0, len(req.Windows))
 	for index, window := range req.Windows {
@@ -2477,8 +2513,9 @@ func (s *Service) accountWindowUsage(ctx context.Context, req AccountWindowUsage
 				WindowKey: window.WindowKey, ProviderWindowID: window.ProviderWindowID,
 				Period: window.Period, FromMS: window.FromMS, ToMS: window.ToMS,
 				Matched: false, SyncStatus: "empty",
-				ScopeMatchStatus:  scopeResults[index].status,
-				UnmatchedRequests: scopeResults[index].unmatchedRequests,
+				ScopeMatchStatus:   scopeResults[index].status,
+				CoverageIncomplete: incomplete[index],
+				UnmatchedRequests:  scopeResults[index].unmatchedRequests,
 			})
 			continue
 		}
@@ -2488,24 +2525,25 @@ func (s *Service) accountWindowUsage(ctx context.Context, req AccountWindowUsage
 			successRate = &value
 		}
 		items = append(items, AccountWindowUsageItem{
-			RequestKey:        window.RequestKey,
-			RowKey:            window.RowKey,
-			WindowKey:         window.WindowKey,
-			ProviderWindowID:  window.ProviderWindowID,
-			Period:            window.Period,
-			FromMS:            window.FromMS,
-			ToMS:              window.ToMS,
-			Matched:           true,
-			TotalRequests:     total.requests,
-			SuccessCalls:      total.successCalls,
-			FailureCalls:      total.failureCalls,
-			TotalTokens:       total.totalTokens,
-			TotalCost:         total.cost,
-			SuccessRate:       successRate,
-			LastSeenMS:        nullableMSPointer(total.lastSeenMS),
-			SyncStatus:        "ready",
-			ScopeMatchStatus:  scopeResults[index].status,
-			UnmatchedRequests: scopeResults[index].unmatchedRequests,
+			RequestKey:         window.RequestKey,
+			RowKey:             window.RowKey,
+			WindowKey:          window.WindowKey,
+			ProviderWindowID:   window.ProviderWindowID,
+			Period:             window.Period,
+			FromMS:             window.FromMS,
+			ToMS:               window.ToMS,
+			Matched:            true,
+			TotalRequests:      total.requests,
+			SuccessCalls:       total.successCalls,
+			FailureCalls:       total.failureCalls,
+			TotalTokens:        total.totalTokens,
+			TotalCost:          total.cost,
+			SuccessRate:        successRate,
+			LastSeenMS:         nullableMSPointer(total.lastSeenMS),
+			SyncStatus:         "ready",
+			ScopeMatchStatus:   scopeResults[index].status,
+			CoverageIncomplete: incomplete[index],
+			UnmatchedRequests:  scopeResults[index].unmatchedRequests,
 		})
 	}
 
@@ -2513,6 +2551,41 @@ func (s *Service) accountWindowUsage(ctx context.Context, req AccountWindowUsage
 		GeneratedAtMS: time.Now().UnixMilli(),
 		Items:         items,
 	}, nil
+}
+
+// accountWindowCoverageIncomplete uses the retained day marks and, for raw
+// reads, the enclosing span of known deleted events. The latter is
+// conservative for sparse archives because the coverage API exposes only the
+// first and last deleted timestamps, not every deletion interval.
+func accountWindowCoverageIncomplete(windows []AccountWindowUsageTarget, coverage store.UsageArchiveRawCoverage, coverageErr error, projectionAvailable bool, queries []store.AccountWindowUsageQuery) []bool {
+	incomplete := make([]bool, len(windows))
+	if projectionAvailable && coverage.RawDeletedEventCount > 0 {
+		for i := range queries {
+			q := &queries[i]
+			if q.HistoryScope != nil && q.FromMS <= coverage.MaxDeletedTimestampMS && q.ToMS > coverage.MinDeletedTimestampMS {
+				incomplete[q.RequestIndex] = true
+			}
+		}
+	}
+	for i, window := range windows {
+		if coverageErr != nil {
+			incomplete[i] = true
+			continue
+		}
+		if !projectionAvailable && coverage.RawDeletedEventCount > 0 &&
+			window.FromMS <= coverage.MaxDeletedTimestampMS && window.ToMS > coverage.MinDeletedTimestampMS {
+			incomplete[i] = true
+			continue
+		}
+		for _, day := range coverage.IncompleteDays {
+			start, err := time.Parse("2006-01-02", day.Day)
+			if err != nil || (window.FromMS < start.AddDate(0, 0, 1).UnixMilli() && window.ToMS > start.UnixMilli()) {
+				incomplete[i] = true
+				break
+			}
+		}
+	}
+	return incomplete
 }
 
 func (s *Service) HeaderSnapshots(ctx context.Context, req HeaderSnapshotsRequest) (HeaderSnapshotsResponse, error) {

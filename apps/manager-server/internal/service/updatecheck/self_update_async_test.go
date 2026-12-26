@@ -761,6 +761,119 @@ func TestActivateSlotAsync_CrashRecoveryPreAndPostIntent(t *testing.T) {
 	})
 }
 
+func TestLauncherReconciliationRequiresExplicitTerminalState(t *testing.T) {
+	const attemptID = "attempt-0123456789abcdef"
+	const targetVersion = "v2.0.0-rc.1"
+	for _, tc := range []struct {
+		name, state, activeID string
+	}{
+		{name: "trial_without_active_id", state: "trial"},
+		{name: "awaiting_group_exit", state: "awaiting_group_exit"},
+		{name: "recovery_required", state: "recovery_required"},
+		{name: "decided", state: "decided"},
+		{name: "future_state", state: "future_transition"},
+		{name: "missing_state"},
+		{name: "terminal_with_active_id", state: "rolled_back", activeID: attemptID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, record := range []string{"corrupt", "post_intent"} {
+				t.Run(record, func(t *testing.T) {
+					t.Setenv("CPAMP_TRIAL_HOLD", "")
+					middleware.SetProcessTrialHoldGate(middleware.NewTrialHoldGate(false, ""))
+					t.Cleanup(func() {
+						middleware.ReleaseProcessStartupWriteFreeze()
+						middleware.SetProcessTrialHoldGate(nil)
+					})
+					dbPath := filepath.Join(t.TempDir(), "usage.sqlite")
+					statePath := ActivationStatePathForDB(dbPath)
+					const corruptJSON = "{corrupt-json"
+					if record == "corrupt" {
+						if err := os.MkdirAll(filepath.Dir(statePath), 0o700); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(statePath, []byte(corruptJSON), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						now := time.Now().UTC().Format(time.RFC3339Nano)
+						if err := writePersistedActivationStateAtomic(statePath, persistedActivationState{
+							SchemaVersion: activationStateSchemaVersion,
+							Active: &persistedActivationRecord{
+								AttemptID:       attemptID,
+								TargetVersion:   targetVersion,
+								Phase:           ActivationPhaseActivating,
+								Revision:        1,
+								StartedAt:       now,
+								PhaseStartedAt:  now,
+								UpdatedAt:       now,
+								WriteHoldActive: true,
+							},
+						}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					ls := LauncherSlotStatus{
+						Supported:          true,
+						State:              tc.state,
+						RunningVersion:     "v2.0.0-beta.7",
+						ActiveAttemptID:    tc.activeID,
+						LastAttemptID:      attemptID,
+						LastRolledBackSlot: targetVersion,
+					}
+					stub := newStubLauncherServer(t, ls)
+					svc := newAsyncTestService(t, stub, statePath)
+					launcher, _, _, _, _, _, _, _, _ := svc.slotSettings()
+					t.Setenv(LauncherControlURLEnv, stub.server.URL)
+					t.Setenv(LauncherTokenFileEnv, launcher.tokenFile)
+
+					if !PreEngageActivationWriteHoldIfPending(dbPath) || !middleware.IsProcessStartupWriteFreezeActive() || !middleware.IsProcessTrialHoldActive() {
+						t.Fatal("pre-open reconciliation must hold writes until terminal publication")
+					}
+					initCalls, settledCalls := 0, 0
+					svc.WithPostFreezeInitHook(func(context.Context) error {
+						initCalls++
+						return nil
+					})
+					svc.WithActivationSettledHook(func() { settledCalls++ })
+					svc.RecoverPendingActivation(context.Background())
+					if initCalls != 0 || settledCalls != 0 || !middleware.IsProcessStartupWriteFreezeActive() || !middleware.IsProcessTrialHoldActive() {
+						t.Fatal("recovery must not resume startup or release writes before terminal publication")
+					}
+					if op := synthesizeOperationFromLauncher(ls, ls.RunningVersion, attemptID); op != nil && (!op.WriteHoldActive || isTerminalActivationPhase(op.Phase)) {
+						t.Fatalf("nonterminal launcher state projected as settled: %+v", op)
+					}
+					if record == "post_intent" {
+						persisted, corrupt, err := readPersistedActivationState(statePath)
+						if err != nil || corrupt || persisted.Active == nil || !persisted.Active.WriteHoldActive || len(persisted.History) != 0 {
+							t.Fatalf("nonterminal attempt persisted as settled: %+v corrupt=%t err=%v", persisted, corrupt, err)
+						}
+					}
+
+					stub.mu.Lock()
+					stub.status.State = "rolled_back"
+					stub.status.ActiveAttemptID = ""
+					stub.mu.Unlock()
+					svc.RecoverPendingActivation(context.Background())
+					if initCalls != 1 || settledCalls != 1 || middleware.IsProcessSelfUpdateHoldActive() {
+						t.Fatalf("verified terminal rollback did not release writes: init=%d settled=%d", initCalls, settledCalls)
+					}
+					if record == "corrupt" {
+						raw, err := os.ReadFile(statePath)
+						if err != nil || string(raw) != corruptJSON {
+							t.Fatalf("corrupt state must not be overwritten: %q err=%v", raw, err)
+						}
+					} else {
+						persisted, corrupt, err := readPersistedActivationState(statePath)
+						if err != nil || corrupt || persisted.Active != nil || len(persisted.History) != 1 || persisted.History[0].Phase != ActivationPhaseRolledBack {
+							t.Fatalf("terminal rollback not archived: %+v corrupt=%t err=%v", persisted, corrupt, err)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestActivateSlotAsync_ObservationErrorPreservesOperationAndAttemptIsolation(t *testing.T) {
 	launcher := newStubLauncherServer(t, LauncherSlotStatus{
 		Supported:      true,

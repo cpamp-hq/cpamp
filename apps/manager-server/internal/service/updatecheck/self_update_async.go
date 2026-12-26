@@ -97,7 +97,7 @@ func PreEngageActivationWriteHoldIfPending(dbPath string) bool {
 		cancel()
 		if lsErr == nil {
 			if err != nil || corrupt {
-				if ls.State != "trial" && ls.State != "recovery_required" && strings.TrimSpace(ls.ActiveAttemptID) == "" {
+				if launcherActivationSettled(ls) {
 					return false
 				}
 			} else if state.Active != nil {
@@ -118,20 +118,22 @@ func PreEngageActivationWriteHoldIfPending(dbPath string) bool {
 }
 
 func settleActiveBeforeOpen(state persistedActivationState, ls LauncherSlotStatus) (persistedActivationState, bool) {
-	if state.Active == nil {
+	if state.Active == nil || !launcherActivationSettled(ls) {
 		return state, false
 	}
 	rec := *state.Active
-	activeID := strings.TrimSpace(ls.ActiveAttemptID)
 	lastID := strings.TrimSpace(ls.LastAttemptID)
 	runningVer := strings.TrimSpace(ls.RunningVersion)
 	activeSlot := strings.TrimSpace(ls.ActiveSlot)
-	if activeID != "" || lastID != rec.AttemptID || runningVer == "" {
+	if lastID != rec.AttemptID || runningVer == "" {
 		return state, false
 	}
 	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
 	switch {
-	case ls.State == "committed" && runningVer == rec.TargetVersion && (activeSlot == "" || activeSlot == rec.TargetVersion):
+	case ls.State == "committed":
+		if runningVer != rec.TargetVersion || (activeSlot != "" && activeSlot != rec.TargetVersion) {
+			return state, false
+		}
 		rec.Phase = ActivationPhaseCommitted
 		rec.ErrorCode = ""
 		rec.ErrorMessage = ""
@@ -708,8 +710,7 @@ func (s *Service) RecoverPendingActivation(ctx context.Context) {
 	}()
 
 	// M-5: Corrupt/unreadable state file must still reconcile against Launcher
-	// and fail-closed with write hold when Launcher is unavailable or active in
-	// trial/recovery_required.
+	// and fail closed unless Launcher reports an explicit terminal state.
 	if corrupt {
 		if launcher == nil {
 			middleware.EngageProcessTrialHold()
@@ -721,19 +722,18 @@ func (s *Service) RecoverPendingActivation(ctx context.Context) {
 		reconcileCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		ls, err := launcher.Status(reconcileCtx)
 		cancel()
-		if err != nil || ls.State == "trial" || ls.State == "recovery_required" || strings.TrimSpace(ls.ActiveAttemptID) != "" {
+		if err != nil || !launcherActivationSettled(ls) {
 			middleware.EngageProcessTrialHold()
 			s.asyncMu.Lock()
 			s.asyncLocalHold = true
 			s.asyncMu.Unlock()
 		} else if !middleware.IsInitialEnvTrialHoldPending() {
-			// Launcher is explicitly reachable and NOT in trial/recovery; run
+			// Launcher reports an explicit terminal state; run
 			// any deferred post-freeze init and release any pre-engaged startup
 			// hold while keeping asyncStateCorrupt=true so slot mutations remain
 			// blocked until operator inspects the file.
-			released := s.releaseLocalHoldWithPostFreeze(ctx)
-			settled = released && launcherActivationSettled(ls)
-			if !released {
+			settled = s.releaseLocalHoldWithPostFreeze(ctx)
+			if !settled {
 				s.asyncMu.Lock()
 				s.asyncLocalHold = true
 				s.asyncMu.Unlock()
@@ -822,6 +822,8 @@ func (s *Service) RecoverPendingActivation(ctx context.Context) {
 	settled = s.reconcileActiveWithLauncher(ls, currentVer, true)
 }
 
+// Protected or unrecognized states may have no active ID and may already
+// carry outcome metadata. Only the explicit terminal states can open writes.
 func launcherActivationSettled(ls LauncherSlotStatus) bool {
 	return strings.TrimSpace(ls.ActiveAttemptID) == "" && (ls.State == "none" || ls.State == "committed" || ls.State == "rolled_back")
 }
@@ -1894,7 +1896,7 @@ func (s *Service) reconcileActiveWithLauncher(ls LauncherSlotStatus, currentVer 
 			rec.WriteHoldActive = true
 			changed = true
 		}
-	case ls.State == "committed" && strings.TrimSpace(ls.ActiveAttemptID) == "" &&
+	case ls.State == "committed" && launcherActivationSettled(ls) &&
 		strings.TrimSpace(ls.LastAttemptID) == rec.AttemptID:
 		// H-4: Verify running version (and non-empty active slot) actually matches
 		// targetVersion before declaring committed and releasing local write hold.
@@ -1921,7 +1923,7 @@ func (s *Service) reconcileActiveWithLauncher(ls LauncherSlotStatus, currentVer 
 			rec.WriteHoldActive = true
 			changed = true
 		}
-	case strings.TrimSpace(ls.ActiveAttemptID) == "" &&
+	case launcherActivationSettled(ls) &&
 		strings.TrimSpace(ls.LastAttemptID) == rec.AttemptID &&
 		(ls.State == "rolled_back" || strings.TrimSpace(ls.LastRolledBackSlot) == rec.TargetVersion):
 		// H-4: Verify running version is NOT targetVersion before resolving rollback.
@@ -1989,15 +1991,10 @@ func (s *Service) reconcileActiveWithLauncher(ls LauncherSlotStatus, currentVer 
 			if saveErr := s.saveAsyncStateLocked(); saveErr != nil {
 				s.asyncStateCorrupt = true
 			} else {
-				// H-1: Never rely on static os.Getenv("CPAMP_TRIAL_HOLD") which
-				// remains "1" for the entire lifetime of a committed slot process.
-				// When Launcher has authoritatively settled into a non-trial,
-				// non-recovery terminal state (or initial trial hold is no longer
-				// pending), release the local write hold (after any deferred
-				// post-freeze init completes).
-				launcherSettled := strings.TrimSpace(ls.ActiveAttemptID) == "" &&
-					ls.State != "trial" && ls.State != "recovery_required"
-				if s.asyncLocalHold && (!middleware.IsInitialEnvTrialHoldPending() || launcherSettled) {
+				// Only a verified terminal Launcher state reaches this branch.
+				// CPAMP_TRIAL_HOLD can remain set after settlement; rely on that
+				// verified outcome rather than the process's original environment.
+				if s.asyncLocalHold {
 					s.asyncLocalHold = false
 					releaseLocalHold = true
 				}
@@ -2115,7 +2112,7 @@ func synthesizeOperationFromLauncher(ls LauncherSlotStatus, currentVer, attemptI
 		}
 		op.HandoffConfirmed = true
 		op.WriteHoldActive = true
-	case ls.State == "committed" && activeID == "" && lastID == attemptID:
+	case ls.State == "committed" && launcherActivationSettled(ls) && lastID == attemptID:
 		if op.TargetVersion != "" && runningVer != op.TargetVersion {
 			op.Phase = ActivationPhaseUnknown
 			op.ErrorCode = "handoff_outcome_unverified"
@@ -2125,7 +2122,7 @@ func synthesizeOperationFromLauncher(ls LauncherSlotStatus, currentVer, attemptI
 		op.Phase = ActivationPhaseCommitted
 		op.HandoffConfirmed = true
 		op.FinishedAt = nowStr
-	case activeID == "" && lastID == attemptID && (ls.State == "rolled_back" || strings.TrimSpace(ls.LastRolledBackSlot) != ""):
+	case launcherActivationSettled(ls) && lastID == attemptID && (ls.State == "rolled_back" || strings.TrimSpace(ls.LastRolledBackSlot) != ""):
 		if rolledBackTarget := strings.TrimSpace(ls.LastRolledBackSlot); rolledBackTarget != "" {
 			op.TargetVersion = rolledBackTarget
 		}

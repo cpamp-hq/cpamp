@@ -9519,19 +9519,24 @@ describe('v2 Native linux/amd64 3-process launcher, ctl, and packaging', () => {
     assert.equal(wsFallthroughDump.CPAMP_INGRESS_CONTROL_ADDR, '127.0.0.1:18391');
     assert.equal(wsFallthroughDump.CPAMP_INGRESS_CONTROL_TOKEN, 'caller-configured-token');
   });
-  it('forwards the effective CPA upstream to offline slot recovery', () => {
-    const home = makeTempDir('cpamp-slot-recover-gateway-');
+
+  function recoveryFixture(home) {
     const tools = path.join(home, 'tools');
     const launcher = path.join(home, 'launcher');
-    const output = path.join(home, 'gateway');
     mkdirSync(tools);
     const realStat = spawnSync('which', ['stat'], { encoding: 'utf8' }).stdout.trim();
     writeFileSync(path.join(tools, 'stat'), `#!/bin/sh\nif [ "$2" = '%u:%g:%a' ]; then echo 0:0:755; else exec '${realStat}' "$@"; fi\n`, { mode: 0o755 });
     writeFileSync(path.join(tools, 'uname'), '#!/bin/sh\necho Darwin\n', { mode: 0o755 });
+    return { launcher, env: { ...process.env, PATH: `${tools}:${process.env.PATH}` } };
+  }
+
+  it('forwards the effective CPA upstream to offline slot recovery', () => {
+    const home = makeTempDir('cpamp-slot-recover-gateway-');
+    const { launcher, env } = recoveryFixture(home);
+    const output = path.join(home, 'gateway');
     writeFileSync(launcher, `#!/bin/sh\nif [ "\${1:-}" = --help ]; then echo slot-recover; else printf '%s' "\${CPAMP_GATEWAY_URL:-}" > '${output}'; fi\n`, { mode: 0o755 });
     writeFileSync(path.join(home, 'cpamp.env'), 'CPA_UPSTREAM_URL=http://127.0.0.1:8123\n');
-    const env = { ...process.env, PATH: `${tools}:${process.env.PATH}`, CPA_UPSTREAM_URL: '', CPAMP_GATEWAY_URL: '' };
-    const invoke = (overrides) => spawnSync('bash', [ctlScript, 'recover-slot', '--home', home, '--confirm-stopped', '--launcher', launcher], { env: { ...env, ...overrides }, encoding: 'utf8' });
+    const invoke = (overrides) => spawnSync('bash', [ctlScript, 'recover-slot', '--home', home, '--confirm-stopped', '--launcher', launcher], { env: { ...env, CPA_UPSTREAM_URL: '', CPAMP_GATEWAY_URL: '', ...overrides }, encoding: 'utf8' });
     let res = invoke({});
     assert.equal(res.status, 0, res.stderr);
     assert.equal(readFileSync(output, 'utf8'), 'http://127.0.0.1:8123');
@@ -9574,11 +9579,13 @@ describe('v2 Native linux/amd64 3-process launcher, ctl, and packaging', () => {
     const lock = path.join(home, '.upgrade.lock');
     mkdirSync(lock);
     writeFileSync(path.join(lock, 'pid'), `${process.pid}\n`);
-    const launcher = '/usr/bin/true';
-    if (!existsSync(launcher)) return;
-    const res = spawnSync('bash', [ctlScript, 'recover-slot', `--home=${home}`, '--confirm-stopped', `--launcher=${launcher}`], { encoding: 'utf8' });
+    const { launcher, env } = recoveryFixture(home);
+    const called = path.join(home, 'called');
+    writeFileSync(launcher, `#!/bin/sh\ntouch '${called}'\n`, { mode: 0o755 });
+    const res = spawnSync('bash', [ctlScript, 'recover-slot', `--home=${home}`, '--confirm-stopped', `--launcher=${launcher}`], { env, encoding: 'utf8' });
     assert.notEqual(res.status, 0);
     assert.match(res.stderr, /another upgrade is active/);
+    assert.equal(existsSync(called), false);
     assert.equal(readFileSync(path.join(lock, 'pid'), 'utf8'), `${process.pid}\n`);
   });
 });

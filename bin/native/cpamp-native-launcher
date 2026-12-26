@@ -2197,6 +2197,8 @@ spawn_runtime_supervisor() {
   assert_listener_port_available "runtime-supervisor" "${runtime_addr}"
   log_msg "Starting runtime-supervisor on ${runtime_addr} (CPA loopback ${cpa_addr})"
   (
+    # Close the instance lock in the child shell before running any helpers.
+    exec 9<&-
     cd "${gateway_dir}"
     export CPAMP_RUNTIME_ADDR="${runtime_addr}"
     export CPAMP_RUNTIME_IDENTITY="${runtime_identity}"
@@ -2213,7 +2215,7 @@ spawn_runtime_supervisor() {
     if [ -n "${cpa_manifest}" ]; then
       export CPAMP_CPA_ARTIFACT_MANIFEST="${cpa_manifest}"
     fi
-    exec "${runtime_bin}" 9<&-
+    exec "${runtime_bin}"
   ) >>"${log_file}" 2>&1 &
   runtime_pid="$!"
 
@@ -2231,6 +2233,7 @@ spawn_manager_server() {
   fi
   log_msg "Starting manager on ${manager_addr}"
   (
+    exec 9<&-
     cd "${home_dir}"
     unset CPAMP_RUNTIME_TOKEN CPAMP_RUNTIME_CPA_LISTEN_LOOPBACK
     export HTTP_ADDR="${manager_addr}"
@@ -2259,7 +2262,7 @@ spawn_manager_server() {
     export USAGE_POLL_INTERVAL_MS="${USAGE_POLL_INTERVAL_MS:-500}"
     export USAGE_QUERY_LIMIT="${USAGE_QUERY_LIMIT:-50000}"
     export USAGE_CORS_ORIGINS="${USAGE_CORS_ORIGINS:-*}"
-    exec "${manager_bin}" 9<&-
+    exec "${manager_bin}"
   ) >>"${log_file}" 2>&1 &
   manager_pid="$!"
 
@@ -2275,6 +2278,7 @@ spawn_ingress() {
   assert_listener_port_available "ingress-control" "${ingress_control_addr}"
   log_msg "Starting ingress on ${ingress_addr} (control ${ingress_control_addr})"
   (
+    exec 9<&-
     cd "${home_dir}"
     unset CPAMP_RUNTIME_TOKEN CPAMP_RUNTIME_CPA_LISTEN_LOOPBACK
     export CPAMP_INGRESS_ADDR="${ingress_addr}"
@@ -2282,7 +2286,7 @@ spawn_ingress() {
     export CPAMP_GATEWAY_URL="${gateway_url}"
     export CPAMP_INGRESS_CONTROL_ADDR="${ingress_control_addr}"
     export CPAMP_INGRESS_SHUTDOWN_TIMEOUT="${ingress_shutdown_timeout}"
-    exec "${ingress_bin}" 9<&-
+    exec "${ingress_bin}"
   ) >>"${log_file}" 2>&1 &
   ingress_pid="$!"
 

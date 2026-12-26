@@ -1120,12 +1120,50 @@ func staleDerivedCleanupTargets(ctx context.Context, db *sql.DB) ([]derivedClean
 	return targets, nil
 }
 
+func derivedCleanupRevisionToken(revision string, rootPage int64) string {
+	return fmt.Sprintf("%s\x00%d", revision, rootPage)
+}
+
+// Check the revision, table identity and tail in one read snapshot. Only an
+// idle result is authoritative; never carry these values into a delete.
+func derivedCleanupTargetIdle(ctx context.Context, db *sql.DB, target derivedCleanupTarget) (bool, error) {
+	revisionSQL, arg := `select ?`, target.activeRevision
+	if target.stateTable != "" {
+		revisionSQL = `select trim(structure_revision) from ` + target.stateTable + ` where rollup_name = ?`
+		arg = target.stateName
+	}
+	var revision, token string
+	var rootPage int64
+	err := db.QueryRowContext(ctx, `with active(revision) as (`+revisionSQL+`)
+		select active.revision, m.rootpage, c.revision_token
+		from active, sqlite_master m, usage_derived_cleanup_cursors c
+		where m.type = 'table' and m.name = ? and c.target_name = ? and c.table_name = m.name
+			and typeof(c.last_rowid) = 'integer'
+			and not exists (select 1 from `+target.tableName+` where rowid > c.last_rowid)`,
+		arg, target.tableName, target.name).Scan(&revision, &rootPage, &token)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return token == derivedCleanupRevisionToken(revision, rootPage), nil
+}
+
 func cleanupStaleDerivedTargetBatch(
 	ctx context.Context,
 	db *sql.DB,
 	target derivedCleanupTarget,
 	limit int,
 ) (int64, bool, error) {
+	// BeginTx takes the SQLite writer lock even if the batch finds no rows.
+	if idle, err := derivedCleanupTargetIdle(ctx, db, target); err != nil || idle {
+		return 0, false, err
+	}
+	return cleanupStaleDerivedTargetInWriteTx(ctx, db, target, limit)
+}
+
+func cleanupStaleDerivedTargetInWriteTx(ctx context.Context, db *sql.DB, target derivedCleanupTarget, limit int) (int64, bool, error) {
 	if limit <= 0 {
 		limit = derivedCleanupBatchLimit
 	}
@@ -1154,16 +1192,16 @@ func cleanupStaleDerivedTargetBatch(
 		where type = 'table' and name = ?`, target.tableName).Scan(&rootPage); err != nil {
 		return 0, false, err
 	}
-	revisionToken := fmt.Sprintf("%s\x00%d", activeRevision, rootPage)
+	revisionToken := derivedCleanupRevisionToken(activeRevision, rootPage)
 	lastRowID := int64(0)
-	var storedToken string
-	err = tx.QueryRowContext(ctx, `select revision_token, last_rowid
-		from usage_derived_cleanup_cursors where target_name = ?`, target.name).Scan(&storedToken, &lastRowID)
-	if errors.Is(err, sql.ErrNoRows) {
-		lastRowID = 0
-	} else if err != nil {
+	var storedTable, storedToken string
+	err = tx.QueryRowContext(ctx, `select table_name, revision_token, last_rowid
+		from usage_derived_cleanup_cursors where target_name = ?`, target.name).Scan(&storedTable, &storedToken, &lastRowID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return 0, false, err
-	} else if storedToken != revisionToken {
+	}
+	currentCursor := storedTable == target.tableName && storedToken == revisionToken
+	if !currentCursor {
 		lastRowID = 0
 	}
 
@@ -1187,6 +1225,11 @@ func cleanupStaleDerivedTargetBatch(
 	}
 	if err := rows.Close(); err != nil {
 		return 0, false, err
+	}
+
+	// Another cleaner may have caught up before we acquired the writer lock.
+	if scanned == 0 && currentCursor {
+		return 0, false, nil
 	}
 
 	processed := int64(0)

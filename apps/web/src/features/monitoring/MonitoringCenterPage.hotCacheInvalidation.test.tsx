@@ -351,7 +351,8 @@ describe('MonitoringCenterPage hot-cache invalidation reactivation', () => {
 
   beforeEach(() => {
     vi.useFakeTimers();
-    vi.setSystemTime(new Date('2026-12-26T00:00:00.000Z'));
+    // Keep the default "today" range non-empty in every test time zone.
+    vi.setSystemTime(new Date(2026, 11, 26, 12));
     clearSwrCache();
     currentCalls = 10;
     mocks.apiBase = 'http://cpa-a.local:8317';

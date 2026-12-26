@@ -773,6 +773,7 @@ func runServerWithOptions(options legacypreflight.Options) {
 
 type legacyOrUpgradeRuntimeWiring struct {
 	canonical         *upgradeCanonicalServer
+	historyWorker     *worker.CredentialLineageAutoLinkWorker
 	runtimeReconciler *runtimeservice.Reconciler
 	identityWorker    *identityreconcile.Worker
 	closeUpgradeKeys  func()
@@ -868,6 +869,17 @@ func wireLegacyOrUpgradeRuntime(
 		startup.SetReady(serverApp.Handler())
 		return wiring, nil
 	}
+	// Publish the rescan callback before exposing the HTTP handler. The
+	// completed routing authority is rechecked on every worker step.
+	if authority.evidence.TargetMode == model.UpgradeTargetManaged {
+		appCtx := serverApp.AppContext()
+		wiring.historyWorker = worker.NewCredentialLineageAutoLinkWorker(appCtx.CredentialLineageService, worker.CredentialLineageAutoLinkOptions{
+			Eligible:        func(ctx context.Context) (bool, error) { return wiring.canonical.embeddedMutationsEnabled(ctx) },
+			ArchiveActive:   appCtx.UsageService.ArchiveConflictsWithDatabaseMaintenance,
+			BackfillPending: func(c context.Context) (bool, error) { return sqliterepo.HistoricalBackfillPending(c, db.SQLDB()) },
+		})
+		appCtx.CredentialHistoryWake = wiring.historyWorker.Wake
+	}
 	dep.Protector = protector
 	dep.Workspace = upgradeKeysHandler
 	dep.Runtime = runtimeClient
@@ -883,6 +895,7 @@ func (w *legacyOrUpgradeRuntimeWiring) close() {
 	if w == nil {
 		return
 	}
+	w.historyWorker.Wait()
 	if w.closeUpgradeKeys != nil {
 		w.closeUpgradeKeys()
 	}
@@ -892,6 +905,7 @@ func (w *legacyOrUpgradeRuntimeWiring) startWorkers(ctx context.Context, wg *syn
 	if w == nil {
 		return
 	}
+	w.historyWorker.Start(ctx)
 	if w.runtimeReconciler != nil {
 		wg.Add(1)
 		go func() {

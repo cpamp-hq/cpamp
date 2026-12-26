@@ -38,6 +38,9 @@ type ScopeLocator struct {
 	ValidUntilMS        *int64
 	LineageKey          string
 	ProvenanceKind      ProvenanceKind
+	// ExactProvider is set only on history-only eras; Provider remains the
+	// graph's compatibility class, not the provider used to scan evidence.
+	ExactProvider string
 }
 
 // IdentityFields returns the snapshots used by the usage account identity.
@@ -181,6 +184,7 @@ type scopeEdge struct {
 	key                            string
 	kind                           CredentialKind
 	provenance                     ProvenanceKind
+	exactProvider                  string
 	fromMS, untilMS, createdMS, id int64
 }
 
@@ -192,6 +196,7 @@ func (e *scopeEdge) locator(node scopeNode, depth int) ScopeLocator {
 	loc.ProjectIDSnapshot = e.project
 	loc.LineageKey = e.key
 	loc.ProvenanceKind = e.provenance
+	loc.ExactProvider = e.exactProvider
 	return loc
 }
 
@@ -219,16 +224,25 @@ func BuildActiveLineageGraph(links []LineageLink) *ActiveLineageGraph {
 		if link.Status != LinkStatusActive || link.Validate() != nil {
 			continue
 		}
+		provenance := ProvenanceKind(strings.TrimSpace(string(link.ProvenanceKind)))
+		var exactProvider string
+		if provenance == ProvenanceHistoryAuto || provenance == ProvenanceHistoryManual {
+			if link.LineageKey == "" || link.ValidFromMS <= 0 || link.ValidUntilMS <= 0 || link.OldFileName != link.NewFileName {
+				continue
+			}
+			exactProvider = NormalizeProvider(link.Provider)
+		}
 		ordered = append(ordered, scopeEdge{
-			old:        newScopeNode(link.Provider, link.OldAuthIndex, link.OldFileName, link.MemberDiscriminator),
-			next:       newScopeNode(link.Provider, link.NewAuthIndex, link.NewFileName, link.MemberDiscriminator),
-			account:    strings.TrimSpace(link.AccountSnapshot),
-			accountID:  strings.TrimSpace(link.AccountIDSnapshot),
-			project:    strings.TrimSpace(link.ProjectIDSnapshot),
-			key:        link.LineageKey,
-			kind:       CredentialKind(strings.TrimSpace(string(link.CredentialKind))),
-			provenance: ProvenanceKind(strings.TrimSpace(string(link.ProvenanceKind))),
-			fromMS:     link.ValidFromMS, untilMS: link.ValidUntilMS,
+			old:           newScopeNode(link.Provider, link.OldAuthIndex, link.OldFileName, link.MemberDiscriminator),
+			next:          newScopeNode(link.Provider, link.NewAuthIndex, link.NewFileName, link.MemberDiscriminator),
+			account:       strings.TrimSpace(link.AccountSnapshot),
+			accountID:     strings.TrimSpace(link.AccountIDSnapshot),
+			project:       strings.TrimSpace(link.ProjectIDSnapshot),
+			key:           link.LineageKey,
+			kind:          CredentialKind(strings.TrimSpace(string(link.CredentialKind))),
+			provenance:    provenance,
+			exactProvider: exactProvider,
+			fromMS:        link.ValidFromMS, untilMS: link.ValidUntilMS,
 			createdMS: link.CreatedAtMS, id: link.ID,
 		})
 	}
@@ -305,6 +319,10 @@ func (g *ActiveLineageGraph) resolveStart(node scopeNode) (start scopeNode, ambi
 
 // ResolveScope walks backward from the canonical credential in breadth-first order.
 func (g *ActiveLineageGraph) ResolveScope(target ScopeTarget) CredentialHistoryScope {
+	return g.resolveScope(target, true)
+}
+
+func (g *ActiveLineageGraph) resolveScope(target ScopeTarget, usageEvidence bool) CredentialHistoryScope {
 	start := newScopeNode(target.Provider, target.AuthIndex, target.FileName, target.MemberDiscriminator)
 	canonical := start.locator()
 	canonical.IsCanonical = true
@@ -340,6 +358,10 @@ func (g *ActiveLineageGraph) ResolveScope(target ScopeTarget) CredentialHistoryS
 			continue
 		}
 		for _, edge := range incoming {
+			if edge.exactProvider != "" && (!usageEvidence || curr.depth != 0 ||
+				(target.Provider != "" && NormalizeProvider(target.Provider) != edge.exactProvider)) {
+				continue
+			}
 			// Provider aliases share one graph node, and empty members overlap
 			// explicit members. Reject any predecessor that forks forward.
 			if _, conflicted := g.outgoingForNode(edge.old); conflicted {
@@ -364,7 +386,9 @@ func (g *ActiveLineageGraph) ResolveScope(target ScopeTarget) CredentialHistoryS
 			}
 			scope.Ancestors = append(scope.Ancestors, loc)
 			visited[edge.old] = struct{}{}
-			queue = append(queue, step{edge.old, loc.HopDepth, until})
+			if edge.exactProvider == "" {
+				queue = append(queue, step{edge.old, loc.HopDepth, until})
+			}
 		}
 	}
 	return scope
@@ -372,7 +396,18 @@ func (g *ActiveLineageGraph) ResolveScope(target ScopeTarget) CredentialHistoryS
 
 // ResolveScopesBatch resolves targets and drops ancestors claimed by different
 // canonical nodes with different canonical account keys within this batch.
+// History-only edges are excluded from this compatibility read.
 func (g *ActiveLineageGraph) ResolveScopesBatch(targets []ScopeTarget) []CredentialHistoryScope {
+	return g.resolveScopesBatch(targets, false)
+}
+
+// ResolveUsageScopesBatch also includes history-only edges. Callers must
+// match their raw event evidence instead of using compatibility rollups.
+func (g *ActiveLineageGraph) ResolveUsageScopesBatch(targets []ScopeTarget) []CredentialHistoryScope {
+	return g.resolveScopesBatch(targets, true)
+}
+
+func (g *ActiveLineageGraph) resolveScopesBatch(targets []ScopeTarget, usageEvidence bool) []CredentialHistoryScope {
 	type owner struct {
 		node    scopeNode
 		account string
@@ -385,7 +420,7 @@ func (g *ActiveLineageGraph) ResolveScopesBatch(targets []ScopeTarget) []Credent
 	byNode := make(map[scopeNode][]claim)
 	byAccount := make(map[string][]claim)
 	for i, target := range targets {
-		scopes[i] = g.ResolveScope(target)
+		scopes[i] = g.resolveScope(target, usageEvidence)
 		canonical := scopes[i].Canonical
 		account, _ := canonical.AccountKey()
 		owners[i] = owner{canonical.node(), account}
@@ -452,8 +487,19 @@ func (e *scopeEdge) effectiveUntil(laterUntil int64) (int64, bool) {
 // ResolveTerminalHead follows the active lineage of an observation, returning a
 // head only if the walk completes after at least one valid hop.
 func (g *ActiveLineageGraph) ResolveTerminalHead(provider, authIndex, fileName, memberDiscriminator string, observedAtMS int64) (ScopeLocator, bool) {
-	head, ancestor, ok := g.terminalEra(newScopeNode(provider, authIndex, fileName, memberDiscriminator))
-	if !ok || !ancestor.ContainsTimestamp(observedAtMS) {
+	return g.ResolveUsageTerminalHead(provider, authIndex, fileName, "", memberDiscriminator, observedAtMS, false)
+}
+
+// ResolveUsageTerminalHead accepts a legacy source only for authoritative eras.
+// History-only projection requires an observation read through the raw fence.
+func (g *ActiveLineageGraph) ResolveUsageTerminalHead(provider, authIndex, file, legacySource, memberDiscriminator string, observedAtMS int64, historyVerified bool) (ScopeLocator, bool) {
+	lookupFile := file
+	if lookupFile == "" {
+		lookupFile = legacySource
+	}
+	head, ancestor, ok := g.readTerminalEra(newScopeNode(provider, authIndex, lookupFile, memberDiscriminator), historyVerified)
+	if !ok || !ancestor.ContainsTimestamp(observedAtMS) ||
+		(ancestor.ExactProvider != "" && (!historyVerified || file != ancestor.FileName || NormalizeProvider(provider) != ancestor.ExactProvider)) {
 		return ScopeLocator{}, false
 	}
 	return head, true
@@ -475,7 +521,7 @@ func (g *ActiveLineageGraph) TerminalEras() []TerminalEra {
 	var eras []TerminalEra
 	for node := range g.outgoing {
 		query := scopeNode{provider: node.provider, authIndex: node.authIndex, fileName: node.fileName}
-		if head, ancestor, ok := g.terminalEra(query); ok {
+		if head, ancestor, ok := g.readTerminalEra(query, true); ok {
 			eras = append(eras, TerminalEra{Ancestor: ancestor, Head: head})
 		}
 	}
@@ -483,6 +529,10 @@ func (g *ActiveLineageGraph) TerminalEras() []TerminalEra {
 }
 
 func (g *ActiveLineageGraph) terminalEra(node scopeNode) (head, ancestor ScopeLocator, ok bool) {
+	return g.readTerminalEra(node, false)
+}
+
+func (g *ActiveLineageGraph) readTerminalEra(node scopeNode, usageEvidence bool) (head, ancestor ScopeLocator, ok bool) {
 	if g.Empty() || node.authIndex == "" || node.fileName == "" {
 		return head, ancestor, false
 	}
@@ -494,6 +544,10 @@ func (g *ActiveLineageGraph) terminalEra(node scopeNode) (head, ancestor ScopeLo
 	depth := 0
 	visited := map[scopeNode]struct{}{edge.old: {}}
 	for edge != nil {
+		// A history-only edge proves one pair, never a chain or a runtime move.
+		if (edge.exactProvider != "" && (!usageEvidence || depth != 0)) || (depth > 0 && path[0].exactProvider != "") {
+			return head, ancestor, false
+		}
 		if depth == len(path) {
 			return head, ancestor, false
 		}

@@ -391,6 +391,12 @@ func TestReadOnlyAllowedAndWritesBlockedWhileManagerActive(t *testing.T) {
 	if _, _, err := runCLI(t, "list", "--db-path", dbPath, "--json"); err != nil {
 		t.Fatalf("list while processlock held failed: %v", err)
 	}
+	if out, _, err := runCLI(t, "history", "--db-path", dbPath, "--json"); err != nil || !json.Valid([]byte(out)) {
+		t.Fatalf("read history while processlock held: %v (%s)", err, out)
+	}
+	if _, _, err := runCLI(t, "history", "--db-path", dbPath, "--revoke", "sample", "--revision", "1"); !errors.Is(err, processlock.ErrLocked) {
+		t.Fatalf("history revoke while processlock held: %v", err)
+	}
 
 	// Write commands MUST fail closed with processlock.ErrLocked without mutating DB.
 	beforeDigest := sha256File(t, dbPath)

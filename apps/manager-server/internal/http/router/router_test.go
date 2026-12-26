@@ -580,3 +580,71 @@ func TestRouterMonitoringAnalyticsCubeAndClientsAuthAndMethods(t *testing.T) {
 		})
 	}
 }
+
+func TestRouterCredentialHistoryRoutesAuthMethodsAndCrossSite(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "router-credential-history.sqlite"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	const adminKey = "cpamp_router_history_admin_key"
+	credential, err := security.NewAdminCredential(adminKey, "test")
+	if err != nil {
+		t.Fatalf("create admin credential: %v", err)
+	}
+	if err := st.SaveAdminCredential(context.Background(), credential); err != nil {
+		t.Fatalf("save admin credential: %v", err)
+	}
+
+	h := New(&app.Context{
+		AdminAuthService: adminauth.New(config.Config{}, st),
+	})
+
+	for _, tc := range []struct {
+		path      string
+		method    string
+		wrongMeth string
+		body      string
+	}{
+		{path: "/usage-service/credential-history", method: http.MethodGet, wrongMeth: http.MethodPost},
+		{path: "/usage-service/credential-history/confirm", method: http.MethodPost, wrongMeth: http.MethodGet, body: `{"id":"x","revision":1}`},
+		{path: "/usage-service/credential-history/revoke", method: http.MethodPost, wrongMeth: http.MethodGet, body: `{"id":"x","revision":1}`},
+		{path: "/usage-service/credential-history/rescan", method: http.MethodPost, wrongMeth: http.MethodGet, body: `{}`},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			unauthReq := httptest.NewRequest(tc.method, "http://example.test"+tc.path, strings.NewReader(tc.body))
+			unauthRes := httptest.NewRecorder()
+			h.ServeHTTP(unauthRes, unauthReq)
+			if unauthRes.Code != http.StatusUnauthorized {
+				t.Fatalf("%s %s without auth = %d, want 401", tc.method, tc.path, unauthRes.Code)
+			}
+
+			wrongReq := httptest.NewRequest(tc.wrongMeth, "http://example.test"+tc.path, nil)
+			wrongReq.Header.Set("Authorization", "Bearer "+adminKey)
+			wrongRes := httptest.NewRecorder()
+			h.ServeHTTP(wrongRes, wrongReq)
+			if wrongRes.Code != http.StatusMethodNotAllowed {
+				t.Fatalf("%s %s = %d, want 405", tc.wrongMeth, tc.path, wrongRes.Code)
+			}
+
+			crossSiteReq := httptest.NewRequest(tc.method, "http://example.test"+tc.path, strings.NewReader(tc.body))
+			crossSiteReq.Header.Set("Authorization", "Bearer "+adminKey)
+			crossSiteReq.Header.Set("Sec-Fetch-Site", "cross-site")
+			crossSiteReq.Header.Set("Sec-Fetch-Dest", "empty")
+			crossSiteRes := httptest.NewRecorder()
+			h.ServeHTTP(crossSiteRes, crossSiteReq)
+			if crossSiteRes.Code != http.StatusForbidden {
+				t.Fatalf("cross-site %s %s = %d, want 403", tc.method, tc.path, crossSiteRes.Code)
+			}
+
+			slashReq := httptest.NewRequest(tc.method, "http://example.test"+tc.path+"/", strings.NewReader(tc.body))
+			slashReq.Header.Set("Authorization", "Bearer "+adminKey)
+			slashRes := httptest.NewRecorder()
+			h.ServeHTTP(slashRes, slashReq)
+			if slashRes.Code != http.StatusNotFound || slashRes.Header().Get("Location") != "" {
+				t.Fatalf("trailing slash %s %s/ = %d loc=%q, want 404 without redirect", tc.method, tc.path, slashRes.Code, slashRes.Header().Get("Location"))
+			}
+		})
+	}
+}

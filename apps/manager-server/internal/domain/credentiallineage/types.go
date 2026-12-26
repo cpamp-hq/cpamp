@@ -41,10 +41,13 @@ type ProvenanceKind string
 const (
 	ProvenanceUpgradeVerified   ProvenanceKind = "upgrade_verified"
 	ProvenanceOperatorConfirmed ProvenanceKind = "operator_confirmed"
+	ProvenanceHistoryAuto       ProvenanceKind = "history_auto"
+	ProvenanceHistoryManual     ProvenanceKind = "history_manual"
 )
 
 func (k ProvenanceKind) IsValid() bool {
-	return k == ProvenanceUpgradeVerified || k == ProvenanceOperatorConfirmed
+	return k == ProvenanceUpgradeVerified || k == ProvenanceOperatorConfirmed ||
+		k == ProvenanceHistoryAuto || k == ProvenanceHistoryManual
 }
 
 type LinkStatus string

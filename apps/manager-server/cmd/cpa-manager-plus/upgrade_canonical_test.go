@@ -1588,6 +1588,15 @@ func TestCompletedManagedUpgradeMountsConsoleResourcesAndIsolatesBridge(t *testi
 	if bridgeStatusRes.StatusCode != http.StatusOK {
 		t.Fatalf("GET cpamp/status status = %d, want 200", bridgeStatusRes.StatusCode)
 	}
+	historyRes := authReq(http.MethodGet, "/upg-console/api/v2/cpamp/usage-service/credential-history", "")
+	var historyPayload struct {
+		Items []json.RawMessage `json:"items"`
+	}
+	err = json.NewDecoder(historyRes.Body).Decode(&historyPayload)
+	_ = historyRes.Body.Close()
+	if historyRes.StatusCode != http.StatusOK || err != nil || historyPayload.Items == nil {
+		t.Fatalf("credential history status=%d, err=%v", historyRes.StatusCode, err)
+	}
 	scopedStatus := authReq(http.MethodGet, "/upg-console/api/v2/cpamp/status?scope=database-maintenance", "")
 	var scopedPayload map[string]json.RawMessage
 	err = json.NewDecoder(scopedStatus.Body).Decode(&scopedPayload)

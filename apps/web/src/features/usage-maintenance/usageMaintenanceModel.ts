@@ -12,7 +12,7 @@ export const retentionPresetDays = [7, 30, 90] as const;
 export type RetentionPresetDays = (typeof retentionPresetDays)[number];
 export type RetentionSelection = RetentionPresetDays | 'custom';
 
-export type UsageMaintenanceTab = 'archives' | 'transfer' | 'diagnostics';
+export type UsageMaintenanceTab = 'archives' | 'transfer' | 'account-links' | 'diagnostics';
 export type MaintenanceIntent = 'archive' | 'cleanup';
 
 export type ArchiveRunPresentationStage =
@@ -460,6 +460,6 @@ export const actionRequiresMigrationReady = (
   action: ArchiveRunAction
 ): boolean => action === 'verify' || (action === 'resume' && resumeExpectedStage(run) !== 'deleting');
 export const parseUsageMaintenanceTab = (raw: string | null): UsageMaintenanceTab => {
-  if (raw === 'transfer' || raw === 'diagnostics') return raw;
+  if (raw === 'transfer' || raw === 'account-links' || raw === 'diagnostics') return raw;
   return 'archives';
 };

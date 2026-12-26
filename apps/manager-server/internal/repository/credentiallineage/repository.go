@@ -455,6 +455,9 @@ func upsertLinkTx(ctx context.Context, tx *sql.Conn, link domain.LineageLink) (d
 	if err := link.Validate(); err != nil {
 		return domain.LineageLink{}, linkUnchanged, err
 	}
+	if norm.ProvenanceKind != domain.ProvenanceUpgradeVerified && norm.ProvenanceKind != domain.ProvenanceOperatorConfirmed {
+		return domain.LineageLink{}, linkUnchanged, fmt.Errorf("%w: upsert link requires explicit lineage provenance", domain.ErrInvalidLineage)
+	}
 
 	existing, found, err := findLinkByKeyTx(ctx, tx, norm.LineageKey)
 	if err != nil {
@@ -498,6 +501,9 @@ func upsertLinkTx(ctx context.Context, tx *sql.Conn, link domain.LineageLink) (d
 		if err := checkNoCycleTx(ctx, tx, norm); err != nil {
 			return domain.LineageLink{}, linkUnchanged, err
 		}
+	}
+	if err := shadowHistoryOnExplicitWrite(ctx, tx, norm); err != nil {
+		return domain.LineageLink{}, linkUnchanged, fmt.Errorf("shadow overlapping history lineage: %w", err)
 	}
 
 	if found {
@@ -680,6 +686,9 @@ func (r *Repository) RevokeLink(ctx context.Context, lineageKey string, reason s
 		existing.RevokedAtMS = &nowMS
 		existing.RevokeReason = reason
 		existing.UpdatedAtMS = updatedAt
+		if err := shadowHistoryOnExplicitWrite(ctx, tx, existing); err != nil {
+			return fmt.Errorf("fence history for revoked explicit lineage: %w", err)
+		}
 		revoked = existing
 		return nil
 	})

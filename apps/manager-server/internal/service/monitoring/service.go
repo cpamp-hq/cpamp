@@ -2125,7 +2125,7 @@ func (s *Service) accountHistory(ctx context.Context, req AccountHistoryRequest)
 				requireAuthIndex = true
 			} else {
 				for _, anc := range scopes[index].Ancestors {
-					if strings.EqualFold(file, anc.FileName) && !strings.EqualFold(authIndex, anc.AuthIndex) {
+					if anc.ExactProvider == "" && strings.EqualFold(file, anc.FileName) && !strings.EqualFold(authIndex, anc.AuthIndex) {
 						requireAuthIndex = true
 						break
 					}
@@ -2145,13 +2145,20 @@ func (s *Service) accountHistory(ctx context.Context, req AccountHistoryRequest)
 	}
 	for index, scope := range scopes {
 		for _, anc := range scope.Ancestors {
-			latestRequestTargets = append(latestRequestTargets, store.LatestAccountRequestQuery{
+			target := store.LatestAccountRequestQuery{
 				RequestIndex: index, AuthFileSnapshot: anc.FileName, AuthIndex: anc.AuthIndex,
 				Provider: anc.Provider, AuthAccountIDSnapshot: anc.AccountIDSnapshot,
 				AuthProjectIDSnapshot: anc.IdentityFields().AuthProjectIDSnapshot, AccountSnapshot: anc.AccountSnapshot,
 				MinTimestampMS: anc.ValidFromMS, MaxTimestampMS: anc.ValidUntilMS, MatchProvider: true,
 				RequireAuthIndex: true,
-			})
+			}
+			if anc.ExactProvider != "" {
+				if scope.Ambiguous {
+					continue
+				}
+				target.Provider, target.HistoryKey = anc.ExactProvider, anc.LineageKey
+			}
+			latestRequestTargets = append(latestRequestTargets, target)
 		}
 	}
 	if len(apiKeyTargets) > 0 {
@@ -2198,6 +2205,13 @@ func (s *Service) accountHistory(ctx context.Context, req AccountHistoryRequest)
 		}
 		mergeAliasedAccountHistoryTotals(totals, apiKeyAliases)
 		partial, err := s.foldLineageHistoryTotals(ctx, totals, core, snapshot.Prices, lineageAliases, includeLegacy, latestID <= checkpoint.LastEventID)
+		if err == nil {
+			var allowedLegacy map[string]string
+			if includeLegacy {
+				allowedLegacy = legacyAliases
+			}
+			err = s.foldHistoryEvidenceTotals(ctx, totals, snapshot.Prices, targetKeys, scopes, allowedLegacy, apiKeyAliases)
+		}
 		return totals, partial, err
 	}
 	totals, partial, err := loadTotals(keys, true)
@@ -2438,8 +2452,19 @@ func (s *Service) accountWindowUsage(ctx context.Context, req AccountWindowUsage
 		}
 		for _, anc := range scope.Ancestors {
 			fromMS, toMS, intersects := anc.IntersectsRange(canonical.FromMS, canonical.ToMS)
+			if !intersects {
+				continue
+			}
+			if anc.ExactProvider != "" {
+				if scope.Ambiguous {
+					continue
+				}
+				loc := historyEvidenceScope(anc)
+				queries = append(queries, store.AccountWindowUsageQuery{RequestIndex: index, FromMS: fromMS, ToMS: toMS, HistoryScope: &loc})
+				continue
+			}
 			key, valid := anc.AccountKey()
-			if !intersects || !valid {
+			if !valid {
 				continue
 			}
 			// Keep every clipped locator until the read snapshot resolves legacy

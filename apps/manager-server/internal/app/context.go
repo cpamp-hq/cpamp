@@ -19,6 +19,7 @@ import (
 	collectorsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaauthfiles"
 	cpaupdatesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaupdate"
+	credentiallineagesvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/credentiallineage"
 	dashboardsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/dashboard"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/derivedmaintenance"
 	managerconfigsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/managerconfig"
@@ -84,6 +85,8 @@ type Context struct {
 	AutomationRuntimeService       AutomationRuntimeService
 	DatabaseMaintenance            DatabaseMaintenanceStatusProvider
 	DerivedMaintenance             *derivedmaintenance.Service
+	CredentialLineageService       *credentiallineagesvc.Service
+	CredentialHistoryWake          func()
 	UpgradeAPIKeys                 func(w http.ResponseWriter, r *http.Request, resource string)
 }
 
@@ -176,6 +179,10 @@ func fromExisting(
 		AggregateReadsEnabled: cfg.DashboardHourlyRollupEnabled,
 	}))
 	authFileMutationCoordinator := cpaauthfiles.NewMutationCoordinator()
+	var credentialLineageService *credentiallineagesvc.Service
+	if st != nil && st.CredentialLineage != nil {
+		credentialLineageService = credentiallineagesvc.New(st.CredentialLineage, time.Now)
+	}
 	updateCheckService := updatechecksvc.New(st, buildinfo.Version, buildinfo.SourceCommit, os.Getenv("CPAMP_UPDATE_CHECK_ENABLED") != "false")
 	updateCheckService.SetCurrentSchemaGeneration(sqliterepo.CurrentSchemaGeneration)
 	preActivateFenceTimeout := defaultPreActivateFenceTimeout
@@ -300,6 +307,7 @@ func fromExisting(
 		ProxyService:                   proxyService,
 		PanelService:                   panelsvc.NewWithEdgeAuth(cfg.PanelPath, embeddedPanel, cfg.EdgeAuthSameOriginCookies),
 		AutomationRuntimeService:       runtimeService,
+		CredentialLineageService:       credentialLineageService,
 	}
 }
 

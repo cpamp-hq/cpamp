@@ -9,6 +9,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/credentiallineage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	quotasnapshotrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/quotasnapshot"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usageidentity"
 )
 
 func normalizeCodexForQuery(
@@ -83,6 +84,150 @@ func normalizeCodexForQuery(
 		normalizedStates = append(normalizedStates, states[index])
 	}
 	return candidates, normalizedStates
+}
+
+// Quota rows do not store the raw credential snapshots. Only the physical
+// file/index key, together with the stored provider, can prove their owner.
+func exactQuotaFileIndexKey(provider, file, index string) string {
+	if file == "" || index == "" {
+		return ""
+	}
+	key, _ := usageidentity.LegacyAccountKey(usageidentity.Fields{
+		AuthProviderSnapshot: provider, AuthFileSnapshot: file, AuthIndex: index,
+	})
+	return key
+}
+
+func historyOnlyQuotaAncestor(scope credentiallineage.CredentialHistoryScope, target credentiallineage.ScopeTarget, accountKey string) (credentiallineage.ScopeLocator, bool) {
+	file, index := strings.TrimSpace(target.FileName), strings.TrimSpace(target.AuthIndex)
+	if scope.Ambiguous || scope.Truncated || scope.Canonical.FileName != file || scope.Canonical.AuthIndex != index ||
+		exactQuotaFileIndexKey(target.Provider, file, index) != accountKey {
+		return credentiallineage.ScopeLocator{}, false
+	}
+	var found credentiallineage.ScopeLocator
+	for _, anc := range scope.Ancestors {
+		if anc.ExactProvider == "" {
+			continue
+		}
+		if found.LineageKey != "" || anc.ExactProvider != target.Provider || anc.HopDepth != 1 || anc.LineageKey == "" ||
+			anc.FileName != file || anc.AuthIndex == "" || anc.AuthIndex == index ||
+			anc.ValidFromMS == nil || anc.ValidUntilMS == nil || *anc.ValidFromMS <= 0 || *anc.ValidUntilMS < *anc.ValidFromMS {
+			return credentiallineage.ScopeLocator{}, false
+		}
+		found = anc
+	}
+	return found, found.LineageKey != ""
+}
+
+func sameHistoryQuotaAncestor(a, b credentiallineage.ScopeLocator) bool {
+	return a.LineageKey == b.LineageKey && a.ProvenanceKind == b.ProvenanceKind && a.ExactProvider == b.ExactProvider &&
+		a.FileName == b.FileName && a.AuthIndex == b.AuthIndex &&
+		equalOptionalInt64(a.ValidFromMS, b.ValidFromMS) && equalOptionalInt64(a.ValidUntilMS, b.ValidUntilMS)
+}
+
+type historyQuotaCyclePatch struct {
+	index int
+	cycle *Cycle
+}
+
+type quotaCycleRef struct{ window, activation, cycle int64 }
+
+func quotaCycleObservations(candidates []model.AccountQuotaSnapshot, accountKey, provider string) map[quotaCycleRef][]int64 {
+	observations := make(map[quotaCycleRef][]int64)
+	for _, c := range candidates {
+		if c.AccountKey == accountKey && c.Provider == provider && c.ObservationID > 0 &&
+			c.LogicalWindowID > 0 && c.ActivationID > 0 && c.CycleID > 0 {
+			ref := quotaCycleRef{c.LogicalWindowID, c.ActivationID, c.CycleID}
+			observations[ref] = append(observations[ref], c.ObservedAtMS)
+		}
+	}
+	return observations
+}
+
+// Unlike authoritative lineage, a history-only link cannot create a quota
+// window, infer a cycle close, or transfer availability or quota values.
+func (s *Service) historyOnlyQuotaCycles(
+	ctx context.Context, anc credentiallineage.ScopeLocator, accountKey string, windows []Window,
+	candidates []model.AccountQuotaSnapshot, states []model.AccountQuotaWindowState, nowMS int64,
+) ([]historyQuotaCyclePatch, error) {
+	provider := anc.ExactProvider
+	currentObservations := quotaCycleObservations(candidates, accountKey, provider)
+	statesByID := make(map[int64]model.AccountQuotaWindowState, len(states))
+	for _, state := range states {
+		statesByID[state.ID] = state
+	}
+	eligible := make([]int, 0)
+	for i, window := range windows {
+		state := statesByID[window.LogicalWindowID]
+		cycle := state.CurrentCycle
+		if window.PreviousCycle != nil || window.CurrentCycle == nil || window.Availability != "active" ||
+			state.AccountKey != accountKey || state.Provider != provider || state.ScopeFingerprint == "" || state.InventoryScopeKey == "" ||
+			(state.WindowMode != "fixed" && state.WindowMode != "calendar") || !reliableQuotaCycleBoundary(cycle) ||
+			cycle.State != "active" || cycle.ActualEndMS != nil || cycle.ID != window.CurrentCycle.ID || cycle.ActualStartMS <= 0 ||
+			state.FirstSeenAtMS <= *anc.ValidUntilMS || window.ObservedAtMS < state.FirstSeenAtMS ||
+			window.ObservedAtMS > nowMS || window.ObservedAtMS < cycle.ActualStartMS {
+			continue
+		}
+		for _, at := range currentObservations[quotaCycleRef{state.ID, state.ActivationID, cycle.ID}] {
+			if at == window.ObservedAtMS {
+				eligible = append(eligible, i)
+				break
+			}
+		}
+	}
+	if len(eligible) == 0 {
+		return nil, nil
+	}
+
+	oldKey := exactQuotaFileIndexKey(provider, anc.FileName, anc.AuthIndex)
+	oldCandidates, err := s.store.QuotaSnapshots.ListCandidatesBounded(ctx, oldKey, provider, anc.ValidFromMS, anc.ValidUntilMS, maxSnapshotsPerQuery)
+	if err != nil || len(oldCandidates) == 0 {
+		return nil, err
+	}
+	oldStates, err := s.store.QuotaSnapshots.ListWindowStatesAsOf(ctx, oldKey, provider, anc.ValidFromMS, anc.ValidUntilMS)
+	if err != nil {
+		return nil, err
+	}
+	oldObservations := quotaCycleObservations(oldCandidates, oldKey, provider)
+	oldByWindow := make(map[string]model.AccountQuotaWindowState, len(oldStates))
+	for _, state := range oldStates {
+		if state.AccountKey != oldKey || state.Provider != provider || state.ScopeFingerprint == "" {
+			continue
+		}
+		key := legacyCodexQuotaBridgeWindowKey(state)
+		if _, duplicate := oldByWindow[key]; duplicate {
+			oldByWindow[key] = model.AccountQuotaWindowState{}
+		} else {
+			oldByWindow[key] = state
+		}
+	}
+
+	var patches []historyQuotaCyclePatch
+	for _, i := range eligible {
+		state := statesByID[windows[i].LogicalWindowID]
+		old := oldByWindow[legacyCodexQuotaBridgeWindowKey(state)]
+		cycle := old.PreviousCycle
+		if !reliableQuotaCycleBoundary(cycle) || cycle.State != "closed" || cycle.ActualEndMS == nil ||
+			cycle.ActualStartMS < *anc.ValidFromMS || *cycle.ActualEndMS > *anc.ValidUntilMS ||
+			*cycle.ActualEndMS <= cycle.ActualStartMS || *cycle.ActualEndMS > state.CurrentCycle.ActualStartMS ||
+			quotasnapshotrepo.SameProviderCycleKey(cycle.ProviderCycleKey, state.CurrentCycle.ProviderCycleKey) {
+			continue
+		}
+		switch cycle.EndReason {
+		case "scheduled", "provider_reset", "early_reset":
+		default:
+			continue
+		}
+		for _, at := range oldObservations[quotaCycleRef{old.ID, old.ActivationID, cycle.ID}] {
+			if anc.ContainsTimestamp(at) && at >= cycle.ActualStartMS && at < *cycle.ActualEndMS {
+				previous := quotaCycleResponse(cycle, false)
+				previous.ForecastEligible = false
+				patches = append(patches, historyQuotaCyclePatch{index: i, cycle: previous})
+				break
+			}
+		}
+	}
+	return patches, nil
 }
 
 func (s *Service) bridgeLineageQuotaHistory(

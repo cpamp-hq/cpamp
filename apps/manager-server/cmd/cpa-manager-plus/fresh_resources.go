@@ -1859,6 +1859,10 @@ func legacyBridgePathAllowed(resource, method string) bool {
 		return proxysvc.CPAV8ManagementMethodAllowed("/"+resource, method)
 	}
 	switch resource {
+	case "usage-service/credential-history":
+		return allowed(http.MethodGet)
+	case "usage-service/credential-history/confirm", "usage-service/credential-history/revoke", "usage-service/credential-history/rescan":
+		return allowed(http.MethodPost)
 	case "usage-service/database-maintenance/run", "usage-service/database-maintenance/cancel":
 		return allowed(http.MethodPost)
 	case "usage-service/info":

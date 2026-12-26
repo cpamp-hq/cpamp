@@ -10247,9 +10247,16 @@ describe('AccountsPage replacement flows', () => {
     });
 
     const modelQuotaGroup = renderer.root.findByProps({ 'data-quota-window-group': 'model' });
-    expect(modelQuotaGroup.findAllByType(QuotaWindowCard)).toHaveLength(4);
-    expect(readText(modelQuotaGroup)).toContain('antigravity_quota.group_claude_gpt_models');
-    expect(readText(modelQuotaGroup)).toContain('antigravity_quota.group_gemini_models');
+    expect(
+      modelQuotaGroup.findAllByType(QuotaWindowCard).map((card) => card.props.window.key)
+    ).toEqual([
+      'claude-gpt-models:3p-5h',
+      'claude-gpt-models:3p-weekly',
+      'gemini-models:gemini-5h',
+      'gemini-models:gemini-weekly',
+    ]);
+    expect(readText(modelQuotaGroup)).toContain('Claude · ');
+    expect(readText(modelQuotaGroup)).toContain('Gemini · ');
     expect(renderer.root.findAllByProps({ 'data-quota-window-group': 'standard' })).toHaveLength(0);
   });
 
@@ -10434,8 +10441,8 @@ describe('AccountsPage replacement flows', () => {
 
     const modelQuotaGroup = renderer.root.findByProps({ 'data-quota-window-group': 'model' });
     expect(modelQuotaGroup.findAllByType(QuotaWindowCard)).toHaveLength(2);
-    expect(readText(modelQuotaGroup)).toContain('antigravity_quota.group_claude_gpt_models');
-    expect(readText(modelQuotaGroup)).toContain('antigravity_quota.group_gemini_models');
+    expect(readText(modelQuotaGroup)).toContain('Claude · ');
+    expect(readText(modelQuotaGroup)).toContain('Gemini · ');
     expect(renderer.root.findAllByProps({ 'data-quota-window-group': 'standard' })).toHaveLength(0);
   });
 
@@ -11286,9 +11293,9 @@ describe('AccountsPage replacement flows', () => {
     expect(standardGroup.findAllByType(QuotaWindowCard)).toHaveLength(3);
     expect(modelGroup.findAllByType(QuotaWindowCard)).toHaveLength(1);
     expect(otherGroup.findAllByType(QuotaWindowCard)).toHaveLength(1);
-    expect(readText(standardGroup)).toContain('Five hours');
-    expect(readText(standardGroup)).toContain('Weekly');
-    expect(readText(standardGroup)).toContain('Monthly');
+    expect(
+      standardGroup.findAllByType(QuotaWindowCard).map((card) => card.props.window.key)
+    ).toEqual(['five-hour', 'weekly', 'monthly']);
     expect(readText(modelGroup)).toContain('Spark model quota');
     expect(readText(otherGroup)).toContain('Billing credits');
   });

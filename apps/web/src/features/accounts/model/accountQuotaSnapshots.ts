@@ -1,6 +1,8 @@
 import type { CodexQuotaState, GenericQuotaState, QuotaModelScope } from '@/types';
 import type {
+  AccountQuotaSnapshotAccountingCycle,
   AccountQuotaSnapshotCycle,
+  AccountQuotaSnapshotForecastSegment,
   AccountQuotaSnapshotObservationInput,
   AccountQuotaSnapshotQueryAccount,
   AccountQuotaSnapshotTarget,
@@ -10,10 +12,13 @@ import type {
 } from '@/services/api/usageService';
 import { buildAccountHistoryTargetEntries } from './accountHistoryRows';
 import type { AccountRow } from './accountRows';
-import type {
-  AccountQuotaBoundaryAccuracy,
-  AccountQuotaCycleDefinition,
-  AccountQuotaWindowDefinition,
+import {
+  isForecastTransitionKind,
+  type AccountQuotaAccountingCycleDefinition,
+  type AccountQuotaBoundaryAccuracy,
+  type AccountQuotaCycleDefinition,
+  type AccountQuotaForecastSegmentDefinition,
+  type AccountQuotaWindowDefinition,
 } from './accountQuotaWindowDefinitions';
 import type {
   AccountQuotaDisplayWindow,
@@ -1087,9 +1092,17 @@ export const mergeAccountQuotaSnapshotWindows = (
             modelScope: mergedModelScope,
             stale: snapshot.stale,
             ...(snapshot.field_sources ? { fieldSources: snapshot.field_sources } : {}),
+            ...(definition.accountingCycle !== undefined && snapshot.accounting_cycle === undefined
+              ? { accountingCycle: undefined }
+              : {}),
+            ...(definition.forecastSegment !== undefined && snapshot.forecast_segment === undefined
+              ? { forecastSegment: undefined }
+              : {}),
             ...snapshotLifecycleDefinition(snapshot),
           }
-        : {}),
+        : quotaChanged && definition.forecastSegment !== undefined
+          ? { forecastSegment: undefined }
+          : {}),
       remainingPercent: mergedRemainingPercent,
       usedPercent: mergedUsedPercent,
       quotaProgressObservedAtMs,
@@ -1239,6 +1252,83 @@ const snapshotCycleDefinition = (
       }
     : null;
 
+const isPositiveFiniteSnapshotMs = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0;
+
+const snapshotAccountingCycleDefinition = (
+  cycle: AccountQuotaSnapshotAccountingCycle | undefined
+): AccountQuotaAccountingCycleDefinition | null => {
+  if (!cycle || typeof cycle !== 'object') return null;
+  if (
+    !isPositiveFiniteSnapshotMs(cycle.start_ms) ||
+    !isPositiveFiniteSnapshotMs(cycle.end_ms) ||
+    cycle.start_ms >= cycle.end_ms ||
+    typeof cycle.refill_count !== 'number' ||
+    !Number.isInteger(cycle.refill_count) ||
+    cycle.refill_count < 0 ||
+    typeof cycle.complete !== 'boolean'
+  ) {
+    return null;
+  }
+  if (cycle.last_refill_at_ms !== undefined && cycle.last_refill_at_ms !== null) {
+    if (!isPositiveFiniteSnapshotMs(cycle.last_refill_at_ms)) return null;
+  }
+  const previousStartMs = isPositiveFiniteSnapshotMs(cycle.previous_start_ms)
+    ? cycle.previous_start_ms
+    : null;
+  const previousEndMs = isPositiveFiniteSnapshotMs(cycle.previous_end_ms)
+    ? cycle.previous_end_ms
+    : null;
+  const hasValidPreviousPair =
+    previousStartMs !== null &&
+    previousEndMs !== null &&
+    previousStartMs < previousEndMs;
+  return {
+    startMs: cycle.start_ms,
+    endMs: cycle.end_ms,
+    refillCount: cycle.refill_count,
+    complete: cycle.complete,
+    lastRefillAtMs: isPositiveFiniteSnapshotMs(cycle.last_refill_at_ms)
+      ? cycle.last_refill_at_ms
+      : null,
+    previousStartMs: hasValidPreviousPair ? previousStartMs : null,
+    previousEndMs: hasValidPreviousPair ? previousEndMs : null,
+  };
+};
+
+const snapshotForecastSegmentDefinition = (
+  segment: AccountQuotaSnapshotForecastSegment | undefined
+): AccountQuotaForecastSegmentDefinition | null => {
+  if (!segment || typeof segment !== 'object') return null;
+  if (
+    !isPositiveFiniteSnapshotMs(segment.start_ms) ||
+    !isPositiveFiniteSnapshotMs(segment.baseline_observed_at_ms) ||
+    !isPositiveFiniteSnapshotMs(segment.observed_at_ms) ||
+    typeof segment.baseline_used_percent !== 'number' ||
+    !Number.isFinite(segment.baseline_used_percent) ||
+    segment.baseline_used_percent < 0 ||
+    segment.baseline_used_percent > 100 ||
+    typeof segment.used_percent !== 'number' ||
+    !Number.isFinite(segment.used_percent) ||
+    segment.used_percent < 0 ||
+    segment.used_percent > 100 ||
+    !isForecastTransitionKind(segment.transition_kind) ||
+    typeof segment.eligible !== 'boolean'
+  ) {
+    return null;
+  }
+  return {
+    startMs: segment.start_ms,
+    baselineObservedAtMs: segment.baseline_observed_at_ms,
+    baselineUsedPercent: segment.baseline_used_percent,
+    observedAtMs: segment.observed_at_ms,
+    usedPercent: segment.used_percent,
+    transitionKind: segment.transition_kind,
+    eligible: segment.eligible,
+    reason: typeof segment.reason === 'string' ? segment.reason : '',
+  };
+};
+
 const hasUnconfirmedSnapshotCycle = (
   snapshot: AccountQuotaSnapshotWindow,
   currentCycle: AccountQuotaCycleDefinition | null
@@ -1249,6 +1339,8 @@ const hasUnconfirmedSnapshotCycle = (
     (snapshot.logical_window_id !== undefined && snapshot.logical_window_id > 0) ||
     snapshot.current_cycle !== undefined ||
     snapshot.previous_cycle !== undefined ||
+    snapshot.accounting_cycle !== undefined ||
+    snapshot.forecast_segment !== undefined ||
     (snapshot.availability !== undefined &&
       snapshot.availability !== 'unknown' &&
       !hasReliableSnapshotBoundary);
@@ -1262,13 +1354,17 @@ const hasUnconfirmedSnapshotCycle = (
   );
 };
 
-const snapshotLifecycleDefinition = (snapshot: AccountQuotaSnapshotWindow) => {
+const snapshotLifecycleDefinition = (
+  snapshot: AccountQuotaSnapshotWindow
+): Partial<AccountQuotaWindowDefinition> => {
   const hasLifecycle =
     (snapshot.logical_window_id !== undefined && snapshot.logical_window_id > 0) ||
     (snapshot.activation_generation !== undefined && snapshot.activation_generation > 0) ||
     (snapshot.availability !== undefined && snapshot.availability !== 'unknown') ||
     snapshot.current_cycle !== undefined ||
-    snapshot.previous_cycle !== undefined;
+    snapshot.previous_cycle !== undefined ||
+    snapshot.accounting_cycle !== undefined ||
+    snapshot.forecast_segment !== undefined;
   if (!hasLifecycle) return {};
   return {
     logicalWindowId: snapshot.logical_window_id,
@@ -1282,6 +1378,12 @@ const snapshotLifecycleDefinition = (snapshot: AccountQuotaSnapshotWindow) => {
     deactivatedAtMs: snapshot.deactivated_at_ms ?? null,
     currentCycle: snapshotCycleDefinition(snapshot.current_cycle),
     previousCycle: snapshotCycleDefinition(snapshot.previous_cycle),
+    ...(snapshot.accounting_cycle !== undefined
+      ? { accountingCycle: snapshotAccountingCycleDefinition(snapshot.accounting_cycle) }
+      : {}),
+    ...(snapshot.forecast_segment !== undefined
+      ? { forecastSegment: snapshotForecastSegmentDefinition(snapshot.forecast_segment) }
+      : {}),
   };
 };
 

@@ -2737,7 +2737,13 @@
     "reauth_select_oauth_entry": "此提供方存在多個 OAuth 登入入口，請在 OAuth 頁面手動選擇",
     "quota_forecast_state_recalibrating": "校準中",
     "quota_forecast_state_insufficient_evidence": "證據不足",
-    "detail_forecast_state_recalibrating": "提前重置後正在校準，暫不按百分比預測",
+    "detail_forecast_basis_segment": "依最近一段的額度消耗估算",
+    "detail_quota_refill_count": "本週期補額 {{refills}} 次，已用量含補額前消耗",
+    "detail_quota_refill_time": "最近偵測到補額：{{time}}",
+    "detail_forecast_observed": "預測依據的額度觀測：{{time}}",
+    "detail_forecast_remaining": "預估剩餘：{{cost}} / {{tokens}} Token / {{requests}} 次請求",
+    "detail_forecast_incomplete": "本期記錄不完整，僅顯示已確認的用量",
+    "detail_forecast_state_recalibrating": "正在重新校準，等待足夠的連續額度和用量資料",
     "detail_forecast_state_insufficient_evidence": "觀測證據不足或未對齊，暫不預測"
   },
   "auth_files": {

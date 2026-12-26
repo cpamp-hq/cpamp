@@ -119,8 +119,10 @@ const formatCurrentWindowRange = (
     return unconfirmedLabel;
   }
 
-  const cycleStartMs = window.cycleStartMs;
-  const cycleEndMs = window.cycleEndMs;
+  const cycleStartMs = window.accountingCycle?.complete
+    ? window.accountingCycle.startMs
+    : window.cycleStartMs;
+  const cycleEndMs = window.accountingCycle?.endMs ?? window.cycleEndMs;
   if (
     (window.windowMode === 'fixed' || window.windowMode === 'calendar') &&
     typeof cycleStartMs === 'number' &&
@@ -139,6 +141,9 @@ const formatPreviousWindowRange = (
   usage: AccountDetailWindowUsageSummary | null | undefined,
   locale: string
 ): string => {
+  if (window.accountingCycle) {
+    return formatRange(usage?.fromMs, usage?.toMs, locale);
+  }
   const scheduledStartMs = window.previousCycle?.scheduledStartMs;
   const scheduledEndMs = window.previousCycle?.scheduledEndMs;
   if (
@@ -305,9 +310,7 @@ const UsageColumn = ({
   unavailableMessage?: string;
 }): JSX.Element => {
   const explicitEmpty = usage?.matched === false && usage.syncStatus === 'empty';
-  const columnMessage = explicitEmpty
-    ? emptyMessage
-    : (unavailableMessage ?? emptyMessage);
+  const columnMessage = explicitEmpty ? emptyMessage : (unavailableMessage ?? emptyMessage);
   return (
     <div className={styles.compareColumn} data-quota-usage-period={period}>
       <div className={styles.compareColumnTitle}>{title}</div>
@@ -452,9 +455,11 @@ export const QuotaWindowCard = ({
         ? t('accounts.detail_forecast_basis_quota', {
             defaultValue: '基于 Provider 已用额度比例',
           })
-        : !q.forecast && forecastStateShortLabel
-          ? forecastStateShortLabel
-          : '';
+        : q.forecast?.basis === 'segment_delta'
+          ? t('accounts.detail_forecast_basis_segment')
+          : !q.forecast && forecastStateShortLabel
+            ? forecastStateShortLabel
+            : '';
   const forecastEmptyMessage =
     forecastStateMessage ||
     t('accounts.detail_forecast_unavailable', {
@@ -486,13 +491,14 @@ export const QuotaWindowCard = ({
     q.modelScope?.complete !== false &&
     Boolean(
       usage?.matched ||
-        (usage?.matched === false && usage.syncStatus === 'empty' && !hasUsageScopeWarning(usage))
+      (usage?.matched === false && usage.syncStatus === 'empty' && !hasUsageScopeWarning(usage))
     );
   const modelBoundaryIncomplete = resolvedMode === 'model' && q.windowMode === 'unknown';
   const modelWindowStatsUnavailable = resolvedMode === 'model' && !modelHasUsableUsage;
   const lifecycleUnavailable = q.availability === 'pending_absent' || q.availability === 'inactive';
   const reopened = q.availability === 'active' && (q.activationGeneration ?? 0) > 1;
-  const previousEndReason = q.previousCycle?.endReason ?? '';
+  const accounting = q.accountingCycle;
+  const previousEndReason = accounting?.refillCount ? '' : (q.previousCycle?.endReason ?? '');
   const hasEarlyReset = previousEndReason === 'early_reset';
   const hasProviderReset = previousEndReason === 'provider_reset';
   const hasLifecycleNotice = lifecycleUnavailable || reopened || hasEarlyReset || hasProviderReset;
@@ -605,8 +611,43 @@ export const QuotaWindowCard = ({
     </div>
   ) : null;
 
+  const incomplete = accounting?.complete === false || usage?.coverageIncomplete === true;
   const sourceMeta = (
     <div className={styles.sourceMeta}>
+      {accounting?.refillCount || q.forecastRemaining || q.forecastObservedAtMs || incomplete ? (
+        <div className={styles.meta} data-quota-accounting="true">
+          {incomplete ? (
+            <span>{t('accounts.detail_forecast_incomplete')}</span>
+          ) : accounting?.refillCount ? (
+            <span>
+              {t('accounts.detail_quota_refill_count', { refills: accounting.refillCount })}
+            </span>
+          ) : null}
+          {accounting?.lastRefillAtMs ? (
+            <span>
+              {t('accounts.detail_quota_refill_time', {
+                time: formatObservedAt(accounting.lastRefillAtMs, resolvedLocale),
+              })}
+            </span>
+          ) : null}
+          {q.forecast && q.forecastRemaining ? (
+            <span className={styles.amountLabel}>
+              {t('accounts.detail_forecast_remaining', {
+                cost: formatMoney(q.forecastRemaining.cost),
+                tokens: formatCompactNumber(q.forecastRemaining.tokens),
+                requests: formatCompactNumber(q.forecastRemaining.requests),
+              })}
+            </span>
+          ) : null}
+          {q.forecast && q.forecastObservedAtMs ? (
+            <span>
+              {t('accounts.detail_forecast_observed', {
+                time: formatObservedAt(q.forecastObservedAtMs, resolvedLocale),
+              })}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
       <div className={styles.sourceMetaMain}>
         <span className={styles.sourceMetaItem}>
           <IconDatabaseZap size={14} />

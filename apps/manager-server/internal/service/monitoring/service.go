@@ -460,24 +460,25 @@ type AccountWindowUsageResponse struct {
 }
 
 type AccountWindowUsageItem struct {
-	RequestKey        string   `json:"request_key"`
-	RowKey            string   `json:"row_key"`
-	WindowKey         string   `json:"window_key,omitempty"`
-	ProviderWindowID  string   `json:"provider_window_id"`
-	Period            string   `json:"period"`
-	FromMS            int64    `json:"from_ms"`
-	ToMS              int64    `json:"to_ms"`
-	Matched           bool     `json:"matched"`
-	TotalRequests     int64    `json:"total_requests"`
-	SuccessCalls      int64    `json:"success_calls"`
-	FailureCalls      int64    `json:"failure_calls"`
-	TotalTokens       int64    `json:"total_tokens"`
-	TotalCost         float64  `json:"total_cost"`
-	SuccessRate       *float64 `json:"success_rate"`
-	LastSeenMS        *int64   `json:"last_seen_ms"`
-	SyncStatus        string   `json:"sync_status"`
-	ScopeMatchStatus  string   `json:"scope_match_status"`
-	UnmatchedRequests int64    `json:"unmatched_requests"`
+	RequestKey         string   `json:"request_key"`
+	RowKey             string   `json:"row_key"`
+	WindowKey          string   `json:"window_key,omitempty"`
+	ProviderWindowID   string   `json:"provider_window_id"`
+	Period             string   `json:"period"`
+	FromMS             int64    `json:"from_ms"`
+	ToMS               int64    `json:"to_ms"`
+	Matched            bool     `json:"matched"`
+	TotalRequests      int64    `json:"total_requests"`
+	SuccessCalls       int64    `json:"success_calls"`
+	FailureCalls       int64    `json:"failure_calls"`
+	TotalTokens        int64    `json:"total_tokens"`
+	TotalCost          float64  `json:"total_cost"`
+	SuccessRate        *float64 `json:"success_rate"`
+	LastSeenMS         *int64   `json:"last_seen_ms"`
+	SyncStatus         string   `json:"sync_status"`
+	ScopeMatchStatus   string   `json:"scope_match_status"`
+	CoverageIncomplete bool     `json:"coverage_incomplete,omitempty"`
+	UnmatchedRequests  int64    `json:"unmatched_requests"`
 }
 
 type Summary struct {
@@ -2492,6 +2493,16 @@ func (s *Service) accountWindowUsage(ctx context.Context, req AccountWindowUsage
 		return AccountWindowUsageResponse{}, err
 	}
 
+	// Read coverage once for the union of requested ranges. Upgrade marks apply
+	// even when a projection is available; deleted raw matters only on fallback.
+	fromMS, toMS := req.Windows[0].FromMS, req.Windows[0].ToMS
+	for _, window := range req.Windows[1:] {
+		fromMS = min(fromMS, window.FromMS)
+		toMS = max(toMS, window.ToMS)
+	}
+	coverage, coverageErr := s.store.UsageArchives.RawCoverage(ctx, fromMS, toMS)
+	incomplete := accountWindowCoverageIncomplete(req.Windows, coverage, coverageErr, available)
+
 	totals, scopeResults := buildScopedAccountWindowUsageTotals(stats, req.Windows, prices)
 	items := make([]AccountWindowUsageItem, 0, len(req.Windows))
 	for index, window := range req.Windows {
@@ -2502,8 +2513,9 @@ func (s *Service) accountWindowUsage(ctx context.Context, req AccountWindowUsage
 				WindowKey: window.WindowKey, ProviderWindowID: window.ProviderWindowID,
 				Period: window.Period, FromMS: window.FromMS, ToMS: window.ToMS,
 				Matched: false, SyncStatus: "empty",
-				ScopeMatchStatus:  scopeResults[index].status,
-				UnmatchedRequests: scopeResults[index].unmatchedRequests,
+				ScopeMatchStatus:   scopeResults[index].status,
+				CoverageIncomplete: incomplete[index],
+				UnmatchedRequests:  scopeResults[index].unmatchedRequests,
 			})
 			continue
 		}
@@ -2513,24 +2525,25 @@ func (s *Service) accountWindowUsage(ctx context.Context, req AccountWindowUsage
 			successRate = &value
 		}
 		items = append(items, AccountWindowUsageItem{
-			RequestKey:        window.RequestKey,
-			RowKey:            window.RowKey,
-			WindowKey:         window.WindowKey,
-			ProviderWindowID:  window.ProviderWindowID,
-			Period:            window.Period,
-			FromMS:            window.FromMS,
-			ToMS:              window.ToMS,
-			Matched:           true,
-			TotalRequests:     total.requests,
-			SuccessCalls:      total.successCalls,
-			FailureCalls:      total.failureCalls,
-			TotalTokens:       total.totalTokens,
-			TotalCost:         total.cost,
-			SuccessRate:       successRate,
-			LastSeenMS:        nullableMSPointer(total.lastSeenMS),
-			SyncStatus:        "ready",
-			ScopeMatchStatus:  scopeResults[index].status,
-			UnmatchedRequests: scopeResults[index].unmatchedRequests,
+			RequestKey:         window.RequestKey,
+			RowKey:             window.RowKey,
+			WindowKey:          window.WindowKey,
+			ProviderWindowID:   window.ProviderWindowID,
+			Period:             window.Period,
+			FromMS:             window.FromMS,
+			ToMS:               window.ToMS,
+			Matched:            true,
+			TotalRequests:      total.requests,
+			SuccessCalls:       total.successCalls,
+			FailureCalls:       total.failureCalls,
+			TotalTokens:        total.totalTokens,
+			TotalCost:          total.cost,
+			SuccessRate:        successRate,
+			LastSeenMS:         nullableMSPointer(total.lastSeenMS),
+			SyncStatus:         "ready",
+			ScopeMatchStatus:   scopeResults[index].status,
+			CoverageIncomplete: incomplete[index],
+			UnmatchedRequests:  scopeResults[index].unmatchedRequests,
 		})
 	}
 
@@ -2538,6 +2551,33 @@ func (s *Service) accountWindowUsage(ctx context.Context, req AccountWindowUsage
 		GeneratedAtMS: time.Now().UnixMilli(),
 		Items:         items,
 	}, nil
+}
+
+// accountWindowCoverageIncomplete uses the retained day marks and, on raw
+// fallback, the enclosing span of known deleted events. The latter is
+// conservative for sparse archives because the coverage API exposes only the
+// first and last deleted timestamps, not every deletion interval.
+func accountWindowCoverageIncomplete(windows []AccountWindowUsageTarget, coverage store.UsageArchiveRawCoverage, coverageErr error, projectionAvailable bool) []bool {
+	incomplete := make([]bool, len(windows))
+	for i, window := range windows {
+		if coverageErr != nil {
+			incomplete[i] = true
+			continue
+		}
+		if !projectionAvailable && coverage.RawDeletedEventCount > 0 &&
+			window.FromMS <= coverage.MaxDeletedTimestampMS && window.ToMS > coverage.MinDeletedTimestampMS {
+			incomplete[i] = true
+			continue
+		}
+		for _, day := range coverage.IncompleteDays {
+			start, err := time.Parse("2006-01-02", day.Day)
+			if err != nil || (window.FromMS < start.AddDate(0, 0, 1).UnixMilli() && window.ToMS > start.UnixMilli()) {
+				incomplete[i] = true
+				break
+			}
+		}
+	}
+	return incomplete
 }
 
 func (s *Service) HeaderSnapshots(ctx context.Context, req HeaderSnapshotsRequest) (HeaderSnapshotsResponse, error) {

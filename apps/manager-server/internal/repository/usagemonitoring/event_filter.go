@@ -161,7 +161,11 @@ func eventFilterConditions(filter AnalyticsFilter, prefix string, projected bool
 	credentialExpr := fmt.Sprintf("coalesce(nullif(%sauth_file_snapshot, ''), nullif(%sauth_index, ''), nullif(%ssource_hash, ''), nullif(%ssource, ''), '-')", prefix, prefix, prefix, prefix)
 	addInCondition(credentialExpr, filter.CredentialIDs)
 	if len(filter.CredentialScopes) > 0 {
-		conditions, args = filter.CredentialScopes.AppendEventConditions(prefix, conditions, args)
+		if projected {
+			conditions, args = filter.CredentialScopes.AppendProjectedEventConditions(prefix, conditions, args)
+		} else {
+			conditions, args = filter.CredentialScopes.AppendEventConditions(prefix, conditions, args)
+		}
 	} else {
 		addInCondition(column("auth_file_snapshot"), filter.AuthFiles)
 		addInCondition(column("auth_index"), filter.AuthIndices)

@@ -361,6 +361,7 @@ export function useMonitoringData({
   activeDataTab = 'realtime',
   language,
   suspendAnalytics = false,
+  paused = false,
 }: UseMonitoringDataParams): UseMonitoringDataReturn {
   const currentScopeKey = connectionScopeKey ?? null;
   const metaSwrScopeKey = useMemo(
@@ -727,6 +728,8 @@ export function useMonitoringData({
     filters: analyticsFilters,
     include: analyticsInclude,
     throttleMs: 1_000,
+    paused,
+    resumeRevalidateMode: 'manual',
   });
   const filterSelectorsInclude = useMemo(() => buildMonitoringFilterSelectorsInclude(), []);
   const filterSelectorsScopeKey = useMemo(
@@ -748,7 +751,16 @@ export function useMonitoringData({
     searchApiKeyHash,
     include: filterSelectorsInclude,
     throttleMs: 1_000,
+    paused,
+    resumeRevalidateMode: 'manual',
   });
+  const refreshMainAnalytics = analytics.refresh;
+  const refreshFilterSelectorsAnalytics = filterSelectorsAnalytics.refresh;
+  const refreshInvalidatedAnalytics = useCallback(async () => {
+    // Ignore age on warm re-entry, but bypass the throttle for explicitly invalidated data.
+    const options = { skipIfFresh: true, staleTimeMs: Number.POSITIVE_INFINITY, force: true };
+    await Promise.all([refreshMainAnalytics(options), refreshFilterSelectorsAnalytics(options)]);
+  }, [refreshFilterSelectorsAnalytics, refreshMainAnalytics]);
   const analyticsData = analytics.data;
   const currentAnalyticsData = analytics.dataStale ? null : analyticsData;
   const currentFilterSelectorsData = filterSelectorsAnalytics.dataStale
@@ -1305,6 +1317,7 @@ export function useMonitoringData({
     isTransitioningScope: analytics.dataStale,
     hasPresentationSnapshot: presentationResolution.hasPresentationSnapshot,
     refreshMeta,
+    refreshInvalidatedAnalytics,
     loadMoreEvents,
   };
 }

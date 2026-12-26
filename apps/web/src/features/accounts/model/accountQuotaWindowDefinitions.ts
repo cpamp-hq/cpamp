@@ -56,6 +56,7 @@ export interface AccountQuotaCycleDefinition {
   endReason: string;
   parentCycleId: number | null;
   forecastEligible: boolean;
+  historyOnly?: boolean;
 }
 
 export interface AccountQuotaWindowDefinition {
@@ -251,6 +252,49 @@ export const isInclusiveStartForecastSegment = (
 
 const isReliableBoundary = (accuracy: AccountQuotaBoundaryAccuracy) =>
   accuracy === 'exact' || accuracy === 'derived';
+
+export const hasReliablePreviousCycleRange = (
+  cycle: AccountQuotaCycleDefinition | null | undefined
+): cycle is AccountQuotaCycleDefinition & { actualEndMs: number } =>
+  Boolean(
+    cycle &&
+      isReliableBoundary(cycle.boundaryAccuracy) &&
+      isPositiveFiniteMs(cycle.actualStartMs) &&
+      isPositiveFiniteMs(cycle.actualEndMs) &&
+      cycle.actualStartMs < cycle.actualEndMs
+  );
+
+export const resolveAccountingPreviousUsageRange = (
+  accountingCycle: AccountQuotaAccountingCycleDefinition | null | undefined,
+  currentCycle: AccountQuotaCycleDefinition | null | undefined,
+  previousCycle: AccountQuotaCycleDefinition | null | undefined
+): { fromMs: number; toMs: number; historyOnly: boolean } | null => {
+  const accountingCycleObj = isValidAccountingCycle(accountingCycle) ? accountingCycle : null;
+  const accountingConsistentForPrevious =
+    accountingCycleObj !== null &&
+    (currentCycle == null ||
+      currentCycle.scheduledEndMs === null ||
+      Math.abs(accountingCycleObj.endMs - currentCycle.scheduledEndMs) <=
+        QUOTA_BOUNDARY_JITTER_MS);
+  if (!accountingConsistentForPrevious) {
+    return null;
+  }
+  if (hasValidAccountingPreviousRange(accountingCycleObj)) {
+    return {
+      fromMs: accountingCycleObj.previousStartMs,
+      toMs: accountingCycleObj.previousEndMs,
+      historyOnly: false,
+    };
+  }
+  if (previousCycle?.historyOnly === true && hasReliablePreviousCycleRange(previousCycle)) {
+    return {
+      fromMs: previousCycle.actualStartMs,
+      toMs: previousCycle.actualEndMs,
+      historyOnly: true,
+    };
+  }
+  return null;
+};
 
 const hasLifecycleEvidence = (definition: AccountQuotaWindowDefinition): boolean =>
   definition.availability !== undefined ||
@@ -513,32 +557,21 @@ export const buildAccountQuotaUsageRanges = (
     }
 
     if (hasAccountingCycleField) {
-      const accountingConsistentForPrevious =
-        accountingCycleObj !== null &&
-        (currentCycle === null ||
-          currentCycle.scheduledEndMs === null ||
-          Math.abs(accountingCycleObj.endMs - currentCycle.scheduledEndMs) <=
-            QUOTA_BOUNDARY_JITTER_MS);
-      if (
-        accountingConsistentForPrevious &&
-        hasValidAccountingPreviousRange(accountingCycleObj)
-      ) {
+      const previousRange = resolveAccountingPreviousUsageRange(
+        definition.accountingCycle,
+        currentCycle,
+        definition.previousCycle
+      );
+      if (previousRange) {
         ranges.push({
           period: 'previous',
-          fromMs: accountingCycleObj.previousStartMs,
-          toMs: accountingCycleObj.previousEndMs,
+          fromMs: previousRange.fromMs,
+          toMs: previousRange.toMs,
         });
       }
     } else {
       const previousCycle = definition.previousCycle;
-      if (
-        previousCycle &&
-        isReliableBoundary(previousCycle.boundaryAccuracy) &&
-        Number.isFinite(previousCycle.actualStartMs) &&
-        typeof previousCycle.actualEndMs === 'number' &&
-        Number.isFinite(previousCycle.actualEndMs) &&
-        previousCycle.actualStartMs < previousCycle.actualEndMs
-      ) {
+      if (hasReliablePreviousCycleRange(previousCycle)) {
         ranges.push({
           period: 'previous',
           fromMs: previousCycle.actualStartMs,

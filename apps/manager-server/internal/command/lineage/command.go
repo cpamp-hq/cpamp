@@ -58,7 +58,7 @@ func IsHelp(err error) bool {
 	return errors.Is(err, flag.ErrHelp)
 }
 
-// Run executes `cpamp lineage <discover|link|list|rebind|unlink> [flags]`.
+// Run executes cpamp lineage subcommands.
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer) (runErr error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -81,10 +81,12 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) (runErr e
 	}()
 	if len(args) == 0 {
 		writeUsage(stderr)
-		return fmt.Errorf("%w: subcommand is required (discover, link, list, rebind, unlink)", ErrUsage)
+		return fmt.Errorf("%w: subcommand is required (discover, link, list, rebind, unlink, history)", ErrUsage)
 	}
 
 	switch args[0] {
+	case "history":
+		return runHistory(ctx, args[1:], stdout, stderr)
 	case "discover":
 		return runDiscover(ctx, args[1:], stdout, stderr)
 	case "link":
@@ -106,7 +108,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) (runErr e
 				return err
 			}
 			writeUsage(stderr)
-			return fmt.Errorf("%w: subcommand is required (discover, link, list, rebind, unlink)", ErrUsage)
+			return fmt.Errorf("%w: subcommand is required (discover, link, list, rebind, unlink, history)", ErrUsage)
 		}
 		writeUsage(stderr)
 		return fmt.Errorf("%w: unknown subcommand %q", ErrUsage, args[0])
@@ -149,6 +151,9 @@ func runHelp(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("%w: help accepts at most one subcommand name", ErrUsage)
 	}
 	switch args[0] {
+	case "history":
+		writeHistoryUsage(stdout)
+		return nil
 	case "discover":
 		writeDiscoverUsage(stdout)
 		return nil
@@ -173,6 +178,7 @@ func runHelp(args []string, stdout, stderr io.Writer) error {
 func writeUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "Usage: cpamp lineage <subcommand> [flags]")
 	_, _ = fmt.Fprintln(w, "Subcommands:")
+	_, _ = fmt.Fprintln(w, "  history  List history-only candidates or revoke a decision offline (--revoke ID --revision N).")
 	_, _ = fmt.Fprintln(w, "  discover [--db-path PATH | --target DIR] [--provider P] [--file NAME] [--include-ineligible] [--json]")
 	_, _ = fmt.Fprintln(w, "           Inspect credential lineage candidates read-only (safe while Manager Server is running).")
 	_, _ = fmt.Fprintln(w, "  link     [--db-path PATH | --target DIR] [--provider P --old-auth-index IDX --old-file NAME --new-auth-index IDX --new-file NAME]")

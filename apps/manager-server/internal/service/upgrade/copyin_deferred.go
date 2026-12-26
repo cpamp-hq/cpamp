@@ -166,6 +166,9 @@ var deferredTableClassifications = map[string]deferredTableClass{
 	// v2-only operation audit; never copied from a 1.x source.
 	"upgrade_credential_runtime_rebinds":     deferredTableV2Only,
 	"upgrade_credential_runtime_rebind_runs": deferredTableV2Only,
+	"upgrade_credential_history_links":       deferredTableV2Only,
+	"upgrade_credential_autolink_runs":       deferredTableV2Only,
+	"upgrade_credential_autolink_candidates": deferredTableV2Only,
 }
 
 func classifyDeferredSourceTable(name string) (deferredTableClass, bool) {

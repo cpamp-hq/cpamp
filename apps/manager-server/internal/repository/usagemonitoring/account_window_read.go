@@ -32,8 +32,9 @@ func (r *repository) LoadAccountWindowStats(ctx context.Context, windows []Accou
 	if err != nil {
 		return nil, state, false, err
 	}
+	ordinary, history := usageevent.SplitHistoryAccountWindows(windows)
 	grouped := make(usageevent.AccountWindowStatsAccumulator)
-	for batch := range slices.Chunk(usageevent.CoalesceLineageAccountWindows(windows), usageevent.AccountWindowTargetBatchSize) {
+	for batch := range slices.Chunk(usageevent.CoalesceLineageAccountWindows(ordinary), usageevent.AccountWindowTargetBatchSize) {
 		if dailyAvailable {
 			if err := mergeStoredAccountWindowStats(ctx, tx, revision, batch, grouped); err != nil {
 				return nil, state, false, err
@@ -42,6 +43,9 @@ func (r *repository) LoadAccountWindowStats(ctx context.Context, windows []Accou
 		if err := mergeProjectedAccountWindowStats(ctx, tx, batch, state.CoverageEventID, projectionComplete, statsState.CoverageEventID, dailyAvailable, grouped); err != nil {
 			return nil, state, false, err
 		}
+	}
+	if err := usageevent.MergeHistoryAccountWindowStats(ctx, tx, history, ordinary, grouped); err != nil {
+		return nil, state, false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, state, false, err

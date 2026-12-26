@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import type { TFunction } from 'i18next';
 import iconAntigravity from '@/assets/icons/antigravity.svg';
 import iconClaude from '@/assets/icons/claude.svg';
@@ -503,11 +503,9 @@ export function CredentialHistoryPanel({
   const startItem = totalCount === 0 ? 0 : startIndex + 1;
   const endItem = totalCount === 0 ? 0 : Math.min(startIndex + pageSize, totalCount);
 
-  useEffect(() => {
-    if (currentPage !== safeCurrentPage) {
-      setCurrentPage(safeCurrentPage);
-    }
-  }, [currentPage, safeCurrentPage]);
+  if (currentPage !== safeCurrentPage) {
+    setCurrentPage(safeCurrentPage);
+  }
 
   const isMutating = pendingAction !== null;
   const isInitialLoading = !unavailable && loading && !status && !loadError;

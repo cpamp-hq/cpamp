@@ -148,6 +148,20 @@ describe('AiProvidersClaudeEditLayout fingerprint save verification', () => {
     mocks.createClaudeConfig.mockResolvedValue(undefined);
   });
 
+  it('keeps a credential-bearing proxy out of a failed save notification', async () => {
+    const proxyUrl = 'http://fixture-user:fixture-password@relay.example:8080';
+    mocks.updateClaudeConfig.mockRejectedValueOnce(Object.assign(new Error(proxyUrl), { status: 400 }));
+    await renderEditor();
+    await patchForm({ proxyUrl });
+    await save();
+
+    expect(mocks.updateClaudeConfig).toHaveBeenCalledWith(
+      expect.objectContaining({ apiKey: 'key' }),
+      expect.objectContaining({ proxyUrl })
+    );
+    expect(notifications('error')).toEqual([['notification.update_failed: HTTP 400', 'error']]);
+  });
+
   it('confirms Default → CLI against the persisted raw /config without any auth-index', async () => {
     mocks.readBack.mockResolvedValue({
       claudeApiKeys: [

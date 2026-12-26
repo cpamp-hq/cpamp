@@ -1083,7 +1083,10 @@
     "model_prices": "模型價格",
     "provider_models": "提供商模型",
     "usage_maintenance": "用量維護",
-    "usage_maintenance_short": "維護"
+    "usage_maintenance_short": "維護",
+    "group_labs": "實驗室",
+    "labs_settings": "實驗室設定",
+    "labs_settings_short": "設定"
   },
   "account_actions": {
     "eyebrow": "帳號異常",
@@ -7152,5 +7155,290 @@
     "end_label": "結束時間",
     "error_required": "請選擇開始和結束時間。",
     "error_invalid": "結束時間必須晚於開始時間。"
+  },
+  "labs": {
+    "loading": "正在載入實驗室狀態…",
+    "saving": "儲存中…",
+    "state_on": "已開啟",
+    "state_off": "已關閉",
+    "toggle_aria": "切換 {{name}}",
+    "confirm_enable_title": "確認啟用 {{name}}？",
+    "confirm_enable_message": "此實驗功能為可選項，可隨時在實驗室設定中關閉。",
+    "confirm_enable_action": "啟用實驗",
+    "unavailable": {
+      "title": "實驗室僅在完整 Web 控制台可用",
+      "description": "實驗功能由已認證的 Full Web Manager 控制台統一管理。"
+    },
+    "control_bar": {
+      "status_ready": "實驗室就緒",
+      "status_error": "無法載入實驗室狀態",
+      "status_summary": "已生效 {{active}} / {{total}}"
+    },
+    "catalog": {
+      "title": "內建實驗功能",
+      "subtitle": "每項實驗獨立控制，並由 Manager Server 統一評估有效狀態。"
+    },
+    "empty": {
+      "title": "目前尚無內建實驗功能",
+      "description": "目前版本未註冊預設實驗功能。後續納入官方內建實驗後將顯示於此，預設保持關閉直到你手動開啟。",
+      "principle_independent_title": "單功能獨立控制",
+      "principle_independent_desc": "不設實驗室總開關，每項實驗獨立啟停，不改寫閘道核心設定。",
+      "principle_lifecycle_title": "清楚的生命週期階段",
+      "principle_lifecycle_desc": "每項實驗標明實驗／測試／穩定／棄用階段，並顯示伺服器核驗的可用性原因。",
+      "principle_exit_title": "可退出與零自動遙測",
+      "principle_exit_desc": "關閉後立即移除側欄選單並守衛深連結，不破壞既有業務資料，也不會自動上傳日誌或遙測。"
+    },
+    "lifecycle": {
+      "experimental": "實驗中",
+      "beta": "測試版",
+      "stable": "穩定",
+      "deprecated": "已棄用"
+    },
+    "kind": {
+      "page": "獨立頁面",
+      "embedded": "局部嵌入",
+      "background": "背景能力",
+      "composite": "頁面與嵌入"
+    },
+    "status": {
+      "effective": "已生效",
+      "disabled": "已關閉",
+      "needs_config": "待設定",
+      "blocked": "未生效",
+      "unsupported": "目前不支援"
+    },
+    "orthogonal": {
+      "supported": "支援",
+      "enabled": "開關",
+      "configured": "設定",
+      "effective": "生效",
+      "runtime": "執行態",
+      "revision": "修訂 #{{revision}}"
+    },
+    "runtime": {
+      "stopped": "已停止",
+      "running": "執行中",
+      "degraded": "已降級",
+      "unknown": "未知"
+    },
+    "actions": {
+      "open_feature": "前往使用",
+      "submit_feedback": "提交回饋"
+    },
+    "notifications": {
+      "enabled": "已開啟 {{name}}。",
+      "disabled": "已關閉 {{name}}。"
+    },
+    "errors": {
+      "load_failed": "無法從 Manager Server 取得實驗室功能狀態。",
+      "toggle_failed": "更新實驗狀態失敗，請重試。",
+      "revision_conflict_refreshed": "此實驗在其他工作階段中被並行修改，已自動重新載入最新伺服器狀態，請核對後再操作。",
+      "revision_conflict_refresh_failed": "此實驗在其他工作階段中被並行修改，且自動重新載入最新狀態失敗，請手動重新整理後重試。",
+      "precondition_required": "請先完成控制台初始化或升級後再修改實驗室設定。"
+    },
+    "feedback": {
+      "modal_title": "回饋範本：{{name}}",
+      "privacy_notice": "不會自動上傳任何資料。複製或前往 GitHub Issue 前可先檢查以下去敏範本內容。",
+      "copy_template": "複製範本",
+      "copied_short": "已複製",
+      "copied": "去敏回饋範本已複製到剪貼簿。",
+      "copy_failed": "自動複製失敗，請手動選取並複製文字。",
+      "open_github": "前往 GitHub 提交"
+    },
+    "gate": {
+      "unavailable_title": "實驗功能目前不可用",
+      "unavailable_description": "目前控制台工作階段中此實驗頁面尚未生效。",
+      "load_error_title": "無法核驗實驗狀態",
+      "load_error_description": "控制台暫時無法從 Manager Server 讀取權威實驗室狀態。",
+      "render_error_title": "實驗頁面算繪異常",
+      "render_error_description": "此實驗檢視發生錯誤，已與控制台其他頁面隔離。",
+      "unknown_title": "找不到此實驗功能",
+      "unknown_description": "目前版本未註冊此實驗功能。",
+      "unsupported_title": "目前部署不支援 {{name}}",
+      "unsupported_description": "目前 Manager Server 執行環境不支援啟用此實驗功能。",
+      "disabled_title": "{{name}} 目前已關閉",
+      "disabled_description": "請前往實驗室設定開啟此實驗後再存取其頁面。",
+      "unconfigured_title": "{{name}} 尚需完成設定",
+      "unconfigured_description": "請在實驗室設定中檢查前置設定需求後再開啟。",
+      "badge_unknown": "未註冊",
+      "badge_unsupported": "不支援",
+      "badge_disabled": "已關閉",
+      "badge_unconfigured": "未設定",
+      "badge_unavailable": "不可用",
+      "go_to_settings": "前往實驗室設定"
+    },
+    "chunk_error": {
+      "title": "無法載入實驗室檢視",
+      "description": "實驗室頁面資源載入失敗。其他控制台工作區與草稿皆已保留，請重試或重新整理頁面。"
+    },
+    "proxy_directory": {
+      "title": "代理目錄",
+      "short_title": "代理",
+      "description": "維護可重複使用的代理項目，支援加密憑證與手動交握檢測。",
+      "data_exit_note": "值複製模式：選取項目只會將代理值複製到表單中，不會建立即時繫結。關閉此實驗、編輯或刪除項目都不會覆寫已儲存的閘道、供應商或憑證設定。",
+      "loading": "正在載入代理目錄…",
+      "unavailable": {
+        "title": "代理目錄不可用",
+        "description": "請在完整 Web 控制台的實驗室設定中開啟代理目錄，以管理可重複使用的代理項目。"
+      },
+      "notice": {
+        "value_fill": "僅值複製模式：選取代理只會複製其位址（不會繫結項目）。編輯、停用或刪除項目都不會修改已儲存的閘道、供應商或憑證設定。",
+        "credentials_scope": "含驗證資訊的項目會加密儲存，且僅可用於供應商與憑證，不可用於全域代理設定。",
+        "probe_scope": "手動檢測僅執行代理交握，不會造訪目標站點，並封鎖連結本地及雲端中繼資料位址。"
+      },
+      "control": {
+        "status_summary": "已啟用 {{enabled}} / 共 {{total}} · 修訂 #{{revision}}",
+        "status_error": "無法載入代理目錄",
+        "add_action": "新增代理",
+        "search_placeholder": "依名稱、主機、標籤或群組搜尋…",
+        "search_aria": "搜尋代理項目",
+        "clear_search": "清除搜尋",
+        "filter_compat_all": "全部範圍",
+        "filter_compat_global": "相容全域",
+        "filter_compat_credentials": "僅憑證",
+        "filter_status_all": "全部狀態",
+        "filter_status_enabled": "已啟用",
+        "filter_status_disabled": "已停用",
+        "filter_tag_all": "全部標籤",
+        "filter_tag_aria": "依標籤篩選",
+        "clear_filters": "清除篩選"
+      },
+      "empty": {
+        "title": "尚無代理項目",
+        "description": "新增可重複使用的 HTTP、HTTPS、SOCKS5 或 SOCKS5H 代理，方便填入全域、供應商或憑證設定。",
+        "filtered_title": "找不到符合的代理項目",
+        "filtered_description": "請調整搜尋關鍵字或篩選條件以查看更多項目。"
+      },
+      "badges": {
+        "enabled": "已啟用",
+        "disabled": "已停用",
+        "global_compatible": "相容全域",
+        "credentials_only": "僅限供應商與憑證",
+        "fallback_group": "群組：{{group}}"
+      },
+      "item": {
+        "toggle_aria": "切換 {{name}}",
+        "test_action": "測試交握",
+        "testing": "檢測中…",
+        "edit_action": "編輯",
+        "delete_action": "刪除",
+        "probe_reachable": "可達 · {{latency}} ms",
+        "probe_unreachable": "無法連線（{{reason}}）· {{latency}} ms",
+        "probe_tested_at": "檢測於 {{time}}"
+      },
+      "modal": {
+        "create_title": "新增代理項目",
+        "edit_title": "編輯代理項目",
+        "paste_label": "貼上完整代理 URL 快速填入",
+        "paste_placeholder": "http://user:pass@proxy.example.com:8080",
+        "paste_hint": "輸入內容會遮蔽顯示，並在解析後立即清空。",
+        "parse_action": "解析",
+        "parsed_notice": "URL 已解析，貼上欄位已清空。",
+        "parsed_with_creds_notice": "URL 與憑證已解析，貼上欄位已清空。",
+        "name_label": "名稱",
+        "name_placeholder": "例如：東京住宅代理",
+        "scheme_label": "通訊協定",
+        "host_label": "主機",
+        "host_placeholder": "proxy.example.com 或 203.0.113.10",
+        "port_label": "連接埠",
+        "port_placeholder": "1080",
+        "cred_mode_label": "憑證",
+        "cred_mode_none": "無憑證",
+        "cred_mode_keep": "保留現有憑證",
+        "cred_mode_replace": "取代憑證",
+        "cred_mode_set": "設定憑證",
+        "cred_mode_clear": "清除憑證",
+        "cred_scope_warning": "含憑證的項目會加密儲存，且僅可用於供應商與憑證，不可用於全域代理設定。",
+        "endpoint_change_creds_required": "你已變更通訊協定、主機或連接埠。請選擇「取代憑證」或「清除憑證」，避免將已儲存的憑證傳送到其他目的地。",
+        "username_label": "使用者名稱",
+        "username_placeholder": "輸入使用者名稱",
+        "password_label": "密碼",
+        "password_placeholder": "輸入密碼（選填）",
+        "tags_label": "標籤",
+        "tags_placeholder": "us, residential, backup",
+        "tags_hint": "多個標籤請以逗號分隔。",
+        "fallback_group_label": "備援群組",
+        "fallback_group_placeholder": "例如：primary-egress",
+        "note_label": "備註",
+        "note_placeholder": "選填的說明或用途備註",
+        "enabled_label": "啟用",
+        "save_create": "新增代理",
+        "save_edit": "儲存變更"
+      },
+      "delete_modal": {
+        "title": "刪除代理項目",
+        "message": "確定要刪除 {{name}}（{{url}}）？已儲存的代理設定將保持不變。",
+        "confirm": "刪除"
+      },
+      "notifications": {
+        "created": "已新增代理 {{name}}。",
+        "updated": "已更新代理 {{name}}。",
+        "deleted": "已刪除代理 {{name}}。",
+        "enabled": "已啟用代理 {{name}}。",
+        "disabled": "已停用代理 {{name}}。",
+        "conflict_refreshed": "代理目錄已在其他位置被修改，已自動重新載入最新項目，請核對後再重試。",
+        "conflict_refresh_failed": "代理目錄已在其他位置被修改，且重新載入最新項目失敗，請重新整理後再重試。"
+      },
+      "validation": {
+        "name_required": "請輸入代理項目名稱。",
+        "paste_empty": "請先貼上完整的代理 URL 再進行解析。",
+        "invalid_scheme": "不支援的通訊協定，請使用 http、https、socks5 或 socks5h。",
+        "invalid_url": "請輸入有效的代理 URL，不可包含路徑、查詢參數、片段、空白或控制字元。",
+        "invalid_host": "請輸入有效主機名稱或 IP，不可包含內嵌憑證、空白或控制字元。",
+        "invalid_port": "請輸入 1 到 65535 之間的明確連接埠號。",
+        "credentials_required": "儲存前請輸入憑證。",
+        "username_required_for_password": "填寫密碼時必須同時填寫使用者名稱。",
+        "endpoint_change_requires_cred_action": "端點已變更，儲存前請選擇「取代憑證」或「清除憑證」。"
+      },
+      "errors": {
+        "lab_feature_disabled": "代理目錄目前已關閉，請先在實驗室設定中開啟。",
+        "lab_revision_conflict": "代理目錄已在其他工作階段中修改，請重新載入最新狀態後重試。",
+        "invalid_proxy_directory_item": "代理項目內容無效，請檢查各欄位後重試。",
+        "proxy_directory_full": "代理目錄項目數量已達上限。",
+        "proxy_directory_item_not_found": "找不到該代理項目。",
+        "proxy_directory_item_disabled": "該代理項目已停用，無法使用。",
+        "proxy_directory_credentials_unavailable": "已儲存的代理憑證無法解密或不可用。",
+        "proxy_directory_test_busy": "目前已有交握檢測正在進行，請稍後重試。",
+        "invalid_lab_request": "要求格式無效。",
+        "request_body_too_large": "要求內容過大。",
+        "unsupported_media_type": "不支援的要求內容類型。",
+        "labs_unavailable": "目前工作階段中實驗室介面不可用。",
+        "load_failed": "載入代理目錄項目失敗。",
+        "save_failed": "儲存代理項目失敗。",
+        "delete_failed": "刪除代理項目失敗。",
+        "test_failed": "執行代理交握檢測失敗。",
+        "resolve_failed": "解析所選代理值失敗。"
+      },
+      "probe_errors": {
+        "destination_blocked": "連結本地、雲端中繼資料或不可路由位址已被封鎖。",
+        "dns_failed": "DNS 解析失敗",
+        "connect_failed": "連線失敗",
+        "tls_failed": "TLS 交握失敗",
+        "handshake_failed": "代理交握失敗",
+        "authentication_failed": "代理驗證失敗",
+        "timeout": "連線逾時",
+        "unknown": "未知錯誤"
+      },
+      "combobox": {
+        "open_picker": "選擇代理",
+        "open_picker_aria": "開啟代理選擇器",
+        "search_placeholder": "搜尋代理目錄…",
+        "search_aria": "搜尋代理選擇器",
+        "quick_group": "快捷選項",
+        "directory_group": "代理目錄",
+        "direct_label": "direct",
+        "direct_desc": "略過代理並直接連線。",
+        "clear_global_label": "清空（跟隨全域）",
+        "clear_global_desc": "移除目前覆寫並繼承全域代理設定。",
+        "matched_badge": "已符合：{{name}}",
+        "loading": "正在載入代理…",
+        "resolving": "正在解析代理值…",
+        "empty": "找不到符合的代理項目。",
+        "credentials_not_allowed": "包含憑證（僅限供應商與憑證）",
+        "has_credentials": "已加密憑證",
+        "refresh": "重新整理",
+        "close": "關閉"
+      }
+    }
   }
 }

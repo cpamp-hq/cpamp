@@ -2,6 +2,7 @@ import { createElement, type ReactNode } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { OpenAIFormState } from '@/components/providers/types';
+import { createHostProxySlotFixture, SELECTED_PROXY } from '@/features/labs/hostProxySlotFixture';
 
 const mocks = vi.hoisted(() => ({
   context: null as unknown,
@@ -114,6 +115,7 @@ import { AiProvidersOpenAIEditPage } from './AiProvidersOpenAIEditPage';
 
 type EditorContext = {
   form: OpenAIFormState;
+  globalProxyUrl?: string;
   setForm: typeof mocks.setForm;
   testModel: string;
   setTestModel: typeof mocks.setTestModel;
@@ -238,6 +240,34 @@ describe('AiProvidersOpenAIEditPage keyless connectivity', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
   });
+  it('updates only the selected OpenAI key proxy and retains both row drafts across toggles', async () => {
+    const fixture = createHostProxySlotFixture();
+    const context = buildContext([
+      { apiKey: 'first', proxyUrl: 'http://first.example:8080' },
+      { apiKey: 'second', proxyUrl: 'http://second.example:8080' },
+    ]);
+    mocks.context = context;
+    const page = <fixture.Harness><AiProvidersOpenAIEditPage /></fixture.Harness>;
+    let renderer!: ReactTestRenderer;
+    await act(async () => { renderer = create(page); });
+    const proxyInputs = () => renderer.root.findAllByType('input').filter((node) => node.props.placeholder === 'ai_providers.openai_proxy_placeholder');
+    expect(proxyInputs().map((node) => node.props.value)).toEqual(['http://first.example:8080', 'http://second.example:8080']);
+    expect(fixture.load).not.toHaveBeenCalled();
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'proxy-slot-toggle' }).props.onClick());
+    const slots = renderer.root.findAllByProps({ 'data-testid': 'proxy-slot-select' });
+    expect(slots.map((slot) => slot.props['data-value'])).toEqual(['http://first.example:8080', 'http://second.example:8080']);
+    expect(slots[1].props['data-credentials']).toBe('true');
+    expect(slots[1].props['data-empty-fallback']).toBe('true');
+    await act(async () => slots[1].props.onClick());
+    expect(context.form.apiKeyEntries.map((entry) => entry.proxyUrl)).toEqual(['http://first.example:8080', SELECTED_PROXY]);
+    await act(async () => renderer.update(<fixture.Harness><AiProvidersOpenAIEditPage /></fixture.Harness>));
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'proxy-slot-toggle' }).props.onClick());
+    expect(proxyInputs().map((node) => node.props.value)).toEqual(['http://first.example:8080', SELECTED_PROXY]);
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'proxy-slot-toggle' }).props.onClick());
+    expect(renderer.root.findAllByProps({ 'data-testid': 'proxy-slot-select' }).map((slot) => slot.props['data-value'])).toEqual(['http://first.example:8080', SELECTED_PROXY]);
+    await act(async () => renderer.unmount());
+  });
+
 
   it.each([
     'gpt-6.1-terra',
@@ -897,5 +927,82 @@ describe('AiProvidersOpenAIEditPage keyless connectivity', () => {
       max_completion_tokens: 128,
     });
     act(() => customRenderer.unmount());
+  });
+
+  it('sanitizes row error status messages for credential-bearing proxies and preserves 400 retry', async () => {
+    const sentinel = 'STUB_SENTINEL_OPENAI_PROXY';
+    const credProxy = `http://user:${sentinel}@proxy.example:8080`;
+    const context = buildContext([{ apiKey: 'test-key', proxyUrl: credProxy }]);
+    context.form.modelEntries = [{ name: 'gpt-6.1-sol', alias: '' }];
+    context.availableModels = ['gpt-6.1-sol'];
+    context.testModel = 'gpt-6.1-sol';
+    mocks.context = context;
+
+    mocks.apiCallRequest.mockResolvedValueOnce({
+      statusCode: 401,
+      hasStatusCode: true,
+      header: {},
+      body: { error: { message: `proxyconnect ${sentinel}` } },
+      bodyText: `proxyconnect ${sentinel}`,
+    });
+    const errorRenderer = renderPage();
+    await act(async () => {
+      await findSingleTestButton(errorRenderer)?.props.onClick();
+    });
+    expect(mocks.setDraftKeyTestStatus).toHaveBeenLastCalledWith(0, {
+      status: 'error',
+      message: 'HTTP 401',
+    });
+    expect(JSON.stringify(mocks.setDraftKeyTestStatus.mock.calls)).not.toContain(sentinel);
+    act(() => errorRenderer.unmount());
+
+    mocks.apiCallRequest
+      .mockResolvedValueOnce({
+        statusCode: 400,
+        hasStatusCode: true,
+        header: {},
+        body: { error: { message: "Unknown parameter 'max_completion_tokens'" } },
+        bodyText: '',
+      })
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        hasStatusCode: true,
+        header: {},
+        body: {},
+        bodyText: '{}',
+      });
+    const retryRenderer = renderPage();
+    await act(async () => {
+      await findSingleTestButton(retryRenderer)?.props.onClick();
+    });
+    expect(mocks.apiCallRequest).toHaveBeenCalledTimes(3);
+    expect(mocks.setDraftKeyTestStatus).toHaveBeenLastCalledWith(0, {
+      status: 'success',
+      message: '',
+    });
+    act(() => retryRenderer.unmount());
+  });
+
+  it('sanitizes errors when inheriting a credential-bearing global proxy', async () => {
+    const sentinel = 'STUB_SENTINEL_OPENAI_GLOBAL';
+    const context = buildContext([{ apiKey: 'test-key' }]);
+    context.globalProxyUrl = `socks5://user:${sentinel}@global.example:1080`;
+    mocks.context = context;
+    mocks.apiCallRequest.mockRejectedValueOnce(
+      Object.assign(new Error(`dial tcp ${sentinel}`), {
+        code: 'ECONNREFUSED',
+        cause: new Error(sentinel),
+      })
+    );
+    const renderer = renderPage();
+    await act(async () => {
+      await findSingleTestButton(renderer)?.props.onClick();
+    });
+    expect(mocks.setDraftKeyTestStatus).toHaveBeenLastCalledWith(0, {
+      status: 'error',
+      message: 'ai_providers.openai_test_failed (ECONNREFUSED)',
+    });
+    expect(JSON.stringify(mocks.setDraftKeyTestStatus.mock.calls)).not.toContain(sentinel);
+    act(() => renderer.unmount());
   });
 });

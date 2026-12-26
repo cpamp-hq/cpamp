@@ -56,6 +56,48 @@ describe('canonical Full Web Public API transport', () => {
     );
   });
 
+  it('uses a JSON DELETE CAS body on the canonical origin', async () => {
+    browserOrigin();
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ revision: 5, items: [] }));
+    const client = createPublicApiClient(() => context, transport);
+    const resource = 'labs/proxy-directory/items/item-id';
+    await expect(client.delete?.(resource, { expected_revision: 4 }, credential)).resolves.toEqual({
+      revision: 5,
+      items: [],
+    });
+    expect(transport).toHaveBeenCalledWith(
+      `https://manager.example:18317${context.apiBase}/${resource}`,
+      expect.objectContaining({
+        method: 'DELETE',
+        body: '{"expected_revision":4}',
+        cache: 'no-store',
+        redirect: 'error',
+        headers: expect.objectContaining({
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer full-web-admin-secret',
+        }),
+      })
+    );
+  });
+
+  it.each([
+    [503, 'proxy_directory_credentials_unavailable'],
+    [413, 'request_body_too_large'],
+    [415, 'unsupported_media_type'],
+  ])('retains the directory code but discards failure payload text on %s', async (status, code) => {
+    browserOrigin();
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+      code,
+      message: 'http://test-user:test-password@proxy.example:8080',
+      reason: 'test-password',
+    }, { status }));
+    const error = await createPublicApiClient(() => context, transport)
+      .post('labs/proxy-directory/items/item-id/resolve', {}, credential)
+      .catch((value: unknown) => value);
+    expect(error).toMatchObject({ code, detail: undefined, reason: undefined });
+    expect(JSON.stringify(error)).not.toContain('test-password');
+  });
+
   it.each([
     ['gateway/config/groups/retry', 'invalid_config_request', 'invalid_config_request'],
     [

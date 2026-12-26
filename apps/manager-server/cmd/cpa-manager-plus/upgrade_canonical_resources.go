@@ -201,6 +201,7 @@ func (u *upgradeCanonicalServer) initCanonicalResources(
 		u.appCtx.CPAUpdateService = svc
 	}
 	u.configService = &upgradeConfigService{owner: u}
+	u.initLabsWiring()
 	u.pluginCapability = newPluginCapabilityProbeWithContext(ctx, pluginCapabilityTTL, pluginCapabilityProbeTimeout, u.probePluginCapable)
 	if ctx != nil && ctx.Done() != nil {
 		u.bgWG.Add(1)

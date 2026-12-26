@@ -26,6 +26,7 @@ import type { ModelInfo } from '@/utils/models';
 import type { ModelEntry, ProviderFormState } from '@/components/providers/types';
 import { buildHeaderObject, headersToEntries, normalizeHeaderEntries } from '@/utils/headers';
 import { normalizeAuthIndex } from '@/utils/authIndex';
+import { formatSafeProxyError, hasProxyUrlCredentials } from '@/utils/proxyDiagnostics';
 import {
   areJsonLikeValuesEqual,
   areKeyValueEntriesEqual,
@@ -72,6 +73,8 @@ export type ClaudeEditOutletContext = {
   handleBack: () => void;
   handleSave: () => Promise<void>;
   mergeDiscoveredModels: (selectedModels: ModelInfo[]) => void;
+  globalProxyUrl?: string;
+  savedProxyUrl?: string;
 };
 
 const buildEmptyForm = (): ProviderFormState => ({
@@ -624,7 +627,10 @@ export function AiProvidersClaudeEditLayout() {
       setDraftBaseline(draftKey, buildClaudeBaseline(form));
       handleBack();
     } catch (err: unknown) {
-      showNotification(`${t('notification.update_failed')}: ${getErrorMessage(err)}`, 'error');
+      const message = hasProxyUrlCredentials(form.proxyUrl)
+        ? formatSafeProxyError(err, t('common.unknown_error'))
+        : getErrorMessage(err);
+      showNotification(`${t('notification.update_failed')}: ${message}`, 'error');
     } finally {
       setSaving(false);
     }
@@ -672,6 +678,8 @@ export function AiProvidersClaudeEditLayout() {
           handleBack,
           handleSave,
           mergeDiscoveredModels,
+          globalProxyUrl: config?.proxyUrl,
+          savedProxyUrl: initialData?.proxyUrl,
         } satisfies ClaudeEditOutletContext
       }
       />

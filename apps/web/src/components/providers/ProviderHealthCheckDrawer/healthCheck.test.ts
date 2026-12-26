@@ -393,4 +393,71 @@ describe('provider health check model', () => {
       });
     }
   });
+
+  it('redacts downstream error messages when a proxy is credential-bearing or inherited', async () => {
+    const sentinel = 'STUB_SENTINEL_HEALTH_PROXY';
+    const credProxy = `http://user:${sentinel}@proxy.example:8080`;
+    const rows = buildProviderRows({
+      gemini: [],
+      codex: [],
+      claude: [
+        {
+          name: 'Claude Cred Proxy',
+          apiKey: 'sk-ant-key',
+          baseUrl: 'https://claude.example.com',
+          proxyUrl: credProxy,
+        },
+      ],
+      vertex: [
+        {
+          name: 'Vertex Inherited',
+          apiKey: 'vertex-key',
+          baseUrl: 'https://vertex.example.com',
+        },
+      ],
+      openai: [],
+      usageByProvider: emptyUsageByProvider,
+    });
+
+    const items = buildProviderHealthCheckItems(rows);
+    mocks.fetchClaudeModelsViaApiCall.mockRejectedValueOnce(
+      Object.assign(new Error(`proxyconnect ${sentinel}`), { status: 407 })
+    );
+    const claudeResult = await runProviderHealthCheckItem(rows, items[0]);
+    expect(claudeResult.status).toBe('error');
+    expect(claudeResult.message).toBe('HTTP 407');
+    expect(
+      [
+        claudeResult.message,
+        claudeResult.providerLabel,
+        claudeResult.providerSubtitle,
+        claudeResult.targetLabel,
+        claudeResult.detailLabel,
+        claudeResult.baseUrl,
+      ].join('\n')
+    ).not.toContain(sentinel);
+
+    mocks.fetchV1ModelsViaApiCall.mockRejectedValueOnce(
+      Object.assign(new Error(`dial tcp ${sentinel}`), { code: 'ECONNREFUSED' })
+    );
+    mocks.fetchModelsViaApiCall.mockRejectedValueOnce(
+      Object.assign(new Error(`proxyconnect ${sentinel}`), { status: 401 })
+    );
+    const vertexResult = await runProviderHealthCheckItem(rows, items[1], {
+      globalProxyUrl: credProxy,
+    });
+    expect(vertexResult.status).toBe('error');
+    expect(vertexResult.message).toContain('ECONNREFUSED');
+    expect(vertexResult.message).toContain('HTTP 401');
+    expect(
+      [
+        vertexResult.message,
+        vertexResult.providerLabel,
+        vertexResult.providerSubtitle,
+        vertexResult.targetLabel,
+        vertexResult.detailLabel,
+        vertexResult.baseUrl,
+      ].join('\n')
+    ).not.toContain(sentinel);
+  });
 });

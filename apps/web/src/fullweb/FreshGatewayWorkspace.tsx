@@ -17,6 +17,7 @@ import { FloatingActionDock } from '@/components/common/FloatingActionDock';
 import { PageControlBar } from '@/components/common/PageControlBar';
 import { SectionActionFooter } from '@/components/common/SectionActionFooter';
 import { PluginRuntimeSwitch } from '@/features/plugins/PluginRuntimeSwitch';
+import { ProxyUrlLabSlot } from '@/features/labs/proxyDirectorySlot';
 import {
   PLUGIN_RESOURCES_SETTLE_REFRESH_DELAY_MS,
   notifyPluginResourcesChanged,
@@ -1967,23 +1968,41 @@ export function FreshGatewayWorkspace({
                   {c('patternAddRule')}
                 </button>
               </div>
-            ) : (
-              <input
-                className="input"
-                aria-label={label}
-                type={field.type === 'int' ? 'number' : 'text'}
-                inputMode={field.type === 'int' ? 'numeric' : undefined}
-                disabled={disabled || dependencyOff}
-                placeholder={formatted(field.presence, field.path, field.value)}
-                value={draft.action === 'default' ? '' : String(draft.value ?? '')}
-                onChange={(event) => {
-                  const value = event.target.value;
-                  const alreadyDefault = draft.action === 'default';
-                  if (alreadyDefault && value === '') return;
-                  setDraft(field.path, { action: 'set', value });
-                }}
-              />
-            )}
+            ) : (() => {
+              const value = draft.action === 'default' ? '' : String(draft.value ?? '');
+              const change = (next: string) => {
+                if (draft.action === 'default' && next === '') return;
+                setDraft(field.path, { action: 'set', value: next });
+              };
+              const placeholder = formatted(field.presence, field.path, field.value);
+              const input = (
+                <input
+                  className="input"
+                  aria-label={label}
+                  type={field.type === 'int' ? 'number' : 'text'}
+                  inputMode={field.type === 'int' ? 'numeric' : undefined}
+                  disabled={disabled || dependencyOff}
+                  placeholder={placeholder}
+                  value={value}
+                  onChange={(event) => change(event.target.value)}
+                />
+              );
+              return field.path === 'requests.proxy-url' ? (
+                <ProxyUrlLabSlot
+                  allowCredentials={false}
+                  allowEmptyGlobalFallback={false}
+                  active={isRouteVisible}
+                  value={value}
+                  onChange={change}
+                  disabled={disabled || dependencyOff}
+                  placeholder={placeholder}
+                  label={label}
+                  helperText={help}
+                  error={issue}
+                  fallback={input}
+                />
+              ) : input;
+            })()}
             {!inheritable && canUseDefault && draft.action !== 'default' && field.presence !== 'missing' ? (
               <button
                 type="button"

@@ -9,6 +9,7 @@ import {
 import type { AuthFileItem } from '@/types';
 import { useNotificationStore } from '@/stores';
 import { useAuthStore } from '@/stores/useAuthStore';
+import { formatSafeProxyError, hasProxyUrlCredentials } from '@/utils/proxyDiagnostics';
 import { getAccountModelExclusionPriority } from '@/features/accounts/model/accountModelRules';
 import {
   AUTH_FILE_CONFIGURATION_INVALID_JSON,
@@ -317,6 +318,8 @@ export function useAuthFileConfigurationEditor(
     const providerKeySnapshot = state.providerKey;
     const recordSnapshot = state.record;
     const patch = patchResult.patch;
+    const usesCredentialProxy = hasProxyUrlCredentials(state.draft?.proxyUrl) ||
+      hasProxyUrlCredentials(state.originalDraft?.proxyUrl);
     const isCurrentTarget = () => {
       const currentFile = fileRef.current;
       return Boolean(
@@ -461,7 +464,9 @@ export function useAuthFileConfigurationEditor(
         nextRecordIndex = refreshed.recordIndex;
       } catch (refreshError: unknown) {
         if (!isCurrentTarget()) return;
-        sourceRefreshWarning = resolveLoadError(refreshError);
+        sourceRefreshWarning = usesCredentialProxy
+          ? formatSafeProxyError(refreshError, t('common.unknown_error'))
+          : resolveLoadError(refreshError);
       }
       const normalizedDraft = buildAuthFileConfigurationDraft(nextRecord, nextProviderKey);
       setScopedState((previous) => {
@@ -498,8 +503,9 @@ export function useAuthFileConfigurationEditor(
           await reconcileSource(targetPhysicalName || fileName);
         } catch (refreshError: unknown) {
           if (isCurrentTarget()) {
-            const refreshMessage =
-              refreshError instanceof Error ? refreshError.message : t('common.unknown_error');
+            const refreshMessage = usesCredentialProxy
+              ? formatSafeProxyError(refreshError, t('common.unknown_error'))
+              : refreshError instanceof Error ? refreshError.message : t('common.unknown_error');
             showNotification(`${t('notification.load_failed')}: ${refreshMessage}`, 'warning');
           }
         }
@@ -507,7 +513,9 @@ export function useAuthFileConfigurationEditor(
       if (isCurrentTarget()) onSaved?.(fileName);
     } catch (error: unknown) {
       if (!isCurrentTarget()) return;
-      const message = error instanceof Error ? error.message : t('common.unknown_error');
+      const message = usesCredentialProxy
+        ? formatSafeProxyError(error, t('common.unknown_error'))
+        : error instanceof Error ? error.message : t('common.unknown_error');
       showNotification(`${t('notification.update_failed')}: ${message}`, 'error');
       setScopedState((previous) =>
         previous?.scopeKey === scopeKey &&

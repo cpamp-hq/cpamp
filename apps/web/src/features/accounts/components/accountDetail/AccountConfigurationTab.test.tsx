@@ -1,3 +1,5 @@
+import { useState } from 'react';
+import { createHostProxySlotFixture, SELECTED_PROXY } from '@/features/labs/hostProxySlotFixture';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { describe, expect, it, vi, type Mock } from 'vitest';
 import { Input } from '@/components/ui/Input';
@@ -142,6 +144,31 @@ const renderTab = (
 };
 
 describe('AccountConfigurationTab', () => {
+  it('keeps the credential proxy draft when the Lab is toggled and applies a selection', async () => {
+    const fixture = createHostProxySlotFixture();
+    function EditorHarness() {
+      const [draft, setDraft] = useState(makeDraft({ proxyUrl: 'http://draft.example:8080' }));
+      const editor = makeEditor('codex', draft);
+      editor.updateField = ((field: string, value: unknown) => setDraft((current) => ({ ...current, [field]: value }))) as typeof editor.updateField;
+      return <AccountConfigurationTab row={makeRow()} editor={editor} disableControls={false} onCopyText={vi.fn()} />;
+    }
+    let renderer!: ReactTestRenderer;
+    await act(async () => { renderer = create(<fixture.Harness><EditorHarness /></fixture.Harness>); });
+    expect(renderer.root.findAllByType(Input).some((input) => input.props.value === 'http://draft.example:8080')).toBe(true);
+    expect(fixture.load).not.toHaveBeenCalled();
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'proxy-slot-toggle' }).props.onClick());
+    const slot = renderer.root.findByProps({ 'data-testid': 'proxy-slot-select' });
+    expect(slot.props['data-value']).toBe('http://draft.example:8080');
+    expect(slot.props['data-credentials']).toBe('true');
+    expect(slot.props['data-empty-fallback']).toBe('true');
+    await act(async () => slot.props.onClick());
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'proxy-slot-toggle' }).props.onClick());
+    expect(renderer.root.findAllByType(Input).some((input) => input.props.value === SELECTED_PROXY)).toBe(true);
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'proxy-slot-toggle' }).props.onClick());
+    expect(renderer.root.findByProps({ 'data-testid': 'proxy-slot-select' }).props['data-value']).toBe(SELECTED_PROXY);
+    await act(async () => renderer.unmount());
+  });
+
   it.each([true, false])(
     'retains the loaded form during reload or failure (loading=%s)',
     (loading) => {

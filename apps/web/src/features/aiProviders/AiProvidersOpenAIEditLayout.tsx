@@ -26,6 +26,7 @@ import {
 import type { ModelInfo } from '@/utils/models';
 import { normalizeAuthIndex } from '@/utils/authIndex';
 import { buildHeaderObject, headersToEntries, normalizeHeaderEntries } from '@/utils/headers';
+import { formatSafeProxyError, hasProxyUrlCredentials } from '@/utils/proxyDiagnostics';
 import { areKeyValueEntriesEqual, areModelEntriesEqual } from '@/utils/compare';
 import { buildApiKeyEntry, toCommittedOpenAIProviderSnapshot } from '@/components/providers/utils';
 import {
@@ -75,6 +76,8 @@ export type OpenAIEditOutletContext = {
   handleBack: () => void;
   handleSave: () => Promise<void>;
   mergeDiscoveredModels: (selectedModels: ModelInfo[]) => void;
+  globalProxyUrl?: string;
+  resolveSavedProxyUrl?: (authIndex?: string) => string | undefined;
 };
 
 const buildEmptyForm = (): OpenAIFormState => ({
@@ -285,6 +288,17 @@ export function AiProvidersOpenAIEditLayout() {
     if (editIndex === null) return undefined;
     return providers[editIndex];
   }, [editIndex, providers]);
+
+  const resolveSavedProxyUrl = useCallback(
+    (authIndex?: string): string | undefined => {
+      const normalized = normalizeAuthIndex(authIndex);
+      if (!normalized) return undefined;
+      return initialData?.apiKeyEntries?.find(
+        (entry) => normalizeAuthIndex(entry.authIndex) === normalized
+      )?.proxyUrl;
+    },
+    [initialData?.apiKeyEntries]
+  );
 
   const invalidIndex = editIndex !== null && !initialData;
 
@@ -602,7 +616,10 @@ export function AiProvidersOpenAIEditLayout() {
       setDraftBaseline(draftKey, buildOpenAIBaseline(committedForm, testModel));
       handleBack();
     } catch (err: unknown) {
-      showNotification(`${t('notification.update_failed')}: ${getErrorMessage(err)}`, 'error');
+      const message = form.apiKeyEntries.some((entry) => hasProxyUrlCredentials(entry.proxyUrl))
+        ? formatSafeProxyError(err, t('common.unknown_error'))
+        : getErrorMessage(err);
+      showNotification(`${t('notification.update_failed')}: ${message}`, 'error');
     } finally {
       setSaving(false);
     }
@@ -652,6 +669,8 @@ export function AiProvidersOpenAIEditLayout() {
           handleBack,
           handleSave,
           mergeDiscoveredModels,
+          globalProxyUrl: config?.proxyUrl,
+          resolveSavedProxyUrl,
         } satisfies OpenAIEditOutletContext
       }
       />

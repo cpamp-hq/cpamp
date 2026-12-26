@@ -4,9 +4,11 @@ import { clearSwrCache } from '../services/cache/swrCache';
 import { useAuthStore } from '../stores/useAuthStore';
 import { useConfigStore } from '../stores/useConfigStore';
 import { useModelsStore } from '../stores/useModelsStore';
+import { useNotificationStore } from '../stores/useNotificationStore';
 import { usePluginCatalogStore } from '../stores/usePluginCatalogStore';
 import { useQuotaStore } from '../stores/useQuotaStore';
 import { useUsageServiceStore } from '../stores/useUsageServiceStore';
+import { useLabsStore } from '../features/labs/useLabsStore';
 import { STORAGE_KEY_AUTH } from '../utils/constants';
 import type { RoutingContext } from './routingContext';
 
@@ -99,6 +101,12 @@ export function activateFreshSession(
 
 export function clearFreshSession() {
   try {
+    useLabsStore.getState().reset();
+  } catch { /* Labs store reset must not block session revocation. */ }
+  try {
+    useNotificationStore.getState().hideConfirmation();
+  } catch { /* Confirmation dismissal must not block session revocation. */ }
+  try {
     refreshPanelFeatureAvailability();
   } catch { /* Availability cache reset must not block session revocation. */ }
   try {
@@ -114,6 +122,7 @@ export function clearFreshSession() {
       () => usePluginCatalogStore.getState().clearCatalog(),
       () => useQuotaStore.getState().clearQuotaCache(),
       () => useUsageServiceStore.getState().clearUsageServiceConfig(),
+      () => useLabsStore.getState().reset(),
     ]) {
       try { clear(); } catch { /* Cache memory is cleared before persistence. */ }
     }

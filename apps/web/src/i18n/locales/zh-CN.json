@@ -1083,7 +1083,10 @@
     "model_prices": "模型价格",
     "provider_models": "提供商模型",
     "usage_maintenance": "用量维护",
-    "usage_maintenance_short": "维护"
+    "usage_maintenance_short": "维护",
+    "group_labs": "实验室",
+    "labs_settings": "实验室设置",
+    "labs_settings_short": "设置"
   },
   "account_actions": {
     "eyebrow": "账号异常",
@@ -7152,5 +7155,290 @@
     "end_label": "结束时间",
     "error_required": "请选择开始和结束时间。",
     "error_invalid": "结束时间必须晚于开始时间。"
+  },
+  "labs": {
+    "loading": "正在加载实验室状态…",
+    "saving": "保存中…",
+    "state_on": "已开启",
+    "state_off": "已关闭",
+    "toggle_aria": "切换 {{name}}",
+    "confirm_enable_title": "确认启用 {{name}}？",
+    "confirm_enable_message": "该实验功能为可选项，可随时在实验室设置中关闭。",
+    "confirm_enable_action": "启用实验",
+    "unavailable": {
+      "title": "实验室仅在完整 Web 控制台可用",
+      "description": "实验功能由已认证的 Full Web Manager 控制台统一管理。"
+    },
+    "control_bar": {
+      "status_ready": "实验室就绪",
+      "status_error": "无法加载实验室状态",
+      "status_summary": "已生效 {{active}} / {{total}}"
+    },
+    "catalog": {
+      "title": "内置实验功能",
+      "subtitle": "每项实验独立控制，并由 Manager Server 统一评估有效状态。"
+    },
+    "empty": {
+      "title": "当前暂无内置实验功能",
+      "description": "当前版本未注册默认实验功能。后续合入官方内置实验后将展示在此处，默认保持关闭直至你手动开启。",
+      "principle_independent_title": "单功能独立控制",
+      "principle_independent_desc": "不设实验室总开关，每项实验独立启停，不改写网关核心配置。",
+      "principle_lifecycle_title": "清晰的生命周期阶段",
+      "principle_lifecycle_desc": "每项实验标明实验/测试/稳定/弃用阶段，并展示服务端核验的可用性原因。",
+      "principle_exit_title": "可退出与零自动遥测",
+      "principle_exit_desc": "关闭后立即移除侧栏菜单并守卫深链接，不破坏既有业务数据，也不会自动上传日志或遥测。"
+    },
+    "lifecycle": {
+      "experimental": "实验中",
+      "beta": "测试版",
+      "stable": "稳定",
+      "deprecated": "已弃用"
+    },
+    "kind": {
+      "page": "独立页面",
+      "embedded": "局部嵌入",
+      "background": "后台能力",
+      "composite": "页面与嵌入"
+    },
+    "status": {
+      "effective": "已生效",
+      "disabled": "已关闭",
+      "needs_config": "待配置",
+      "blocked": "未生效",
+      "unsupported": "当前不支持"
+    },
+    "orthogonal": {
+      "supported": "支持",
+      "enabled": "开关",
+      "configured": "配置",
+      "effective": "生效",
+      "runtime": "运行态",
+      "revision": "修订 #{{revision}}"
+    },
+    "runtime": {
+      "stopped": "已停止",
+      "running": "运行中",
+      "degraded": "已降级",
+      "unknown": "未知"
+    },
+    "actions": {
+      "open_feature": "前往使用",
+      "submit_feedback": "提交反馈"
+    },
+    "notifications": {
+      "enabled": "已开启 {{name}}。",
+      "disabled": "已关闭 {{name}}。"
+    },
+    "errors": {
+      "load_failed": "无法从 Manager Server 获取实验室功能状态。",
+      "toggle_failed": "更新实验状态失败，请重试。",
+      "revision_conflict_refreshed": "该实验在其他会话中被并发修改，已自动刷新最新服务端状态，请核对后再操作。",
+      "revision_conflict_refresh_failed": "该实验在其他会话中被并发修改，且自动刷新最新状态失败，请手动刷新后重试。",
+      "precondition_required": "请先完成控制台初始化或升级后再修改实验室设置。"
+    },
+    "feedback": {
+      "modal_title": "反馈模板：{{name}}",
+      "privacy_notice": "不会自动上传任何数据。复制或跳转 GitHub Issue 前可先检查以下脱敏模板内容。",
+      "copy_template": "复制模板",
+      "copied_short": "已复制",
+      "copied": "脱敏反馈模板已复制到剪贴板。",
+      "copy_failed": "自动复制失败，请手动选中并复制文本。",
+      "open_github": "前往 GitHub 提交"
+    },
+    "gate": {
+      "unavailable_title": "实验功能当前不可用",
+      "unavailable_description": "当前控制台会话中该实验页面尚未生效。",
+      "load_error_title": "无法核验实验状态",
+      "load_error_description": "控制台暂时无法从 Manager Server 读取权威实验室状态。",
+      "render_error_title": "实验页面渲染异常",
+      "render_error_description": "该实验视图发生错误，已与控制台其他页面隔离。",
+      "unknown_title": "未找到该实验功能",
+      "unknown_description": "当前版本未注册该实验功能。",
+      "unsupported_title": "当前部署不支持 {{name}}",
+      "unsupported_description": "当前 Manager Server 运行环境不支持启用该实验功能。",
+      "disabled_title": "{{name}} 当前已关闭",
+      "disabled_description": "请前往实验室设置开启该实验后再访问其页面。",
+      "unconfigured_title": "{{name}} 尚需完成配置",
+      "unconfigured_description": "请在实验室设置中检查前置配置要求后再打开。",
+      "badge_unknown": "未注册",
+      "badge_unsupported": "不支持",
+      "badge_disabled": "已关闭",
+      "badge_unconfigured": "未配置",
+      "badge_unavailable": "不可用",
+      "go_to_settings": "前往实验室设置"
+    },
+    "chunk_error": {
+      "title": "无法加载实验室视图",
+      "description": "实验室页面资源加载失败。其他控制台工作区与草稿均已保留，请重试或刷新页面。"
+    },
+    "proxy_directory": {
+      "title": "代理目录",
+      "short_title": "代理",
+      "description": "维护可复用的代理条目，支持加密凭据与手动握手检测。",
+      "data_exit_note": "值填充模式：选择条目只会将代理值复制到表单中，不建立实时绑定。关闭此实验、编辑或删除条目都不会覆盖已保存的网关、提供商或凭据配置。",
+      "loading": "正在加载代理目录…",
+      "unavailable": {
+        "title": "代理目录不可用",
+        "description": "请在完整 Web 控制台的实验室设置中开启代理目录，以管理可复用代理条目。"
+      },
+      "notice": {
+        "value_fill": "仅值复制模式：选择代理只会复制其地址（不会绑定条目）。编辑、停用或删除条目都不会修改已保存的网关、提供商或凭据配置。",
+        "credentials_scope": "带认证的条目会加密存储，且仅可用于提供商和凭据，不能用于全局代理设置。",
+        "probe_scope": "手动检测仅执行代理握手，不会访问目标站点，并阻止链路本地及云元数据地址。"
+      },
+      "control": {
+        "status_summary": "已启用 {{enabled}} / 共 {{total}} · 修订 #{{revision}}",
+        "status_error": "无法加载代理目录",
+        "add_action": "新增代理",
+        "search_placeholder": "按名称、主机、标签或分组搜索…",
+        "search_aria": "搜索代理条目",
+        "clear_search": "清除搜索",
+        "filter_compat_all": "全部范围",
+        "filter_compat_global": "兼容全局",
+        "filter_compat_credentials": "仅凭据",
+        "filter_status_all": "全部状态",
+        "filter_status_enabled": "已启用",
+        "filter_status_disabled": "已停用",
+        "filter_tag_all": "全部标签",
+        "filter_tag_aria": "按标签筛选",
+        "clear_filters": "清除筛选"
+      },
+      "empty": {
+        "title": "暂无代理条目",
+        "description": "添加可复用的 HTTP、HTTPS、SOCKS5 或 SOCKS5H 代理，便于填入全局、提供商或凭据配置。",
+        "filtered_title": "没有匹配的代理条目",
+        "filtered_description": "请调整搜索关键词或筛选条件以查看更多条目。"
+      },
+      "badges": {
+        "enabled": "已启用",
+        "disabled": "已停用",
+        "global_compatible": "兼容全局",
+        "credentials_only": "仅限提供商与凭据",
+        "fallback_group": "分组：{{group}}"
+      },
+      "item": {
+        "toggle_aria": "切换 {{name}}",
+        "test_action": "测试握手",
+        "testing": "检测中…",
+        "edit_action": "编辑",
+        "delete_action": "删除",
+        "probe_reachable": "可达 · {{latency}} ms",
+        "probe_unreachable": "不可达（{{reason}}）· {{latency}} ms",
+        "probe_tested_at": "检测于 {{time}}"
+      },
+      "modal": {
+        "create_title": "新增代理条目",
+        "edit_title": "编辑代理条目",
+        "paste_label": "粘贴完整代理 URL 快速填充",
+        "paste_placeholder": "http://user:pass@proxy.example.com:8080",
+        "paste_hint": "输入内容会遮掩显示，并在解析后立即清空。",
+        "parse_action": "解析",
+        "parsed_notice": "URL 已解析，粘贴框已清空。",
+        "parsed_with_creds_notice": "URL 与凭据已解析，粘贴框已清空。",
+        "name_label": "名称",
+        "name_placeholder": "例如：东京住宅代理",
+        "scheme_label": "协议",
+        "host_label": "主机",
+        "host_placeholder": "proxy.example.com 或 203.0.113.10",
+        "port_label": "端口",
+        "port_placeholder": "1080",
+        "cred_mode_label": "凭据",
+        "cred_mode_none": "无凭据",
+        "cred_mode_keep": "保留现有凭据",
+        "cred_mode_replace": "替换凭据",
+        "cred_mode_set": "设置凭据",
+        "cred_mode_clear": "清除凭据",
+        "cred_scope_warning": "带凭据的条目会加密存储，且仅可用于提供商和凭据，不能用于全局代理设置。",
+        "endpoint_change_creds_required": "你修改了协议、主机或端口。请选择“替换凭据”或“清除凭据”，避免将已保存的凭据发送到其他目标。",
+        "username_label": "用户名",
+        "username_placeholder": "输入用户名",
+        "password_label": "密码",
+        "password_placeholder": "输入密码（可选）",
+        "tags_label": "标签",
+        "tags_placeholder": "us, residential, backup",
+        "tags_hint": "多个标签用逗号分隔。",
+        "fallback_group_label": "回退分组",
+        "fallback_group_placeholder": "例如：primary-egress",
+        "note_label": "备注",
+        "note_placeholder": "可选的说明或用途备注",
+        "enabled_label": "启用",
+        "save_create": "新增代理",
+        "save_edit": "保存修改"
+      },
+      "delete_modal": {
+        "title": "删除代理条目",
+        "message": "确认删除 {{name}}（{{url}}）？已保存的代理配置不会受到影响。",
+        "confirm": "删除"
+      },
+      "notifications": {
+        "created": "已新增代理 {{name}}。",
+        "updated": "已更新代理 {{name}}。",
+        "deleted": "已删除代理 {{name}}。",
+        "enabled": "已启用代理 {{name}}。",
+        "disabled": "已停用代理 {{name}}。",
+        "conflict_refreshed": "代理目录已在其他位置被修改，已自动重新加载最新条目，请核对后再重试。",
+        "conflict_refresh_failed": "代理目录已在其他位置被修改，且重新加载最新条目失败，请刷新后再重试。"
+      },
+      "validation": {
+        "name_required": "请输入代理条目名称。",
+        "paste_empty": "请先粘贴完整的代理 URL 再解析。",
+        "invalid_scheme": "不支持的协议，请使用 http、https、socks5 或 socks5h。",
+        "invalid_url": "请输入有效的代理 URL，不能包含路径、查询参数、片段、空白或控制字符。",
+        "invalid_host": "请输入有效主机名或 IP，不能包含内嵌凭据、空白或控制字符。",
+        "invalid_port": "请输入 1 到 65535 之间的明确端口号。",
+        "credentials_required": "保存前请输入凭据。",
+        "username_required_for_password": "填写密码时必须同时填写用户名。",
+        "endpoint_change_requires_cred_action": "端点已变更，保存前请选择“替换凭据”或“清除凭据”。"
+      },
+      "errors": {
+        "lab_feature_disabled": "代理目录当前已关闭，请先在实验室设置中开启。",
+        "lab_revision_conflict": "代理目录已在其他会话中修改，请重新加载最新状态后重试。",
+        "invalid_proxy_directory_item": "代理条目内容无效，请检查各字段后重试。",
+        "proxy_directory_full": "代理目录条目数量已达上限。",
+        "proxy_directory_item_not_found": "未找到该代理条目。",
+        "proxy_directory_item_disabled": "该代理条目已停用，无法使用。",
+        "proxy_directory_credentials_unavailable": "已存储的代理凭据无法解密或不可用。",
+        "proxy_directory_test_busy": "当前已有握手检测正在进行，请稍后重试。",
+        "invalid_lab_request": "请求格式无效。",
+        "request_body_too_large": "请求体过大。",
+        "unsupported_media_type": "不支持的请求内容类型。",
+        "labs_unavailable": "当前会话中实验室接口不可用。",
+        "load_failed": "加载代理目录条目失败。",
+        "save_failed": "保存代理条目失败。",
+        "delete_failed": "删除代理条目失败。",
+        "test_failed": "执行代理握手检测失败。",
+        "resolve_failed": "解析所选代理值失败。"
+      },
+      "probe_errors": {
+        "destination_blocked": "链路本地、云元数据或不可路由地址已被阻止。",
+        "dns_failed": "DNS 解析失败",
+        "connect_failed": "连接失败",
+        "tls_failed": "TLS 握手失败",
+        "handshake_failed": "代理握手失败",
+        "authentication_failed": "代理认证失败",
+        "timeout": "连接超时",
+        "unknown": "未知错误"
+      },
+      "combobox": {
+        "open_picker": "选择代理",
+        "open_picker_aria": "打开代理选择器",
+        "search_placeholder": "搜索代理目录…",
+        "search_aria": "搜索代理选择器",
+        "quick_group": "快捷选项",
+        "directory_group": "代理目录",
+        "direct_label": "direct",
+        "direct_desc": "绕过代理并直接连接。",
+        "clear_global_label": "清空（跟随全局）",
+        "clear_global_desc": "移除当前覆盖并继承全局代理设置。",
+        "matched_badge": "已匹配：{{name}}",
+        "loading": "正在加载代理…",
+        "resolving": "正在解析代理值…",
+        "empty": "没有匹配的代理条目。",
+        "credentials_not_allowed": "包含凭据（仅限提供商与凭据）",
+        "has_credentials": "已加密凭据",
+        "refresh": "刷新",
+        "close": "关闭"
+      }
+    }
   }
 }

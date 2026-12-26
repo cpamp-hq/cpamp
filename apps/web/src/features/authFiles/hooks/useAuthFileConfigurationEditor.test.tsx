@@ -248,6 +248,22 @@ describe('useAuthFileConfigurationEditor', () => {
     expect(renderer).not.toBeNull();
   });
 
+  it('does not show credential-bearing proxy diagnostics from a rejected save', async () => {
+    const proxyUrl = 'http://fixture-user:fixture-password@relay.example:8080';
+    mocks.patchFieldsWithPluginSourceFallback.mockRejectedValueOnce(
+      Object.assign(new Error(proxyUrl), { status: 400 })
+    );
+    await act(async () => { renderer = create(<Harness />); });
+    await flush();
+    act(() => latest?.updateField('proxyUrl', proxyUrl));
+    await act(async () => { await latest?.save(); });
+
+    expect(mocks.patchFieldsWithPluginSourceFallback.mock.calls[0][1]).toEqual({ proxy_url: proxyUrl });
+    expect(mocks.showNotification).toHaveBeenCalledWith('notification.update_failed: HTTP 400', 'error');
+    expect(JSON.stringify(mocks.showNotification.mock.calls)).not.toContain('fixture-password');
+    expect(latest?.dirty).toBe(true);
+  });
+
   it.each([
     [undefined, 'enabled', false],
     [true, 'inherit', null],

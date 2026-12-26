@@ -17,6 +17,14 @@ import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 import { SecondaryScreenShell } from '@/components/common/SecondaryScreenShell';
 import { usePageTransitionLayer } from '@/components/common/PageTransitionLayer';
 import { modelsApi, providersApi, apiCallApi, getApiCallErrorMessage } from '@/services/api';
+import {
+  createSafeProxyError,
+  formatSafeProxyError,
+  hasProxyUrlCredentials,
+  isCredentialBearingProxyContext,
+  isSafeProxyFailureError,
+} from '@/utils/proxyDiagnostics';
+import { ProxyUrlLabInput } from '@/features/labs/proxyDirectorySlot';
 import { useAuthStore, useConfigStore, useNotificationStore } from '@/stores';
 import {
   coolingPolicyFromOverride,
@@ -451,6 +459,12 @@ export function AiProvidersCodexEditPage() {
     setTestStatus('loading');
     setTestMessage(t('ai_providers.codex_test_running'));
 
+    const usesCredentialProxy = isCredentialBearingProxyContext(
+      undefined,
+      form.proxyUrl,
+      keyAuthIndex ? initialData?.proxyUrl : undefined,
+      config?.proxyUrl
+    );
     try {
       const result = await apiCallApi.request(
         {
@@ -468,6 +482,9 @@ export function AiProvidersCodexEditPage() {
       );
 
       if (result.statusCode < 200 || result.statusCode >= 300) {
+        if (usesCredentialProxy) {
+          throw createSafeProxyError({ status: result.statusCode });
+        }
         throw new Error(getApiCallErrorMessage(result));
       }
 
@@ -475,7 +492,10 @@ export function AiProvidersCodexEditPage() {
       setTestMessage(t('ai_providers.codex_test_success'));
       showNotification(t('ai_providers.codex_test_success'), 'success');
     } catch (err: unknown) {
-      const message = getErrorMessage(err) || t('ai_providers.codex_test_failed');
+      const message =
+        usesCredentialProxy || isSafeProxyFailureError(err)
+          ? formatSafeProxyError(err, t('common.unknown_error'))
+          : getErrorMessage(err) || t('ai_providers.codex_test_failed');
       setTestStatus('error');
       setTestMessage(message);
       showNotification(`${t('ai_providers.codex_test_failed')}: ${message}`, 'error');
@@ -484,10 +504,13 @@ export function AiProvidersCodexEditPage() {
     }
   }, [
     availableModels,
+    config?.proxyUrl,
     form.apiKey,
     form.authIndex,
     form.baseUrl,
     form.headers,
+    form.proxyUrl,
+    initialData?.proxyUrl,
     isTesting,
     showNotification,
     t,
@@ -568,6 +591,12 @@ export function AiProvidersCodexEditPage() {
     setModelDiscoveryFetching(true);
     setModelDiscoveryError('');
 
+    const authIndex = normalizeAuthIndex(form.authIndex) ?? undefined;
+    const usesCredentialProxy = isCredentialBearingProxyContext(
+      form.proxyUrl,
+      authIndex ? initialData?.proxyUrl : undefined,
+      config?.proxyUrl
+    );
     try {
       const headerObject = buildHeaderObject(form.headers);
       const hasCustomAuthorization = Object.keys(headerObject).some(
@@ -578,7 +607,7 @@ export function AiProvidersCodexEditPage() {
         form.baseUrl ?? '',
         hasCustomAuthorization ? undefined : apiKey,
         headerObject,
-        normalizeAuthIndex(form.authIndex) ?? undefined,
+        authIndex,
         form.proxyUrl
       );
       if (!isCurrentDiscovery()) return;
@@ -587,12 +616,25 @@ export function AiProvidersCodexEditPage() {
     } catch (err: unknown) {
       if (!isCurrentDiscovery()) return;
 
-      const message = getErrorMessage(err);
+      const message =
+        usesCredentialProxy || isSafeProxyFailureError(err)
+          ? formatSafeProxyError(err, t('common.unknown_error'))
+          : getErrorMessage(err);
       setModelDiscoveryError(`${t('ai_providers.codex_models_fetch_error')}: ${message}`);
     } finally {
       if (isCurrentDiscovery()) setModelDiscoveryFetching(false);
     }
-  }, [discoveryScope, form.apiKey, form.authIndex, form.baseUrl, form.headers, form.proxyUrl, t]);
+  }, [
+    config?.proxyUrl,
+    discoveryScope,
+    form.apiKey,
+    form.authIndex,
+    form.baseUrl,
+    form.headers,
+    form.proxyUrl,
+    initialData?.proxyUrl,
+    t,
+  ]);
 
   useEffect(() => {
     if (!modelDiscoveryOpen) {
@@ -747,7 +789,9 @@ export function AiProvidersCodexEditPage() {
       setBaseline(buildCodexBaseline(form));
       handleBack();
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : '';
+      const message = hasProxyUrlCredentials(form.proxyUrl)
+        ? formatSafeProxyError(err, t('common.unknown_error'))
+        : getErrorMessage(err);
       setError(message);
       showNotification(`${t('notification.update_failed')}: ${message}`, 'error');
     } finally {
@@ -884,11 +928,15 @@ export function AiProvidersCodexEditPage() {
               disabled={disableControls || saving}
               id="codex-page-cooling-policy"
             />
-            <Input
+            <ProxyUrlLabInput
+              allowCredentials
+              allowEmptyGlobalFallback
+              instanceKey={String(editIndex ?? 'new')}
+              active={isCurrentLayer}
               label={t('ai_providers.codex_add_modal_proxy_label')}
               value={form.proxyUrl ?? ''}
-              onChange={(e) => setForm((prev) => ({ ...prev, proxyUrl: e.target.value }))}
-              hint={t('ai_providers.model_discovery_proxy_version_hint')}
+              onChange={(value) => setForm((prev) => ({ ...prev, proxyUrl: value }))}
+              helperText={t('ai_providers.model_discovery_proxy_version_hint')}
               disabled={disableControls || saving}
             />
             <HeaderInputList

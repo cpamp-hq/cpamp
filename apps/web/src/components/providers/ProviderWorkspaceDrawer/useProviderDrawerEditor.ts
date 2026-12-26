@@ -11,6 +11,17 @@ import {
   type ApiCallResult,
 } from '@/services/api';
 import { getDiscoveryCompleteness } from '@/services/api/models';
+import {
+  formatSafeProxyError,
+  formatSafeProxyFailure,
+  hasProxyUrlCredentials,
+  isCredentialBearingProxyContext,
+  isSafeProxyFailureError,
+  isTimeoutErrorCode,
+  readSafeErrorCode,
+  readSafeErrorStatus,
+  readSafeHttpStatus,
+} from '@/utils/proxyDiagnostics';
 import { useConfigStore, useNotificationStore } from '@/stores';
 import {
   coolingPolicyFromOverride,
@@ -1227,10 +1238,25 @@ export function useProviderDrawerEditor({
   const { showNotification, showConfirmation } = useNotificationStore();
   const updateConfigValue = useConfigStore((state) => state.updateConfigValue);
   const clearCache = useConfigStore((state) => state.clearCache);
+  const globalProxyUrl = useConfigStore((state) => state.config?.proxyUrl);
+  const savedSingleProxyUrl = row && row.kind !== 'openai' ? row.raw.proxyUrl : undefined;
+  const savedOpenAIKeyEntries = row?.kind === 'openai' ? row.raw.apiKeyEntries : undefined;
+  const resolveSavedOpenAIProxyUrl = useCallback(
+    (authIndex?: string): string | undefined => {
+      const normalized = normalizeAuthIndex(authIndex);
+      if (!normalized) return undefined;
+      return savedOpenAIKeyEntries?.find(
+        (entry) => normalizeAuthIndex(entry.authIndex) === normalized
+      )?.proxyUrl;
+    },
+    [savedOpenAIKeyEntries]
+  );
 
   const [form, setForm] = useState<ProviderDrawerFormState>(() =>
     mode === 'view-edit' && row ? buildFormFromRow(row) : buildEmptyForm(activeKind)
   );
+  const draftEpochRef = useRef(0);
+  const [draftEpoch, setDraftEpoch] = useState(0);
   const [baseline, setBaseline] = useState<ProviderDrawerBaseline>(() =>
     buildBaseline(
       activeKind,
@@ -1491,6 +1517,8 @@ export function useProviderDrawerEditor({
           committedAnchorRef.current = null;
           const nextForm = buildFormFromRow(row);
           setForm(nextForm);
+          draftEpochRef.current += 1;
+          setDraftEpoch(draftEpochRef.current);
           setBaseline(buildBaseline(activeKind, nextForm, row.enabled));
           setError('');
           setModelDiscoveryOpen(false);
@@ -1548,6 +1576,8 @@ export function useProviderDrawerEditor({
     const nextForm =
       mode === 'view-edit' && row ? buildFormFromRow(row) : buildEmptyForm(activeKind);
     setForm(nextForm);
+    draftEpochRef.current += 1;
+    setDraftEpoch(draftEpochRef.current);
     setBaseline(
       buildBaseline(activeKind, nextForm, mode === 'view-edit' && row ? row.enabled : undefined)
     );
@@ -1623,6 +1653,8 @@ export function useProviderDrawerEditor({
         ? buildFormFromRow(row)
         : buildEmptyForm(activeKind);
     setForm(nextForm);
+    draftEpochRef.current += 1;
+    setDraftEpoch(draftEpochRef.current);
     setBaseline(
       buildBaseline(activeKind, nextForm, mode === 'view-edit' && row ? row.enabled : undefined)
     );
@@ -1759,12 +1791,21 @@ export function useProviderDrawerEditor({
     const headerObject = buildHeaderObject(form.headers);
     const apiKeyChanged = form.apiKey.trim() !== baseline.apiKey;
     const authIndex = apiKeyChanged ? undefined : (normalizeAuthIndex(form.authIndex) ?? undefined);
-
+    let usesCredentialProxy = isCredentialBearingProxyContext(
+      form.proxyUrl,
+      authIndex ? savedSingleProxyUrl : undefined,
+      globalProxyUrl
+    );
     try {
       let list: ModelInfo[] = [];
       if (activeKind === 'openai') {
         const firstKey = getOpenAIModelDiscoveryEntry(form.apiKeyEntries);
         const keyAuthIndex = normalizeAuthIndex(firstKey?.authIndex) ?? undefined;
+        usesCredentialProxy = isCredentialBearingProxyContext(
+          firstKey?.proxyUrl,
+          keyAuthIndex ? resolveSavedOpenAIProxyUrl(keyAuthIndex) : undefined,
+          globalProxyUrl
+        );
         const discoveryHeaders = firstKey?.headers
           ? { ...headerObject, ...firstKey.headers }
           : headerObject;
@@ -1810,7 +1851,10 @@ export function useProviderDrawerEditor({
       setModelsLoaded(true);
     } catch (err: unknown) {
       if (!isCurrentDiscovery()) return;
-      const message = getErrorMessage(err);
+      const message =
+        usesCredentialProxy || isSafeProxyFailureError(err)
+          ? formatSafeProxyError(err, t('common.unknown_error'))
+          : getErrorMessage(err);
       if (activeKind === 'claude') {
         setModelDiscoveryError(`${t('ai_providers.claude_models_fetch_error')}: ${message}`);
       } else if (activeKind === 'gemini' || activeKind === 'interactions') {
@@ -1835,6 +1879,9 @@ export function useProviderDrawerEditor({
     form.baseUrl,
     form.headers,
     form.proxyUrl,
+    globalProxyUrl,
+    resolveSavedOpenAIProxyUrl,
+    savedSingleProxyUrl,
     t,
   ]);
 
@@ -2210,6 +2257,11 @@ export function useProviderDrawerEditor({
 
       const keyAuthIndex = normalizeAuthIndex(keyEntry.authIndex) ?? undefined;
       const customHeaders = buildHeaderObject(form.headers);
+      const usesCredentialProxy = isCredentialBearingProxyContext(
+        keyEntry.proxyUrl,
+        keyAuthIndex ? resolveSavedOpenAIProxyUrl(keyAuthIndex) : undefined,
+        globalProxyUrl
+      );
       const entryHeaders = keyEntry.headers ?? {};
       const mergedHeaders: Record<string, string> = {
         ...customHeaders,
@@ -2270,6 +2322,19 @@ export function useProviderDrawerEditor({
         } catch (err: unknown) {
           if (!isCurrent()) return false;
           const elapsedMs = Date.now() - startedAt;
+          if (usesCredentialProxy || isSafeProxyFailureError(err)) {
+            setOpenAIKeyStatuses((prev) => {
+              const next = [...prev];
+              next[keyIndex] = {
+                status: 'error',
+                statusCode: readSafeErrorStatus(err),
+                elapsedMs,
+                message: formatSafeProxyError(err, t('ai_providers.openai_test_failed')),
+              };
+              return next;
+            });
+            return false;
+          }
           const rawMsg = getErrorMessage(err) || t('ai_providers.openai_test_failed');
           const statusMatch = rawMsg.match(/\b(4\d{2}|5\d{2})\b/);
           const statusCode = statusMatch ? Number(statusMatch[1]) : undefined;
@@ -2339,6 +2404,22 @@ export function useProviderDrawerEditor({
         if (!isCurrent()) return false;
         const elapsedMs = Date.now() - startedAt;
         if (result.statusCode < 200 || result.statusCode >= 300) {
+          if (usesCredentialProxy) {
+            setOpenAIKeyStatuses((prev) => {
+              const next = [...prev];
+              next[keyIndex] = {
+                status: 'error',
+                statusCode: readSafeHttpStatus(result.statusCode),
+                elapsedMs,
+                message: formatSafeProxyFailure({
+                  statusCode: result.statusCode,
+                  fallback: t('ai_providers.openai_test_failed'),
+                }),
+              };
+              return next;
+            });
+            return false;
+          }
           const errorSummary = extractCleanApiErrorSummary(result);
           const responseBody = extractFormattedResponseBody(result);
           setOpenAIKeyStatuses((prev) => {
@@ -2369,6 +2450,21 @@ export function useProviderDrawerEditor({
       } catch (err: unknown) {
         if (!isCurrent()) return false;
         const elapsedMs = Date.now() - startedAt;
+        if (usesCredentialProxy || isSafeProxyFailureError(err)) {
+          setOpenAIKeyStatuses((prev) => {
+            const next = [...prev];
+            next[keyIndex] = {
+              status: 'error',
+              statusCode: readSafeErrorStatus(err),
+              elapsedMs,
+              message: isTimeoutErrorCode(err)
+                ? t('ai_providers.openai_test_timeout', { seconds: TEST_TIMEOUT_MS / 1000 })
+                : formatSafeProxyError(err, t('ai_providers.openai_test_failed')),
+            };
+            return next;
+          });
+          return false;
+        }
         const message = getErrorMessage(err);
         const errCode =
           typeof err === 'object' && err !== null && 'code' in err ? String(err.code ?? '') : '';
@@ -2395,6 +2491,8 @@ export function useProviderDrawerEditor({
       form.apiKeyEntries,
       form.baseUrl,
       form.headers,
+      globalProxyUrl,
+      resolveSavedOpenAIProxyUrl,
       t,
     ]
   );
@@ -2506,6 +2604,11 @@ export function useProviderDrawerEditor({
     const keyAuthIndex = apiKeyChanged
       ? undefined
       : (normalizeAuthIndex(form.authIndex) ?? undefined);
+    const usesCredentialProxy = isCredentialBearingProxyContext(
+      form.proxyUrl,
+      keyAuthIndex ? savedSingleProxyUrl : undefined,
+      globalProxyUrl
+    );
     const wasAlreadyKeyless =
       mode === 'view-edit' && row !== null && !String(row.raw.apiKey ?? '').trim();
     const keylessBaseUrlAllowed =
@@ -2573,6 +2676,19 @@ export function useProviderDrawerEditor({
         if (!isCurrent()) return;
         const elapsedMs = Date.now() - startedAt;
         if (result.statusCode < 200 || result.statusCode >= 300) {
+          if (usesCredentialProxy) {
+            setSingleTestResult({
+              status: 'error',
+              statusCode: readSafeHttpStatus(result.statusCode),
+              elapsedMs,
+              message: formatSafeProxyFailure({
+                statusCode: result.statusCode,
+                fallback: t('ai_providers.claude_test_failed'),
+              }),
+              endpoint,
+            });
+            return;
+          }
           const errMessage = extractCleanApiErrorSummary(result);
           const responseBody = extractFormattedResponseBody(result);
           const includeAuthDiag =
@@ -2618,6 +2734,22 @@ export function useProviderDrawerEditor({
       } catch (err: unknown) {
         if (!isCurrent()) return;
         const elapsedMs = Date.now() - startedAt;
+        if (usesCredentialProxy || isSafeProxyFailureError(err)) {
+          const resolvedMessage = isTimeoutErrorCode(err)
+            ? t('ai_providers.claude_test_timeout', { seconds: TEST_TIMEOUT_MS / 1000 })
+            : `${t('ai_providers.claude_test_failed')}: ${formatSafeProxyError(
+                err,
+                t('common.unknown_error')
+              )}`;
+          setSingleTestResult({
+            status: 'error',
+            statusCode: readSafeErrorStatus(err),
+            elapsedMs,
+            message: resolvedMessage,
+            endpoint,
+          });
+          return;
+        }
         const message = getErrorMessage(err);
         const errCode =
           typeof err === 'object' && err !== null && 'code' in err ? String(err.code ?? '') : '';
@@ -2693,6 +2825,21 @@ export function useProviderDrawerEditor({
         if (!isCurrent()) return;
         const elapsedMs = Date.now() - startedAt;
         if (result.statusCode < 200 || result.statusCode >= 300) {
+          if (usesCredentialProxy) {
+            setSingleTestResult({
+              status: 'error',
+              statusCode: readSafeHttpStatus(result.statusCode),
+              elapsedMs,
+              message: formatSafeProxyFailure({
+                statusCode: result.statusCode,
+                fallback: t(
+                  isXAI ? 'ai_providers.xai_test_failed' : 'ai_providers.codex_test_failed'
+                ),
+              }),
+              endpoint,
+            });
+            return;
+          }
           const errMsg = extractCleanApiErrorSummary(result);
           const responseBody = extractFormattedResponseBody(result);
           setSingleTestResult({
@@ -2721,6 +2868,16 @@ export function useProviderDrawerEditor({
         const failureText = t(
           isXAI ? 'ai_providers.xai_test_failed' : 'ai_providers.codex_test_failed'
         );
+        if (usesCredentialProxy || isSafeProxyFailureError(err)) {
+          setSingleTestResult({
+            status: 'error',
+            statusCode: readSafeErrorStatus(err),
+            elapsedMs,
+            message: formatSafeProxyError(err, failureText),
+            endpoint,
+          });
+          return;
+        }
         const message = getErrorMessage(err) || failureText;
         setSingleTestResult({ status: 'error', elapsedMs, message, endpoint });
       } finally {
@@ -2808,6 +2965,38 @@ export function useProviderDrawerEditor({
               form.proxyUrl
             );
           } catch (secondErr) {
+            if (
+              usesCredentialProxy ||
+              isSafeProxyFailureError(firstErr) ||
+              isSafeProxyFailureError(secondErr)
+            ) {
+              if (!isCurrent()) return;
+              const elapsedMs = Date.now() - startedAt;
+              const safeLabels = Array.from(
+                new Set(
+                  [
+                    formatSafeProxyError(firstErr, ''),
+                    formatSafeProxyError(secondErr, ''),
+                  ].filter(Boolean)
+                )
+              );
+              const statusCode = readSafeErrorStatus(secondErr) ?? readSafeErrorStatus(firstErr);
+              const message =
+                safeLabels.join(' / ') ||
+                formatSafeProxyFailure({
+                  statusCode,
+                  code: readSafeErrorCode(secondErr) ?? readSafeErrorCode(firstErr),
+                  fallback: t('common.unknown_error'),
+                });
+              setSingleTestResult({
+                status: 'error',
+                statusCode,
+                elapsedMs,
+                message,
+                endpoint,
+              });
+              return;
+            }
             const detail = [getErrorMessage(firstErr), getErrorMessage(secondErr)]
               .filter(Boolean)
               .join(' / ');
@@ -2851,6 +3040,16 @@ export function useProviderDrawerEditor({
     } catch (err: unknown) {
       if (!isCurrent()) return;
       const elapsedMs = Date.now() - startedAt;
+      if (usesCredentialProxy || isSafeProxyFailureError(err)) {
+        setSingleTestResult({
+          status: 'error',
+          statusCode: readSafeErrorStatus(err),
+          elapsedMs,
+          message: formatSafeProxyError(err, t('common.unknown_error')),
+          endpoint,
+        });
+        return;
+      }
       const message = getErrorMessage(err) || t('common.unknown_error');
       const statusMatch = message.match(/\b(4\d{2}|5\d{2})\b/);
       const statusCode = statusMatch ? Number(statusMatch[1]) : undefined;
@@ -2875,6 +3074,8 @@ export function useProviderDrawerEditor({
     form.baseUrl,
     form.headers,
     form.proxyUrl,
+    globalProxyUrl,
+    savedSingleProxyUrl,
     isTesting,
     mode,
     row,
@@ -3156,6 +3357,8 @@ export function useProviderDrawerEditor({
               };
             }
             setForm(committedForm);
+            draftEpochRef.current += 1;
+            setDraftEpoch(draftEpochRef.current);
             setBaseline(committedBaseline);
           }
           const savedResult = await onSaved('openai', {
@@ -3210,7 +3413,9 @@ export function useProviderDrawerEditor({
           onClose();
         }
       } catch (err: unknown) {
-        const message = getErrorMessage(err);
+        const usesCredentialProxy = form.apiKeyEntries.some((entry) => hasProxyUrlCredentials(entry.proxyUrl)) ||
+          (row?.kind === 'openai' && row.raw.apiKeyEntries?.some((entry) => hasProxyUrlCredentials(entry.proxyUrl)));
+        const message = usesCredentialProxy ? formatSafeProxyError(err, t('common.unknown_error')) : getErrorMessage(err);
         if (!unmountedRef.current && sessionTokenRef.current === sessionTokenAtStart) {
           setError(message);
         }
@@ -3644,6 +3849,8 @@ export function useProviderDrawerEditor({
             };
           }
           setForm(committedForm);
+          draftEpochRef.current += 1;
+          setDraftEpoch(draftEpochRef.current);
           setBaseline(committedBaseline);
         }
         const savedResult = await onSaved(activeKind, {
@@ -3695,7 +3902,9 @@ export function useProviderDrawerEditor({
         onClose();
       }
     } catch (err: unknown) {
-      const message = getErrorMessage(err);
+      const usesCredentialProxy = hasProxyUrlCredentials(form.proxyUrl) ||
+        (row && row.kind !== 'openai' && hasProxyUrlCredentials(row.raw.proxyUrl));
+      const message = usesCredentialProxy ? formatSafeProxyError(err, t('common.unknown_error')) : getErrorMessage(err);
       if (!unmountedRef.current && sessionTokenRef.current === sessionTokenAtStart) {
         setError(message);
       }
@@ -3727,6 +3936,8 @@ export function useProviderDrawerEditor({
   return {
     form,
     setForm,
+    draftEpoch,
+    isCurrentDraftEpoch: useCallback((epoch: number) => draftEpochRef.current === epoch, []),
     saving,
     error,
     isConfigDirty,

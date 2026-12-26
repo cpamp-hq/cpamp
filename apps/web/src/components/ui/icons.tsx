@@ -763,6 +763,20 @@ export function IconSidebarPlugins({ size = 20, ...props }: IconProps) {
   );
 }
 
+export function IconSidebarLabs({ size = 20, ...props }: IconProps) {
+  return (
+    <svg {...sidebarNavSvgProps} width={size} height={size} {...props}>
+      <path d="M9 3h6" />
+      <path d="M10 3v5.4L5.6 16.5A2.2 2.2 0 0 0 7.5 19.75h9a2.2 2.2 0 0 0 1.9-3.25L14 8.4V3" />
+      <path
+        d="M7.6 14.5h8.8l1.45 2.65A1.2 1.2 0 0 1 16.8 19H7.2a1.2 1.2 0 0 1-1.05-1.85Z"
+        fill="currentColor"
+        fillOpacity="0.12"
+      />
+    </svg>
+  );
+}
+
 export function IconSidebarStore({ size = 20, ...props }: IconProps) {
   return (
     <svg {...sidebarSvgProps} width={size} height={size} {...props}>

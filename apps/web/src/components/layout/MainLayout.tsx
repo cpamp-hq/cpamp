@@ -9,7 +9,7 @@ import {
   useState,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { useLocation, useNavigate, type Location } from 'react-router-dom';
+import { useHref, useLocation, useNavigate, type Location } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { configurationText } from '@/i18n/configurationWorkspace';
 import { Button } from '@/components/ui/Button';
@@ -28,6 +28,7 @@ import {
   IconSidebarClients,
   IconSidebarConfig,
   IconSidebarDashboard,
+  IconSidebarLabs,
   IconSidebarLogs,
   IconSidebarMonitor,
   IconSidebarOauth,
@@ -58,6 +59,7 @@ import {
   isPluginManagementNavVisible,
   isPluginResourceNavVisible,
 } from '@/features/plugins/pluginResources';
+import { useLabsAuthority } from '@/features/labs/LabsAuthorityContext';
 import { isOwnedPluginImageSource, resolveOwnedPluginImageURL } from '@/utils/pluginAssets';
 import { triggerHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
@@ -149,6 +151,7 @@ const sidebarIcons: NavSidebarIconSet = {
   usageAnalytics: <IconSidebarUsage size={SIDEBAR_ICON_SIZE} />,
   monitoring: <IconSidebarMonitor size={SIDEBAR_ICON_SIZE} />,
   plugins: <IconSidebarPlugins size={SIDEBAR_ICON_SIZE} />,
+  labs: <IconSidebarLabs size={SIDEBAR_ICON_SIZE} />,
   config: <IconSidebarConfig size={SIDEBAR_ICON_SIZE} />,
   logs: <IconSidebarLogs size={SIDEBAR_ICON_SIZE} />,
   system: <IconSidebarSystem size={SIDEBAR_ICON_SIZE} />,
@@ -348,8 +351,15 @@ function MainLayoutContent({
   useEffect(() => { logoutBlockedRef.current = logoutDisabled; }, [logoutDisabled]);
   const location = useLocation();
   const navigate = useNavigate();
-  const routePathname = stripRouteBase(location.pathname, routeBase);
-
+  const routerRootHref = useHref('/');
+  const normalizedRouteBase = routeBase ? prefixRouteBase('/', routeBase) : '';
+  const normalizedRouterRoot = routerRootHref.replace(/\/+$/, '') || '/';
+  const routerAlreadyStripsRouteBase =
+    Boolean(normalizedRouteBase) &&
+    normalizedRouteBase !== '/' &&
+    normalizedRouterRoot === normalizedRouteBase;
+  const effectiveStripBase = routerAlreadyStripsRouteBase ? '' : routeBase;
+  const routePathname = stripRouteBase(location.pathname, effectiveStripBase);
   const logout = useAuthStore((state) => state.logout);
   const isAuthenticated = useAuthStore((state) => state.isAuthenticated);
   const connectionStatus = useAuthStore((state) => state.connectionStatus);
@@ -435,13 +445,13 @@ function MainLayoutContent({
     routeBase,
   ]);
   const renderRouteElement = (targetLocation: Location) => {
-    const routePath = stripRouteBase(targetLocation.pathname, routeBase);
+    const routePath = stripRouteBase(targetLocation.pathname, effectiveStripBase);
     const override = renderRoute?.(routePath);
     if (override !== undefined) return override;
     return (
       <MainRoutes
         location={
-          routeBase && navigationBase
+          effectiveStripBase && navigationBase
             ? { ...targetLocation, pathname: routePath }
             : targetLocation
         }
@@ -743,6 +753,32 @@ function MainLayoutContent({
     activePluginPageId && manifestsByPluginId[activePluginPageId]?.ui?.nativeKit === true
   );
 
+  const rawLabsAuthority = useLabsAuthority();
+  const labsAuthority = __PANEL_LITE__ ? null : rawLabsAuthority;
+  const labsMenuVisible = Boolean(labsAuthority?.available);
+  const labsNavFeatures = useMemo(() => {
+    if (!labsAuthority?.available) return [];
+    const projected = [];
+    for (const manifest of labsAuthority.registry.list()) {
+      if (!manifest.routePath || !manifest.navId || !manifest.loadComponent) continue;
+      const featureState = labsAuthority.featuresById[manifest.id];
+      if (!featureState || !featureState.effective) continue;
+      const label = t(manifest.nameKey, { defaultValue: manifest.id });
+      const shortLabel = manifest.shortNameKey
+        ? t(manifest.shortNameKey, { defaultValue: label })
+        : label;
+      projected.push({
+        id: manifest.navId,
+        featureId: manifest.id,
+        path: manifest.routePath,
+        label,
+        shortLabel,
+        icon: manifest.renderIcon?.(),
+      });
+    }
+    return projected;
+  }, [labsAuthority, t]);
+
   const {
     dashboardItem: dashboardNavItem,
     canonicalSections,
@@ -757,6 +793,8 @@ function MainLayoutContent({
     pluginResources,
     apiBase,
     renderPluginIcon: (src) => <PluginSidebarIcon src={src} />,
+    labsMenuVisible,
+    labsFeatures: labsNavFeatures,
   });
   for (const section of canonicalSections) {
     if (section.id !== 'plugins') continue;
@@ -823,6 +861,9 @@ function MainLayoutContent({
       connectionStatus === 'connected' && supportsPlugin
         ? ensurePluginCatalogLoaded({ force: true })
         : Promise.resolve(),
+      labsAuthority?.available && currentPath !== '/labs/settings'
+        ? labsAuthority.refreshAll({ force: true })
+        : Promise.resolve(),
       triggerHeaderRefresh(),
     ]);
     const rejected = results.find((result) => result.status === 'rejected');
@@ -878,10 +919,23 @@ function MainLayoutContent({
     [...navItems]
       .sort((a, b) => b.path.length - a.path.length)
       .find((item) => matchesNavPath(item, currentPath)) ?? null;
+  const gatedLabFeatureLabel = (() => {
+    if (!labsAuthority?.available || activeNavItem) return null;
+    if (!currentPath.startsWith('/labs/')) return null;
+    const remainder = currentPath.slice('/labs/'.length);
+    const featureId = remainder.split('/')[0] ?? '';
+    if (!featureId || featureId === 'settings') return null;
+    const manifest = labsAuthority.registry.getPageFeatureByPath(currentPath);
+    return manifest ? t(manifest.nameKey, { defaultValue: manifest.id }) : featureId;
+  })();
   const standaloneRouteLabel =
-    currentPath === '/accounts' ? t('nav.accounts', { defaultValue: t('accounts.title') }) : null;
+    currentPath === '/accounts'
+      ? t('nav.accounts', { defaultValue: t('accounts.title') })
+      : gatedLabFeatureLabel;
   const currentRouteLabel = activeNavItem?.label ?? standaloneRouteLabel ?? fullBrandName;
-  const canonicalSection = findNavSectionByItemId(canonicalSections, activeNavItem?.id);
+  const canonicalSection =
+    findNavSectionByItemId(canonicalSections, activeNavItem?.id) ??
+    (gatedLabFeatureLabel ? canonicalSections.find((section) => section.id === 'labs') : undefined);
   const displaySection = findNavSectionByItemId(displaySections, activeNavItem?.id);
   const displaySectionId = displaySection?.id;
   const isHotRouteActive = desktopHotRoutesEnabled && isHotKeepAliveRoute(currentPath);
@@ -1774,17 +1828,19 @@ function MainLayoutContent({
               key={routeBase || 'main'}
               suppressScroll={isHotRouteActive}
               render={(targetLocation) => {
-                const routePath = stripRouteBase(targetLocation.pathname, routeBase);
+                const routePath = stripRouteBase(targetLocation.pathname, effectiveStripBase);
                 if (desktopHotRoutesEnabled && isHotKeepAliveRoute(routePath)) {
                   return null;
                 }
                 return renderRouteElement(targetLocation);
               }}
-              getRouteOrder={(pathname) => getRouteOrder(stripRouteBase(pathname, routeBase))}
+              getRouteOrder={(pathname) =>
+                getRouteOrder(stripRouteBase(pathname, effectiveStripBase))
+              }
               getTransitionVariant={(fromPathname, toPathname) =>
                 getTransitionVariant(
-                  stripRouteBase(fromPathname, routeBase),
-                  stripRouteBase(toPathname, routeBase)
+                  stripRouteBase(fromPathname, effectiveStripBase),
+                  stripRouteBase(toPathname, effectiveStripBase)
                 )
               }
               scrollContainerRef={contentRef}

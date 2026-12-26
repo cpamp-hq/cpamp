@@ -483,10 +483,15 @@ func isProbeTimeout(err error) bool {
 
 func tcpProbeReadyErr(ctx context.Context, addr string, timeout time.Duration) error {
 	conn, err := (&net.Dialer{Timeout: timeout}).DialContext(ctx, "tcp", addr)
-	switch {
-	case err == nil:
+	if err == nil {
 		_ = conn.Close()
 		return nil
+	}
+	return tcpProbeDialError(err)
+}
+
+func tcpProbeDialError(err error) error {
+	switch {
 	case isProbeTimeout(err):
 		return &probeError{Category: "tcp_timeout"}
 	case errors.Is(err, syscall.ECONNREFUSED):

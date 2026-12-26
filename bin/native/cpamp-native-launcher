@@ -1582,6 +1582,87 @@ apply_cpa_ownership() {
   fi
 }
 
+# The same data-directory inode is locked by the Go launcher and recovery.
+# Keep the descriptor open for the entire Bash launcher lifetime.
+lock_path="${data_dir}"
+case "${lock_path}" in /*) ;; *) lock_path="$(pwd -P)/${lock_path}" ;; esac
+lock_part="" lock_component="" lock_remaining="${lock_path#/}/"
+while [ -n "${lock_remaining}" ]; do
+  lock_part="${lock_remaining%%/*}"
+  lock_remaining="${lock_remaining#*/}"
+  case "${lock_part}" in
+    '' | .) continue ;;
+    ..) log_err "Refusing Bash launcher: unsafe instance data path component '..'"; exit 1 ;;
+  esac
+  lock_component="${lock_component}/${lock_part}"
+  if [ -L "${lock_component}" ]; then
+    log_err "Refusing Bash launcher: symlinked instance data path ${lock_component}"
+    exit 1
+  fi
+done
+if [ -L "${data_dir}" ]; then
+  log_err "Refusing to use symlinked runtime directory: ${data_dir}"
+  exit 1
+elif [ -e "${data_dir}" ]; then
+  if [ ! -d "${data_dir}" ]; then
+    log_err "Refusing to use non-directory runtime path: ${data_dir}"
+    exit 1
+  fi
+else
+  (umask 077 && mkdir -p "${data_dir}")
+fi
+if [[ "${data_dir}" != /* ]]; then
+  data_dir="$(resolve_path "${data_dir}")"
+fi
+if ! exec 9<"${data_dir}"; then
+  log_err "Refusing Bash launcher: cannot open instance data directory ${data_dir}"
+  exit 1
+fi
+case "$(uname -s 2>/dev/null || true)" in
+  Linux)
+    if ! command -v flock >/dev/null 2>&1; then
+      log_err "Refusing Bash launcher: instance locking requires flock"
+      exit 1
+    fi
+    if ! flock -n 9; then
+      log_err "Refusing Bash launcher: cannot exclusively lock instance data directory ${data_dir}"
+      exit 1
+    fi
+    ;;
+  Darwin)
+    if ! command -v python3 >/dev/null 2>&1; then
+      log_err "Refusing Bash launcher: instance locking requires python3"
+      exit 1
+    fi
+    if ! python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)'; then
+      log_err "Refusing Bash launcher: cannot exclusively lock instance data directory ${data_dir}"
+      exit 1
+    fi
+    ;;
+  *)
+    log_err "Refusing Bash launcher: instance locking is unsupported on this platform"
+    exit 1
+    ;;
+esac
+ensure_private_dir "${data_dir}" "${manage_data_dir}"
+
+# The Bash engine cannot arbitrate slot transactions. Consult the controller
+# shipped alongside this wrapper, never a controller from an overridden home.
+if [ "$(basename "${script_dir}")" = "bin" ]; then
+  slot_ctl="${script_dir}/../cpampctl"
+elif [ -f "${script_dir}/cpampctl" ]; then
+  slot_ctl="${script_dir}/cpampctl"
+else
+  slot_ctl="${script_dir}/cpampctl.sh"
+fi
+if [ -L "${slot_ctl}" ] || [ ! -f "${slot_ctl}" ] || [ ! -r "${slot_ctl}" ]; then
+  log_err "Refusing Bash launcher: trusted slot-state checker is missing or unsafe: ${slot_ctl}"
+  exit 1
+fi
+if ! bash "${slot_ctl}" _check-bash-slot-state "$(pwd -P)" "${data_dir}" "${CPAMP_RUNTIME_DATA_DIR:-}" "${CPAMP_RUNTIME_JOURNAL_PATH:-}"; then
+  log_err "Refusing Bash launcher: slot-state.json requires a compatible Go launcher or recovery."
+  exit 1
+fi
 cpa_uid=""
 cpa_gid=""
 detect_cpa_identity
@@ -1613,9 +1694,6 @@ for pair in \
   fi
 done
 
-if [[ "${data_dir}" != /* ]]; then
-  data_dir="$(resolve_path "${data_dir}")"
-fi
 if [[ "${run_dir}" != /* ]]; then
   run_dir="$(resolve_path "${run_dir}")"
 fi
@@ -1623,7 +1701,6 @@ if [[ "${log_dir}" != /* ]]; then
   log_dir="$(resolve_path "${log_dir}")"
 fi
 
-ensure_private_dir "${data_dir}" "${manage_data_dir}"
 ensure_private_dir "${run_dir}" "${manage_run_dir}"
 ensure_private_dir "${log_dir}" "${manage_log_dir}"
 prepare_private_file "${log_file}"
@@ -2136,7 +2213,7 @@ spawn_runtime_supervisor() {
     if [ -n "${cpa_manifest}" ]; then
       export CPAMP_CPA_ARTIFACT_MANIFEST="${cpa_manifest}"
     fi
-    exec "${runtime_bin}"
+    exec "${runtime_bin}" 9<&-
   ) >>"${log_file}" 2>&1 &
   runtime_pid="$!"
 
@@ -2182,7 +2259,7 @@ spawn_manager_server() {
     export USAGE_POLL_INTERVAL_MS="${USAGE_POLL_INTERVAL_MS:-500}"
     export USAGE_QUERY_LIMIT="${USAGE_QUERY_LIMIT:-50000}"
     export USAGE_CORS_ORIGINS="${USAGE_CORS_ORIGINS:-*}"
-    exec "${manager_bin}"
+    exec "${manager_bin}" 9<&-
   ) >>"${log_file}" 2>&1 &
   manager_pid="$!"
 
@@ -2205,7 +2282,7 @@ spawn_ingress() {
     export CPAMP_GATEWAY_URL="${gateway_url}"
     export CPAMP_INGRESS_CONTROL_ADDR="${ingress_control_addr}"
     export CPAMP_INGRESS_SHUTDOWN_TIMEOUT="${ingress_shutdown_timeout}"
-    exec "${ingress_bin}"
+    exec "${ingress_bin}" 9<&-
   ) >>"${log_file}" 2>&1 &
   ingress_pid="$!"
 

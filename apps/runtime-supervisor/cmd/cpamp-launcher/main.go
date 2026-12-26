@@ -62,6 +62,9 @@ func runLauncherEntrypoint(args []string, environ []string, hooks launcherRuntim
 	if len(cliArgs) > 0 && cliArgs[0] == "storage-check" {
 		return runStorageCheckCommand(cliArgs[1:], hooks, os.Stdout, os.Stderr)
 	}
+	if len(cliArgs) > 0 && cliArgs[0] == "slot-recover" {
+		return runSlotRecovery(cliArgs[1:], environ, hooks)
+	}
 
 	opts, err := ParseLauncherCLIArgs(cliArgs, getenv)
 	if err != nil {
@@ -69,6 +72,8 @@ func runLauncherEntrypoint(args []string, environ []string, hooks launcherRuntim
 	}
 	if opts.ShowHelp {
 		printLauncherUsage()
+		fmt.Fprintln(os.Stdout, slotRecoveryUsage)
+		fmt.Fprintln(os.Stdout, dockerRecoveryUsage)
 		return nil
 	}
 	if err := checkLauncherExecutionPrivilege(opts.Mode, hooks); err != nil {
@@ -108,16 +113,21 @@ func runDockerLauncher(opts LauncherCLIOptions, args []string, environ []string,
 		return err
 	}
 
+	unlock, err := lockSlotInstance(layout.DataDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	store := NewSlotStoreWithOwner(layout.CPAMPRoot, layout.SlotsDir, layout.SlotStatePath, baseInfo.BaseEpoch, expectedUID, checkRootGID)
 	plan, err := ArbitrateColdStart(ColdStartArbitrationInput{
-		Base:        baseInfo,
-		Store:       store,
-		DataDir:     layout.DataDir,
-		ManagerUID:  ManagerUID,
-		ManagerGID:  ManagerGID,
-		Args:        args,
-		Environ:     environ,
-		LogOut:      os.Stderr,
+		Base:       baseInfo,
+		Store:      store,
+		DataDir:    layout.DataDir,
+		ManagerUID: ManagerUID,
+		ManagerGID: ManagerGID,
+		Args:       args,
+		Environ:    environ,
+		LogOut:     os.Stderr,
 	})
 	if err != nil {
 		return err
@@ -138,7 +148,7 @@ func runDockerLauncher(opts LauncherCLIOptions, args []string, environ []string,
 		return rollbackPreSupervisionTrialFailure(
 			plan,
 			dataDir,
-			expectedUID,
+			ManagerUID,
 			ManagerGID,
 			args,
 			environ,
@@ -217,6 +227,7 @@ func runDockerLauncher(opts LauncherCLIOptions, args []string, environ []string,
 
 	if plan.TrialHold {
 		supCfg.Trial = &TrialWatchdogConfig{
+			baseInstallation:    plan.Base,
 			Store:               store,
 			ActiveSlot:          plan.ActiveSlot,
 			LauncherToken:       prepared.LauncherToken,
@@ -265,6 +276,14 @@ func rollbackPreSupervisionTrialFailure(
 		plan.ActiveSlot,
 		cause,
 	)
+	// We have no supervised group to drain yet. A startup error (including
+	// an occupied endpoint) is not evidence that earlier writers have exited.
+	if err := checkColdRecovery(ColdStartArbitrationInput{
+		Base: plan.Base, Store: plan.Store, DataDir: dataDir, ManagerUID: managerUID,
+		ManagerGID: managerGID, Environ: environ,
+	}, plan.State); err != nil {
+		return fmt.Errorf("pre-supervision failure (%v); rollback deferred: %w", cause, err)
+	}
 	rbCfg := TrialWatchdogConfig{
 		Store:               plan.Store,
 		ActiveSlot:          plan.ActiveSlot,
@@ -287,4 +306,3 @@ func rollbackPreSupervisionTrialFailure(
 	}
 	return cause
 }
-

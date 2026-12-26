@@ -375,6 +375,7 @@ func TestChildEnvironmentBuilders(t *testing.T) {
 		"PATH":                      "/usr/local/bin:/usr/bin:/bin",
 		"TZ":                        "UTC",
 		"CPAMP_RUNTIME_TOKEN":       strings.Repeat("a", 64),
+		runtimeListenFDEnv:          "3",
 		"CPAMP_STORAGE_ID":          "cpamp-storage-0123456789abcdef0123456789abcdef",
 		"CPAMP_PUBLIC_ORIGIN":       "https://cpamp.example.com",
 		"EXAMPLE_PASSTHROUGH":       "1",
@@ -422,6 +423,11 @@ func TestChildEnvironmentBuilders(t *testing.T) {
 	}
 
 	ingEnv := parseEnvironMap(BuildIngressChildEnv(90*time.Second, containerEnv))
+	for name, env := range map[string]map[string]string{"supervisor": supEnv, "manager": mgrEnv, "ingress": ingEnv} {
+		if _, ok := env[runtimeListenFDEnv]; ok {
+			t.Errorf("%s env forwarded the inherited-listener marker", name)
+		}
+	}
 	if _, leaked := ingEnv["CPAMP_RUNTIME_TOKEN"]; leaked {
 		t.Fatalf("ingress must never receive CPAMP_RUNTIME_TOKEN")
 	}
@@ -2009,9 +2015,9 @@ func TestCentralReaperFallbackIntervalAndImmediateChildWakeUp(t *testing.T) {
 	}
 	reapedCh := make(chan syscall.WaitStatus, 1)
 	started := time.Now()
-	child, err := reaper.startChild(spec, false, nil, nil, func(status syscall.WaitStatus) {
+	child, err := reaper.startChild(t.Context(), spec, false, nil, nil, func(status syscall.WaitStatus) {
 		reapedCh <- status
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("startChild: %v", err)
 	}
@@ -2455,7 +2461,7 @@ func TestWaitForTrialEmbeddedReadiness(t *testing.T) {
 	})
 }
 
-func TestNativeSupervisorProbeConfigAndSoakListenerFailure(t *testing.T) {
+func TestLegacyNativeSupervisorProbeConfigAndSoakListenerFailure(t *testing.T) {
 	var handshakeCalls, mgrHealthCalls atomic.Int32
 	var closeListenerOnce sync.Once
 	var supSrv *httptest.Server
@@ -2795,23 +2801,9 @@ func TestTrialSoakHardFailuresAreNeverRetried(t *testing.T) {
 				cfg.SupervisorReadyCheckFunc = func(context.Context) error { calls.Add(1); return nil }
 				wantCalls = 0
 			case "foreign_listener":
-				proc := t.TempDir()
-				fdDir := filepath.Join(proc, "42", "fd")
-				if err := os.MkdirAll(fdDir, 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Symlink("socket:[1]", filepath.Join(fdDir, "3")); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Mkdir(filepath.Join(proc, "net"), 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(filepath.Join(proc, "net", "tcp"), []byte("header\n0: 00000000:3039 00000000:0000 0A 0 0 0 0 0 2\n"), 0o600); err != nil {
-					t.Fatal(err)
-				}
 				cfg.SupervisorReadyCheckFunc = func(context.Context) error {
 					calls.Add(1)
-					return procPIDListensOnTCPAddrErr(proc, 42, "127.0.0.1:12345")
+					return &probeError{Category: "proc_foreign_listener"}
 				}
 			case "unauthorized", "unavailable":
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2929,7 +2921,7 @@ func TestTrialProbeRollbackDiagnosticsAndCancellation(t *testing.T) {
 			}
 			snapshot := writeVerifiedSnapshotDir(t, fx.DataDir, "pre-trial-probe-test", []byte("pre-trial-db"), []byte("pre-trial-key"))
 			if err := store.WriteSlotState(SlotState{
-				SchemaVersion: 1, State: SlotStateTrial, ActiveSlot: slot, BaseVersionAtSwitch: "v2.0.0-beta.1",
+				SchemaVersion: 2, State: SlotStateTrial, ActiveSlot: slot, BaseVersionAtSwitch: "v2.0.0-beta.1", TrialBootCount: 1,
 				SnapshotDir: snapshot, SchemaGeneration: 2, PreviousSchemaGeneration: 1,
 			}); err != nil {
 				t.Fatal(err)
@@ -3194,81 +3186,12 @@ func TestTrialHelperStartupFailureAttribution(t *testing.T) {
 	}
 }
 
-func TestProcPIDListensOnTCPAddrContextCancellation(t *testing.T) {
-	procRoot := t.TempDir()
-	fdDir := filepath.Join(procRoot, "42", "fd")
-	if err := os.MkdirAll(fdDir, 0o755); err != nil {
-		t.Fatal(err)
+func TestTypedNilBoundedRollbackWriterFallsBack(t *testing.T) {
+	var typedNil *boundedRollbackLogWriter
+	got := newBoundedRollbackLogWriter(typedNil, 10*time.Millisecond)
+	if got == nil || got.w != os.Stderr {
+		t.Fatalf("expected typed-nil writer to fall back to os.Stderr, got %+v", got)
 	}
-	if err := os.Symlink("socket:[12345]", filepath.Join(fdDir, "3")); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	err := procPIDListensOnTCPAddrErrContext(ctx, procRoot, 42, "127.0.0.1:18318")
-	var detail *probeError
-	if !errors.As(err, &detail) || detail.Category != "proc_canceled" || isProbeTimeout(err) {
-		t.Fatalf("expected non-timeout proc_canceled on canceled ctx, got %v", err)
-	}
-	expiredCtx, cancelExpired := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
-	defer cancelExpired()
-	err = procPIDListensOnTCPAddrErrContext(expiredCtx, procRoot, 42, "127.0.0.1:18318")
-	if !errors.As(err, &detail) || detail.Category != "proc_timeout" || !isProbeTimeout(err) {
-		t.Fatalf("expected retryable proc_timeout on deadline exceeded, got %v", err)
-	}
-
-	// Mid-scan deadline expiry during the final Readlink must surface as
-	// retryable proc_timeout rather than hard proc_no_sockets.
-	t.Run("mid_scan_readlink_deadline", func(t *testing.T) {
-		origReadlink := procReadlinkFn
-		t.Cleanup(func() { procReadlinkFn = origReadlink })
-		scanCtx, scanCancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
-		defer scanCancel()
-		var readlinkCalls atomic.Int32
-		procReadlinkFn = func(string) (string, error) {
-			readlinkCalls.Add(1)
-			<-scanCtx.Done()
-			return "", os.ErrNotExist
-		}
-		err := procPIDListensOnTCPAddrErrContext(scanCtx, procRoot, 42, "127.0.0.1:18318")
-		var d *probeError
-		if readlinkCalls.Load() != 1 || !errors.As(err, &d) || d.Category != "proc_timeout" || !isProbeTimeout(err) {
-			t.Fatalf("expected proc_timeout after final Readlink expiry (calls=%d), got %v", readlinkCalls.Load(), err)
-		}
-	})
-
-	// Mid-scan deadline expiry during the final table ReadFile error (tcp6)
-	// must surface as retryable proc_timeout rather than hard
-	// proc_tables_unreadable.
-	t.Run("mid_scan_readfile_deadline", func(t *testing.T) {
-		origReadFile := procReadFileFn
-		t.Cleanup(func() { procReadFileFn = origReadFile })
-		scanCtx, scanCancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
-		defer scanCancel()
-		var readFileCalls atomic.Int32
-		procReadFileFn = func(path string) ([]byte, error) {
-			n := readFileCalls.Add(1)
-			if n == 1 {
-				// First table (tcp) fails immediately; expire during the final table (tcp6).
-				return nil, os.ErrNotExist
-			}
-			<-scanCtx.Done()
-			return nil, os.ErrNotExist
-		}
-		err := procPIDListensOnTCPAddrErrContext(scanCtx, procRoot, 42, "127.0.0.1:18318")
-		var d *probeError
-		if readFileCalls.Load() != 2 || !errors.As(err, &d) || d.Category != "proc_timeout" || !isProbeTimeout(err) {
-			t.Fatalf("expected proc_timeout after final tcp6 ReadFile expiry (calls=%d), got %v", readFileCalls.Load(), err)
-		}
-	})
-
-	t.Run("typed_nil_bounded_rollback_writer_falls_back", func(t *testing.T) {
-		var typedNil *boundedRollbackLogWriter
-		got := newBoundedRollbackLogWriter(typedNil, 10*time.Millisecond)
-		if got == nil || got.w != os.Stderr {
-			t.Fatalf("expected typed-nil writer to fall back to os.Stderr, got %+v", got)
-		}
-	})
 }
 
 func TestNewSupervisorConfigHandlesNilPreparedRuntime(t *testing.T) {

@@ -476,7 +476,7 @@ export function CredentialHistoryPanel({
         testId: 'credential-history-filter-all',
       },
       ...groups.map((key) => {
-        const baseLabel = t(`monitoring.credential_history.filter_${key}`);
+        const baseLabel = t(`monitoring.credential_history.filter_${key === 'other' ? 'misc' : key}`);
         const count = groupCounts[key];
         return {
           id: key,

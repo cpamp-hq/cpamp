@@ -4762,7 +4762,7 @@
       "filter_linked": "Linked",
       "filter_blocked": "Conflict",
       "filter_revoked": "Revoked",
-      "filter_other": "Other",
+      "filter_misc": "Other",
       "search_placeholder": "Search account or index…",
       "search_clear": "Clear search",
       "provider_filter_aria_label": "Filter by provider",

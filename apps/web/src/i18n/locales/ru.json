@@ -4770,7 +4770,7 @@
       "filter_linked": "Связанные",
       "filter_blocked": "Конфликты",
       "filter_revoked": "Отозванные",
-      "filter_other": "Другие",
+      "filter_misc": "Другие",
       "search_placeholder": "Поиск по аккаунту или индексу…",
       "search_clear": "Очистить поиск",
       "provider_filter_aria_label": "Фильтр по провайдеру",

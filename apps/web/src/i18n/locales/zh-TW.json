@@ -4761,7 +4761,7 @@
       "filter_linked": "已關聯",
       "filter_blocked": "存在衝突",
       "filter_revoked": "已撤銷",
-      "filter_other": "其他",
+      "filter_misc": "其他",
       "search_placeholder": "搜尋帳號或憑證索引…",
       "search_clear": "清除搜尋",
       "provider_filter_aria_label": "依供應商篩選",

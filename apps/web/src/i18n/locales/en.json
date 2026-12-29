@@ -155,7 +155,7 @@
   "v2_migration_notice": {
     "badge": "v2.0.0 GA",
     "banner_title": "CPAMP v2.0.0 is now the active stable line",
-    "banner_body": "The 1.x line (maint/1.14) is in a 90-day limited maintenance window. Upstream CLIProxyAPI will remove /v0/management on 2027-01-01 00:00 UTC, after which 1.x cannot manage newer CPA versions.",
+    "banner_body": "The 1.x line (maint/1.14) is in a 90-day limited maintenance window through 2027-03-30. Upstream CLIProxyAPI will remove /v0/management on 2027-01-01 00:00 UTC, after which 1.x cannot manage newer CPA versions.",
     "upgrade_guide_link": "v1 → v2 Upgrade Guide",
     "v2_docs_link": "v2 Docs",
     "legacy_docs_link": "1.x Legacy Docs",
@@ -163,7 +163,7 @@
     "card_title": "Upgrade to CPAMP v2.0.0",
     "card_summary": "CPAMP 1.x (maint/1.14) has entered its transition maintenance window. Review the migration guide below before upgrading your deployment.",
     "card_point_v2_ga": "CPAMP v2.0.0 is now the active stable release line.",
-    "card_point_maintenance_window": "The 1.x line (maint/1.14) is limited to a 90-day maintenance window.",
+    "card_point_maintenance_window": "The 1.x line (maint/1.14) is limited to a 90-day maintenance window through 2027-03-30.",
     "card_point_management_api": "Upstream CLIProxyAPI will remove /v0/management on 2027-01-01 00:00 UTC; after that, 1.x cannot manage newer CPA versions.",
     "card_title_version": "CPAMP {{version}}",
     "feed_cached_summary_label": "Last checked changelog ({{version}})",

@@ -33,6 +33,7 @@ import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { pluginsApi, pluginStoreApi } from '@/services/api';
 import { useAuthStore, useConfigStore, useNotificationStore } from '@/stores';
 import { getErrorMessage, isRecord } from '@/utils/helpers';
+import { normalizeSafeHttpUrl } from '@/utils/httpUrl';
 import type {
   PluginConfigField,
   PluginListEntry,
@@ -99,7 +100,9 @@ const getStatusBadgeClassName = (tone: PluginStatusTone) => {
 
 const openExternalURL = (url: string) => {
   if (typeof window === 'undefined') return;
-  window.open(url, '_blank', 'noreferrer');
+  const safeUrl = normalizeSafeHttpUrl(url);
+  if (!safeUrl) return;
+  window.open(safeUrl, '_blank', 'noreferrer');
 };
 
 export function PluginsPage() {

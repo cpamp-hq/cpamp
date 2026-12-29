@@ -970,5 +970,26 @@ describe('useAuthStore v1 obfuscation persistence gate and v2 migration', () => 
     const parsed = JSON.parse(deobfuscateData(storedAuth!));
     expect(parsed.state.managementKey).toBe('explicit-manual-key');
   });
+
+  it('rejects login cleanly without configuring apiClient or issuing requests when apiBase is invalid', async () => {
+    const { useAuthStore } = await import('./useAuthStore');
+
+    await expect(
+      useAuthStore.getState().login({
+        apiBase: 'https://cpa.example.com?foo=1',
+        managementKey: 'secret-management-key',
+        sessionMode: 'external_panel',
+      })
+    ).rejects.toThrow('Invalid API base');
+
+    expect(apiClientSetConfig).not.toHaveBeenCalled();
+    expect(fetchConfigMock).not.toHaveBeenCalled();
+    expect(usageServiceGetManagerConfigMock).not.toHaveBeenCalled();
+    expect(useAuthStore.getState()).toMatchObject({
+      isAuthenticated: false,
+      connectionStatus: 'error',
+      connectionError: 'Invalid API base',
+    });
+  });
 });
 

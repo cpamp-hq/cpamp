@@ -2998,5 +2998,102 @@ describe('accountDetailViewModel', () => {
       valueKind: 'percent',
     });
   });
+
+  it('hides dated quota-refresh auth errors superseded by authenticationAtMs in the detail model while keeping undated 401 and quota 429 errors visible', () => {
+    const stale401Detail = buildAccountDetailViewModel(
+      makeRow({
+        authenticationAtMs: 5_000,
+        quota: {
+          status: 'error',
+          error: 'HTTP 401 token_revoked',
+          errorStatus: 401,
+          failedAtMs: 4_000,
+        },
+      })
+    );
+    expect(
+      stale401Detail.quota.diagnostics.find((field) => field.key === 'error')
+    ).toBeUndefined();
+    expect(stale401Detail.health.status).not.toBe('reauth');
+
+    const undated401Detail = buildAccountDetailViewModel(
+      makeRow({
+        authenticationAtMs: 5_000,
+        quota: {
+          status: 'error',
+          error: 'HTTP 401 unauthorized',
+          errorStatus: 401,
+          failedAtMs: undefined,
+        },
+      })
+    );
+    expect(
+      undated401Detail.quota.diagnostics.find((field) => field.key === 'error')
+    ).toMatchObject({
+      value: 'HTTP 401 unauthorized',
+    });
+    expect(undated401Detail.health.status).toBe('reauth');
+
+    const quota429Detail = buildAccountDetailViewModel(
+      makeRow({
+        authenticationAtMs: 5_000,
+        quota: {
+          status: 'error',
+          error: 'HTTP 429 quota_exceeded',
+          errorStatus: 429,
+          failedAtMs: 4_000,
+        },
+      })
+    );
+    expect(
+      quota429Detail.quota.diagnostics.find((field) => field.key === 'error')
+    ).toMatchObject({
+      value: 'HTTP 429 quota_exceeded',
+    });
+
+    // Retained-window row (quota.status !== 'error') with superseded 401 still clears the auth error diagnostic.
+    const retainedWindowSuperseded401Detail = buildAccountDetailViewModel(
+      makeRow({
+        authenticationAtMs: 5_000,
+        quota: {
+          status: 'ok',
+          remainingPercent: 80,
+          usedPercent: 20,
+          fetchedAtMs: 5_000,
+          error: 'HTTP 401 token_revoked',
+          errorStatus: 401,
+          failedAtMs: 4_000,
+        },
+      })
+    );
+    expect(
+      retainedWindowSuperseded401Detail.quota.diagnostics.find((field) => field.key === 'error')
+    ).toBeUndefined();
+
+    // Dated 404 quota endpoint error followed by newer successful inference keeps 404 error & update guidance.
+    const quota404AfterSuccessDetail = buildAccountDetailViewModel(
+      makeRow({
+        quota: {
+          status: 'error',
+          error: 'HTTP 404 Not Found',
+          errorStatus: 404,
+          failedAtMs: 4_000,
+        },
+      }),
+      {
+        diagnosticsEvents: [makeAnalyticsEvent({ timestamp_ms: 6_000, failed: false })],
+      }
+    );
+    expect(
+      quota404AfterSuccessDetail.quota.diagnostics.find((field) => field.key === 'error')
+    ).toMatchObject({
+      value: 'HTTP 404 Not Found',
+    });
+    expect(
+      quota404AfterSuccessDetail.quota.diagnostics.find((field) => field.key === 'errorGuidance')
+    ).toMatchObject({
+      value: 'common.quota_update_required',
+    });
+  });
 });
 

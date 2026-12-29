@@ -117,6 +117,7 @@ import {
   isAccountCodexStatusFilter,
   normalizeAccountProvider,
   readAuthFileCredentialRefreshAtMs,
+  readAuthFileVerifiedAuthAtMs,
   readAuthFileUpdatedAtMs,
   sortAccountRows,
   type AccountQuotaBand,
@@ -190,6 +191,7 @@ import { statusBarDataFromRecentRequests } from '@/utils/recentRequests';
 import {
   buildAccountQuotaSnapshotQueryAccounts,
   buildAccountQuotaSnapshotWriteEntries,
+  getConfirmedApiQueryQuotaSnapshotAtMs,
   mergeCodexResetCreditsFromQuotaSnapshots,
   mergeAccountQuotaSnapshotWindows,
 } from '@/features/accounts/model/accountQuotaSnapshots';
@@ -245,6 +247,7 @@ import {
   getAuthFileCredentialStatusCodes,
   getAuthFileScopedCodexQuota,
   getFreshAuthFileCodexStatusSources,
+  hasActiveCodexInspectionAuthenticationFailure,
   hasPartialSharedAuthFileSelection,
   sanitizeSupersededAuthQuotaState,
   sanitizeSupersededAuthHeaderSnapshot,
@@ -1340,6 +1343,15 @@ const hasCodexResetCreditsAccountMismatch = (
   return false;
 };
 
+const getCanonicalAuthProofAccountKey = (file: AuthFileItem): string => {
+  const identity = resolveCredentialIdentity(file);
+  const projectId = String(file.project_id ?? file.projectId ?? '').trim();
+  return JSON.stringify({
+    ...identity,
+    projectId,
+  });
+};
+
 export function AccountsPage() {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
@@ -1620,6 +1632,11 @@ export function AccountsPage() {
   const [quotaSnapshotWindowsByRowKey, setQuotaSnapshotWindowsByRowKey] = useState<
     Map<string, AccountQuotaSnapshotWindow[]>
   >(() => new Map());
+  const [detailQuotaSnapshotAccountKeyByRowKey, setDetailQuotaSnapshotAccountKeyByRowKey] =
+    useState<Map<string, string>>(() => new Map());
+  const [reauthQuotaProofWindowsByAccountKey, setReauthQuotaProofWindowsByAccountKey] = useState<
+    Map<string, AccountQuotaSnapshotWindow[]>
+  >(() => new Map());
   const [resettingQuotaKeys, setResettingQuotaKeys] = useState<ReadonlySet<string>>(
     () => new Set()
   );
@@ -1777,6 +1794,18 @@ export function AccountsPage() {
   const accountWindowUsageReqIdRef = useRef(0);
   const accountWindowUsageAbortRef = useRef<AbortController | null>(null);
   const accountWindowUsageAutoLoadKeyRef = useRef<string | null>(null);
+  const reauthQuotaProofReqIdRef = useRef(0);
+  const reauthQuotaProofAbortRef = useRef<AbortController | null>(null);
+  const hydratedReauthQuotaProofKeysRef = useRef<Map<string, string>>(new Map());
+  const failedReauthQuotaProofKeysRef = useRef<{ generationKey: string; keys: Set<string> }>({
+    generationKey: '',
+    keys: new Set(),
+  });
+  const inFlightReauthHydrationRef = useRef<{
+    requestId: number;
+    generationKey: string;
+    accountKeys: Set<string>;
+  } | null>(null);
   const listWindowUsageReqIdRef = useRef(0);
   const listWindowUsageAbortRef = useRef<AbortController | null>(null);
   const listWindowUsageAutoLoadKeyRef = useRef<string | null>(null);
@@ -2411,6 +2440,12 @@ export function AccountsPage() {
     accountWindowUsageReqIdRef.current += 1;
     accountWindowUsageAbortRef.current?.abort();
     accountWindowUsageAbortRef.current = null;
+    reauthQuotaProofReqIdRef.current += 1;
+    reauthQuotaProofAbortRef.current?.abort();
+    reauthQuotaProofAbortRef.current = null;
+    inFlightReauthHydrationRef.current = null;
+    hydratedReauthQuotaProofKeysRef.current.clear();
+    failedReauthQuotaProofKeysRef.current = { generationKey: '', keys: new Set() };
     accountActionCandidatesRef.current = [];
     accountWindowUsageAutoLoadKeyRef.current = null;
     usageValuesRequestIdRef.current += 1;
@@ -2426,6 +2461,12 @@ export function AccountsPage() {
     setAccountHistoryErrorsByRowKey((current) => (current.size === 0 ? current : new Map()));
     setHistoryRefreshing(false);
     setQuotaSnapshotWindowsByRowKey((current) => (current.size === 0 ? current : new Map()));
+    setDetailQuotaSnapshotAccountKeyByRowKey((current) =>
+      current.size === 0 ? current : new Map()
+    );
+    setReauthQuotaProofWindowsByAccountKey((current) =>
+      current.size === 0 ? current : new Map()
+    );
     setAccountWindowUsageByKey((current) => (current.size === 0 ? current : new Map()));
     setListWindowUsageByKey((current) => (current.size === 0 ? current : new Map()));
     setAccountWindowUsageQueryContext(null);
@@ -2457,6 +2498,7 @@ export function AccountsPage() {
       accountHistoryAutoAbortRef.current?.abort();
       accountHistoryTargetAbortRef.current?.abort();
       accountWindowUsageAbortRef.current?.abort();
+      reauthQuotaProofAbortRef.current?.abort();
     },
     []
   );
@@ -3973,6 +4015,54 @@ export function AccountsPage() {
     },
     [requestEvidenceBySelectionKey]
   );
+  const persistedQuotaAuthAtMsByAccountKeyRef = useRef<Map<string, number>>(new Map());
+  const persistedQuotaAuthAtMsByAccountKey = useMemo(() => {
+    const prev = persistedQuotaAuthAtMsByAccountKeyRef.current;
+    const next = new Map<string, number>();
+    files.forEach((file) => {
+      const rowKey = getAuthFileSelectionKey(file);
+      const canonicalAccountKey = getCanonicalAuthProofAccountKey(file);
+      const detailWindows =
+        detailQuotaSnapshotAccountKeyByRowKey.get(rowKey) === canonicalAccountKey
+          ? quotaSnapshotWindowsByRowKey.get(rowKey)
+          : undefined;
+      const listProofWindows = reauthQuotaProofWindowsByAccountKey.get(canonicalAccountKey);
+      const confirmedAtMs = Math.max(
+        getConfirmedApiQueryQuotaSnapshotAtMs(detailWindows),
+        getConfirmedApiQueryQuotaSnapshotAtMs(listProofWindows)
+      );
+      if (confirmedAtMs > 0) {
+        next.set(canonicalAccountKey, Math.max(next.get(canonicalAccountKey) ?? 0, confirmedAtMs));
+      }
+    });
+    if (next.size === prev.size) {
+      let same = true;
+      for (const [key, value] of next.entries()) {
+        if (prev.get(key) !== value) {
+          same = false;
+          break;
+        }
+      }
+      if (same) {
+        return prev;
+      }
+    }
+    persistedQuotaAuthAtMsByAccountKeyRef.current = next;
+    return next;
+  }, [
+    detailQuotaSnapshotAccountKeyByRowKey,
+    files,
+    quotaSnapshotWindowsByRowKey,
+    reauthQuotaProofWindowsByAccountKey,
+  ]);
+  const getDatedAuthProofAtMs = useCallback(
+    (file: AuthFileItem): number =>
+      Math.max(
+        persistedQuotaAuthAtMsByAccountKey.get(getCanonicalAuthProofAccountKey(file)) ?? 0,
+        readAuthFileVerifiedAuthAtMs(file) ?? 0
+      ),
+    [persistedQuotaAuthAtMsByAccountKey]
+  );
   const getEffectiveCodexHeaderSnapshot = useCallback(
     (file: AuthFileItem): UsageHeaderSnapshot | undefined => {
       const selectionKey = getAuthFileSelectionKey(file);
@@ -3980,7 +4070,7 @@ export function AccountsPage() {
         getCredentialEvidenceBoundary(file).authenticationAtMs,
         credentialStatusBoundaries.get(selectionKey)?.authenticationAtMs ?? 0
       );
-      const authenticationAtMs = Math.max(
+      const baseAuthenticationAtMs = Math.max(
         getAccountCredentialEvidenceCutoffs({
           providerQuota: getActiveCodexQuota(file),
           inspection: accountInspectionBySelectionKey.get(selectionKey),
@@ -3989,16 +4079,36 @@ export function AccountsPage() {
         }).authenticationAtMs,
         getLatestPositiveRequestAtMs(file) ?? 0
       );
-      return sanitizeSupersededAuthHeaderSnapshot(
+      const baseSnapshot = sanitizeSupersededAuthHeaderSnapshot(
         getFreshCodexHeaderSnapshot(file),
-        authenticationAtMs > 0 ? authenticationAtMs : undefined
+        baseAuthenticationAtMs > 0 ? baseAuthenticationAtMs : undefined
       );
+      if (!baseSnapshot) return undefined;
+      const datedAuthProofAtMs = getDatedAuthProofAtMs(file);
+      const effectiveDatedAuthProofAtMs =
+        datedAuthProofAtMs > 0 &&
+        (authenticationBoundaryAtMs <= 0 || datedAuthProofAtMs > authenticationBoundaryAtMs)
+          ? datedAuthProofAtMs
+          : 0;
+      if (
+        effectiveDatedAuthProofAtMs > 0 &&
+        baseSnapshot.timestamp_ms <= effectiveDatedAuthProofAtMs &&
+        (Boolean(baseSnapshot.response_metadata?.errors?.authorization_error?.trim()) ||
+          isObservedCodexAuthenticationError(
+            getHeaderSnapshotErrorKind(baseSnapshot),
+            getHeaderSnapshotErrorCode(baseSnapshot)
+          ))
+      ) {
+        return undefined;
+      }
+      return baseSnapshot;
     },
     [
       accountInspectionBySelectionKey,
       credentialStatusBoundaries,
       getActiveCodexQuota,
       getCredentialEvidenceBoundary,
+      getDatedAuthProofAtMs,
       getFreshCodexHeaderSnapshot,
       getLatestPositiveRequestAtMs,
     ]
@@ -4052,19 +4162,25 @@ export function AccountsPage() {
         boundary.authenticationAtMs,
         credentialStatusBoundaries.get(selectionKey)?.authenticationAtMs ?? 0
       );
+      const providerQuota = getActiveCodexQuota(file);
+      const credentialRefreshAtMs = readAuthFileCredentialRefreshAtMs(file) ?? 0;
+      const datedAuthProofAtMs = getDatedAuthProofAtMs(file);
       const reconciled = reconcileCodexQuotaEvidence({
-        providerQuota: getActiveCodexQuota(file),
+        providerQuota,
         headerQuota,
         inspectionQuota,
         authenticationBoundaryAtMs,
-        credentialRefreshAtMs: readAuthFileCredentialRefreshAtMs(file) ?? 0,
+        credentialRefreshAtMs,
+        datedAuthProofAtMs,
       });
       return (
         reconciled ??
         (boundary.localAtMs > 0 ||
         boundary.inspectionAtMs > 0 ||
         boundary.headerAtMs > 0 ||
-        authenticationBoundaryAtMs > 0
+        authenticationBoundaryAtMs > 0 ||
+        (providerQuota?.status === 'error' &&
+          (credentialRefreshAtMs > 0 || datedAuthProofAtMs > 0))
           ? { status: 'idle', windows: [] }
           : undefined)
       );
@@ -4075,6 +4191,7 @@ export function AccountsPage() {
       getActiveCodexQuota,
       getCredentialEvidenceBoundary,
       getFreshCodexHeaderQuota,
+      getDatedAuthProofAtMs,
     ]
   );
   const getDisplayCodexResetEvidenceQuota = useCallback(
@@ -4245,7 +4362,24 @@ export function AccountsPage() {
         providerQuota?.status === 'error' && providerQuota.errorStatus === 401
           ? getCodexQuotaEvidenceAtMs(providerQuota)
           : null;
-      if (Math.max(cutoffs.authenticationAtMs, provider401AtMs ?? 0) >= inspection.createdAtMs) {
+      const authenticationBoundaryAtMs = Math.max(
+        getCredentialEvidenceBoundary(file).authenticationAtMs,
+        credentialStatusBoundaries.get(selectionKey)?.authenticationAtMs ?? 0
+      );
+      const datedAuthProofAtMs = getDatedAuthProofAtMs(file);
+      const datedAuthInspectionCutoffAtMs =
+        hasActiveCodexInspectionAuthenticationFailure(inspection) &&
+        datedAuthProofAtMs > 0 &&
+        (authenticationBoundaryAtMs <= 0 || datedAuthProofAtMs > authenticationBoundaryAtMs)
+          ? datedAuthProofAtMs
+          : 0;
+      if (
+        Math.max(
+          cutoffs.authenticationAtMs,
+          provider401AtMs ?? 0,
+          datedAuthInspectionCutoffAtMs
+        ) >= inspection.createdAtMs
+      ) {
         fresh.delete(selectionKey);
       }
     });
@@ -4255,13 +4389,17 @@ export function AccountsPage() {
     credentialStatusBoundaries,
     files,
     getActiveCodexQuota,
+    getCredentialEvidenceBoundary,
     getFreshCodexHeaderQuota,
+    getDatedAuthProofAtMs,
   ]);
   const accountQuotaOverrides = useMemo(() => {
     const codexQuotaBySelectionKey = new Map<string, CodexQuotaState>();
     const codexHeaderSnapshotBySelectionKey = new Map<string, UsageHeaderSnapshot>();
+    const quotaSnapshotsBySelectionKey = new Map<string, AccountQuotaSnapshotWindow[]>();
     files.forEach((file) => {
       const selectionKey = getAuthFileSelectionKey(file);
+      const canonicalAccountKey = getCanonicalAuthProofAccountKey(file);
       const headerSnapshot = getDisplayCodexHeaderSnapshot(file);
       if (headerSnapshot) {
         codexHeaderSnapshotBySelectionKey.set(selectionKey, headerSnapshot);
@@ -4270,9 +4408,31 @@ export function AccountsPage() {
       if (quota) {
         codexQuotaBySelectionKey.set(selectionKey, quota);
       }
+      const detailWindows =
+        detailQuotaSnapshotAccountKeyByRowKey.get(selectionKey) === canonicalAccountKey
+          ? quotaSnapshotWindowsByRowKey.get(selectionKey)
+          : undefined;
+      const listProofWindows = reauthQuotaProofWindowsByAccountKey.get(canonicalAccountKey);
+      if (detailWindows?.length || listProofWindows?.length) {
+        quotaSnapshotsBySelectionKey.set(selectionKey, [
+          ...(detailWindows ?? []),
+          ...(listProofWindows ?? []),
+        ]);
+      }
     });
-    return { codexQuotaBySelectionKey, codexHeaderSnapshotBySelectionKey };
-  }, [files, getDisplayCodexHeaderSnapshot, getDisplayCodexQuota]);
+    return {
+      codexQuotaBySelectionKey,
+      codexHeaderSnapshotBySelectionKey,
+      quotaSnapshotsBySelectionKey,
+    };
+  }, [
+    detailQuotaSnapshotAccountKeyByRowKey,
+    files,
+    getDisplayCodexHeaderSnapshot,
+    getDisplayCodexQuota,
+    quotaSnapshotWindowsByRowKey,
+    reauthQuotaProofWindowsByAccountKey,
+  ]);
 
   const rows = useMemo(
     () =>
@@ -4362,6 +4522,7 @@ export function AccountsPage() {
           statusBoundary?.authenticationAtMs ?? 0
         ),
         credentialRefreshAtMs: readAuthFileCredentialRefreshAtMs(row.raw) ?? 0,
+        datedAuthProofAtMs: getDatedAuthProofAtMs(row.raw),
       });
       const effectiveInspectionAction = getEffectiveAccountInspectionAction(row.inspection);
       const executedInspectionAction = row.inspection?.executedAction?.trim().toLowerCase() ?? '';
@@ -4442,6 +4603,7 @@ export function AccountsPage() {
     getActiveCodexQuota,
     getCredentialEvidenceBoundary,
     getFreshCodexHeaderQuota,
+    getDatedAuthProofAtMs,
     rows,
   ]);
   const quotaCooldownsByRowKey = useMemo(() => {
@@ -4877,6 +5039,185 @@ export function AccountsPage() {
       (hasSelectedAccountDetail && (detailTab === 'overview' || detailTab === 'diagnostics')));
   const needsHeaderSnapshots =
     canLoadHeaderSnapshots && headerSnapshotLoadedKey !== headerSnapshotLoadKey;
+  const authFilesInventorySignature = useMemo(
+    () =>
+      files
+        .map(
+          (file) =>
+            `${getCanonicalAuthProofAccountKey(file)}\u0001${readAuthFileUpdatedAtMs(file) ?? 0}`
+        )
+        .join('\u0002'),
+    [files]
+  );
+  const prevInventorySignatureRef = useRef(authFilesInventorySignature);
+  const inventoryGenerationRef = useRef(0);
+  if (prevInventorySignatureRef.current !== authFilesInventorySignature) {
+    prevInventorySignatureRef.current = authFilesInventorySignature;
+    inventoryGenerationRef.current += 1;
+  }
+  const reauthHydrationScopeKey = `${managerConnectionFingerprint}\u0000${accountHistoryRefreshRevision}\u0000${accountHistoryAutoRefreshRevision}\u0000${listWindowUsageRefreshRevision}`;
+  const reauthHydrationGenerationKey = `${reauthHydrationScopeKey}\u0000${inventoryGenerationRef.current}`;
+  const reauthHydrationCandidateEntries = useMemo(() => {
+    if (
+      activeView !== 'accounts' ||
+      featureAvailability.checking ||
+      !managerStorageAvailable ||
+      needsHeaderSnapshots
+    ) {
+      return [];
+    }
+    const candidateAccountKeyByRowKey = new Map<string, string>();
+    const candidateRows = rows.filter((row) => {
+      if (detailTab === 'quota' && selectedRow?.selectionKey === row.selectionKey) return false;
+      const canonicalAccountKey = getCanonicalAuthProofAccountKey(row.raw);
+      if (
+        hydratedReauthQuotaProofKeysRef.current.get(canonicalAccountKey) ===
+        reauthHydrationGenerationKey
+      ) {
+        return false;
+      }
+      if (
+        failedReauthQuotaProofKeysRef.current.generationKey === reauthHydrationGenerationKey &&
+        failedReauthQuotaProofKeysRef.current.keys.has(canonicalAccountKey)
+      ) {
+        return false;
+      }
+      const requestEvidence = resolveAccountRequestHealthEvidence(
+        requestEvidenceBySelectionKey.get(row.selectionKey)
+      );
+      const hasAuthProblem =
+        resolveAccountAuthenticationProblemEvidence(row, requestEvidence) !== null ||
+        codexStatusBySelectionKey.get(row.selectionKey)?.needsReauth === true ||
+        recommendationBySelectionKey.get(row.selectionKey)?.action === 'reauth';
+      if (!hasAuthProblem) return false;
+      candidateAccountKeyByRowKey.set(row.selectionKey, canonicalAccountKey);
+      return true;
+    });
+    return buildAccountQuotaSnapshotQueryAccounts(candidateRows).flatMap((queryAccount) => {
+      const canonicalAccountKey = candidateAccountKeyByRowKey.get(queryAccount.row_key);
+      return canonicalAccountKey ? [{ queryAccount, canonicalAccountKey }] : [];
+    });
+  }, [
+    activeView,
+    codexStatusBySelectionKey,
+    detailTab,
+    featureAvailability.checking,
+    managerStorageAvailable,
+    needsHeaderSnapshots,
+    reauthHydrationGenerationKey,
+    recommendationBySelectionKey,
+    requestEvidenceBySelectionKey,
+    rows,
+    selectedRow?.selectionKey,
+  ]);
+
+  useEffect(() => {
+    if (reauthHydrationCandidateEntries.length === 0) {
+      const inFlight = inFlightReauthHydrationRef.current;
+      if (inFlight && inFlight.generationKey !== reauthHydrationGenerationKey) {
+        reauthQuotaProofReqIdRef.current += 1;
+        reauthQuotaProofAbortRef.current?.abort();
+        reauthQuotaProofAbortRef.current = null;
+        inFlightReauthHydrationRef.current = null;
+      }
+      return;
+    }
+    const currentInFlight = inFlightReauthHydrationRef.current;
+    if (
+      currentInFlight &&
+      currentInFlight.generationKey === reauthHydrationGenerationKey &&
+      reauthHydrationCandidateEntries.every((entry) =>
+        currentInFlight.accountKeys.has(entry.canonicalAccountKey)
+      )
+    ) {
+      return;
+    }
+    const requestId = reauthQuotaProofReqIdRef.current + 1;
+    reauthQuotaProofReqIdRef.current = requestId;
+    reauthQuotaProofAbortRef.current?.abort();
+    const controller = new AbortController();
+    reauthQuotaProofAbortRef.current = controller;
+    const generationKeyAtStart = reauthHydrationGenerationKey;
+    const entries = reauthHydrationCandidateEntries;
+    inFlightReauthHydrationRef.current = {
+      requestId,
+      generationKey: generationKeyAtStart,
+      accountKeys: new Set(entries.map((entry) => entry.canonicalAccountKey)),
+    };
+    const isCurrentRequest = () =>
+      reauthQuotaProofReqIdRef.current === requestId && !controller.signal.aborted;
+
+    void (async () => {
+      const MAX_QUERY_ACCOUNTS = 200;
+      try {
+        for (let offset = 0; offset < entries.length; offset += MAX_QUERY_ACCOUNTS) {
+          const batchEntries = entries.slice(offset, offset + MAX_QUERY_ACCOUNTS);
+          const batchAccountKeyByRowKey = new Map(
+            batchEntries.map((entry) => [entry.queryAccount.row_key, entry.canonicalAccountKey])
+          );
+          try {
+            const response = await accountQuotaSnapshotApi.query(
+              featureAvailability.managerServiceBase,
+              managementKey,
+              batchEntries.map((entry) => entry.queryAccount),
+              { includeInactive: true },
+              controller.signal
+            );
+            if (!isCurrentRequest()) return;
+            const batchWindowsByAccountKey = new Map<string, AccountQuotaSnapshotWindow[]>();
+            for (const item of response.items ?? []) {
+              const canonicalAccountKey = batchAccountKeyByRowKey.get(item.row_key);
+              if (canonicalAccountKey && item.windows.length > 0) {
+                batchWindowsByAccountKey.set(canonicalAccountKey, item.windows);
+              }
+            }
+            for (const entry of batchEntries) {
+              hydratedReauthQuotaProofKeysRef.current.set(
+                entry.canonicalAccountKey,
+                generationKeyAtStart
+              );
+            }
+            if (batchWindowsByAccountKey.size > 0) {
+              setReauthQuotaProofWindowsByAccountKey((current) => {
+                const next = new Map(current);
+                batchWindowsByAccountKey.forEach((windows, accountKey) => {
+                  next.set(accountKey, windows);
+                });
+                return next;
+              });
+            }
+          } catch {
+            if (!isCurrentRequest()) return;
+            if (failedReauthQuotaProofKeysRef.current.generationKey !== generationKeyAtStart) {
+              failedReauthQuotaProofKeysRef.current = {
+                generationKey: generationKeyAtStart,
+                keys: new Set(),
+              };
+            }
+            for (const entry of batchEntries) {
+              failedReauthQuotaProofKeysRef.current.keys.add(entry.canonicalAccountKey);
+            }
+            break;
+          }
+        }
+      } finally {
+        if (inFlightReauthHydrationRef.current?.requestId === requestId) {
+          inFlightReauthHydrationRef.current = null;
+        }
+        if (
+          reauthQuotaProofReqIdRef.current === requestId &&
+          reauthQuotaProofAbortRef.current === controller
+        ) {
+          reauthQuotaProofAbortRef.current = null;
+        }
+      }
+    })();
+  }, [
+    featureAvailability.managerServiceBase,
+    managementKey,
+    reauthHydrationCandidateEntries,
+    reauthHydrationGenerationKey,
+  ]);
 
   useEffect(() => {
     if (
@@ -6290,6 +6631,8 @@ export function AccountsPage() {
           // reading previously persisted lifecycle evidence.
         }
       }
+      const targetRowKey = selectedRow.selectionKey;
+      const targetCanonicalAccountKey = getCanonicalAuthProofAccountKey(selectedRow.raw);
       const queryAccounts = buildAccountQuotaSnapshotQueryAccounts([selectedRow]);
       if (queryAccounts.length > 0) {
         try {
@@ -6302,12 +6645,18 @@ export function AccountsPage() {
           );
           if (!isCurrentRequest()) return;
           const snapshotWindows = snapshotResponse.items.find(
-            (item) => item.row_key === selectedRow.selectionKey
+            (item) => item.row_key === targetRowKey
           )?.windows;
           if (snapshotWindows) {
             setQuotaSnapshotWindowsByRowKey((current) => {
               const next = new Map(current);
-              next.set(selectedRow.selectionKey, snapshotWindows);
+              next.set(targetRowKey, snapshotWindows);
+              return next;
+            });
+            setDetailQuotaSnapshotAccountKeyByRowKey((current) => {
+              if (current.get(targetRowKey) === targetCanonicalAccountKey) return current;
+              const next = new Map(current);
+              next.set(targetRowKey, targetCanonicalAccountKey);
               return next;
             });
             const mergedDefinitions = mergeAccountQuotaSnapshotWindows(

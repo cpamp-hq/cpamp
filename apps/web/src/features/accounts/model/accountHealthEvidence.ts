@@ -157,15 +157,22 @@ const readStatusCodeFromText = (value: string): number | null => {
   return match ? readStatusCode(match[1]) : null;
 };
 
-const getRawCredentialStatusCode = (row: AccountRow): number | null => {
+type RawCredentialStatusEvidenceInput = Pick<
+  AccountRow,
+  'provider' | 'raw' | 'statusMessage' | 'updatedAtMs'
+> & {
+  rawCredentialStatusSuperseded?: boolean;
+};
+
+const getRawCredentialStatusCode = (row: RawCredentialStatusEvidenceInput): number | null => {
   if (row.rawCredentialStatusSuperseded) return null;
   const statusCode = getAuthFileCredentialStatusCode(row.raw);
   if (statusCode !== null) return statusCode;
   return readStatusCodeFromText(row.statusMessage);
 };
 
-export const classifyAccountCredentialStatusEvidence = (
-  row: AccountRow
+export const classifyRawCredentialStatusEvidence = (
+  row: RawCredentialStatusEvidenceInput
 ): AccountCredentialStatusEvidenceKind => {
   const statusMessage = normalizeText(row.statusMessage);
   const statusCode = getRawCredentialStatusCode(row);
@@ -190,6 +197,10 @@ export const classifyAccountCredentialStatusEvidence = (
   });
   return requestKind === 'success' ? 'healthy' : requestKind;
 };
+
+export const classifyAccountCredentialStatusEvidence = (
+  row: AccountRow
+): AccountCredentialStatusEvidenceKind => classifyRawCredentialStatusEvidence(row);
 
 const getAccountQuotaRefreshEvidenceAtMs = (row: AccountRow): number =>
   row.quota.failedAtMs ?? row.quota.fetchedAtMs ?? 0;
@@ -672,6 +683,9 @@ export const isAccountObservedDiagnosticProblemCurrent = (
 
   const observedAtMs = row.quota.observedAtMs ?? 0;
   if (observedAtMs <= 0) return true;
+  if (row.authenticationAtMs > 0 && observedAtMs <= row.authenticationAtMs) {
+    return false;
+  }
   const newerPositiveEvidenceAtMs = Math.max(
     getPositiveRequestCredentialEvidenceAtMs(requestEvidence),
     getConfirmedQuotaEvidenceObservedAtMs(row),
@@ -705,12 +719,19 @@ export const isAccountRequestQuotaEvidenceCurrent = (
   return evidence.request.timestamp_ms > newerConfirmedQuotaAtMs;
 };
 
-const isAccountQuotaRefreshEvidenceSuperseded = (
+export const isAccountQuotaRefreshEvidenceSuperseded = (
   row: AccountRow,
   requestEvidence: AccountRequestHealthEvidence | null
 ): boolean => {
   const refreshAtMs = getAccountQuotaRefreshEvidenceAtMs(row);
   if (refreshAtMs <= 0) return false;
+  if (
+    classifyAccountQuotaRefreshEvidence(row) === 'credential_failure' &&
+    row.authenticationAtMs > 0 &&
+    refreshAtMs <= row.authenticationAtMs
+  ) {
+    return true;
+  }
   const newerPositiveEvidenceAtMs = Math.max(
     getConfirmedQuotaEvidenceObservedAtMs(row),
     getPositiveObservedDiagnosticAtMs(row),

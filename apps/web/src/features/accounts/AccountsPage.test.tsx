@@ -30,6 +30,7 @@ import type {
 } from '@/types';
 import type {
   AccountActionCandidatesResponse,
+  AccountQuotaSnapshotWindow,
   AccountQuotaSnapshotWriteEntry,
   CodexInspectionResult,
   CodexInspectionRun,
@@ -7791,11 +7792,12 @@ describe('AccountsPage replacement flows', () => {
   });
 
   it('does not reattach filename-only inspection evidence after reauth or capability rechecks', async () => {
+    const baseMs = 1_700_000_000_000;
     const original = {
       ...makeCodexFile('rotated-codex.json', 'auth-before-reauth', 'before@example.com'),
       account_id: 'space-before',
-      last_refresh: 1_000,
-      modified: 1_100,
+      last_refresh: baseMs + 1_000,
+      modified: baseMs + 1_100,
     } as AuthFileItem;
     const replacement = {
       ...makeCodexFile(original.name, 'auth-after-reauth', 'after@example.com'),
@@ -7809,14 +7811,14 @@ describe('AccountsPage replacement flows', () => {
         windows: [],
         error: 'HTTP 401',
         errorStatus: 401,
-        failedAtMs: 1_000,
+        failedAtMs: baseMs + 1_000,
       }),
       ...buildCredentialScopedQuotaRecord(replacement, {
         status: 'error',
         windows: [],
         error: 'HTTP 401',
         errorStatus: 401,
-        failedAtMs: 1_000,
+        failedAtMs: baseMs + 1_000,
       }),
     };
     const renderer = await renderAccountsPage();
@@ -7828,8 +7830,8 @@ describe('AccountsPage replacement flows', () => {
       mocks.files = [
         {
           ...original,
-          last_refresh: 3_000,
-          modified: 3_100,
+          last_refresh: baseMs + 3_000,
+          modified: baseMs + 3_100,
           status: 'ready',
           statusMessage: '',
         },
@@ -7850,7 +7852,7 @@ describe('AccountsPage replacement flows', () => {
               usedPercent: undefined,
             },
           ],
-          2_000
+          baseMs + 2_000
         )
       );
     });
@@ -24613,6 +24615,1048 @@ describe('AccountsPage replacement flows', () => {
       );
       expect(focusSpy).toHaveBeenCalledTimes(1);
       expect(selectSpy).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('Idle re-authenticated workspace recovery without new model requests (#1570)', () => {
+    it('clears stale token_revoked reauth via CPA v8 renewal_verified while keeping unverified restarted or metadata-edited workspaces in reauth', async () => {
+      const beforeFailIso = '2026-12-26T08:00:00Z';
+      const failureAtMs = Date.parse('2026-12-26T10:00:00Z');
+      const metadataEditIso = '2026-12-27T08:30:00Z';
+      const verifiedIso = '2026-12-27T09:00:00Z';
+      const restartIso = '2026-12-27T11:00:00Z';
+
+      const workspaceRenewalVerified: AuthFileItem = {
+        name: 'codex-user-workspace-b.json',
+        type: 'codex',
+        provider: 'codex',
+        email: 'shared@example.com',
+        account: 'shared@example.com',
+        account_id: 'ws-b',
+        auth_index: 'auth-ws-b',
+        status: 'active',
+        disabled: false,
+        unavailable: false,
+        requires_sign_in: false,
+        renewal_verified: true,
+        last_renewal_verified_at: verifiedIso,
+        last_refresh: beforeFailIso,
+      };
+      const workspaceMetaThenRestart: AuthFileItem = {
+        name: 'codex-user-workspace-c.json',
+        type: 'codex',
+        provider: 'codex',
+        email: 'shared@example.com',
+        account: 'shared@example.com',
+        account_id: 'ws-c',
+        auth_index: 'auth-ws-c',
+        status: 'active',
+        disabled: false,
+        unavailable: false,
+        requires_sign_in: false,
+        source: 'file',
+        size: 1024,
+        adopted: true,
+        adopted_at: restartIso,
+        updated_at: restartIso,
+        modtime: metadataEditIso,
+        last_refresh: beforeFailIso,
+      };
+      const workspaceUnstattedRestart: AuthFileItem = {
+        name: 'codex-user-workspace-d.json',
+        type: 'codex',
+        provider: 'codex',
+        email: 'shared@example.com',
+        account: 'shared@example.com',
+        account_id: 'ws-d',
+        auth_index: 'auth-ws-d',
+        status: 'active',
+        disabled: false,
+        unavailable: false,
+        requires_sign_in: false,
+        source: 'memory',
+        size: 0,
+        adopted: true,
+        adopted_at: restartIso,
+        updated_at: restartIso,
+        modtime: restartIso,
+      };
+
+      mocks.files = [
+        workspaceRenewalVerified,
+        workspaceMetaThenRestart,
+        workspaceUnstattedRestart,
+      ];
+      mocks.authFilesList.mockResolvedValue({ files: mocks.files });
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: 'http://manager.local:18317',
+        requestMonitoringAvailable: true,
+        serverCodexInspectionAvailable: false,
+      };
+      mocks.getHeaderSnapshots.mockResolvedValue({
+        generated_at_ms: failureAtMs,
+        from_ms: 0,
+        to_ms: failureAtMs,
+        items: [
+          {
+            event_hash: 'ws-b-revoked',
+            timestamp_ms: failureAtMs,
+            model: CODEX_MAIN_MODEL,
+            auth_file_snapshot: workspaceRenewalVerified.name,
+            auth_index: 'auth-ws-b',
+            account_snapshot: 'shared@example.com',
+            auth_account_id_snapshot: 'ws-b',
+            auth_provider_snapshot: 'codex',
+            header_error_kind: 'auth',
+            header_error_code: 'token_revoked',
+          },
+          {
+            event_hash: 'ws-c-revoked',
+            timestamp_ms: failureAtMs,
+            model: CODEX_MAIN_MODEL,
+            auth_file_snapshot: workspaceMetaThenRestart.name,
+            auth_index: 'auth-ws-c',
+            account_snapshot: 'shared@example.com',
+            auth_account_id_snapshot: 'ws-c',
+            auth_provider_snapshot: 'codex',
+            header_error_kind: 'auth',
+            header_error_code: 'token_revoked',
+          },
+          {
+            event_hash: 'ws-d-revoked',
+            timestamp_ms: failureAtMs,
+            model: CODEX_MAIN_MODEL,
+            auth_file_snapshot: workspaceUnstattedRestart.name,
+            auth_index: 'auth-ws-d',
+            account_snapshot: 'shared@example.com',
+            auth_account_id_snapshot: 'ws-d',
+            auth_provider_snapshot: 'codex',
+            header_error_kind: 'auth',
+            header_error_code: 'token_revoked',
+          },
+        ],
+      });
+
+      const keyB = getAuthFileSelectionKey(workspaceRenewalVerified);
+      const keyC = getAuthFileSelectionKey(workspaceMetaThenRestart);
+      const keyD = getAuthFileSelectionKey(workspaceUnstattedRestart);
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+
+      expect(getAccountCardText(renderer, keyB)).not.toContain('accounts.health_reauth');
+      expect(getAccountCardText(renderer, keyC)).toContain('accounts.health_reauth');
+      expect(getAccountCardText(renderer, keyD)).toContain('accounts.health_reauth');
+
+      await act(async () => renderer.unmount());
+    });
+
+    it('clears stale token_revoked reauth on an idle legacy CPA workspace via persisted api_query quota snapshots without leaking across sibling workspaces', async () => {
+      const failureAtMs = Date.parse('2026-12-26T10:00:00Z');
+      const quotaOkAtMs = Date.parse('2026-12-27T09:30:00Z');
+
+      const workspaceLegacyVerified: AuthFileItem = {
+        name: 'codex-legacy-workspace-b.json',
+        type: 'codex',
+        provider: 'codex',
+        email: 'legacy@example.com',
+        account: 'legacy@example.com',
+        account_id: 'legacy-ws-b',
+        auth_index: 'auth-legacy-b',
+        status: 'active',
+        disabled: false,
+        unavailable: false,
+      };
+      const workspaceLegacyStillRevoked: AuthFileItem = {
+        name: 'codex-legacy-workspace-c.json',
+        type: 'codex',
+        provider: 'codex',
+        email: 'legacy@example.com',
+        account: 'legacy@example.com',
+        account_id: 'legacy-ws-c',
+        auth_index: 'auth-legacy-c',
+        status: 'active',
+        disabled: false,
+        unavailable: false,
+      };
+
+      const keyB = getAuthFileSelectionKey(workspaceLegacyVerified);
+      const keyC = getAuthFileSelectionKey(workspaceLegacyStillRevoked);
+      mocks.files = [workspaceLegacyVerified, workspaceLegacyStillRevoked];
+      mocks.authFilesList.mockResolvedValue({ files: mocks.files });
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: 'http://manager.local:18317',
+        requestMonitoringAvailable: true,
+        serverCodexInspectionAvailable: false,
+      };
+      mocks.getHeaderSnapshots.mockResolvedValue({
+        generated_at_ms: failureAtMs,
+        from_ms: 0,
+        to_ms: failureAtMs,
+        items: [
+          {
+            event_hash: 'legacy-b-revoked',
+            timestamp_ms: failureAtMs,
+            model: CODEX_MAIN_MODEL,
+            auth_file_snapshot: workspaceLegacyVerified.name,
+            auth_index: 'auth-legacy-b',
+            account_snapshot: 'legacy@example.com',
+            auth_account_id_snapshot: 'legacy-ws-b',
+            auth_provider_snapshot: 'codex',
+            header_error_kind: 'auth',
+            header_error_code: 'token_revoked',
+          },
+          {
+            event_hash: 'legacy-c-revoked',
+            timestamp_ms: failureAtMs,
+            model: CODEX_MAIN_MODEL,
+            auth_file_snapshot: workspaceLegacyStillRevoked.name,
+            auth_index: 'auth-legacy-c',
+            account_snapshot: 'legacy@example.com',
+            auth_account_id_snapshot: 'legacy-ws-c',
+            auth_provider_snapshot: 'codex',
+            header_error_kind: 'auth',
+            header_error_code: 'token_revoked',
+          },
+        ],
+      });
+      vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue({
+        generated_at_ms: quotaOkAtMs,
+        items: [
+          {
+            row_key: keyB,
+            account_key: keyB,
+            provider: 'codex',
+            windows: [
+              {
+                provider_window_id: 'five-hour',
+                window_kind: '5h',
+                window_mode: 'rolling',
+                model_scope_kind: 'family',
+                model_scope_key: 'codex_main',
+                source: 'api_query',
+                observed_at_ms: quotaOkAtMs,
+                boundary_accuracy: 'exact',
+                duration_seconds: 5 * 60 * 60,
+                used_percent: 0,
+                remaining_percent: 100,
+                stale: true,
+              },
+            ],
+          },
+        ],
+      });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      await flushPromises();
+
+      expect(getAccountCardText(renderer, keyB)).not.toContain('accounts.health_reauth');
+      expect(getAccountCardText(renderer, keyC)).toContain('accounts.health_reauth');
+
+      await act(async () => renderer.unmount());
+    });
+
+    it('clears older auth-failure inspections via dated auth proof while preserving older quota-limit and transient inspections even when an auth-failed header carried quota fields', async () => {
+      const inspectionAtMs = Date.parse('2026-12-26T09:50:00Z');
+      const failedHeaderAtMs = Date.parse('2026-12-26T10:00:00Z');
+      const quotaOkAtMs = Date.parse('2026-12-27T09:30:00Z');
+
+      const authFailedWorkspace: AuthFileItem = {
+        name: 'codex-inspect-auth.json',
+        type: 'codex',
+        provider: 'codex',
+        email: 'inspect@example.com',
+        account: 'inspect@example.com',
+        account_id: 'ws-inspect-auth',
+        auth_index: 'auth-inspect-auth',
+        status: 'active',
+        disabled: false,
+        unavailable: false,
+      };
+      const quotaLimitedWorkspace: AuthFileItem = {
+        name: 'codex-inspect-quota.json',
+        type: 'codex',
+        provider: 'codex',
+        email: 'inspect@example.com',
+        account: 'inspect@example.com',
+        account_id: 'ws-inspect-quota',
+        auth_index: 'auth-inspect-quota',
+        status: 'active',
+        disabled: false,
+        unavailable: false,
+      };
+      const transientFailedWorkspace: AuthFileItem = {
+        name: 'codex-inspect-transient.json',
+        type: 'codex',
+        provider: 'codex',
+        email: 'inspect@example.com',
+        account: 'inspect@example.com',
+        account_id: 'ws-inspect-transient',
+        auth_index: 'auth-inspect-transient',
+        status: 'active',
+        disabled: false,
+        unavailable: false,
+        renewal_verified: true,
+        last_renewal_verified_at: new Date(quotaOkAtMs).toISOString(),
+      };
+      const keyAuth = getAuthFileSelectionKey(authFailedWorkspace);
+      const keyQuota = getAuthFileSelectionKey(quotaLimitedWorkspace);
+      const keyTransient = getAuthFileSelectionKey(transientFailedWorkspace);
+      mocks.files = [authFailedWorkspace, quotaLimitedWorkspace, transientFailedWorkspace];
+      mocks.authFilesList.mockResolvedValue({ files: mocks.files });
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: 'http://manager.local:18317',
+        requestMonitoringAvailable: true,
+        serverCodexInspectionAvailable: true,
+      };
+
+      // Each workspace also has a newer auth-failed header that carried old healthy-looking quota
+      // headers; suppressing that auth error via dated auth proof must not launder it into healthy
+      // quota evidence that deletes older non-auth quota-limit or transient inspections.
+      mocks.getHeaderSnapshots.mockResolvedValue({
+        generated_at_ms: failedHeaderAtMs,
+        from_ms: 0,
+        to_ms: failedHeaderAtMs,
+        items: [authFailedWorkspace, quotaLimitedWorkspace, transientFailedWorkspace].map(
+          (file, index) => ({
+            event_hash: `auth-header-with-quota-${index}`,
+            timestamp_ms: failedHeaderAtMs,
+            model: CODEX_MAIN_MODEL,
+            auth_file_snapshot: file.name,
+            auth_index: String(file.auth_index),
+            account_snapshot: 'inspect@example.com',
+            auth_account_id_snapshot: String(file.account_id),
+            auth_provider_snapshot: 'codex',
+            header_error_kind: 'auth',
+            header_error_code: 'token_revoked',
+            header_quota_used_percent: 20,
+            header_quota_plan_type: 'plus',
+          })
+        ),
+      });
+
+      const inspectionRun: CodexInspectionRun = {
+        id: 77,
+        triggerType: 'manual',
+        status: 'completed',
+        startedAtMs: inspectionAtMs - 1_000,
+        finishedAtMs: inspectionAtMs,
+        totalFiles: 3,
+        probeSetCount: 1,
+        sampledCount: 3,
+        disabledCount: 0,
+        enabledCount: 0,
+        deleteCount: 0,
+        disableCount: 2,
+        enableCount: 0,
+        reauthCount: 1,
+        keepCount: 0,
+        createdAtMs: inspectionAtMs - 1_000,
+        updatedAtMs: inspectionAtMs,
+      };
+      mocks.listCodexInspectionRuns.mockResolvedValue({ items: [inspectionRun] });
+      mocks.getCodexInspectionRun.mockResolvedValue({
+        run: inspectionRun,
+        results: [
+          {
+            id: 771,
+            runId: inspectionRun.id,
+            accountKey: keyAuth,
+            fileName: authFailedWorkspace.name,
+            displayAccount: 'inspect@example.com',
+            accountSnapshot: 'inspect@example.com',
+            authIndex: 'auth-inspect-auth',
+            provider: 'codex',
+            disabled: false,
+            action: 'reauth',
+            actionReason: 'expired',
+            actionStatus: 'pending',
+            statusCode: 401,
+            usedPercent: undefined,
+            isQuota: false,
+            createdAtMs: inspectionAtMs,
+          },
+          {
+            id: 772,
+            runId: inspectionRun.id,
+            accountKey: keyQuota,
+            fileName: quotaLimitedWorkspace.name,
+            displayAccount: 'inspect@example.com',
+            accountSnapshot: 'inspect@example.com',
+            authIndex: 'auth-inspect-quota',
+            provider: 'codex',
+            disabled: false,
+            action: 'disable',
+            actionReason: 'quota_limit',
+            actionStatus: 'pending',
+            statusCode: 429,
+            usedPercent: 100,
+            isQuota: true,
+            createdAtMs: inspectionAtMs,
+          },
+          {
+            id: 773,
+            runId: inspectionRun.id,
+            accountKey: keyTransient,
+            fileName: transientFailedWorkspace.name,
+            displayAccount: 'inspect@example.com',
+            accountSnapshot: 'inspect@example.com',
+            authIndex: 'auth-inspect-transient',
+            provider: 'codex',
+            disabled: false,
+            action: 'disable',
+            actionReason: 'upstream_error',
+            actionStatus: 'pending',
+            statusCode: 503,
+            errorKind: 'upstream_error',
+            usedPercent: undefined,
+            isQuota: false,
+            createdAtMs: inspectionAtMs,
+          },
+        ],
+      });
+
+      const makePersistedWindow = (): AccountQuotaSnapshotWindow => ({
+        provider_window_id: 'five-hour',
+        window_kind: '5h',
+        window_mode: 'rolling',
+        model_scope_kind: 'family',
+        model_scope_key: 'codex_main',
+        source: 'api_query',
+        observed_at_ms: quotaOkAtMs,
+        boundary_accuracy: 'exact',
+        duration_seconds: 5 * 60 * 60,
+        used_percent: 100,
+        remaining_percent: 0,
+        stale: true,
+      });
+      vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue({
+        generated_at_ms: quotaOkAtMs,
+        items: [
+          { row_key: keyAuth, account_key: keyAuth, provider: 'codex', windows: [makePersistedWindow()] },
+          { row_key: keyQuota, account_key: keyQuota, provider: 'codex', windows: [makePersistedWindow()] },
+        ],
+      });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      await flushPromises();
+
+      // Dated auth proof clears the older auth-failure (reauth) inspection and auth header...
+      expect(getAccountCardText(renderer, keyAuth)).not.toContain('accounts.health_reauth');
+      expect(getAccountCardText(renderer, keyAuth)).not.toContain('accounts.health_weekly_exhausted');
+      // ...while preserving older non-auth quota-limit and transient inspections without laundering header quota.
+      expect(getAccountCardText(renderer, keyQuota)).toContain('accounts.health_weekly_exhausted');
+      expect(getAccountCardText(renderer, keyTransient)).toContain('accounts.health_exception');
+
+      await act(async () => renderer.unmount());
+    });
+
+    it('does not let a pre-replacement persisted api_query snapshot suppress a post-replacement auth failure after replacement', async () => {
+      const nowMs = Date.now();
+      const initialFailAtMs = nowMs - 60_000;
+      const preReplacementQuotaAtMs = nowMs - 10_000;
+      const postReplacementFailAtMs = nowMs + 60_000;
+
+      const workspace: AuthFileItem = {
+        name: 'codex-replaced-workspace.json',
+        type: 'codex',
+        provider: 'codex',
+        email: 'replaced@example.com',
+        account: 'replaced@example.com',
+        account_id: 'ws-replaced',
+        auth_index: 'auth-replaced-v1',
+        status: 'active',
+        disabled: false,
+        unavailable: false,
+      };
+      const replacedWorkspace: AuthFileItem = {
+        ...workspace,
+        auth_index: 'auth-replaced-v2',
+      };
+      const keyBefore = getAuthFileSelectionKey(workspace);
+      const keyAfter = getAuthFileSelectionKey(replacedWorkspace);
+      mocks.files = [workspace];
+      mocks.authFilesList.mockResolvedValue({ files: mocks.files });
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: 'http://manager.local:18317',
+        requestMonitoringAvailable: true,
+        serverCodexInspectionAvailable: false,
+      };
+      mocks.getHeaderSnapshots.mockResolvedValue({
+        generated_at_ms: initialFailAtMs,
+        from_ms: 0,
+        to_ms: initialFailAtMs,
+        items: [
+          {
+            event_hash: 'replaced-v1-revoked',
+            timestamp_ms: initialFailAtMs,
+            model: CODEX_MAIN_MODEL,
+            auth_file_snapshot: workspace.name,
+            auth_index: 'auth-replaced-v1',
+            account_snapshot: 'replaced@example.com',
+            auth_account_id_snapshot: 'ws-replaced',
+            auth_provider_snapshot: 'codex',
+            header_error_kind: 'auth',
+            header_error_code: 'token_revoked',
+          },
+        ],
+      });
+      vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue({
+        generated_at_ms: preReplacementQuotaAtMs,
+        items: [
+          {
+            row_key: keyBefore,
+            account_key: keyBefore,
+            provider: 'codex',
+            windows: [
+              {
+                provider_window_id: 'five-hour',
+                window_kind: '5h',
+                window_mode: 'rolling',
+                model_scope_kind: 'family',
+                model_scope_key: 'codex_main',
+                source: 'api_query',
+                observed_at_ms: preReplacementQuotaAtMs,
+                boundary_accuracy: 'exact',
+                duration_seconds: 5 * 60 * 60,
+                used_percent: 10,
+                remaining_percent: 90,
+                stale: false,
+              },
+            ],
+          },
+          {
+            row_key: keyAfter,
+            account_key: keyAfter,
+            provider: 'codex',
+            windows: [
+              {
+                provider_window_id: 'five-hour',
+                window_kind: '5h',
+                window_mode: 'rolling',
+                model_scope_kind: 'family',
+                model_scope_key: 'codex_main',
+                source: 'api_query',
+                observed_at_ms: preReplacementQuotaAtMs,
+                boundary_accuracy: 'exact',
+                duration_seconds: 5 * 60 * 60,
+                used_percent: 10,
+                remaining_percent: 90,
+                stale: false,
+              },
+            ],
+          },
+        ],
+      });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      await flushPromises();
+
+      expect(getAccountCardText(renderer, keyBefore)).not.toContain('accounts.health_reauth');
+
+      // Simulate credential replacement followed by a post-replacement auth failure.
+      mocks.files = [replacedWorkspace];
+      mocks.authFilesList.mockResolvedValue({ files: mocks.files });
+      mocks.getHeaderSnapshots.mockResolvedValue({
+        generated_at_ms: postReplacementFailAtMs,
+        from_ms: 0,
+        to_ms: postReplacementFailAtMs,
+        items: [
+          {
+            event_hash: 'replaced-v2-revoked',
+            timestamp_ms: postReplacementFailAtMs,
+            model: CODEX_MAIN_MODEL,
+            auth_file_snapshot: replacedWorkspace.name,
+            auth_index: 'auth-replaced-v2',
+            account_snapshot: 'replaced@example.com',
+            auth_account_id_snapshot: 'ws-replaced',
+            auth_provider_snapshot: 'codex',
+            header_error_kind: 'auth',
+            header_error_code: 'token_revoked',
+          },
+        ],
+      });
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+      });
+      await act(async () => {
+        await findButtonByText(renderer, 'common.refresh').props.onClick();
+      });
+      await flushPromises();
+      await flushPromises();
+
+      expect(getAccountCardText(renderer, keyAfter)).toContain('accounts.health_reauth');
+
+      await act(async () => renderer.unmount());
+    });
+
+    it('does not let a superseded cached provider 401 reappear in the account detail quota drawer when no explicit boundary exists', async () => {
+      const failedAtMs = Date.parse('2026-12-26T10:00:00Z');
+      const quotaOkAtMs = Date.parse('2026-12-27T09:30:00Z');
+
+      const workspace: AuthFileItem = {
+        name: 'codex-drawer-cleared-401.json',
+        type: 'codex',
+        provider: 'codex',
+        email: 'drawer@example.com',
+        account: 'drawer@example.com',
+        account_id: 'ws-drawer',
+        auth_index: 'auth-ws-drawer',
+        status: 'active',
+        disabled: false,
+        unavailable: false,
+      };
+      const key = getAuthFileSelectionKey(workspace);
+      mocks.files = [workspace];
+      mocks.authFilesList.mockResolvedValue({ files: mocks.files });
+      mocks.quotaState.codexQuota = buildCredentialScopedQuotaRecord(workspace, {
+        status: 'error',
+        windows: [],
+        error: 'HTTP 401 token_revoked',
+        errorStatus: 401,
+        failedAtMs,
+      });
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: 'http://manager.local:18317',
+        requestMonitoringAvailable: true,
+        serverCodexInspectionAvailable: false,
+      };
+      vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue({
+        generated_at_ms: quotaOkAtMs,
+        items: [
+          {
+            row_key: key,
+            account_key: key,
+            provider: 'codex',
+            windows: [
+              {
+                provider_window_id: 'five-hour',
+                window_kind: '5h',
+                window_mode: 'rolling',
+                model_scope_kind: 'family',
+                model_scope_key: 'codex_main',
+                source: 'api_query',
+                observed_at_ms: quotaOkAtMs,
+                boundary_accuracy: 'exact',
+                duration_seconds: 5 * 60 * 60,
+                used_percent: 25,
+                remaining_percent: 75,
+                stale: true,
+              },
+            ],
+          },
+        ],
+      });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      await flushPromises();
+
+      expect(getAccountCardText(renderer, key)).not.toContain('accounts.health_reauth');
+
+      await act(async () => {
+        findDetailButtonByName(renderer, workspace.name).props.onClick();
+      });
+      await act(async () => {
+        findHostButtonByText(renderer, 'accounts.detail_tab_quota').props.onClick();
+      });
+      await flushPromises();
+
+      const quotaTabProps = renderer.root.findByType(AccountQuotaTab).props;
+      expect(
+        quotaTabProps.detailView.quota.diagnostics.find(
+          (field: { key: string }) => field.key === 'error'
+        )
+      ).toBeUndefined();
+      expect(quotaTabProps.detailView.health.status).not.toBe('reauth');
+      expect(quotaTabProps.detailView.quota.statusLabelKey).not.toBe('accounts.quota_status_error');
+
+      await act(async () => renderer.unmount());
+    });
+
+    it('isolates hydrated and detail-cached quota proof by canonical accountKey across same-index workspace swaps', async () => {
+      const failureAtMs = Date.parse('2026-12-26T10:00:00Z');
+      const workspaceAProofAtMs = Date.parse('2026-12-27T09:30:00Z');
+
+      const workspaceA: AuthFileItem = {
+        name: 'codex-shared-slot.json',
+        type: 'codex',
+        provider: 'codex',
+        email: 'ws-a@example.com',
+        account: 'ws-a@example.com',
+        account_id: 'ws-a',
+        auth_index: 'auth-shared-slot',
+        status: 'active',
+        disabled: false,
+        unavailable: false,
+      };
+      const workspaceB: AuthFileItem = {
+        ...workspaceA,
+        email: 'ws-b@example.com',
+        account: 'ws-b@example.com',
+        account_id: 'ws-b',
+      };
+      const sharedSelectionKey = getAuthFileSelectionKey(workspaceA);
+      expect(getAuthFileSelectionKey(workspaceB)).toBe(sharedSelectionKey);
+
+      mocks.files = [workspaceA];
+      mocks.authFilesList.mockResolvedValue({ files: mocks.files });
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: 'http://manager.local:18317',
+        requestMonitoringAvailable: true,
+        serverCodexInspectionAvailable: false,
+      };
+      mocks.getHeaderSnapshots.mockResolvedValue({
+        generated_at_ms: failureAtMs,
+        from_ms: 0,
+        to_ms: failureAtMs,
+        items: [
+          {
+            event_hash: 'shared-slot-revoked',
+            timestamp_ms: failureAtMs,
+            model: CODEX_MAIN_MODEL,
+            auth_file_snapshot: workspaceA.name,
+            auth_index: 'auth-shared-slot',
+            account_snapshot: 'ws-a@example.com',
+            auth_account_id_snapshot: 'ws-a',
+            auth_provider_snapshot: 'codex',
+            header_error_kind: 'auth',
+            header_error_code: 'token_revoked',
+          },
+        ],
+      });
+      vi.mocked(accountQuotaSnapshotApi.query).mockImplementation(async (_base, _key, accounts) => {
+        const target = accounts[0];
+        if (target?.account.auth_account_id_snapshot === 'ws-a') {
+          return {
+            generated_at_ms: workspaceAProofAtMs,
+            items: [
+              {
+                row_key: sharedSelectionKey,
+                account_key: sharedSelectionKey,
+                provider: 'codex',
+                windows: [
+                  {
+                    provider_window_id: 'five-hour',
+                    window_kind: '5h',
+                    window_mode: 'rolling',
+                    model_scope_kind: 'family',
+                    model_scope_key: 'codex_main',
+                    source: 'api_query',
+                    observed_at_ms: workspaceAProofAtMs,
+                    boundary_accuracy: 'exact',
+                    duration_seconds: 5 * 60 * 60,
+                    used_percent: 0,
+                    remaining_percent: 100,
+                    stale: true,
+                  },
+                ],
+              },
+            ],
+          };
+        }
+        return {
+          generated_at_ms: workspaceAProofAtMs,
+          items: [
+            {
+              row_key: sharedSelectionKey,
+              account_key: sharedSelectionKey,
+              provider: 'codex',
+              windows: [],
+            },
+          ],
+        };
+      });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      await flushPromises();
+
+      // Workspace A is cleared on initial load and also caches detail windows on the shared selectionKey.
+      expect(getAccountCardText(renderer, sharedSelectionKey)).not.toContain(
+        'accounts.health_reauth'
+      );
+      await act(async () => {
+        findDetailButtonByName(renderer, workspaceA.name).props.onClick();
+      });
+      await act(async () => {
+        findHostButtonByText(renderer, 'accounts.detail_tab_quota').props.onClick();
+      });
+      await flushPromises();
+      await flushPromises();
+      await act(async () => {
+        renderer.root.findByType(Drawer).props.onClose();
+      });
+
+      // Swap inventory at the same filename + auth_index to Workspace B with a pre-T2 401 failure and no proof.
+      mocks.files = [workspaceB];
+      mocks.authFilesList.mockResolvedValue({ files: mocks.files });
+      mocks.getHeaderSnapshots.mockResolvedValue({
+        generated_at_ms: failureAtMs,
+        from_ms: 0,
+        to_ms: failureAtMs,
+        items: [
+          {
+            event_hash: 'shared-slot-ws-b-revoked',
+            timestamp_ms: failureAtMs,
+            model: CODEX_MAIN_MODEL,
+            auth_file_snapshot: workspaceB.name,
+            auth_index: 'auth-shared-slot',
+            account_snapshot: 'ws-b@example.com',
+            auth_account_id_snapshot: 'ws-b',
+            auth_provider_snapshot: 'codex',
+            header_error_kind: 'auth',
+            header_error_code: 'token_revoked',
+          },
+        ],
+      });
+      await act(async () => {
+        renderer.update(<AccountsPage />);
+      });
+      await act(async () => {
+        await findButtonByText(renderer, 'common.refresh').props.onClick();
+      });
+      await flushPromises();
+      await flushPromises();
+
+      expect(getAccountCardText(renderer, sharedSelectionKey)).toContain('accounts.health_reauth');
+
+      await act(async () => renderer.unmount());
+    });
+
+    it('requeries persisted proof on explicit refresh even when an earlier detail or list query returned an empty snapshot', async () => {
+      const failureAtMs = Date.parse('2026-12-26T10:00:00Z');
+      const newerProofAtMs = Date.parse('2026-12-27T09:30:00Z');
+
+      const workspace: AuthFileItem = {
+        name: 'codex-warm-refresh.json',
+        type: 'codex',
+        provider: 'codex',
+        email: 'warm@example.com',
+        account: 'warm@example.com',
+        account_id: 'ws-warm-refresh',
+        auth_index: 'auth-warm-refresh',
+        status: 'active',
+        disabled: false,
+        unavailable: false,
+      };
+      const key = getAuthFileSelectionKey(workspace);
+      mocks.files = [workspace];
+      mocks.authFilesList.mockResolvedValue({ files: mocks.files });
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: 'http://manager.local:18317',
+        requestMonitoringAvailable: true,
+        serverCodexInspectionAvailable: false,
+      };
+      mocks.getHeaderSnapshots.mockResolvedValue({
+        generated_at_ms: failureAtMs,
+        from_ms: 0,
+        to_ms: failureAtMs,
+        items: [
+          {
+            event_hash: 'warm-refresh-revoked',
+            timestamp_ms: failureAtMs,
+            model: CODEX_MAIN_MODEL,
+            auth_file_snapshot: workspace.name,
+            auth_index: 'auth-warm-refresh',
+            account_snapshot: 'warm@example.com',
+            auth_account_id_snapshot: 'ws-warm-refresh',
+            auth_provider_snapshot: 'codex',
+            header_error_kind: 'auth',
+            header_error_code: 'token_revoked',
+          },
+        ],
+      });
+      vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue({
+        generated_at_ms: failureAtMs,
+        items: [
+          {
+            row_key: key,
+            account_key: key,
+            provider: 'codex',
+            windows: [],
+          },
+        ],
+      });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      await flushPromises();
+
+      // Open and close the detail Quota tab so quotaSnapshotWindowsByRowKey has an empty [] entry.
+      await act(async () => {
+        findDetailButtonByName(renderer, workspace.name).props.onClick();
+      });
+      await act(async () => {
+        findHostButtonByText(renderer, 'accounts.detail_tab_quota').props.onClick();
+      });
+      await flushPromises();
+      await flushPromises();
+      await act(async () => {
+        renderer.root.findByType(Drawer).props.onClose();
+      });
+      expect(getAccountCardText(renderer, key)).toContain('accounts.health_reauth');
+
+      const callsBeforeRefresh = vi.mocked(accountQuotaSnapshotApi.query).mock.calls.length;
+      vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue({
+        generated_at_ms: newerProofAtMs,
+        items: [
+          {
+            row_key: key,
+            account_key: key,
+            provider: 'codex',
+            windows: [
+              {
+                provider_window_id: 'five-hour',
+                window_kind: '5h',
+                window_mode: 'rolling',
+                model_scope_kind: 'family',
+                model_scope_key: 'codex_main',
+                source: 'api_query',
+                observed_at_ms: newerProofAtMs,
+                boundary_accuracy: 'exact',
+                duration_seconds: 5 * 60 * 60,
+                used_percent: 5,
+                remaining_percent: 95,
+                stale: true,
+              },
+            ],
+          },
+        ],
+      });
+
+      await act(async () => {
+        await findButtonByText(renderer, 'common.refresh').props.onClick();
+      });
+      await flushPromises();
+      await flushPromises();
+
+      expect(vi.mocked(accountQuotaSnapshotApi.query).mock.calls.length).toBeGreaterThan(
+        callsBeforeRefresh
+      );
+      expect(getAccountCardText(renderer, key)).not.toContain('accounts.health_reauth');
+
+      await act(async () => renderer.unmount());
+    });
+
+    it('preserves completed batches on partial batch failure and retries only unattempted batches on refresh', async () => {
+      const failureAtMs = Date.parse('2026-12-26T10:00:00Z');
+      const proofAtMs = Date.parse('2026-12-27T09:30:00Z');
+
+      const workspaces: AuthFileItem[] = Array.from({ length: 201 }, (_, index) => {
+        const padded = String(index).padStart(3, '0');
+        return {
+          name: `codex-batch-${padded}.json`,
+          type: 'codex',
+          provider: 'codex',
+          email: `batch-${padded}@example.com`,
+          account: `batch-${padded}@example.com`,
+          account_id: `ws-batch-${padded}`,
+          auth_index: `auth-batch-${padded}`,
+          status: 'active',
+          disabled: false,
+          unavailable: false,
+        };
+      });
+      const firstKey = getAuthFileSelectionKey(workspaces[0]);
+      const lastKey = getAuthFileSelectionKey(workspaces[200]);
+
+      mocks.files = workspaces;
+      mocks.authFilesList.mockResolvedValue({ files: mocks.files });
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: 'http://manager.local:18317',
+        requestMonitoringAvailable: true,
+        serverCodexInspectionAvailable: false,
+      };
+      mocks.getHeaderSnapshots.mockResolvedValue({
+        generated_at_ms: failureAtMs,
+        from_ms: 0,
+        to_ms: failureAtMs,
+        items: workspaces.map((file, index) => ({
+          event_hash: `batch-revoked-${index}`,
+          timestamp_ms: failureAtMs,
+          model: CODEX_MAIN_MODEL,
+          auth_file_snapshot: file.name,
+          auth_index: String(file.auth_index),
+          account_snapshot: String(file.email),
+          auth_account_id_snapshot: String(file.account_id),
+          auth_provider_snapshot: 'codex',
+          header_error_kind: 'auth',
+          header_error_code: 'token_revoked',
+        })),
+      });
+
+      const makeProofWindow = (): AccountQuotaSnapshotWindow => ({
+        provider_window_id: 'five-hour',
+        window_kind: '5h',
+        window_mode: 'rolling',
+        model_scope_kind: 'family',
+        model_scope_key: 'codex_main',
+        source: 'api_query',
+        observed_at_ms: proofAtMs,
+        boundary_accuracy: 'exact',
+        duration_seconds: 5 * 60 * 60,
+        used_percent: 0,
+        remaining_percent: 100,
+        stale: true,
+      });
+
+      let allowSecondBatch = false;
+      vi.mocked(accountQuotaSnapshotApi.query).mockImplementation(async (_base, _key, accounts) => {
+        if (!allowSecondBatch && accounts.length === 1 && accounts[0]?.row_key === lastKey) {
+          throw new Error('batch 2 failed');
+        }
+        return {
+          generated_at_ms: proofAtMs,
+          items: accounts.map((account) => ({
+            row_key: account.row_key,
+            account_key: account.row_key,
+            provider: 'codex',
+            windows: [makeProofWindow()],
+          })),
+        };
+      });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+      await flushPromises();
+
+      // Batch 1 (200 rows) succeeded and its proof is committed immediately even though batch 2 failed.
+      expect(vi.mocked(accountQuotaSnapshotApi.query)).toHaveBeenCalledTimes(2);
+      expect(getAccountCardText(renderer, firstKey)).not.toContain('accounts.health_reauth');
+
+      // Filter to the failed batch's item to verify it is still in reauth before retry.
+      await act(async () => {
+        renderer.root
+          .findByProps({ placeholder: 'accounts.search_placeholder' })
+          .props.onChange({ target: { value: 'codex-batch-200' } });
+      });
+      expect(getAccountCardText(renderer, lastKey)).toContain('accounts.health_reauth');
+
+      // Trigger explicit refresh; only the unattempted batch 2 key is retried and cleared.
+      allowSecondBatch = true;
+      await act(async () => {
+        await findButtonByText(renderer, 'common.refresh').props.onClick();
+      });
+      await flushPromises();
+      await flushPromises();
+
+      expect(vi.mocked(accountQuotaSnapshotApi.query)).toHaveBeenCalledTimes(3);
+      const retryAccounts = vi.mocked(accountQuotaSnapshotApi.query).mock.calls[2]?.[2] ?? [];
+      expect(retryAccounts.map((account) => account.row_key)).toEqual([lastKey]);
+      expect(getAccountCardText(renderer, lastKey)).not.toContain('accounts.health_reauth');
+
+      await act(async () => renderer.unmount());
     });
   });
 });

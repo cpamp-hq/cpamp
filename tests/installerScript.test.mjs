@@ -685,8 +685,20 @@ describe('installer script', () => {
     expect(result.status).toBe(0);
     expect(result.stdout).toContain('Install scope: CPA + CPAMP stack');
     expect(result.stdout).toContain('CPA URL for CPAMP: http://cli-proxy-api:8317');
+    expect(result.stdout).toContain('CPAMP Docker image: seakee/cpa-manager-plus:1.14');
     expect(result.stdout).toContain('docker compose pull');
     expect(result.stdout).toContain('Dry-run plan completed');
+  });
+
+  it('keeps an explicit Docker image override on the maintenance branch', () => {
+    const result = runInstaller({
+      CPAMP_INSTALL_MODE: 'cpamp',
+      CPAMP_DEPLOY_METHOD: 'docker',
+      CPAMP_IMAGE: 'example/cpamp:v1.14.12',
+    });
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain('CPAMP Docker image: example/cpamp:v1.14.12');
   });
 
   it('keeps CPAMP-only non-interactive installs in first-setup mode by default', () => {
@@ -5519,13 +5531,92 @@ exec /bin/mv "$@"
     }
   });
 
+  it.each([
+    [
+      'selects only the stable 1.14 version',
+      JSON.stringify({
+        schema_version: 1,
+        revision: 23,
+        generated_at: '2026-12-29T00:00:00Z',
+        latest: { release: { version: 'v2.0.0' } },
+        channels: {
+          rc: { version: 'v1.14.16-rc.1' },
+          stable: { version: 'v1.14.15' },
+          beta: { version: 'v1.14.17-beta.1' },
+        },
+      }, null, 2),
+      'v1.14.15',
+    ],
+    [
+      'rejects an absent stable candidate',
+      '{"channels":{"rc":{"version":"v1.14.15"}},"stable":{"version":"v1.14.16"}}',
+      null,
+    ],
+    [
+      'rejects ambiguous stable versions',
+      '{"channels":{"stable":{"version":"v1.14.15","version":"v1.14.16"}}}',
+      null,
+    ],
+    ['rejects a different release line', '{"channels":{"stable":{"version":"v2.0.0"}}}', null],
+    ['rejects a prerelease in stable', '{"channels":{"stable":{"version":"v1.14.15-rc.1"}}}', null],
+    ['rejects a patch with leading zeroes', '{"channels":{"stable":{"version":"v1.14.015"}}}', null],
+    ['rejects a malformed index', '{"channels":{"stable":{"version":"v1.14.15"}}', null],
+    ['requires an explicit version if the index cannot be fetched', '', null],
+  ])('Native latest: %s', (_scenario, index, version) => {
+    const fixtureDir = mkdtempSync(path.join(os.tmpdir(), 'cpamp-installer-channel-'));
+    const curl = path.join(fixtureDir, 'curl');
+    const installDir = path.join(fixtureDir, 'install');
+
+    try {
+      writeFileSync(
+        curl,
+        `#!/usr/bin/env bash
+set -euo pipefail
+for arg in "$@"; do
+  if [ "$arg" = 'https://raw.githubusercontent.com/cpamp-hq/cpamp/update-channel/update-index.json' ]; then
+    [ -n "$CPAMP_TEST_UPDATE_INDEX" ] || exit 22
+    printf '%s\\n' "$CPAMP_TEST_UPDATE_INDEX"
+    exit 0
+  fi
+done
+exit 22
+`,
+        { mode: 0o755 }
+      );
+
+      const result = runInstaller({
+        CPAMP_DRY_RUN: '0',
+        CPAMP_SKIP_EXECUTE: '1',
+        CPAMP_CONFIRM: '1',
+        CPAMP_INSTALL_MODE: 'cpamp',
+        CPAMP_DEPLOY_METHOD: 'native',
+        CPAMP_CPA_CONNECTION_MODE: 'setup',
+        CPAMP_INSTALL_DIR: installDir,
+        CPAMP_VERSION: 'latest',
+        CPAMP_TEST_UPDATE_INDEX: index,
+        PATH: `${fixtureDir}${path.delimiter}${process.env.PATH || ''}`,
+      });
+
+      if (version) {
+        expect(result.status, combinedOutput(result)).toBe(0);
+        expect(result.stdout).toContain(`/releases/download/${version}/cpa-manager-plus_${version}_`);
+      } else {
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain('specify CPAMP_VERSION explicitly');
+        expect(result.stdout).not.toContain('/releases/download/');
+      }
+    } finally {
+      rmSync(fixtureDir, { recursive: true, force: true });
+    }
+  });
+
   it('keeps the native temporary CPA key when admin verification fails', () => {
     const installDir = mkdtempSync(path.join(os.tmpdir(), 'cpamp-installer-'));
     const fakeBin = mkdtempSync(path.join(os.tmpdir(), 'cpamp-installer-bin-'));
     const fixtureDir = mkdtempSync(path.join(os.tmpdir(), 'cpamp-installer-fixture-'));
     const platform = process.platform === 'darwin' ? 'darwin' : 'linux';
     const arch = process.arch === 'arm64' ? 'arm64' : 'amd64';
-    const packageName = `cpa-manager-plus_v1.2.3_${platform}_${arch}`;
+    const packageName = `cpa-manager-plus_v1.14.15_${platform}_${arch}`;
     const packageDir = path.join(fixtureDir, packageName);
     const archivePath = path.join(fixtureDir, `${packageName}.tar.gz`);
     let nativePid;
@@ -5560,8 +5651,8 @@ done
 set -euo pipefail
 for arg in "$@"; do
   case "$arg" in
-    https://raw.githubusercontent.com/seakee/CPA-Manager-Plus/update-channel/stable-version.txt)
-      printf 'v1.2.3'
+    https://raw.githubusercontent.com/cpamp-hq/cpamp/update-channel/update-index.json)
+      printf '%s\\n' '{"schema_version":1,"channels":{"stable":{"version":"v1.14.15"}}}'
       exit 0
       ;;
     */health) exit 0 ;;
@@ -5599,6 +5690,7 @@ exit 22
           CPAMP_CPA_URL: 'http://127.0.0.1:8317',
           CPAMP_CPA_MANAGEMENT_KEY: 'cpa_native_import_key',
           CPAMP_INSTALL_DIR: installDir,
+          CPAMP_VERSION: 'latest',
           CPAMP_FAKE_NATIVE_ARCHIVE: archivePath,
           PATH: `${fakeBin}${path.delimiter}${process.env.PATH || ''}`,
         },
@@ -5655,12 +5747,6 @@ exit 22
         fakeCurl,
         `#!/usr/bin/env bash
 set -euo pipefail
-for arg in "$@"; do
-  if [ "$arg" = "https://raw.githubusercontent.com/seakee/CPA-Manager-Plus/update-channel/stable-version.txt" ]; then
-    printf 'v1.2.3'
-    exit 0
-  fi
-done
 out=""
 prev=""
 for arg in "$@"; do
@@ -5691,6 +5777,7 @@ exit 22
           CPAMP_DEPLOY_METHOD: 'native',
           CPAMP_CPA_CONNECTION_MODE: 'setup',
           CPAMP_INSTALL_DIR: installDir,
+          CPAMP_VERSION: 'v1.2.3',
           CPAMP_FAKE_NATIVE_ARCHIVE: archivePath,
           PATH: `${fakeBin}${path.delimiter}${process.env.PATH || ''}`,
         },

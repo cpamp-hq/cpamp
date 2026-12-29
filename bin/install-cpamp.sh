@@ -2,7 +2,7 @@
 set -euo pipefail
 
 repo="seakee/CPA-Manager-Plus"
-default_cpamp_image="seakee/cpa-manager-plus:latest"
+default_cpamp_image="seakee/cpa-manager-plus:1.14"
 default_cpa_image="eceasy/cli-proxy-api:latest"
 default_install_dir="${HOME:-.}/cpa-manager-plus"
 
@@ -3725,9 +3725,73 @@ validate_docker_install() {
   cpa_proxy_validation_passed="1"
 }
 
+read_maintenance_stable_version() {
+  # Read only channels.stable.version; adjacent channels may advertise newer prereleases.
+  # Keep native installs independent of optional jq/python3.
+  LC_ALL=C awk '
+    function read_token() {
+      sub(/^[ \t\r\n]+/, "", rest)
+      token = ""
+      if (match(rest, /^"([^"\\[:cntrl:]]|\\(["\\\/bfnrt]|u[[:xdigit:]][[:xdigit:]][[:xdigit:]][[:xdigit:]]))*"/) ||
+          match(rest, /^(-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?|true|false|null|[][{}:,])/)) {
+        token = substr(rest, 1, RLENGTH)
+        rest = substr(rest, RLENGTH + 1)
+      }
+    }
+    function read_value(scope, depth,    child) {
+      if (depth > 32) return 0
+      if ((scope == "root" || scope == "channels" || scope == "stable") && token != "{") return 0
+      if (scope == "version") {
+        if (token !~ /^"v1\.14\.(0|[1-9][0-9]*)"$/) return 0
+        version = substr(token, 2, length(token) - 2)
+      }
+      if (token == "{") {
+        read_token()
+        if (token != "}") {
+          do {
+            if (token !~ /^"/) return 0
+            # The publisher emits literal keys. Refuse escaped aliases at the selected scopes.
+            if (scope != "" && token ~ /\\/) return 0
+            child = ""
+            if (scope == "root" && token == "\"channels\"") child = "channels"
+            if (scope == "channels" && token == "\"stable\"") child = "stable"
+            if (scope == "stable" && token == "\"version\"") child = "version"
+            if (child != "" && ++seen[child] != 1) return 0
+            read_token()
+            if (token != ":") return 0
+            read_token()
+            if (!read_value(child, depth + 1)) return 0
+            if (token != ",") break
+            read_token()
+          } while (1)
+        }
+        if (token != "}") return 0
+      } else if (token == "[") {
+        read_token()
+        if (token != "]") {
+          do {
+            if (!read_value("", depth + 1)) return 0
+            if (token != ",") break
+            read_token()
+          } while (1)
+        }
+        if (token != "]") return 0
+      } else if (token !~ /^("|-?[0-9]|true$|false$|null$)/) return 0
+      read_token()
+      return 1
+    }
+    { rest = rest $0 "\n" }
+    END {
+      read_token()
+      if (!read_value("root", 0) || token != "" || rest != "" || version == "") exit 1
+      print version
+    }
+  '
+}
+
 resolve_latest_version() {
   local version="$cpamp_version"
-  local effective_url=""
+  local index=""
   local resolved=""
   if [ "$version" != "latest" ]; then
     validate_version_value "$(text version)" "$version"
@@ -3740,11 +3804,10 @@ resolve_latest_version() {
     printf '%s\n' "$resolved"
     return
   fi
-  resolved="$(curl --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 30 --max-filesize 128 -fsSL "https://raw.githubusercontent.com/${repo}/update-channel/stable-version.txt")"
-  if ! printf '%s\n' "$resolved" | LC_ALL=C grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
-    die "Invalid stable update channel; specify CPAMP_VERSION explicitly."
+  if ! index="$(curl --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 30 --max-filesize 16384 -fsSL 'https://raw.githubusercontent.com/cpamp-hq/cpamp/update-channel/update-index.json')" ||
+     ! resolved="$(printf '%s\n' "$index" | read_maintenance_stable_version)"; then
+    die "Unable to resolve the 1.14 stable update channel; specify CPAMP_VERSION explicitly."
   fi
-  validate_version_value "$(text version)" "$resolved"
   printf '%s\n' "$resolved"
 }
 

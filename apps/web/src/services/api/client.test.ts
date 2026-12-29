@@ -3,13 +3,16 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const { mocks, axiosInstance } = vi.hoisted(() => {
   const requestUse = vi.fn();
   const responseUse = vi.fn();
+  const get = vi.fn();
   return {
     mocks: {
       requestUse,
       responseUse,
+      get,
     },
     axiosInstance: {
       defaults: { timeout: 0 },
+      get,
       interceptors: {
         request: { use: requestUse },
         response: { use: responseUse },
@@ -64,7 +67,8 @@ describe('ApiClient request scoping', () => {
 
   beforeEach(() => {
     dispatchEvent.mockReset();
-    vi.stubGlobal('window', { dispatchEvent });
+    mocks.get.mockReset();
+    vi.stubGlobal('window', { dispatchEvent, location: { hash: '' } });
     apiClient.setConfig({
       apiBase: 'http://new-cpa.local:8317',
       managementKey: 'new-cpa-key',
@@ -168,5 +172,30 @@ describe('ApiClient request scoping', () => {
       commit: '5bffd151',
       buildDate: null,
     });
+  });
+
+  it('rejects requests and omits Authorization when configured with a rejected API base', async () => {
+    apiClient.setConfig({
+      apiBase: 'https://cpa.example.com?foo=1',
+      managementKey: 'secret-management-key',
+    });
+
+    await expect(apiClient.get('/config')).rejects.toThrow('Invalid API base URL');
+    await expect(Promise.resolve(applyRequestInterceptor({ url: '/config', headers: {} }))).rejects.toThrow(
+      'Invalid API base URL'
+    );
+    expect(mocks.get).not.toHaveBeenCalled();
+
+    const scoped = createScopedApiRequestConfig({
+      apiBase: 'https://cpa.example.com?foo=1',
+      managementKey: 'secret-management-key',
+    });
+    expect(scoped.baseURL).toBe('');
+    expect(scoped.headers).toEqual({});
+    await expect(apiClient.get('/config', scoped)).rejects.toThrow('Invalid API base URL');
+    await expect(
+      Promise.resolve(applyRequestInterceptor({ ...(scoped as RequestConfig), url: '/config' }))
+    ).rejects.toThrow('Invalid API base URL');
+    expect(mocks.get).not.toHaveBeenCalled();
   });
 });

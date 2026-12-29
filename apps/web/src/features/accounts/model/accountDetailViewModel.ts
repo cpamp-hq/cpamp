@@ -49,16 +49,19 @@ import { getPlanPresentation, resolveAuthFilePlanType, type PlanPresentation } f
 import { buildAccountSubscriptionPresentation } from './accountSubscriptionPresentation';
 import {
   classifyAccountCredentialStatusEvidence,
+  classifyAccountQuotaRefreshEvidence,
   getAccountRequestCredentialEvidence,
   isAccountCredentialStatusProblemCurrent,
   isAccountInspectionAuthenticationFailure,
   isAccountInspectionHealthyEvidence,
+  isAccountQuotaRefreshEvidenceSuperseded,
   isAccountRequestCredentialEvidenceCurrent,
   isAccountRequestHealthEvidenceCurrent,
   mergeAccountRequestEvidenceInputs,
   resolveAccountRequestHealthEvidence,
   type AccountRequestEvidenceDirection,
   type AccountRequestEvidenceInput,
+  type AccountRequestHealthEvidence,
 } from './accountHealthEvidence';
 
 export type AccountDetailValueKind =
@@ -641,13 +644,19 @@ const isZeroSpendControlBudget = (row: AccountRow): boolean => {
 
 const buildQuotaDiagnostics = (
   row: AccountRow,
-  xaiQuota?: XaiQuotaState | null
+  xaiQuota?: XaiQuotaState | null,
+  requestEvidence: AccountRequestHealthEvidence | null = null
 ): AccountDetailField[] => {
   const xaiBilling = xaiQuota?.billing;
   const spendControlLimit = row.quota.spendControlIndividualLimit;
   const zeroSpendControlBudget = isZeroSpendControlBudget(row);
-  const quotaErrorGuidance =
-    row.quota.errorStatus === 404
+  const quotaErrorSuperseded =
+    classifyAccountQuotaRefreshEvidence(row) === 'credential_failure' &&
+    isAccountQuotaRefreshEvidenceSuperseded(row, requestEvidence);
+  const visibleQuotaError = quotaErrorSuperseded ? undefined : row.quota.error;
+  const quotaErrorGuidance = quotaErrorSuperseded
+    ? null
+    : row.quota.errorStatus === 404
       ? 'common.quota_update_required'
       : row.quota.errorStatus === 403
         ? 'common.quota_check_credential'
@@ -734,7 +743,7 @@ const buildQuotaDiagnostics = (
       row.quota.primaryOverSecondaryLimitPercent,
       'percent'
     ),
-    field('error', 'common.error', row.quota.error),
+    field('error', 'common.error', visibleQuotaError),
     field('errorGuidance', 'accounts.detail_quota_error_guidance', quotaErrorGuidance, 'i18n'),
     field(
       'xaiOfficialApiHealth',
@@ -1466,6 +1475,7 @@ export const buildAccountDetailViewModel = (
     ]),
     requestEvidence
   );
+  const resolvedRequestEvidence = resolveAccountRequestHealthEvidence(requestEvidence);
   const overviewDecision = buildOverviewDecision(row, listItem, quotaCooldown);
   const overview = {
     decision: overviewDecision,
@@ -1478,7 +1488,7 @@ export const buildAccountDetailViewModel = (
     recentStatus: buildOverviewRecentStatus(
       row,
       overviewDecision,
-      resolveAccountRequestHealthEvidence(requestEvidence)
+      resolvedRequestEvidence
     ),
     activity: buildOverviewActivity(row, value),
     attention: buildOverviewAttention(recommendation, actionCandidates),
@@ -1528,7 +1538,7 @@ export const buildAccountDetailViewModel = (
       statusLabelKey: listItem.quota.statusLabelKey,
       sourceShortLabelKey: listItem.quota.sourceShortLabelKey,
       fields: buildQuotaFields(row, listItem),
-      diagnostics: buildQuotaDiagnostics(row, options.xaiQuota),
+      diagnostics: buildQuotaDiagnostics(row, options.xaiQuota, resolvedRequestEvidence),
       windows: buildQuotaWindows(row, quotaWindows, options.windowUsageByKey ?? new Map()),
       cooldown: quotaCooldown,
       resetCreditsAvailableCount: options.codexQuota?.rateLimitResetCreditsAvailableCount ?? null,

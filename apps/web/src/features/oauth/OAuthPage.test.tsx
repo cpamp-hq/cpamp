@@ -273,6 +273,68 @@ describe('OAuthPage request lifecycle', () => {
       'success'
     );
   });
+
+  it('opens valid http(s) authorization URLs and blocks non-http(s) URLs in the open-link button', async () => {
+    const openSpy = vi.fn();
+    vi.stubGlobal('window', {
+      requestAnimationFrame: (callback: FrameRequestCallback) => {
+        callback(0);
+        return 1;
+      },
+      cancelAnimationFrame: vi.fn(),
+      setInterval: vi.fn(() => 1),
+      clearInterval: vi.fn(),
+      setTimeout: vi.fn(() => 1),
+      clearTimeout: vi.fn(),
+      open: openSpy,
+    });
+
+    const validUrl = 'https://auth.example/authorize?client_id=1&scope=openid#frag';
+    pageMocks.startAuth.mockResolvedValueOnce({ url: validUrl, state: 'state-ok' });
+
+    await act(async () => {
+      renderer = create(<OAuthPage />);
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await findCodexOAuthButton(renderer!).props.onClick();
+      await Promise.resolve();
+    });
+
+    const findOpenLinkButton = () =>
+      renderer!.root
+        .findAllByType(Button)
+        .find((node) => readText(node.props.children) === 'auth_login.codex_open_link');
+
+    const validBtn = findOpenLinkButton();
+    expect(validBtn).toBeDefined();
+    expect(validBtn!.props.disabled).toBe(false);
+    act(() => {
+      validBtn!.props.onClick();
+    });
+    expect(openSpy).toHaveBeenCalledWith(validUrl, '_blank', 'noopener,noreferrer');
+
+    openSpy.mockClear();
+    for (const badUrl of [
+      'javascript:alert(1)',
+      'data:text/html,<script>alert(1)</script>',
+      'file:///etc/passwd',
+      'custom://oauth/start',
+    ]) {
+      pageMocks.startAuth.mockResolvedValueOnce({ url: badUrl, state: 'state-bad' });
+      await act(async () => {
+        await findCodexOAuthButton(renderer!).props.onClick();
+        await Promise.resolve();
+      });
+      const badBtn = findOpenLinkButton();
+      expect(badBtn, badUrl).toBeDefined();
+      expect(badBtn!.props.disabled, badUrl).toBe(true);
+      act(() => {
+        badBtn!.props.onClick();
+      });
+    }
+    expect(openSpy).not.toHaveBeenCalled();
+  });
 });
 
 const builtInProviderIds = new Set(['codex', 'anthropic', 'antigravity', 'kimi', 'xai', 'devin', 'meta']);

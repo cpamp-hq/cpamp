@@ -390,4 +390,67 @@ describe('ManagerUpdatePage', () => {
     });
     expect(mocks.updates.setV2Muted).toHaveBeenCalledWith(true);
   });
+
+  it('falls back to valid v2 documentation links when feed URLs are invalid', async () => {
+    mocks.language = 'zh-CN';
+    const englishNotes =
+      'https://github.com/cpamp-hq/cpamp/blob/v2.1.0/docs/release-notes/v2.1.0-en.md';
+    const v2Release = {
+      version: 'v2.1.0',
+      stage: 'stable' as const,
+      summary: { en: 'Changelog summary.' },
+      notes: { zh: 'javascript:alert(1)', en: englishNotes },
+      upgrade_guide_url: '//example.com/guide',
+    };
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      v2_feed: {
+        muted: false,
+        state: 'available',
+        stale: false,
+        last_success_at: '2026-12-30T10:00:00Z',
+        release: v2Release,
+      },
+    };
+    await renderPage();
+
+    const links = renderer!.root.findAllByType('a');
+    expect(
+      links.find((node) => text(node).includes('v2_migration_notice.upgrade_guide_link'))?.props.href
+    ).toBe('https://cpamp-docs.seakee.dev/operations/update.html');
+    expect(
+      links.find((node) => text(node).includes('v2_migration_notice.feed_release_notes_link'))?.props.href
+    ).toBe(englishNotes);
+
+    v2Release.notes.en = 'data:text/html,notes';
+    await renderPage();
+    expect(text(renderer!.root)).not.toContain('v2_migration_notice.feed_release_notes_link');
+  });
+
+  it('omits upgrade guide links with non-http(s) URLs in both direct and migration views', async () => {
+    const jsGuideRelease = release('v1.12.11');
+    jsGuideRelease.update.upgrade_guide_url = 'javascript:alert(1)';
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      upgrade_action: 'direct',
+      target: jsGuideRelease,
+    };
+    await renderPage();
+    await act(async () => {
+      button('manager_updates.show_steps').props.onClick();
+    });
+    expect(text(steps())).not.toContain('manager_updates.upgrade_guide');
+
+    const migrationRelease = release('v1.12.11');
+    migrationRelease.update.breaking = true;
+    migrationRelease.update.migration_required = true;
+    migrationRelease.update.upgrade_guide_url = 'javascript:alert(1)';
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      upgrade_action: 'migration_guide',
+      target: migrationRelease,
+    };
+    await renderPage();
+    expect(text(renderer!.root)).not.toContain('manager_updates.migration_guide');
+  });
 });

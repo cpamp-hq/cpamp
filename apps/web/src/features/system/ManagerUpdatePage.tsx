@@ -20,6 +20,7 @@ import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { buildDashboardVersionReleaseURL } from '@/features/dashboard/versionReleaseLinks';
 import { copyToClipboard } from '@/utils/clipboard';
 import { formatDateTime } from '@/utils/format';
+import { normalizeSafeHttpUrl } from '@/utils/httpUrl';
 import { useManagerUpdates } from './ManagerUpdates';
 import type { ReleaseInfo, UpdateChannel, UpdateStatus } from './managerUpdateApi';
 import styles from './ManagerUpdatePage.module.scss';
@@ -38,7 +39,9 @@ function ReleaseDetails({
   const [deployment, setDeployment] = useState<'docker' | 'native'>('docker');
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'copy_failed'>('idle');
   const direct = action === 'direct' && !info.update.migration_required && !info.update.breaking;
-  const releaseUrl = buildDashboardVersionReleaseURL('manager', info.release.version);
+  const releaseUrl =
+    normalizeSafeHttpUrl(buildDashboardVersionReleaseURL('manager', info.release.version)) ?? '';
+  const safeUpgradeGuideUrl = normalizeSafeHttpUrl(info.update.upgrade_guide_url);
   const image = info.distribution.docker.image + ':' + info.distribution.docker.version_tag;
   const language = i18n.language.startsWith('zh') ? 'zh' : 'en';
 
@@ -76,17 +79,17 @@ function ReleaseDetails({
               {t(stepsOpen ? 'manager_updates.hide_steps' : 'manager_updates.show_steps')}
               <IconChevronRight size={15} aria-hidden="true" />
             </Button>
-          ) : (
+          ) : safeUpgradeGuideUrl ? (
             <a
               className="btn btn-primary"
-              href={info.update.upgrade_guide_url}
+              href={safeUpgradeGuideUrl}
               target="_blank"
               rel="noopener noreferrer"
             >
               {t('manager_updates.migration_guide')}
               <IconExternalLink size={15} aria-hidden="true" />
             </a>
-          ))}
+          ) : null)}
         {releaseUrl && (
           <a
             className={styles.secondaryLink}
@@ -156,15 +159,17 @@ function ReleaseDetails({
                 <IconExternalLink size={14} aria-hidden="true" />
               </a>
             ) : null}
-            <a
-              className={styles.guideLink}
-              href={info.update.upgrade_guide_url}
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              {t('manager_updates.upgrade_guide')}
-              <IconExternalLink size={14} aria-hidden="true" />
-            </a>
+            {safeUpgradeGuideUrl && (
+              <a
+                className={styles.guideLink}
+                href={safeUpgradeGuideUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                {t('manager_updates.upgrade_guide')}
+                <IconExternalLink size={14} aria-hidden="true" />
+              </a>
+            )}
           </div>
         </section>
       )}
@@ -198,9 +203,13 @@ export function ManagerUpdatePage() {
   const channel =
     status && ['stable', 'rc', 'beta'].includes(status.channel) ? status.channel : 'auto';
   const currentVersion = status?.current_version || t('dashboard.version_unknown');
-  const currentRelease = buildDashboardVersionReleaseURL('manager', status?.current_version);
+  const currentRelease = normalizeSafeHttpUrl(
+    buildDashboardVersionReleaseURL('manager', status?.current_version)
+  );
   const panelVersion = __APP_VERSION__ || t('dashboard.version_unknown');
-  const panelRelease = buildDashboardVersionReleaseURL('manager', __APP_VERSION__);
+  const panelRelease = normalizeSafeHttpUrl(
+    buildDashboardVersionReleaseURL('manager', __APP_VERSION__)
+  );
   const checkedAt = status?.last_success_at && new Date(status.last_success_at);
   const checkedTime =
     checkedAt && Number.isFinite(checkedAt.getTime()) && checkedAt.getUTCFullYear() > 1
@@ -221,9 +230,10 @@ export function ManagerUpdatePage() {
   const v2Summary = v2Release
     ? v2Release.summary[language] || v2Release.summary.en || ''
     : '';
-  const v2NotesUrl = v2Release
-    ? v2Release.notes[language] || v2Release.notes.en || ''
-    : '';
+  const v2GuideUrl =
+    normalizeSafeHttpUrl(v2Release?.upgrade_guide_url) ?? migrationLinks.upgradeGuide;
+  const v2NotesUrl =
+    normalizeSafeHttpUrl(v2Release?.notes[language]) ?? normalizeSafeHttpUrl(v2Release?.notes.en);
 
   return (
     <div className={styles.page}>
@@ -385,7 +395,7 @@ export function ManagerUpdatePage() {
         <div className={styles.actions}>
           <a
             className="btn btn-primary"
-            href={v2Release?.upgrade_guide_url || migrationLinks.upgradeGuide}
+            href={v2GuideUrl}
             target="_blank"
             rel="noopener noreferrer"
           >

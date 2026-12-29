@@ -8,6 +8,7 @@ import { oauthApi } from '@/services/api';
 import type { ApiClientRequestScope } from '@/services/api/client';
 import { useNotificationStore } from '@/stores';
 import { copyToClipboard } from '@/utils/clipboard';
+import { normalizeSafeHttpUrl } from '@/utils/httpUrl';
 import { normalizeCodexMemberSnapshot } from '@/utils/authFileCredentialIdentity';
 import {
   isCodexReauthReconciliationError,
@@ -357,9 +358,12 @@ export function CodexReauthDialog({
     [showNotification, showTemporaryFeedback, t]
   );
 
+  const safeAuthUrl = useMemo(() => normalizeSafeHttpUrl(authUrl), [authUrl]);
+
   const openAuthUrl = useCallback(() => {
-    if (!authUrl) return;
-    window.open(authUrl, '_blank', 'noopener,noreferrer');
+    const validatedUrl = normalizeSafeHttpUrl(authUrl);
+    if (!validatedUrl) return;
+    window.open(validatedUrl, '_blank', 'noopener,noreferrer');
   }, [authUrl]);
 
   const submitCallback = useCallback(async () => {
@@ -513,7 +517,7 @@ export function CodexReauthDialog({
               size="md"
               className={styles.primaryActionButton}
               onClick={openAuthUrl}
-              disabled={!authUrl || status === 'loading' || status === 'success'}
+              disabled={!safeAuthUrl || status === 'loading' || status === 'success'}
             >
               <IconExternalLink size={16} />
               {t('codex_reauth.open_link')}

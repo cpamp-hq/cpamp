@@ -5,6 +5,7 @@ import { Input } from '@/components/ui/Input';
 import { Modal } from '@/components/ui/Modal';
 import { IconExternalLink, IconPlugin, IconShield } from '@/components/ui/icons';
 import { useAuthStore } from '@/stores';
+import { normalizeSafeHttpUrl } from '@/utils/httpUrl';
 import type { PluginStoreEntry } from '@/types';
 import {
   buildRepositoryURL,
@@ -59,7 +60,7 @@ export function PluginInstallGateModal({
 
   const title = entry.name || entry.id;
   const repoSlug = getPluginRepositorySlug(entry.repository);
-  const repositoryURL = buildRepositoryURL(entry.repository);
+  const repositoryURL = normalizeSafeHttpUrl(buildRepositoryURL(entry.repository)) ?? '';
   const repoLabel = repoSlug || entry.id;
   const token = getPluginConfirmToken(entry);
   const logo = resolvePluginAssetURL(entry.logo, apiBase);

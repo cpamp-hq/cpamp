@@ -31,6 +31,7 @@ import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { pluginsApi, pluginStoreApi } from '@/services/api';
 import { useAuthStore, useConfigStore, useNotificationStore } from '@/stores';
 import { getErrorMessage, isRecord } from '@/utils/helpers';
+import { normalizeSafeHttpUrl } from '@/utils/httpUrl';
 import type { PluginStoreEntry, PluginStoreResponse } from '@/types';
 import {
   isDefaultPluginStoreSource,
@@ -971,7 +972,7 @@ export function PluginStorePage({
   const renderCard = (entry: PluginStoreEntry) => {
     const entryKey = getStoreEntryKey(entry);
     const logo = resolvePluginAssetURL(entry.logo, apiBase);
-    const homepageURL = /^https?:\/\//i.test(entry.homepage) ? entry.homepage : '';
+    const homepageURL = normalizeSafeHttpUrl(entry.homepage) ?? '';
     const isUpdate = entry.installed && entry.updateAvailable;
     const isOfficial = isOfficialPlugin(entry);
     const versionText =

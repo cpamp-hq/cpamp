@@ -956,3 +956,46 @@ func assertDerivedCleanupCursor(t testing.TB, db *sql.DB, targetName string, wan
 		t.Fatalf("derived cleanup cursor %s = %d, want %d", targetName, lastRowID, wantRowID)
 	}
 }
+
+func TestCandidateIndexDeferredOnPopulatedTableAndActivatedOffline(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := db.Exec(`insert into account_quota_snapshots (
+		account_key, provider, provider_window_id, window_kind, window_mode,
+		model_scope_kind, source, source_observation_id, observed_at_ms,
+		boundary_accuracy, duration_seconds, used_percent, remaining_percent,
+		created_at_ms
+	) values ('acc-1', 'codex', 'five-hour', 'five_hour', 'fixed', 'all',
+		'api_query', 'obs-1', 1000, 'exact', 18000, 10, 90, 1000)`); err != nil {
+		t.Fatalf("seed populated snapshot: %v", err)
+	}
+
+	if err := RunDerivedStartupMaintenance(ctx, db); err != nil {
+		t.Fatalf("startup maintenance: %v", err)
+	}
+	var exists bool
+	if err := db.QueryRow(`select exists(select 1 from sqlite_master where type = 'index' and name = ? and tbl_name = 'account_quota_snapshots')`,
+		quotasnapshotrepo.CandidateIndexName).Scan(&exists); err != nil {
+		t.Fatalf("check deferred candidate index: %v", err)
+	}
+	if exists {
+		t.Fatal("candidate index must stay deferred on populated account_quota_snapshots during startup")
+	}
+
+	if _, err := CleanupDerivedOffline(ctx, db); err != nil {
+		t.Fatalf("cleanup derived offline: %v", err)
+	}
+	if err := db.QueryRow(`select exists(select 1 from sqlite_master where type = 'index' and name = ? and tbl_name = 'account_quota_snapshots')`,
+		quotasnapshotrepo.CandidateIndexName).Scan(&exists); err != nil || !exists {
+		t.Fatalf("candidate index not created after offline cleanup: exists=%t err=%v", exists, err)
+	}
+	var deferredCount int
+	if err := db.QueryRow(`select count(*) from usage_derived_deferred_indexes where index_name = ?`,
+		quotasnapshotrepo.CandidateIndexName).Scan(&deferredCount); err != nil || deferredCount != 0 {
+		t.Fatalf("deferred ledger entry not cleared after offline cleanup: count=%d err=%v", deferredCount, err)
+	}
+}

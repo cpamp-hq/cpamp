@@ -27,6 +27,7 @@ import {
 } from '@/services/api';
 import { vertexApi, type VertexImportResponse } from '@/services/api/vertex';
 import { copyToClipboard } from '@/utils/clipboard';
+import { normalizeSafeHttpUrl } from '@/utils/httpUrl';
 import type { PluginListEntry } from '@/types';
 import { getPluginTitle, resolvePluginAssetURL } from '@/features/plugins/pluginResources';
 import { createCodexInspectionConnectionFingerprint } from '@/features/monitoring/codexInspection';
@@ -1164,7 +1165,12 @@ export function OAuthPage() {
                         <Button
                           variant="secondary"
                           size="sm"
-                          onClick={() => window.open(state.url, '_blank', 'noopener,noreferrer')}
+                          disabled={!normalizeSafeHttpUrl(state.url)}
+                          onClick={() => {
+                            const safeUrl = normalizeSafeHttpUrl(state.url);
+                            if (!safeUrl) return;
+                            window.open(safeUrl, '_blank', 'noopener,noreferrer');
+                          }}
                         >
                           {getProviderActionText(provider.id, 'open_link')}
                         </Button>

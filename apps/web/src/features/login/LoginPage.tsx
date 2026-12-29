@@ -336,9 +336,15 @@ export function LoginPage() {
         setError(t('login.admin_key_required'));
         return false;
       }
-      if (step === 'connection' && !apiBase.trim()) {
-        setError(t('login.cpa_address_required'));
-        return false;
+      if (step === 'connection') {
+        if (!apiBase.trim()) {
+          setError(t('login.cpa_address_required'));
+          return false;
+        }
+        if (!normalizeApiBase(apiBase)) {
+          setError(t('login.error_invalid'));
+          return false;
+        }
       }
       if (step === 'cpaKey' && !cpaManagementKey.trim()) {
         setError(t('login.cpa_management_key_required'));
@@ -383,15 +389,20 @@ export function LoginPage() {
 
     const trimmedAdminKey = adminKey.trim();
     const trimmedCPAKey = cpaManagementKey.trim();
-    const baseToUse = apiBase ? normalizeApiBase(apiBase) : detectedBase;
+    const trimmedApiBase = apiBase.trim();
+    const baseToUse = trimmedApiBase ? normalizeApiBase(trimmedApiBase) : detectedBase;
 
     if (usageServiceNeedsSetup) {
       if (!trimmedAdminKey) {
         setError(t('login.admin_key_required'));
         return;
       }
-      if (!apiBase.trim()) {
+      if (!trimmedApiBase) {
         setError(t('login.cpa_address_required'));
+        return;
+      }
+      if (!baseToUse) {
+        setError(t('login.error_invalid'));
         return;
       }
       if (!trimmedCPAKey) {
@@ -405,6 +416,12 @@ export function LoginPage() {
       }
     } else if (!trimmedCPAKey) {
       setError(t('login.cpa_management_key_required'));
+      return;
+    }
+
+    const targetApiBase = isManagerServerMode ? detectedBase : baseToUse;
+    if (!targetApiBase) {
+      setError(t('login.error_invalid'));
       return;
     }
 
@@ -448,7 +465,7 @@ export function LoginPage() {
       }
 
       const loginResult = await login({
-        apiBase: isManagerServerMode ? detectedBase : baseToUse,
+        apiBase: targetApiBase,
         managementKey: isManagerServerMode ? trimmedAdminKey : trimmedCPAKey,
         rememberPassword: rememberCredential,
         sessionMode: isManagerServerMode ? 'manager_embedded' : 'external_panel',

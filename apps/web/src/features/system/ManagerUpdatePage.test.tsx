@@ -286,4 +286,32 @@ describe('ManagerUpdatePage', () => {
     expect(renderer!.root.findAllByType('details')).toHaveLength(0);
     expect(renderer!.root.findAllByType('code')).toHaveLength(0);
   });
+
+  it('omits upgrade guide links with non-http(s) URLs in both direct and migration views', async () => {
+    const jsGuideRelease = release('v1.12.11');
+    jsGuideRelease.update.upgrade_guide_url = 'javascript:alert(1)';
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      upgrade_action: 'direct',
+      target: jsGuideRelease,
+    };
+    await renderPage();
+    expect(
+      renderer!.root.findAll((node) => node.type === 'a' && node.props.href === 'javascript:alert(1)')
+    ).toHaveLength(0);
+
+    const migrationRelease = release('v1.12.11');
+    migrationRelease.update.breaking = true;
+    migrationRelease.update.migration_required = true;
+    migrationRelease.update.upgrade_guide_url = 'javascript:alert(1)';
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      upgrade_action: 'migration_guide',
+      target: migrationRelease,
+    };
+    await renderPage();
+    expect(
+      renderer!.root.findAll((node) => node.type === 'a' && node.props.href === 'javascript:alert(1)')
+    ).toHaveLength(0);
+  });
 });

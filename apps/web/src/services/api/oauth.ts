@@ -3,6 +3,7 @@
  */
 
 import { apiClient, createScopedApiRequestConfig, type ApiClientRequestScope } from './client';
+import { normalizeSafeHttpUrl } from '@/utils/httpUrl';
 
 export type BuiltInOAuthProvider =
   | 'codex'
@@ -33,16 +34,30 @@ export interface OAuthCancelResponse {
 
 const WEBUI_SUPPORTED: string[] = ['codex', 'anthropic', 'antigravity', 'xai', 'devin'];
 
+const validateOAuthStartResponse = (response: OAuthStartResponse): OAuthStartResponse => {
+  const rawUrl = response?.url;
+  const safeUrl = normalizeSafeHttpUrl(rawUrl);
+  if (!safeUrl) {
+    throw new Error('Invalid OAuth authorization URL');
+  }
+  if (safeUrl !== rawUrl) {
+    return { ...response, url: safeUrl };
+  }
+  return response;
+};
+
 export const oauthApi = {
   startAuth: (provider: OAuthProvider, requestScope?: ApiClientRequestScope) => {
     const params: Record<string, string | boolean> = {};
     if (WEBUI_SUPPORTED.includes(provider)) {
       params.is_webui = true;
     }
-    return apiClient.get<OAuthStartResponse>(`/${provider}-auth-url`, {
-      ...(requestScope ? createScopedApiRequestConfig(requestScope) : {}),
-      params: Object.keys(params).length ? params : undefined,
-    });
+    return apiClient
+      .get<OAuthStartResponse>(`/${provider}-auth-url`, {
+        ...(requestScope ? createScopedApiRequestConfig(requestScope) : {}),
+        params: Object.keys(params).length ? params : undefined,
+      })
+      .then(validateOAuthStartResponse);
   },
 
   getAuthStatus: (state: string, requestScope?: ApiClientRequestScope) =>

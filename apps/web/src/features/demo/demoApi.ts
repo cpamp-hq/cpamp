@@ -13,6 +13,7 @@ import {
   getDemoRawConfig,
   requestDemoCredentialRefresh,
 } from '@/features/demo/demoFixtures';
+import { DEFAULT_PLUGIN_STORE_SOURCE_URL } from '@/features/plugins/pluginResources';
 import type { AuthFileItem } from '@/types';
 import {
   DEMO_API_BASE,
@@ -648,7 +649,7 @@ export async function handleDemoApiRequest<T = unknown>(
       status: 'installed',
       source_id: params.get('source') || 'official',
       source_name: 'official',
-      source_url: 'https://plugins.example.com/index.json',
+      source_url: DEFAULT_PLUGIN_STORE_SOURCE_URL,
       id: decodeURIComponent(pathname.split('/')[2] || ''),
       version: requestedVersion || '1.0.0',
       install_type: 'github-release',
@@ -669,7 +670,11 @@ export async function handleDemoApiRequest<T = unknown>(
   }
 
   if (pathname.endsWith('-auth-url')) {
-    return { url: '#/demo/oauth?provider=demo', state: 'demo-oauth-state' } as T;
+    const demoOrigin =
+      typeof window !== 'undefined' && /^https?:$/i.test(window.location.protocol)
+        ? `${window.location.origin}${window.location.pathname}`
+        : 'https://cpamp-demo.seakee.dev/';
+    return { url: `${demoOrigin}#/demo/oauth?provider=demo`, state: 'demo-oauth-state' } as T;
   }
   if (pathname === '/get-auth-status') return { status: 'ok' } as T;
   if (pathname === '/oauth-callback') return { status: 'ok', message: 'demo' } as T;

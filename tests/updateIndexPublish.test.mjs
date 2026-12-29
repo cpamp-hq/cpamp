@@ -196,6 +196,8 @@ function scenario({
   };
   return {
     calls,
+    fetchImpl,
+    exec,
     get publishedFiles() { return publishedFiles; },
     run: () =>
       publishUpdateIndex({
@@ -513,5 +515,46 @@ describe('update index publication', () => {
     await expect(s.run()).rejects.toThrow(
       'Withdraw target must be an existing published release with release-info.json'
     );
+  });
+
+  it('sends Connection: close and retries transient fetch and 5xx failures on idempotent GET requests', async () => {
+    const s = scenario({
+      existing: true,
+      tags: ['v1.14.15'],
+      sharedFiles: { 'release-catalog.json': '{}' },
+      maintenance: true,
+    });
+    const origFetch = s.fetchImpl;
+    let releaseInfoAttempts = 0;
+    let parentCommitAttempts = 0;
+    const seenConnections = [];
+    const flakyFetch = async (url, options = {}) => {
+      seenConnections.push(options.headers?.Connection || null);
+      if (url.endsWith('/release-info.json')) {
+        releaseInfoAttempts += 1;
+        if (releaseInfoAttempts === 1) {
+          return { ok: false, status: 503, body: { cancel: async () => {} } };
+        }
+      }
+      if (url.endsWith('/git/commits/old-ref')) {
+        parentCommitAttempts += 1;
+        if (parentCommitAttempts === 1) {
+          const err = new TypeError('fetch failed');
+          err.cause = Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' });
+          throw err;
+        }
+      }
+      return origFetch(url, options);
+    };
+    const index = await publishUpdateIndex({
+      env: { GITHUB_REPOSITORY: 'cpamp-hq/cpamp', GITHUB_TOKEN: 'token' },
+      fetchImpl: flakyFetch,
+      exec: s.exec,
+      maintenance: true,
+    });
+    expect(releaseInfoAttempts).toBe(2);
+    expect(parentCommitAttempts).toBe(2);
+    expect(seenConnections.every((v) => v === 'close')).toBe(true);
+    expect(index.channels.stable.version).toBe('v1.14.15');
   });
 });

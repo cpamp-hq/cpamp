@@ -7,7 +7,10 @@ import (
 	"time"
 )
 
-const updateCheckKey = "manager_update_check_v1"
+const (
+	updateCheckKey  = "manager_update_check_v1"
+	v2UpdateFeedKey = "manager_v2_update_feed_v1"
+)
 
 func LoadUpdateCheck(ctx context.Context, db *sql.DB) ([]byte, error) {
 	var data []byte
@@ -34,5 +37,17 @@ func ClaimUpdateNotification(ctx context.Context, db *sql.DB, tag string) (bool,
 }
 func DismissUpdateNotification(ctx context.Context, db *sql.DB, tag string) error {
 	_, err := db.ExecContext(ctx, "update settings set value=json_set(value,'$.dismissed_at',?),updated_at_ms=? where key=?", time.Now().UnixMilli(), time.Now().UnixMilli(), "manager_update_notification_v1:"+tag)
+	return err
+}
+func LoadV2UpdateFeed(ctx context.Context, db *sql.DB) ([]byte, error) {
+	var data []byte
+	err := db.QueryRowContext(ctx, "select value from settings where key = ?", v2UpdateFeedKey).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return data, err
+}
+func SaveV2UpdateFeed(ctx context.Context, db *sql.DB, data []byte) error {
+	_, err := db.ExecContext(ctx, "insert into settings(key,value,updated_at_ms) values(?,?,?) on conflict(key) do update set value=excluded.value,updated_at_ms=excluded.updated_at_ms", v2UpdateFeedKey, string(data), time.Now().UnixMilli())
 	return err
 }

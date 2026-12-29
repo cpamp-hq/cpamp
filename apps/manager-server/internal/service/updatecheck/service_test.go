@@ -95,6 +95,7 @@ func testService(t *testing.T, current, tag string, m *memoryStore) (*Service, *
 	s.client = srv.Client()
 	s.indexURL = srv.URL + "/index"
 	s.releaseURL = func(string) string { return srv.URL + "/info" }
+	s.v2IndexURL = ""
 	return s, downloads, indices
 }
 func TestSharedVersionCorpus(t *testing.T) {
@@ -274,6 +275,7 @@ func TestCaseA_StableSuccessThenBetaSwitchImmediatelyFetched(t *testing.T) {
 	s.client = server.Client()
 	s.indexURL = server.URL + "/index"
 	s.releaseURL = func(tag string) string { return server.URL + "/" + tag }
+	s.v2IndexURL = ""
 
 	if status, err := s.Check(ctx); err != nil || status.State != "update_available" {
 		t.Fatalf("initial stable check: %+v %v", status, err)
@@ -332,6 +334,7 @@ func TestCaseB_ChannelSwitchClearsPreviousChannelErrorOnSuccess(t *testing.T) {
 	s.client = server.Client()
 	s.indexURL = server.URL + "/index"
 	s.releaseURL = func(tag string) string { return server.URL + "/" + tag }
+	s.v2IndexURL = ""
 
 	// 1. Initial stable check succeeds.
 	st, err := s.Check(ctx)
@@ -393,6 +396,7 @@ func TestCaseC_NormalCheckWithinCooldownReusesResult(t *testing.T) {
 	s.client = server.Client()
 	s.indexURL = server.URL + "/index"
 	s.releaseURL = func(tag string) string { return server.URL + "/" + tag }
+	s.v2IndexURL = ""
 
 	if _, err := s.Check(ctx); err != nil {
 		t.Fatal(err)
@@ -440,6 +444,7 @@ func TestNoCandidateStateWhenChannelHasNoTarget(t *testing.T) {
 	s.client = server.Client()
 	s.indexURL = server.URL + "/index"
 	s.releaseURL = func(tag string) string { return server.URL + "/" + tag }
+	s.v2IndexURL = ""
 
 	st, err := s.Check(ctx)
 	if err != nil {
@@ -504,6 +509,7 @@ func TestBreakingFlagEnforcesMigrationGuide(t *testing.T) {
 			s.client = server.Client()
 			s.indexURL = server.URL + "/index"
 			s.releaseURL = func(tag string) string { return server.URL + "/" + tag }
+			s.v2IndexURL = ""
 
 			st, err := s.Check(ctx)
 			if err != nil {
@@ -529,6 +535,7 @@ func TestSetChannelKeepsPreferenceWhenImmediateCheckFails(t *testing.T) {
 	s := New(store, "v1.0.0", "test", false)
 	s.client = server.Client()
 	s.indexURL = server.URL + "/index"
+	s.v2IndexURL = ""
 
 	status, err := s.SetChannel(context.Background(), "beta")
 	if err != nil {

@@ -15,6 +15,23 @@ export interface ReleaseInfo {
   distribution: { docker: { image: string; version_tag: string }; native: { assets: string[] } };
   compatibility: { minimum_cpa_version: string | null };
 }
+export interface V2ReleaseBrief {
+  version: string;
+  stage: string;
+  summary: Record<string, string>;
+  notes: Record<string, string>;
+  upgrade_guide_url: string;
+  minimum_cpa_version?: string | null;
+  release_info_sha256?: string;
+}
+export interface V2FeedStatus {
+  muted: boolean;
+  state: 'never_checked' | 'no_candidate' | 'available';
+  stale: boolean;
+  last_error?: string;
+  last_success_at: string;
+  release?: V2ReleaseBrief;
+}
 export interface UpdateStatus {
   current_version: string;
   source_commit: string;
@@ -33,6 +50,7 @@ export interface UpdateStatus {
   last_success_at: string;
   target?: ReleaseInfo;
   upgrade_action?: 'direct' | 'migration_guide';
+  v2_feed?: V2FeedStatus;
 }
 export async function managerUpdateRequest<T>(
   base: string,

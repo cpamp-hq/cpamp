@@ -168,7 +168,16 @@
     "card_summary": "Ветка CPAMP 1.x (maint/1.14) находится в переходном режиме обслуживания. Ознакомьтесь с руководством ниже перед обновлением.",
     "card_point_v2_ga": "CPAMP v2.0.0 теперь является активной стабильной веткой выпусков.",
     "card_point_maintenance_window": "Для ветки 1.x (maint/1.14) действует ограниченный 90-дневный период обслуживания.",
-    "card_point_management_api": "Апстрим CLIProxyAPI удалит /v0/management 2027-01-01 00:00 UTC; после этого 1.x не сможет управлять более новыми версиями CPA."
+    "card_point_management_api": "Апстрим CLIProxyAPI удалит /v0/management 2027-01-01 00:00 UTC; после этого 1.x не сможет управлять более новыми версиями CPA.",
+    "card_title_version": "CPAMP {{version}}",
+    "feed_cached_summary_label": "Журнал изменений на момент последней проверки ({{version}})",
+    "feed_setting_error": "Не удалось сохранить настройки уведомлений v2. Повторите попытку.",
+    "feed_release_summary_label": "Последний журнал изменений v2 ({{version}})",
+    "feed_release_notes_link": "Журнал изменений {{version}}",
+    "feed_new_version": "Вышла версия CPAMP {{version}}",
+    "feed_view_changelog": "Открыть журнал изменений и руководство",
+    "feed_setting_title": "Уведомления о стабильных выпусках v2",
+    "feed_setting_hint": "Показывает одно уведомление для каждого нового стабильного выпуска CPAMP v2 со сводкой изменений и руководством по переходу."
   },
   "login": {
     "connection_title": "Адрес подключения",

@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { Select } from '@/components/ui/Select';
 import { SegmentedTabs } from '@/components/ui/SegmentedTabs';
+import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import { getV2MigrationDocsLinks } from '@/components/common/v2MigrationNotice';
 import {
   IconArrowUpFromLine,
@@ -173,7 +174,8 @@ function ReleaseDetails({
 
 export function ManagerUpdatePage() {
   const { t, i18n } = useTranslation();
-  const { status, available, busy, error, check, setChannel } = useManagerUpdates();
+  const { status, available, busy, v2Busy, error, v2MuteError, check, setChannel, setV2Muted } =
+    useManagerUpdates();
   const titleRef = useRef<HTMLHeadingElement>(null);
   useHeaderRefresh(check, available);
   useEffect(() => {
@@ -212,6 +214,16 @@ export function ManagerUpdatePage() {
         : t('manager_updates.' + value),
   }));
   const migrationLinks = getV2MigrationDocsLinks(i18n.language);
+  const v2Feed = available ? status?.v2_feed : undefined;
+  const v2Release = v2Feed?.state === 'available' ? v2Feed.release : undefined;
+  const v2Cached = v2Release && (error || v2Feed?.stale || v2Feed?.last_error);
+  const language = i18n.language.startsWith('zh') ? 'zh' : 'en';
+  const v2Summary = v2Release
+    ? v2Release.summary[language] || v2Release.summary.en || ''
+    : '';
+  const v2NotesUrl = v2Release
+    ? v2Release.notes[language] || v2Release.notes.en || ''
+    : '';
 
   return (
     <div className={styles.page}>
@@ -335,11 +347,36 @@ export function ManagerUpdatePage() {
             <IconInfo size={20} />
           </span>
           <div className={styles.migrationHeading}>
-            <span className={styles.migrationBadge}>{t('v2_migration_notice.badge')}</span>
-            <h2 className={styles.migrationTitle}>{t('v2_migration_notice.card_title')}</h2>
+            <span className={styles.migrationBadge}>
+              {v2Release ? v2Release.version : t('v2_migration_notice.badge')}
+            </span>
+            <h2 className={styles.migrationTitle}>
+              {v2Release
+                ? t('v2_migration_notice.card_title_version', { version: v2Release.version })
+                : t('v2_migration_notice.card_title')}
+            </h2>
           </div>
         </div>
-        <p className={styles.migrationSummary}>{t('v2_migration_notice.card_summary')}</p>
+        {v2Release && v2Summary ? (
+          <div className={styles.migrationReleaseNotes}>
+            <p className={styles.migrationReleaseLabel}>
+              {t(
+                v2Cached
+                  ? 'v2_migration_notice.feed_cached_summary_label'
+                  : 'v2_migration_notice.feed_release_summary_label',
+                { version: v2Release.version }
+              )}
+            </p>
+            <p className={styles.migrationReleaseSummary}>{v2Summary}</p>
+            {v2Release.minimum_cpa_version && (
+              <p className={styles.migrationReleaseMeta}>
+                {t('manager_updates.minimum_cpa', { version: v2Release.minimum_cpa_version })}
+              </p>
+            )}
+          </div>
+        ) : (
+          <p className={styles.migrationSummary}>{t('v2_migration_notice.card_summary')}</p>
+        )}
         <ul className={styles.migrationList}>
           <li>{t('v2_migration_notice.card_point_v2_ga')}</li>
           <li>{t('v2_migration_notice.card_point_maintenance_window')}</li>
@@ -348,13 +385,24 @@ export function ManagerUpdatePage() {
         <div className={styles.actions}>
           <a
             className="btn btn-primary"
-            href={migrationLinks.upgradeGuide}
+            href={v2Release?.upgrade_guide_url || migrationLinks.upgradeGuide}
             target="_blank"
             rel="noopener noreferrer"
           >
             {t('v2_migration_notice.upgrade_guide_link')}
             <IconExternalLink size={15} aria-hidden="true" />
           </a>
+          {v2Release && v2NotesUrl && (
+            <a
+              className={styles.secondaryLink}
+              href={v2NotesUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              {t('v2_migration_notice.feed_release_notes_link', { version: v2Release.version })}
+              <IconExternalLink size={14} aria-hidden="true" />
+            </a>
+          )}
           <a
             className={styles.secondaryLink}
             href={migrationLinks.legacyDocs}
@@ -393,6 +441,27 @@ export function ManagerUpdatePage() {
               className={styles.channelSelect}
             />
           </div>
+          {v2Feed && (
+            <div className={styles.settingBody}>
+              <div>
+                <p className={styles.settingLabel}>{t('v2_migration_notice.feed_setting_title')}</p>
+                <p className={styles.settingDescription}>
+                  {t('v2_migration_notice.feed_setting_hint')}
+                </p>
+                {v2MuteError && (
+                  <p className={styles.settingDescription} role="status">
+                    {t('v2_migration_notice.feed_setting_error')}
+                  </p>
+                )}
+              </div>
+              <ToggleSwitch
+                checked={!v2Feed.muted}
+                disabled={v2Busy}
+                onChange={(enabled) => void setV2Muted(!enabled)}
+                ariaLabel={t('v2_migration_notice.feed_setting_title')}
+              />
+            </div>
+          )}
           <p className={styles.settingDescription}>
             {t(status.automatic ? 'manager_updates.automatic_on' : 'manager_updates.automatic_off')}
           </p>

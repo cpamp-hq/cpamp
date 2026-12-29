@@ -164,7 +164,16 @@
     "card_summary": "CPAMP 1.x (maint/1.14) has entered its transition maintenance window. Review the migration guide below before upgrading your deployment.",
     "card_point_v2_ga": "CPAMP v2.0.0 is now the active stable release line.",
     "card_point_maintenance_window": "The 1.x line (maint/1.14) is limited to a 90-day maintenance window.",
-    "card_point_management_api": "Upstream CLIProxyAPI will remove /v0/management on 2027-01-01 00:00 UTC; after that, 1.x cannot manage newer CPA versions."
+    "card_point_management_api": "Upstream CLIProxyAPI will remove /v0/management on 2027-01-01 00:00 UTC; after that, 1.x cannot manage newer CPA versions.",
+    "card_title_version": "CPAMP {{version}}",
+    "feed_cached_summary_label": "Last checked changelog ({{version}})",
+    "feed_setting_error": "Could not save the v2 notification preference. Try again.",
+    "feed_release_summary_label": "Latest v2 stable changelog ({{version}})",
+    "feed_release_notes_link": "View {{version}} changelog",
+    "feed_new_version": "CPAMP {{version}} released",
+    "feed_view_changelog": "View changelog & migration guide",
+    "feed_setting_title": "v2 stable changelog notifications",
+    "feed_setting_hint": "Notify once for each new CPAMP v2 stable release with its changelog summary and migration guide."
   },
   "login": {
     "connection_title": "Connection Address",

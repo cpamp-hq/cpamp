@@ -437,6 +437,43 @@
   overflow-wrap: anywhere;
 }
 
+.migrationReleaseNotes {
+  margin: 14px 0 0;
+  padding: 12px 14px;
+  border: 1px solid var(--warning-border);
+  border-radius: var(--app-radius-md);
+  background: var(--app-surface-strong);
+}
+
+.migrationReleaseLabel {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.migrationReleaseSummary {
+  margin: 6px 0 0;
+  color: var(--text-primary);
+  font-size: 14px;
+  line-height: 1.7;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.migrationReleaseMeta {
+  margin: 8px 0 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.settingLabel {
+  margin: 0;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
 .migrationList {
   margin: 12px 0 20px;
   padding-left: 20px;

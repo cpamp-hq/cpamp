@@ -162,7 +162,16 @@
     "card_summary": "CPAMP 1.x（maint/1.14）已进入过渡维护阶段。升级部署前，请先查阅下方迁移指南。",
     "card_point_v2_ga": "CPAMP v2.0.0 现已成为当前稳定主线。",
     "card_point_maintenance_window": "1.x 版本线（maint/1.14）仅保留 90 天有限维护期。",
-    "card_point_management_api": "上游 CLIProxyAPI 将于 2027-01-01 00:00 UTC 移除 /v0/management，届时 1.x 将无法管理更新版本的 CPA。"
+    "card_point_management_api": "上游 CLIProxyAPI 将于 2027-01-01 00:00 UTC 移除 /v0/management，届时 1.x 将无法管理更新版本的 CPA。",
+    "card_title_version": "CPAMP {{version}}",
+    "feed_cached_summary_label": "上次检查的更新日志（{{version}}）",
+    "feed_setting_error": "未能保存 v2 提醒设置，请重试。",
+    "feed_release_summary_label": "最新 v2 稳定版更新日志（{{version}}）",
+    "feed_release_notes_link": "查看 {{version}} 更新日志",
+    "feed_new_version": "CPAMP {{version}} 已发布",
+    "feed_view_changelog": "查看更新日志与升级指南",
+    "feed_setting_title": "接收 v2 稳定版更新日志提醒",
+    "feed_setting_hint": "每当 CPAMP v2 发布新稳定版本时提醒一次，展示该版本更新摘要与迁移指南。"
   },
   "login": {
     "connection_title": "连接地址",

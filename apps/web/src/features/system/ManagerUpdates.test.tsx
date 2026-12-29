@@ -3,7 +3,7 @@ import { useLayoutEffect } from 'react';
 import { MemoryRouter, useNavigate, type NavigateFunction } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ManagerUpdates, useManagerUpdates } from './ManagerUpdates';
-import type { ReleaseInfo, UpdateStatus } from './managerUpdateApi';
+import type { ReleaseInfo, UpdateStatus, V2ReleaseBrief } from './managerUpdateApi';
 
 const mocks = vi.hoisted(() => ({ request: vi.fn(), available: true }));
 vi.mock('@/stores', () => ({
@@ -313,5 +313,497 @@ describe('one-time update notification', () => {
     });
     expect(controls.error).toBe(true);
     expect(renderer!.root.findAllByType('aside')).toHaveLength(0);
+  });
+
+  it('notifies once for a new v2 stable release and dismisses via /v2/dismiss', async () => {
+    const v2Release: V2ReleaseBrief = {
+      version: 'v2.1.0',
+      stage: 'stable',
+      summary: { en: 'v2.1.0 changelog summary', zh: 'v2.1.0 更新摘要' },
+      notes: {
+        en: 'https://github.com/cpamp-hq/cpamp/blob/v2.1.0/docs/release-notes/v2.1.0-en.md',
+        zh: 'https://github.com/cpamp-hq/cpamp/blob/v2.1.0/docs/release-notes/v2.1.0-zh.md',
+      },
+      upgrade_guide_url: 'https://cpamp-docs.seakee.dev/operations/update.html',
+    };
+    const v2Claimed = new Set<string>();
+    const v2Dismissed: string[] = [];
+    mocks.request.mockImplementation(async (_base, _key, suffix = '', _method, body) => {
+      if (suffix === '/v2/notification') {
+        if (v2Claimed.has(v2Release.version)) return null;
+        v2Claimed.add(v2Release.version);
+        return v2Release;
+      }
+      if (suffix === '/v2/dismiss') {
+        if (body && typeof body === 'object' && 'version' in body && typeof body.version === 'string') {
+          v2Dismissed.push(body.version);
+        }
+        return { ok: true };
+      }
+      return {
+        state: 'up_to_date',
+        stale: false,
+        channel_preference: 'stable',
+        v2_feed: {
+          muted: false,
+          state: 'available',
+          stale: false,
+          last_success_at: '2026-12-30T10:00:00Z',
+          release: v2Release,
+        },
+      } as UpdateStatus;
+    });
+
+    await mount('/');
+    const notices = renderer!.root.findAllByType('aside');
+    expect(notices).toHaveLength(1);
+    const title = renderer!.root.findByType('strong');
+    expect(title.children.join('')).toBe('v2_migration_notice.feed_new_version');
+    const summary = renderer!.root.findByType('p');
+    expect(summary.children.join('')).toBe('v2.1.0 changelog summary');
+
+    const closeBtn = renderer!.root.findByType('button');
+    await act(async () => {
+      closeBtn.props.onClick();
+    });
+    expect(v2Dismissed).toEqual(['v2.1.0']);
+    expect(renderer!.root.findAllByType('aside')).toHaveLength(0);
+  });
+
+  it('clears an open v2 notice when muted via setV2Muted', async () => {
+    const v2Release: V2ReleaseBrief = {
+      version: 'v2.0.1',
+      stage: 'stable',
+      summary: { en: 'v2.0.1 fixes', zh: 'v2.0.1 修复' },
+      notes: {
+        en: 'https://github.com/cpamp-hq/cpamp/blob/v2.0.1/docs/release-notes/v2.0.1-en.md',
+        zh: 'https://github.com/cpamp-hq/cpamp/blob/v2.0.1/docs/release-notes/v2.0.1-zh.md',
+      },
+      upgrade_guide_url: 'https://cpamp-docs.seakee.dev/operations/update.html',
+    };
+    let muted = false;
+    mocks.request.mockImplementation(async (_base, _key, suffix = '', _method, body) => {
+      if (suffix === '/v2/mute' && body && typeof body === 'object' && 'muted' in body) {
+        muted = body.muted === true;
+      }
+      if (suffix === '/v2/notification') return muted ? null : v2Release;
+      const feed = {
+        muted,
+        state: 'available' as const,
+        stale: false,
+        last_success_at: '2026-12-30T10:00:00Z',
+        release: v2Release,
+      };
+      if (suffix === '/v2/mute') return feed;
+      return { state: 'up_to_date', stale: false, v2_feed: feed };
+    });
+
+    await mount('/');
+    expect(renderer!.root.findAllByType('aside')).toHaveLength(1);
+    await act(async () => {
+      await controls.setV2Muted(true);
+    });
+    expect(controls.status?.v2_feed?.muted).toBe(true);
+    expect(renderer!.root.findAllByType('aside')).toHaveLength(0);
+  });
+
+  it('keeps the active 1.x notice across polls and v2 mute errors, then claims v2 after dismissal', async () => {
+    target = info('v1.14.16');
+    const v2 = { version: 'v2.0.1', summary: { en: 'V2 patch' } };
+    const feed = { state: 'available', muted: false, stale: false, release: v2 };
+    let v1Claimed = false;
+    mocks.request.mockImplementation(async (_base, _key, suffix = '') => {
+      if (suffix === '/notification') {
+        if (v1Claimed) return null;
+        v1Claimed = true;
+        return target;
+      }
+      if (suffix === '/v2/notification') return v2;
+      if (suffix === '/v2/mute') throw new Error('v2 preferences unavailable');
+      return { state: 'update_available', stale: false, target, v2_feed: feed };
+    });
+    await mount();
+    await act(async () => { await controls.check(); });
+    await act(async () => { await controls.setV2Muted(true); });
+    expect(controls.error).toBe(false);
+    expect(controls.v2MuteError).toBe(true);
+    expect(renderer!.root.findByType('p').children.join('')).toBe('v1.14.16');
+    expect(mocks.request).not.toHaveBeenCalledWith(expect.anything(), expect.anything(), '/v2/notification', expect.anything(), expect.anything());
+    await act(async () => { renderer!.root.findByType('button').props.onClick(); });
+    await act(async () => { await controls.check(); });
+    expect(renderer!.root.findByType('p').children.join('')).toBe('V2 patch');
+    expect(mocks.request).toHaveBeenCalledWith(expect.anything(), expect.anything(), '/v2/notification', 'POST', { version: v2.version });
+  });
+
+  it.each(['mute', 'navigate'] as const)('does not consume v2 during a delayed 1.x claim after %s', async (change) => {
+    const pending = deferred<ReleaseInfo | null>();
+    const feed = { state: 'available', muted: false, stale: false, release: { version: 'v2.0.1' } };
+    mocks.request.mockImplementation(async (_base, _key, suffix = '') => {
+      if (suffix === '/notification') return pending.promise;
+      if (suffix === '/v2/mute') return { ...feed, muted: true };
+      return { state: 'update_available', stale: false, target, v2_feed: feed };
+    });
+    await mount();
+    await act(async () => {
+      if (change === 'mute') await controls.setV2Muted(true);
+      else await navigate('/system/updates');
+    });
+    await act(async () => { pending.resolve(null); });
+    expect(mocks.request).not.toHaveBeenCalledWith(expect.anything(), expect.anything(), '/v2/notification', expect.anything(), expect.anything());
+  });
+
+  it('retains durably claimed 1.x and v2 notices when the tab becomes hidden mid-flight', async () => {
+    const v1Pending = deferred<ReleaseInfo | null>();
+    const v2Pending = deferred<V2ReleaseBrief | null>();
+    const v2Release: V2ReleaseBrief = {
+      version: 'v2.2.0',
+      stage: 'stable',
+      summary: { en: 'v2.2.0 summary', zh: 'v2.2.0 摘要' },
+      notes: {
+        en: 'https://github.com/cpamp-hq/cpamp/blob/v2.2.0/docs/release-notes/v2.2.0-en.md',
+        zh: 'https://github.com/cpamp-hq/cpamp/blob/v2.2.0/docs/release-notes/v2.2.0-zh.md',
+      },
+      upgrade_guide_url: 'https://cpamp-docs.seakee.dev/operations/update.html',
+    };
+    let mode: 'v1' | 'v2' = 'v1';
+    mocks.request.mockImplementation(async (_base, _key, suffix = '') => {
+      if (suffix === '/notification') return v1Pending.promise;
+      if (suffix === '/v2/notification') return v2Pending.promise;
+      if (mode === 'v1') return { state: 'update_available', stale: false, target };
+      return {
+        state: 'up_to_date',
+        stale: false,
+        v2_feed: {
+          muted: false,
+          state: 'available',
+          stale: false,
+          last_success_at: '2026-12-30T10:00:00Z',
+          release: v2Release,
+        },
+      };
+    });
+
+    target = info('v1.14.16');
+    await mount('/');
+    (document as unknown as { visibilityState: string }).visibilityState = 'hidden';
+    await act(async () => {
+      v1Pending.resolve(target);
+    });
+    expect(renderer!.root.findByType('p').children.join('')).toBe('v1.14.16');
+
+    // Now verify the same durability across hide for a v2 claim.
+    (document as unknown as { visibilityState: string }).visibilityState = 'visible';
+    mode = 'v2';
+    await act(async () => {
+      renderer!.root.findByType('button').props.onClick();
+    });
+    await act(async () => {
+      await controls.check();
+    });
+    (document as unknown as { visibilityState: string }).visibilityState = 'hidden';
+    await act(async () => {
+      v2Pending.resolve(v2Release);
+    });
+    expect(renderer!.root.findByType('p').children.join('')).toBe('v2.2.0 summary');
+  });
+
+  it('keeps 1.x controls responsive and lets a newer 1.x notice preempt a stalled v2 claim', async () => {
+    const stalledV2 = deferred<V2ReleaseBrief | null>();
+    const v2Release: V2ReleaseBrief = {
+      version: 'v2.1.0',
+      stage: 'stable',
+      summary: { en: 'v2.1.0 stalled', zh: 'v2.1.0' },
+      notes: {
+        en: 'https://github.com/cpamp-hq/cpamp/blob/v2.1.0/docs/release-notes/v2.1.0-en.md',
+        zh: 'https://github.com/cpamp-hq/cpamp/blob/v2.1.0/docs/release-notes/v2.1.0-zh.md',
+      },
+      upgrade_guide_url: 'https://cpamp-docs.seakee.dev/operations/update.html',
+    };
+    const v1New = info('v1.14.16');
+    let hasV1 = false;
+    mocks.request.mockImplementation(async (_base, _key, suffix = '') => {
+      if (suffix === '/v2/notification') return stalledV2.promise;
+      if (suffix === '/notification') return hasV1 ? v1New : null;
+      return {
+        state: hasV1 ? 'update_available' : 'up_to_date',
+        stale: false,
+        target: hasV1 ? v1New : undefined,
+        v2_feed: {
+          muted: false,
+          state: 'available',
+          stale: false,
+          last_success_at: '2026-12-30T10:00:00Z',
+          release: v2Release,
+        },
+      };
+    });
+
+    await mount('/');
+    // Legacy busy is immediately false even while /v2/notification is still pending.
+    expect(controls.busy).toBe(false);
+    hasV1 = true;
+    await act(async () => {
+      await controls.check();
+    });
+    expect(controls.busy).toBe(false);
+    expect(renderer!.root.findByType('p').children.join('')).toBe('v1.14.16');
+
+    // When the stalled v2 claim finally resolves, it must not replace the active 1.x notice.
+    await act(async () => {
+      stalledV2.resolve(v2Release);
+    });
+    expect(renderer!.root.findByType('p').children.join('')).toBe('v1.14.16');
+  });
+
+  it('reconciles v2 mute state even after a failed 1.x refresh cleared latestStatus', async () => {
+    const v2Release: V2ReleaseBrief = {
+      version: 'v2.1.0',
+      stage: 'stable',
+      summary: { en: 'v2.1.0', zh: 'v2.1.0' },
+      notes: {
+        en: 'https://github.com/cpamp-hq/cpamp/blob/v2.1.0/docs/release-notes/v2.1.0-en.md',
+        zh: 'https://github.com/cpamp-hq/cpamp/blob/v2.1.0/docs/release-notes/v2.1.0-zh.md',
+      },
+      upgrade_guide_url: 'https://cpamp-docs.seakee.dev/operations/update.html',
+    };
+    let failLegacy = false;
+    mocks.request.mockImplementation(async (_base, _key, suffix = '', _method, body) => {
+      if (suffix === '/v2/notification') return null;
+      if (suffix === '/v2/mute') {
+        const nextMuted = Boolean(
+          body && typeof body === 'object' && 'muted' in body && body.muted === true
+        );
+        return {
+          muted: nextMuted,
+          state: 'available',
+          stale: false,
+          last_success_at: '2026-12-30T10:00:00Z',
+          release: v2Release,
+        };
+      }
+      if (failLegacy) throw new Error('legacy check failed');
+      return {
+        state: 'up_to_date',
+        stale: false,
+        v2_feed: {
+          muted: false,
+          state: 'available',
+          stale: false,
+          last_success_at: '2026-12-30T10:00:00Z',
+          release: v2Release,
+        },
+      };
+    });
+
+    await mount('/');
+    expect(controls.status?.v2_feed?.muted).toBe(false);
+    failLegacy = true;
+    await act(async () => {
+      await controls.check();
+    });
+    expect(controls.error).toBe(true);
+    await act(async () => {
+      await controls.setV2Muted(true);
+    });
+    expect(controls.status?.v2_feed?.muted).toBe(true);
+    expect(controls.v2MuteError).toBe(false);
+  });
+
+  it('fences v2 mute preference against an older status poll returning late', async () => {
+    const stalePoll = deferred<UpdateStatus>();
+    const v2Release: V2ReleaseBrief = {
+      version: 'v2.1.0',
+      stage: 'stable',
+      summary: { en: 'v2.1.0', zh: 'v2.1.0' },
+      notes: {
+        en: 'https://github.com/cpamp-hq/cpamp/blob/v2.1.0/docs/release-notes/v2.1.0-en.md',
+        zh: 'https://github.com/cpamp-hq/cpamp/blob/v2.1.0/docs/release-notes/v2.1.0-zh.md',
+      },
+      upgrade_guide_url: 'https://cpamp-docs.seakee.dev/operations/update.html',
+    };
+    let pollCount = 0;
+    mocks.request.mockImplementation(async (_base, _key, suffix = '') => {
+      if (suffix === '/v2/notification') return null;
+      if (suffix === '/v2/mute') {
+        return {
+          muted: true,
+          state: 'available',
+          stale: false,
+          last_success_at: '2026-12-30T10:00:00Z',
+          release: v2Release,
+        };
+      }
+      pollCount += 1;
+      if (pollCount === 2) return stalePoll.promise;
+      return {
+        state: 'up_to_date',
+        stale: false,
+        v2_feed: {
+          muted: false,
+          state: 'available',
+          stale: false,
+          last_success_at: '2026-12-30T10:00:00Z',
+          release: v2Release,
+        },
+      };
+    });
+
+    await mount('/');
+    // Start a check/poll before muting, then confirm mute while the poll is still in-flight.
+    const pendingCheck = controls.check();
+    await act(async () => {
+      await controls.setV2Muted(true);
+    });
+    expect(controls.status?.v2_feed?.muted).toBe(true);
+
+    // Late poll with older muted:false must NOT roll back the confirmed mute preference.
+    await act(async () => {
+      stalePoll.resolve({
+        state: 'up_to_date',
+        stale: false,
+        v2_feed: {
+          muted: false,
+          state: 'available',
+          stale: false,
+          last_success_at: '2026-12-30T10:00:00Z',
+          release: v2Release,
+        },
+      } as UpdateStatus);
+      await pendingCheck;
+    });
+    expect(controls.status?.v2_feed?.muted).toBe(true);
+  });
+
+  it('preserves fresher polled v2 release metadata when a delayed mute response arrives', async () => {
+    const delayedMute = deferred<Record<string, unknown>>();
+    const olderV2: V2ReleaseBrief = {
+      version: 'v2.1.0',
+      stage: 'stable',
+      summary: { en: 'v2.1.0', zh: 'v2.1.0' },
+      notes: {
+        en: 'https://github.com/cpamp-hq/cpamp/blob/v2.1.0/docs/release-notes/v2.1.0-en.md',
+        zh: 'https://github.com/cpamp-hq/cpamp/blob/v2.1.0/docs/release-notes/v2.1.0-zh.md',
+      },
+      upgrade_guide_url: 'https://cpamp-docs.seakee.dev/operations/update.html',
+    };
+    const newerV2: V2ReleaseBrief = {
+      ...olderV2,
+      version: 'v2.2.0',
+      summary: { en: 'v2.2.0', zh: 'v2.2.0' },
+    };
+    let release = olderV2;
+    mocks.request.mockImplementation(async (_base, _key, suffix = '') => {
+      if (suffix === '/v2/notification') return null;
+      if (suffix === '/v2/mute') return delayedMute.promise;
+      return {
+        state: 'up_to_date',
+        stale: false,
+        v2_feed: {
+          muted: false,
+          state: 'available',
+          stale: false,
+          last_success_at: '2026-12-30T10:00:00Z',
+          release,
+        },
+      };
+    });
+
+    await mount('/');
+    expect(controls.status?.v2_feed?.release?.version).toBe('v2.1.0');
+
+    // Start mute while v2.1.0 is current, then poll advances to v2.2.0 before mute resolves.
+    let mutePromise!: Promise<void>;
+    await act(async () => {
+      mutePromise = controls.setV2Muted(true);
+    });
+    release = newerV2;
+    await act(async () => {
+      await controls.check();
+    });
+    expect(controls.status?.v2_feed?.release?.version).toBe('v2.2.0');
+
+    // Delayed mute response carrying v2.1.0 must apply muted:true without downgrading v2.2.0.
+    await act(async () => {
+      delayedMute.resolve({
+        muted: true,
+        state: 'available',
+        stale: false,
+        last_success_at: '2026-12-30T10:00:00Z',
+        release: olderV2,
+      });
+      await mutePromise;
+    });
+    expect(controls.status?.v2_feed?.muted).toBe(true);
+    expect(controls.status?.v2_feed?.release?.version).toBe('v2.2.0');
+  });
+
+  it('fences v2 mute preference against a read started while mute is in-flight', async () => {
+    const inFlightMute = deferred<Record<string, unknown>>();
+    const overlappingRead = deferred<UpdateStatus>();
+    const v2Release: V2ReleaseBrief = {
+      version: 'v2.1.0',
+      stage: 'stable',
+      summary: { en: 'v2.1.0', zh: 'v2.1.0' },
+      notes: {
+        en: 'https://github.com/cpamp-hq/cpamp/blob/v2.1.0/docs/release-notes/v2.1.0-en.md',
+        zh: 'https://github.com/cpamp-hq/cpamp/blob/v2.1.0/docs/release-notes/v2.1.0-zh.md',
+      },
+      upgrade_guide_url: 'https://cpamp-docs.seakee.dev/operations/update.html',
+    };
+    let readCount = 0;
+    mocks.request.mockImplementation(async (_base, _key, suffix = '') => {
+      if (suffix === '/v2/notification') return null;
+      if (suffix === '/v2/mute') return inFlightMute.promise;
+      readCount += 1;
+      if (readCount === 2) return overlappingRead.promise;
+      return {
+        state: 'up_to_date',
+        stale: false,
+        v2_feed: {
+          muted: false,
+          state: 'available',
+          stale: false,
+          last_success_at: '2026-12-30T10:00:00Z',
+          release: v2Release,
+        },
+      };
+    });
+
+    await mount('/');
+    // 1. Start mute (bumps v2Generation, not yet committed).
+    let mutePromise!: Promise<void>;
+    await act(async () => {
+      mutePromise = controls.setV2Muted(true);
+    });
+    // 2. Start a status read WHILE mute is still in-flight (server snapshots muted:false).
+    const readPromise = controls.check();
+    // 3. Mute commits first with muted:true.
+    await act(async () => {
+      inFlightMute.resolve({
+        muted: true,
+        state: 'available',
+        stale: false,
+        last_success_at: '2026-12-30T10:00:00Z',
+        release: v2Release,
+      });
+      await mutePromise;
+    });
+    expect(controls.status?.v2_feed?.muted).toBe(true);
+    // 4. Overlapping read resolves afterwards with stale muted:false; preference must remain true.
+    await act(async () => {
+      overlappingRead.resolve({
+        state: 'up_to_date',
+        stale: false,
+        v2_feed: {
+          muted: false,
+          state: 'available',
+          stale: false,
+          last_success_at: '2026-12-30T10:00:00Z',
+          release: v2Release,
+        },
+      } as UpdateStatus);
+      await readPromise;
+    });
+    expect(controls.status?.v2_feed?.muted).toBe(true);
   });
 });

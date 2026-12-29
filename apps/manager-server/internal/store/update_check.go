@@ -18,3 +18,9 @@ func (s *Store) ClaimUpdateNotification(ctx context.Context, tag string) (bool, 
 func (s *Store) DismissUpdateNotification(ctx context.Context, tag string) error {
 	return setting.DismissUpdateNotification(ctx, s.db, tag)
 }
+func (s *Store) LoadV2UpdateFeed(ctx context.Context) ([]byte, error) {
+	return setting.LoadV2UpdateFeed(ctx, s.db)
+}
+func (s *Store) SaveV2UpdateFeed(ctx context.Context, data []byte) error {
+	return setting.SaveV2UpdateFeed(ctx, s.db, data)
+}

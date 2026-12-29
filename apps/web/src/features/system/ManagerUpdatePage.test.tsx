@@ -2,6 +2,7 @@ import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'rea
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Select } from '@/components/ui/Select';
+import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import { ManagerUpdatePage } from './ManagerUpdatePage';
 import type { ReleaseInfo, UpdateStatus } from './managerUpdateApi';
 
@@ -10,9 +11,12 @@ const mocks = vi.hoisted(() => ({
     status: null as UpdateStatus | null,
     available: true,
     busy: false,
+    v2Busy: false,
     error: false,
+    v2MuteError: false,
     check: vi.fn(),
     setChannel: vi.fn(),
+    setV2Muted: vi.fn(),
   },
   copy: vi.fn(),
   language: 'en',
@@ -330,5 +334,60 @@ describe('ManagerUpdatePage', () => {
       'https://cpamp-docs.seakee.dev/operations/update.html'
     );
     expect(legacyZh?.props.href).toBe('https://cpamp-docs.seakee.dev/v1/');
+  });
+
+  it('renders dynamic v2 stable changelog summary, release notes link, and mute toggle', async () => {
+    mocks.updates.available = true;
+    mocks.language = 'zh-CN';
+    mocks.updates.status = {
+      ...mocks.updates.status!,
+      state: 'up_to_date',
+      v2_feed: {
+        muted: false,
+        state: 'available',
+        stale: false,
+        last_success_at: '2026-12-30T10:00:00Z',
+        release: {
+          version: 'v2.1.0',
+          stage: 'stable',
+          summary: {
+            zh: 'v2.1.0 新增年度回顾与会话洞察。',
+            en: 'v2.1.0 adds annual review and session insights.',
+          },
+          notes: {
+            zh: 'https://github.com/cpamp-hq/cpamp/blob/v2.1.0/docs/release-notes/v2.1.0-zh.md',
+            en: 'https://github.com/cpamp-hq/cpamp/blob/v2.1.0/docs/release-notes/v2.1.0-en.md',
+          },
+          upgrade_guide_url: 'https://cpamp-docs.seakee.dev/operations/update.html',
+          minimum_cpa_version: 'v8.1.29',
+        },
+      },
+    };
+    await renderPage();
+
+    const content = text(renderer!.root);
+    expect(content).toContain('v2.1.0');
+    expect(content).toContain('v2_migration_notice.card_title_version:v2.1.0');
+    expect(content).toContain('v2.1.0 新增年度回顾与会话洞察。');
+    expect(content).toContain('manager_updates.minimum_cpa:v8.1.29');
+    expect(content).not.toContain('manager_updates.show_steps');
+    expect(renderer!.root.findAllByProps({ id: 'manager-upgrade-steps' })).toHaveLength(0);
+
+    const links = renderer!.root.findAllByType('a');
+    const changelogLink = links.find((node) =>
+      text(node).includes('v2_migration_notice.feed_release_notes_link:v2.1.0')
+    );
+    expect(changelogLink?.props.href).toBe(
+      'https://github.com/cpamp-hq/cpamp/blob/v2.1.0/docs/release-notes/v2.1.0-zh.md'
+    );
+    expect(changelogLink?.props.target).toBe('_blank');
+    expect(changelogLink?.props.rel).toBe('noopener noreferrer');
+
+    const toggle = renderer!.root.findByType(ToggleSwitch);
+    expect(toggle.props.checked).toBe(true);
+    await act(async () => {
+      toggle.props.onChange(false);
+    });
+    expect(mocks.updates.setV2Muted).toHaveBeenCalledWith(true);
   });
 });

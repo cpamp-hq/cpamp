@@ -18,6 +18,7 @@ describe('MonitoringFiltersPanel time ranges', () => {
         selectedChannel="all"
         selectedApiKeyHash="all"
         selectedStatus="all"
+        excludedFailCodes=""
         searchInput=""
         accountOptions={[]}
         providerOptions={[]}
@@ -39,6 +40,7 @@ describe('MonitoringFiltersPanel time ranges', () => {
         onChannelChange={() => {}}
         onApiKeyChange={() => {}}
         onStatusChange={() => {}}
+        onExcludedFailCodesChange={() => {}}
         onSearchChange={() => {}}
         onClearFilters={() => {}}
       />
@@ -69,6 +71,7 @@ describe('MonitoringFiltersPanel time ranges', () => {
         selectedChannel="all"
         selectedApiKeyHash="all"
         selectedStatus="all"
+        excludedFailCodes=""
         searchInput=""
         accountOptions={[]}
         providerOptions={[]}
@@ -98,6 +101,7 @@ describe('MonitoringFiltersPanel time ranges', () => {
         onChannelChange={() => {}}
         onApiKeyChange={() => {}}
         onStatusChange={() => {}}
+        onExcludedFailCodesChange={() => {}}
         onSearchChange={() => {}}
         onClearFilters={() => {}}
       />

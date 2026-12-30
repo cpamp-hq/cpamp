@@ -429,6 +429,7 @@ export function MonitoringCenterPage() {
   const [drilldownFailCode, setDrilldownFailCode] = useState(
     () => initialMonitoringDrilldownFilters.current.failCode
   );
+  const [excludedFailCodes, setExcludedFailCodes] = useState<string[]>([]);
   const [drilldownProjectId, setDrilldownProjectId] = useState(
     () => initialMonitoringDrilldownFilters.current.projectId
   );
@@ -739,6 +740,7 @@ export function MonitoringCenterPage() {
       authIndex: drilldownAuthIndex || undefined,
       clientCategory: drilldownClientCategory || undefined,
       failCode: drilldownFailCode || undefined,
+      excludeFailCodes: excludedFailCodes.length > 0 ? excludedFailCodes : undefined,
       projectId: drilldownProjectId || undefined,
       requestType: drilldownRequestType || undefined,
       minLatencyMs: drilldownMinLatencyMs,
@@ -757,6 +759,7 @@ export function MonitoringCenterPage() {
       drilldownCacheStatus,
       drilldownClientCategory,
       drilldownFailCode,
+      excludedFailCodes,
       drilldownMinLatencyMs,
       drilldownProjectId,
       drilldownRequestType,
@@ -2726,6 +2729,7 @@ export function MonitoringCenterPage() {
             selectedChannel={selectedChannel}
             selectedApiKeyHash={selectedApiKeyHash}
             selectedStatus={selectedStatus}
+            excludedFailCodes={excludedFailCodes.join(', ')}
             searchInput={searchInput}
             accountOptions={accountOptions}
             providerOptions={providerOptions}
@@ -2789,6 +2793,7 @@ export function MonitoringCenterPage() {
                     },
                   ]
                 : []),
+
               ...(drilldownProjectId
                 ? [
                     {
@@ -2853,6 +2858,14 @@ export function MonitoringCenterPage() {
             onChannelChange={handleChannelChange}
             onApiKeyChange={handleApiKeyFilterChange}
             onStatusChange={handleStatusChange}
+            onExcludedFailCodesChange={(value) => {
+              setExcludedFailCodes(
+                value
+                  .split(',')
+                  .map((code) => code.trim())
+                  .filter(Boolean)
+              );
+            }}
             onSearchChange={handleSearchChange}
             onClearFilters={clearFilters}
           />

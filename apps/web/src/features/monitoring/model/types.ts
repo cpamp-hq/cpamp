@@ -368,6 +368,8 @@ export interface MonitoringScopeFilters {
   authIndex?: string;
   clientCategory?: string;
   failCode?: string;
+  /** Status codes or failure codes to leave out of the failures view. */
+  excludeFailCodes?: string[];
   projectId?: string;
   requestType?: string;
   model?: string;

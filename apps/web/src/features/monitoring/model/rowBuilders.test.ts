@@ -188,6 +188,20 @@ describe('buildScopeFilteredRows client_category and fail_code', () => {
     expect(buildScopeFilteredRows(rows, { failCode: 'not-present' })).toEqual([]);
   });
 
+  it('leaves out excluded status codes while keeping the other failures', () => {
+    const rows = [
+      eventRow({ id: 'rate-limited', failStatusCode: 429 }),
+      eventRow({ id: 'quota', failCode: 'insufficient_quota' }),
+      eventRow({ id: 'server', failStatusCode: 500 }),
+    ];
+
+    expect(
+      buildScopeFilteredRows(rows, { excludeFailCodes: ['429', ' INSUFFICIENT_QUOTA '] }).map(
+        (row) => row.id
+      )
+    ).toEqual(['server']);
+  });
+
   it('applies client_category and fail_code together with other scope filters', () => {
     const rows = [
       eventRow({

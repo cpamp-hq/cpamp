@@ -129,6 +129,9 @@ export const buildScopeFilteredRows = (
   const authIndex = normalizeScopeValue(scopeFilters.authIndex);
   const clientCategory = normalizeScopeValue(scopeFilters.clientCategory);
   const failCode = normalizeScopeValue(scopeFilters.failCode);
+  const excludedFailCodes = new Set(
+    (scopeFilters.excludeFailCodes ?? []).map(normalizeScopeValue).filter(Boolean)
+  );
   const projectId = normalizeScopeValue(scopeFilters.projectId);
   const requestType = normalizeScopeValue(scopeFilters.requestType);
   const model = normalizeScopeValue(scopeFilters.model);
@@ -227,6 +230,21 @@ export const buildScopeFilteredRows = (
       if (!rowFailCodeCandidates.includes(failCode)) {
         return false;
       }
+    }
+
+    if (
+      excludedFailCodes.size > 0 &&
+      [
+        row.failCode,
+        row.failStatusCode === null || row.failStatusCode === undefined
+          ? ''
+          : String(row.failStatusCode),
+        row.headerErrorCode,
+      ]
+        .map(normalizeScopeValue)
+        .some((candidate) => excludedFailCodes.has(candidate))
+    ) {
+      return false;
     }
 
     if (

@@ -36,6 +36,7 @@ type MonitoringFiltersPanelProps = {
   selectedChannel: string;
   selectedApiKeyHash: string;
   selectedStatus: string;
+  excludedFailCodes: string;
   searchInput: string;
   accountOptions: ReadonlyArray<SelectOption>;
   providerOptions: ReadonlyArray<SelectOption>;
@@ -58,6 +59,7 @@ type MonitoringFiltersPanelProps = {
   onChannelChange: (value: string) => void;
   onApiKeyChange: (value: string) => void;
   onStatusChange: (value: string) => void;
+  onExcludedFailCodesChange: (value: string) => void;
   onSearchChange: (value: string) => void;
   onClearFilters: () => void;
 };
@@ -87,6 +89,7 @@ export function MonitoringFiltersPanel({
   selectedChannel,
   selectedApiKeyHash,
   selectedStatus,
+  excludedFailCodes,
   searchInput,
   accountOptions,
   providerOptions,
@@ -109,6 +112,7 @@ export function MonitoringFiltersPanel({
   onChannelChange,
   onApiKeyChange,
   onStatusChange,
+  onExcludedFailCodesChange,
   onSearchChange,
   onClearFilters,
 }: MonitoringFiltersPanelProps) {
@@ -215,6 +219,13 @@ export function MonitoringFiltersPanel({
         onChange={onStatusChange}
         ariaLabel={t('monitoring.filter_status')}
         triggerClassName={styles.filterSelectTrigger}
+      />
+      <input
+        value={excludedFailCodes}
+        onChange={(event) => onExcludedFailCodesChange(event.target.value)}
+        aria-label="Exclude status codes"
+        placeholder="Exclude 429"
+        className={styles.filterSelectTrigger}
       />
     </>
   );

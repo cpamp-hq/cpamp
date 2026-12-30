@@ -41,6 +41,13 @@
   }
 }
 
+.stickyControlBar {
+  position: sticky;
+  top: var(--header-height);
+  z-index: 20;
+  background: var(--bg-primary);
+}
+
 .workspaceShell {
   display: flex;
   flex-direction: column;

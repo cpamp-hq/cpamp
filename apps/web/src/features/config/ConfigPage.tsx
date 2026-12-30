@@ -2153,6 +2153,7 @@ export function ConfigPage() {
     <div className={styles.container}>
       <div className={styles.workspaceShell}>
         <PageControlBar
+          className={styles.stickyControlBar}
           leading={
             <SegmentedTabs
               items={configEditorTabs}

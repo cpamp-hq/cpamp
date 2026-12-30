@@ -470,6 +470,22 @@ export function parseRuleText(source: string, family: GatewayFamilyMeta): RuleRe
   return { ok: true, rule: parsed };
 }
 
+const SUMMARY_PREVIEW_ITEMS = 3;
+const SUMMARY_PREVIEW_MAX_LENGTH = 80;
+
+function truncateSummaryText(value: string): string {
+  const compact = value.replace(/\s+/g, ' ').trim();
+  return compact.length > SUMMARY_PREVIEW_MAX_LENGTH
+    ? `${compact.slice(0, SUMMARY_PREVIEW_MAX_LENGTH - 1)}…`
+    : compact;
+}
+
+function formatSummaryPreview(items: string[]): string {
+  const visible = items.slice(0, SUMMARY_PREVIEW_ITEMS).join(', ');
+  const remaining = items.length - SUMMARY_PREVIEW_ITEMS;
+  return remaining > 0 ? `${visible}, +${remaining}` : visible;
+}
+
 export function ruleSummary(rule: unknown, family: GatewayFamilyMeta): string {
   const object = isRecord(rule) ? rule : {};
   const models = Array.isArray(object.models)
@@ -487,12 +503,23 @@ export function ruleSummary(rule: unknown, family: GatewayFamilyMeta): string {
     const count = Array.isArray(object.replacements) ? object.replacements.length : 0;
     return `${models} · ${scope} (${count})`;
   }
-  const params = family.filter
-    ? Array.isArray(object.params)
-      ? object.params.length
-      : 0
-    : isRecord(object.params)
-      ? Object.keys(object.params).length
-      : 0;
-  return `${models} · ${c(family.filter ? 'rulePathCount' : 'ruleParamCount', params)}`;
+  if (family.filter) {
+    const paths = Array.isArray(object.params)
+      ? object.params.map((path) => truncateSummaryText(String(path)))
+      : [];
+    return paths.length
+      ? `${models} · ${formatSummaryPreview(paths)}`
+      : `${models} · ${c('rulePathCount', 0)}`;
+  }
+  const entries = isRecord(object.params)
+    ? Object.entries(object.params).map(
+        ([path, value]) =>
+          `${truncateSummaryText(path)}=${truncateSummaryText(
+            typeof value === 'string' ? value : displayValue(value) || String(value)
+          )}`
+      )
+    : [];
+  return entries.length
+    ? `${models} · ${formatSummaryPreview(entries)}`
+    : `${models} · ${c('ruleParamCount', 0)}`;
 }

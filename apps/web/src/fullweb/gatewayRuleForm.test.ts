@@ -166,13 +166,71 @@ describe('gateway rule form', () => {
     expect(replaceRule.ok).toBe(true);
   });
 
-  it('summarizes a rule for the list without a translated value', () => {
-    const summary = ruleSummary(
-      { models: [{ name: 'gpt-*' }, { name: 'o3-*' }], params: { a: 1, b: 2 } },
-      families.default
+  it('summarizes a rule with its configured parameter values', () => {
+    expect(
+      ruleSummary(
+        {
+          models: [{ name: '*' }],
+          params: { 'messages.#(role=="developer")#.role': 'system' },
+        },
+        families.override
+      )
+    ).toBe('* · messages.#(role=="developer")#.role=system');
+
+    expect(
+      ruleSummary(
+        {
+          models: [{ name: 'gpt-*' }, { name: 'o3-*' }],
+          params: { a: 1, b: true, c: null, d: { nested: 2 } },
+        },
+        families.default
+      )
+    ).toBe('gpt-*, o3-* · a=1, b=true, c=null, +1');
+
+    expect(ruleSummary({ models: [{ name: '*' }], params: ['a.path', 'b.path'] }, families.filter)).toBe(
+      '* · a.path, b.path'
     );
-    expect(summary).toContain('gpt-*, o3-*');
-    expect(ruleSummary({ models: [{ name: '*' }], params: ['a'] }, families.filter)).toContain('*');
+    expect(ruleSummary({ models: [{ name: '*' }], params: {} }, families.override)).toBe(
+      `* · ${c('ruleParamCount', 0)}`
+    );
+  });
+
+  it('truncates long summary values and collapses whitespace', () => {
+    const summary = ruleSummary(
+      { models: [{ name: '*' }], params: { prompt: `line1\n  ${'x'.repeat(120)}` } },
+      families.override
+    );
+    expect(summary).not.toContain('\n');
+    expect(summary).toContain('prompt=line1 ');
+    expect(summary.endsWith('…')).toBe(true);
+    expect(summary.length).toBeLessThan(110);
+  });
+
+  it('shows configured override parameters in the rule editor list', async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    let renderer: ReactTestRenderer | undefined;
+    try {
+      await act(async () => {
+        renderer = create(
+          createElement(GatewayRuleEditor, {
+            family: families.override,
+            rules: [
+              {
+                models: [{ name: '*', protocol: 'openai' }],
+                params: { 'messages.#(role=="developer")#.role': 'system' },
+              },
+            ],
+            readOnly: false,
+            onCancel: vi.fn(),
+            onApply: vi.fn(),
+          })
+        );
+      });
+      const summary = renderer!.root.findByProps({ className: 'rule-summary-text' });
+      expect(summary.props.children).toBe('* · messages.#(role=="developer")#.role=system');
+    } finally {
+      await act(async () => renderer?.unmount());
+    }
   });
 
   it('builds a valid payload.filter emptyRule for JSON mode save validation', async () => {

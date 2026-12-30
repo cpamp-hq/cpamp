@@ -1,0 +1,19 @@
+<b>CPA Manager Plus v1.14.15</b>
+
+1.x 过渡与稳定性维护版本。<b>CPAMP v2.0.0 正式版已发布</b>，建议存量 1.x 用户按升级指南迁移至 v2（1.x 有限维护期至 <code>2027-03-30</code>；上游 CLIProxyAPI 将于 <code>2027-01-01 00:00 UTC</code> 移除 <code>/v0/management</code>）。
+
+<b>本次更新</b>
+• <b>v2.0.0 迁移指引与 v2 稳定版更新日志订阅（#1480）</b>：在面板顶部与「软件更新」页新增 v2 迁移指引与关键时间线；Manager Server 默认独立订阅 v2 稳定版更新日志，后续每发新版 <code>v2.x.y</code> 稳定版都会推送一次更新摘要（支持在更新设置中一键关闭）。
+• <b>长周期账号额度详情查询提速（#1595）</b>：为本地额度快照查询新增托管组合索引与轻量降级路径，大幅缩短数万至数十万历史记录账号的额度详情加载耗时。
+• <b>修复多工作空间闲置凭据误报重登（#1601）</b>：当持久化额度查询已证明凭据可用时，列表与详情页自动清除已过期的认证失败提示，解决 #1570。
+• <b>兼容 CPA v8.1.29+ 与前端地址/插件校验（#1599、#1600）</b>：过滤 CPA v8.1.29+ 零用量状态通知避免误入失败请求或死信；统一规范 API 地址、外链、OAuth 与插件来源及生命周期校验。
+• <b>维护线安装器与依赖更新（#1602、#1605）</b>：<code>maint/1.14</code> 安装脚本默认锁定 <code>:1.14</code> 镜像与 1.x 更新索引，升级 <code>axios</code>（1.23.0）与 <code>vite</code>（8.4.4）依赖。
+
+<b>升级说明</b>
+• <b>推荐直接迁移至 v2.0.0</b>：按 <a href="https://cpamp-docs.seakee.dev/operations/update.html">v1 → v2 升级指南</a> 执行受控迁移（保留原数据、支持回滚）。
+• <b>暂留 1.x 原地升级</b>：先备份数据库与 <code>data.key</code>，再拉取 <code>seakee/cpa-manager-plus:v1.14.15</code>（或 <code>:1.14</code>）重启即可，无需迁移数据。
+
+<b>特别鸣谢</b>
+• <a href="https://github.com/adamllll">@adamllll</a>（#1592）、<a href="https://github.com/benjipeng">@benjipeng</a>（#1557）、<a href="https://github.com/yavon007">@yavon007</a>（#976）
+
+<a href="https://github.com/cpamp-hq/cpamp/releases/tag/v1.14.15">GitHub Release</a> · <a href="https://cpamp-docs.seakee.dev/operations/update.html">v1 → v2 升级指南</a> · <a href="https://github.com/cpamp-hq/cpamp/compare/v1.14.14...v1.14.15">完整变更</a>

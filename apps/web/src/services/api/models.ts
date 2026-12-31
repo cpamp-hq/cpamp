@@ -6,7 +6,14 @@ import axios from 'axios';
 import { normalizeModelList, type ModelInfo } from '@/utils/models';
 import { normalizeApiBase } from '@/utils/connection';
 import { buildClaudeRequestHeaders } from '@/utils/claudeAuth';
-import { apiCallApi, getApiCallErrorMessage } from './apiCall';
+import { apiCallApi, getApiCallErrorMessage, type ApiCallRequest, type ApiCallResult } from './apiCall';
+import {
+  createSafeProxyError,
+  hasProxyUrlCredentials,
+  isSafeProxyFailureError,
+  readSafeErrorCode,
+  readSafeErrorStatus,
+} from '@/utils/proxyDiagnostics';
 import { withSameOriginEdgeAuthAxiosConfig } from '@/utils/edgeAuthCookies';
 
 export type ModelDiscoveryCompleteness = 'complete' | 'partial' | 'unknown';
@@ -173,6 +180,33 @@ const hasHeader = (headers: Record<string, string>, name: string) => {
   return Object.keys(headers).some((key) => key.toLowerCase() === target);
 };
 
+const requestModelsViaApiCall = async (
+  payload: ApiCallRequest,
+  hasCredentialProxy: boolean
+): Promise<ApiCallResult> => {
+  let result: ApiCallResult;
+  try {
+    result = await apiCallApi.request(payload);
+  } catch (err: unknown) {
+    if (hasCredentialProxy || isSafeProxyFailureError(err)) {
+      throw createSafeProxyError({
+        status: readSafeErrorStatus(err),
+        code: readSafeErrorCode(err),
+      });
+    }
+    throw err;
+  }
+
+  if (result.statusCode < 200 || result.statusCode >= 300) {
+    if (hasCredentialProxy) {
+      throw createSafeProxyError({ status: result.statusCode });
+    }
+    throw new Error(getApiCallErrorMessage(result));
+  }
+
+  return result;
+};
+
 export const modelsApi = {
   /**
    * Fetch available models from /v1/models endpoint (for system info page)
@@ -251,17 +285,17 @@ export const modelsApi = {
       resolvedHeaders.Authorization = 'Bearer $TOKEN$';
     }
 
-    const result = await apiCallApi.request({
-      authIndex: trimmedAuthIndex,
-      proxyUrl: trimmedProxyUrl,
-      method: 'GET',
-      url: endpoint,
-      header: Object.keys(resolvedHeaders).length ? resolvedHeaders : undefined,
-    });
-
-    if (result.statusCode < 200 || result.statusCode >= 300) {
-      throw new Error(getApiCallErrorMessage(result));
-    }
+    const hasCredentialProxy = hasProxyUrlCredentials(trimmedProxyUrl);
+    const result = await requestModelsViaApiCall(
+      {
+        authIndex: trimmedAuthIndex,
+        proxyUrl: trimmedProxyUrl,
+        method: 'GET',
+        url: endpoint,
+        header: Object.keys(resolvedHeaders).length ? resolvedHeaders : undefined,
+      },
+      hasCredentialProxy
+    );
 
     const payload = result.body ?? result.bodyText;
     return attachDiscoveryCompleteness(
@@ -296,17 +330,17 @@ export const modelsApi = {
       resolvedHeaders.Authorization = 'Bearer $TOKEN$';
     }
 
-    const result = await apiCallApi.request({
-      authIndex: trimmedAuthIndex,
-      proxyUrl: trimmedProxyUrl,
-      method: 'GET',
-      url: endpoint,
-      header: Object.keys(resolvedHeaders).length ? resolvedHeaders : undefined,
-    });
-
-    if (result.statusCode < 200 || result.statusCode >= 300) {
-      throw new Error(getApiCallErrorMessage(result));
-    }
+    const hasCredentialProxy = hasProxyUrlCredentials(trimmedProxyUrl);
+    const result = await requestModelsViaApiCall(
+      {
+        authIndex: trimmedAuthIndex,
+        proxyUrl: trimmedProxyUrl,
+        method: 'GET',
+        url: endpoint,
+        header: Object.keys(resolvedHeaders).length ? resolvedHeaders : undefined,
+      },
+      hasCredentialProxy
+    );
 
     const payload = result.body ?? result.bodyText;
     return attachDiscoveryCompleteness(
@@ -362,17 +396,17 @@ export const modelsApi = {
     if (existing) return existing;
 
     const request = (async () => {
-      const result = await apiCallApi.request({
-        authIndex: trimmedAuthIndex,
-        proxyUrl: trimmedProxyUrl,
-        method: 'GET',
-        url: endpoint,
-        header: Object.keys(resolvedHeaders).length ? resolvedHeaders : undefined,
-      });
-
-      if (result.statusCode < 200 || result.statusCode >= 300) {
-        throw new Error(getApiCallErrorMessage(result));
-      }
+      const hasCredentialProxy = hasProxyUrlCredentials(trimmedProxyUrl);
+      const result = await requestModelsViaApiCall(
+        {
+          authIndex: trimmedAuthIndex,
+          proxyUrl: trimmedProxyUrl,
+          method: 'GET',
+          url: endpoint,
+          header: Object.keys(resolvedHeaders).length ? resolvedHeaders : undefined,
+        },
+        hasCredentialProxy
+      );
 
       const payload = result.body ?? result.bodyText;
       return attachDiscoveryCompleteness(
@@ -437,17 +471,17 @@ export const modelsApi = {
           url.searchParams.set('pageToken', pageToken);
         }
 
-        const result = await apiCallApi.request({
-          authIndex: trimmedAuthIndex,
-          proxyUrl: trimmedProxyUrl,
-          method: 'GET',
-          url: url.toString(),
-          header: Object.keys(resolvedHeaders).length ? resolvedHeaders : undefined,
-        });
-
-        if (result.statusCode < 200 || result.statusCode >= 300) {
-          throw new Error(getApiCallErrorMessage(result));
-        }
+        const hasCredentialProxy = hasProxyUrlCredentials(trimmedProxyUrl);
+        const result = await requestModelsViaApiCall(
+          {
+            authIndex: trimmedAuthIndex,
+            proxyUrl: trimmedProxyUrl,
+            method: 'GET',
+            url: url.toString(),
+            header: Object.keys(resolvedHeaders).length ? resolvedHeaders : undefined,
+          },
+          hasCredentialProxy
+        );
 
         const payload = result.body ?? result.bodyText;
         if (!hasValidModelsCollection(payload)) {

@@ -19,6 +19,10 @@ export type BuiltInOAuthProvider =
   | 'meta';
 export type OAuthProvider = BuiltInOAuthProvider | (string & {});
 
+export interface OAuthStartOptions {
+  proxyUrl?: string;
+}
+
 export interface OAuthStartResponse {
   url: string;
   state?: string;
@@ -39,6 +43,7 @@ export interface OAuthCancelResponse {
 export interface OAuthStatusResponse {
   status: 'ok' | 'wait' | 'error';
   error?: string;
+  auth_id?: string;
 }
 
 export interface SiwcBindStartResponse {
@@ -110,13 +115,35 @@ export const oauthApi = {
   startAuth: (
     provider: OAuthProvider,
     requestScope?: ApiClientRequestScope,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: OAuthStartOptions
   ) => {
     const normalizedProvider = String(provider ?? '').trim();
     const lowerProvider = normalizedProvider.toLowerCase();
     const v8Provider = lowerProvider === 'anthropic' ? 'claude' : normalizedProvider;
     const v0Provider = lowerProvider === 'claude' ? 'anthropic' : normalizedProvider;
     const isWebUI = Object.prototype.hasOwnProperty.call(WEBUI_SUPPORTED, lowerProvider);
+    const trimmedProxyUrl = typeof options?.proxyUrl === 'string' ? options.proxyUrl.trim() : '';
+
+    if (trimmedProxyUrl) {
+      const payload: {
+        provider: string;
+        proxy_url: string;
+        is_webui?: boolean;
+      } = {
+        provider: v8Provider,
+        proxy_url: trimmedProxyUrl,
+        ...(isWebUI ? { is_webui: true } : {}),
+      };
+
+      return apiClient
+        .post<OAuthStartResponse>(
+          '/oauth/auth-url',
+          payload,
+          createV8RequestConfig(requestScope, signal)
+        )
+        .then(validateOAuthStartResponse);
+    }
 
     const v8Params: Record<string, string | boolean> = {
       provider: v8Provider,

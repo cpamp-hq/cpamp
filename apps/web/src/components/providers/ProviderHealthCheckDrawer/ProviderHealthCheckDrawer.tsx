@@ -38,6 +38,7 @@ export interface ProviderHealthCheckDrawerProps {
   allRows?: ProviderRow[];
   actionsDisabled: boolean;
   scopeMode?: 'filtered' | 'selected' | 'single';
+  globalProxyUrl?: string;
   onOpenProviderConfig?: (row: ProviderRow) => void | Promise<void>;
   onClose: () => void;
   onApplyResultActions: (actions: Map<string, ProviderHealthCheckApplyAction>) => Promise<void>;
@@ -85,6 +86,7 @@ export function ProviderHealthCheckDrawer({
   rows,
   allRows,
   actionsDisabled,
+  globalProxyUrl,
   scopeMode,
   onOpenProviderConfig,
   onClose,
@@ -161,7 +163,7 @@ export function ProviderHealthCheckDrawer({
           )
         );
 
-        const result = await runProviderHealthCheckItem(runRows, item);
+        const result = await runProviderHealthCheckItem(runRows, item, { globalProxyUrl });
         if (runIdRef.current !== runId) return;
         setItems((prev) => prev.map((entry) => (entry.id === item.id ? result : entry)));
       }
@@ -174,7 +176,7 @@ export function ProviderHealthCheckDrawer({
     return () => {
       runIdRef.current += 1;
     };
-  }, [open, rerunIndex, t]);
+  }, [globalProxyUrl, open, rerunIndex, t]);
 
   const summary = useMemo(() => summarizeProviderHealthCheckItems(items), [items]);
   const complete = summary.total > 0 && summary.completed === summary.total && !running;

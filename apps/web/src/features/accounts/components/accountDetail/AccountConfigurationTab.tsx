@@ -34,6 +34,7 @@ import type { AccountRow } from '@/features/accounts/model/accountRows';
 import { getAccountModelExclusionPriority } from '@/features/accounts/model/accountModelRules';
 import { getProviderLabel } from '@/features/accounts/model/accountsPagePresentation';
 import type { UseAuthFileConfigurationEditorResult } from '@/features/authFiles/hooks/useAuthFileConfigurationEditor';
+import { ProxyUrlLabInput } from '@/features/labs/proxyDirectorySlot';
 import {
   AUTH_FILE_WEIGHT_MAX,
   XAI_OFFICIAL_API_BASE_URL,
@@ -366,13 +367,16 @@ export function AccountConfigurationTab({
             disabled={disabled}
             onChange={(event) => editor.updateField('prefix', event.target.value)}
           />
-          <Input
+          <ProxyUrlLabInput
+            allowCredentials
+            allowEmptyGlobalFallback
+            instanceKey={row.key}
             label={t('auth_files.proxy_url_label')}
             value={draft.proxyUrl}
             placeholder={t('auth_files.proxy_url_placeholder')}
-            hint={t('accounts.config_proxy_hint')}
+            helperText={t('accounts.config_proxy_hint')}
             disabled={disabled}
-            onChange={(event) => editor.updateField('proxyUrl', event.target.value)}
+            onChange={(value) => editor.updateField('proxyUrl', value)}
           />
         </DrawerFormGrid>
       </DrawerSectionCard>

@@ -11,6 +11,11 @@ import { SecondaryScreenShell } from '@/components/common/SecondaryScreenShell';
 import { usePageTransitionLayer } from '@/components/common/PageTransitionLayer';
 import { useEdgeSwipeBack } from '@/hooks/useEdgeSwipeBack';
 import { modelsApi } from '@/services/api';
+import {
+  formatSafeProxyError,
+  isCredentialBearingProxyContext,
+  isSafeProxyFailureError,
+} from '@/utils/proxyDiagnostics';
 import type { ModelInfo } from '@/utils/models';
 import { normalizeAuthIndex } from '@/utils/authIndex';
 import { buildHeaderObject } from '@/utils/headers';
@@ -40,6 +45,8 @@ export function AiProvidersClaudeModelsPage() {
     saving,
     form,
     mergeDiscoveredModels,
+    globalProxyUrl,
+    savedProxyUrl,
   } = useOutletContext<ClaudeEditOutletContext>();
 
   const [endpoint, setEndpoint] = useState('');
@@ -113,6 +120,11 @@ export function AiProvidersClaudeModelsPage() {
     setError('');
     const headerObject = buildHeaderObject(form.headers);
     const authIndex = normalizeAuthIndex(form.authIndex) ?? undefined;
+    const usesCredentialProxy = isCredentialBearingProxyContext(
+      form.proxyUrl,
+      authIndex ? savedProxyUrl : undefined,
+      globalProxyUrl
+    );
     try {
       const list = await modelsApi.fetchClaudeModelsViaApiCall(
         form.baseUrl ?? '',
@@ -127,23 +139,42 @@ export function AiProvidersClaudeModelsPage() {
     } catch (err: unknown) {
       if (!isCurrentDiscovery()) return;
 
-      const message = getErrorMessage(err);
-      const authResolution = buildClaudeRequestHeaders({
-        url: modelsApi.buildClaudeModelsEndpoint(form.baseUrl ?? ''),
-        apiKey: form.apiKey.trim() || undefined,
-        authIndex,
-        customHeaders: headerObject,
-      });
-      const shouldAttachDiag =
-        message.toLowerCase().includes('x-api-key') || message.includes('401');
-      const diag = shouldAttachDiag
-        ? ` ${formatClaudeAuthDiagnostic(authResolution, form.apiKey, authIndex)}`
-        : '';
-      setError(`${t('ai_providers.claude_models_fetch_error')}: ${message}${diag}`);
+      if (usesCredentialProxy || isSafeProxyFailureError(err)) {
+        setError(
+          `${t('ai_providers.claude_models_fetch_error')}: ${formatSafeProxyError(
+            err,
+            t('common.unknown_error')
+          )}`
+        );
+      } else {
+        const message = getErrorMessage(err);
+        const authResolution = buildClaudeRequestHeaders({
+          url: modelsApi.buildClaudeModelsEndpoint(form.baseUrl ?? ''),
+          apiKey: form.apiKey.trim() || undefined,
+          authIndex,
+          customHeaders: headerObject,
+        });
+        const shouldAttachDiag =
+          message.toLowerCase().includes('x-api-key') || message.includes('401');
+        const diag = shouldAttachDiag
+          ? ` ${formatClaudeAuthDiagnostic(authResolution, form.apiKey, authIndex)}`
+          : '';
+        setError(`${t('ai_providers.claude_models_fetch_error')}: ${message}${diag}`);
+      }
     } finally {
       if (isCurrentDiscovery()) setFetching(false);
     }
-  }, [discoveryScope, form.apiKey, form.authIndex, form.baseUrl, form.headers, form.proxyUrl, t]);
+  }, [
+    discoveryScope,
+    form.apiKey,
+    form.authIndex,
+    form.baseUrl,
+    form.headers,
+    form.proxyUrl,
+    globalProxyUrl,
+    savedProxyUrl,
+    t,
+  ]);
 
   useEffect(() => {
     if (initialLoading) return;

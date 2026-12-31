@@ -10,6 +10,7 @@ import { readAccountOAuthReauthSession } from '@/entities/accounts/reauthSession
 import iconVertex from '@/assets/icons/vertex.svg';
 import iconCodex from '@/assets/icons/codex.svg';
 import { OAuthFlowDialog } from './components/OAuthFlowDialog';
+import { OAuthProxyDialog } from './components/OAuthProxyDialog';
 import { ProviderTile, type ProviderTileStatus } from './components/ProviderTile';
 import { SiwcBindDialog } from './components/SiwcBindDialog';
 import { VertexImportDialog } from './components/VertexImportDialog';
@@ -46,6 +47,14 @@ export function OAuthPage() {
     ownerInstanceKey?: string;
     token: number;
   } | null>(null);
+  const [proxyDialog, setProxyDialog] = useState<{
+    fingerprint: string | null;
+    providerId: string;
+    ownerPluginId?: string;
+    ownerInstanceKey?: string;
+    initialProxyUrl: string;
+    token: number;
+  } | null>(null);
   const [vertexModalFingerprint, setVertexModalFingerprint] = useState<string | null | undefined>(
     undefined
   );
@@ -55,6 +64,7 @@ export function OAuthPage() {
 
   const focusedProviderRef = useRef<string | null>(null);
   const focusedModalTokenRef = useRef(0);
+  const proxyDialogTokenRef = useRef(0);
   const autoOpenedNavKeyRef = useRef<string | null>(null);
   const lastScrolledTargetKeyRef = useRef<string | null>(null);
   const activeCycleIndexRef = useRef(-1);
@@ -69,6 +79,10 @@ export function OAuthPage() {
   const focusedProviderId =
     focusedModal && focusedModal.fingerprint === flows.connectionFingerprint
       ? focusedModal.providerId
+      : null;
+  const proxyDialogProviderId =
+    proxyDialog && proxyDialog.fingerprint === flows.connectionFingerprint
+      ? proxyDialog.providerId
       : null;
   const vertexDialogOpen =
     vertexModalFingerprint !== undefined && vertexModalFingerprint === flows.connectionFingerprint;
@@ -93,7 +107,14 @@ export function OAuthPage() {
 
   useHeaderRefresh(flows.loadPluginProviders, flows.pluginOAuthAvailable);
 
-  const { states: flowStates, startAuth, dismissSuccess, connectionFingerprint } = flows;
+  const {
+    states: flowStates,
+    startAuth,
+    dismissSuccess,
+    dismissFailed,
+    getAttemptProxyUrl,
+    connectionFingerprint,
+  } = flows;
   const targetProviderStatus = targetProviderId ? flowStates[targetProviderId]?.status : undefined;
   const [reauthCheckRevision, setReauthCheckRevision] = useState(0);
 
@@ -146,7 +167,10 @@ export function OAuthPage() {
       });
       const currentState = flowStates[providerId] ?? {};
       const view = resolveFlowView(currentState);
-      if (connected && (view === 'idle' || view === 'failed')) {
+      if (
+        connected &&
+        (view === 'idle' || (view === 'failed' && currentState.proxyMode !== 'explicit'))
+      ) {
         void startAuth(providerId);
       }
     },
@@ -164,10 +188,84 @@ export function OAuthPage() {
     focusedModalTokenRef.current += 1;
     if (focusedProviderId) {
       dismissSuccess(focusedProviderId);
+      dismissFailed(focusedProviderId);
     }
     setReauthCheckRevision((prev) => prev + 1);
     setFocusedModal(null);
-  }, [dismissSuccess, focusedProviderId]);
+  }, [dismissFailed, dismissSuccess, focusedProviderId]);
+
+  const openProxyConfig = useCallback(
+    (providerId: string, transferredProxyUrl = '') => {
+      const currentState = flowStates[providerId] ?? {};
+      if (resolveFlowView(currentState) === 'flow') {
+        openProviderFlow(providerId);
+        return;
+      }
+      proxyDialogTokenRef.current += 1;
+      const token = proxyDialogTokenRef.current;
+      const matchedCard = flows.providerCards.find((item) => item.id === providerId);
+      const pluginOwner =
+        matchedCard?.kind === 'plugin'
+          ? flows.activePluginOwnerByProvider.get(providerId)
+          : undefined;
+      setProxyDialog({
+        fingerprint: connectionFingerprint,
+        providerId,
+        ownerPluginId:
+          matchedCard?.kind === 'plugin'
+            ? (pluginOwner?.pluginId ?? matchedCard.pluginId)
+            : undefined,
+        ownerInstanceKey: matchedCard?.kind === 'plugin' ? pluginOwner?.instanceKey : undefined,
+        initialProxyUrl: transferredProxyUrl,
+        token,
+      });
+    },
+    [
+      connectionFingerprint,
+      flowStates,
+      flows.activePluginOwnerByProvider,
+      flows.providerCards,
+      openProviderFlow,
+    ]
+  );
+
+  const closeProxyDialog = useCallback(() => {
+    proxyDialogTokenRef.current += 1;
+    setProxyDialog(null);
+  }, []);
+
+  const handleStartWithProxy = useCallback(
+    (providerId: string, proxyUrl: string) => {
+      proxyDialogTokenRef.current += 1;
+      setProxyDialog(null);
+      focusedModalTokenRef.current += 1;
+      const matchedCard = flows.providerCards.find((item) => item.id === providerId);
+      const pluginOwner =
+        matchedCard?.kind === 'plugin'
+          ? flows.activePluginOwnerByProvider.get(providerId)
+          : undefined;
+      setFocusedModal({
+        fingerprint: connectionFingerprint,
+        providerId,
+        ownerPluginId:
+          matchedCard?.kind === 'plugin'
+            ? (pluginOwner?.pluginId ?? matchedCard.pluginId)
+            : undefined,
+        ownerInstanceKey: matchedCard?.kind === 'plugin' ? pluginOwner?.instanceKey : undefined,
+        token: focusedModalTokenRef.current,
+      });
+      if (connected) {
+        void startAuth(providerId, proxyUrl ? { proxyUrl } : undefined);
+      }
+    },
+    [
+      connected,
+      connectionFingerprint,
+      flows.activePluginOwnerByProvider,
+      flows.providerCards,
+      startAuth,
+    ]
+  );
 
   // Deep-link handling for `/oauth?accountReauth=...#oauth-provider-<id>`
   // Scroll/highlight fires ONCE per navigation so catalog refreshes never bounce it.
@@ -235,13 +333,37 @@ export function OAuthPage() {
         ));
   const focusedCard = focusedCardMatchesModal ? rawFocusedCard : null;
 
+  const rawProxyCard = useMemo(
+    () => flows.providerCards.find((item) => item.id === proxyDialogProviderId) ?? null,
+    [flows.providerCards, proxyDialogProviderId]
+  );
+  const proxyPluginOwner =
+    rawProxyCard?.kind === 'plugin'
+      ? flows.activePluginOwnerByProvider.get(rawProxyCard.id)
+      : undefined;
+  const proxyCardMatchesDialog =
+    rawProxyCard !== null &&
+    (rawProxyCard.kind === 'builtin'
+      ? proxyDialog?.ownerPluginId === undefined && proxyDialog?.ownerInstanceKey === undefined
+      : Boolean(
+          proxyDialog?.ownerPluginId &&
+            proxyDialog?.ownerInstanceKey &&
+            proxyPluginOwner &&
+            rawProxyCard.pluginId === proxyDialog.ownerPluginId &&
+            proxyPluginOwner.pluginId === proxyDialog.ownerPluginId &&
+            proxyPluginOwner.instanceKey === proxyDialog.ownerInstanceKey
+        ));
+  const proxyCard = proxyCardMatchesDialog ? rawProxyCard : null;
+
   useLayoutEffect(() => {
     focusedProviderRef.current = focusedCard?.id ?? null;
   }, [focusedCard?.id]);
 
   useEffect(() => {
-    if (!focusedModal || focusedModal.fingerprint !== flows.connectionFingerprint) return;
-    if (focusedCardMatchesModal) return;
+    if (!focusedModal) return;
+    const scopeMatches =
+      focusedModal.fingerprint === flows.connectionFingerprint && focusedCardMatchesModal;
+    if (scopeMatches) return;
     const staleToken = focusedModal.token;
     let cancelled = false;
     queueMicrotask(() => {
@@ -254,6 +376,22 @@ export function OAuthPage() {
       cancelled = true;
     };
   }, [flows.connectionFingerprint, focusedCardMatchesModal, focusedModal]);
+
+  useEffect(() => {
+    if (!proxyDialog) return;
+    const scopeMatches =
+      proxyDialog.fingerprint === flows.connectionFingerprint && proxyCardMatchesDialog;
+    if (scopeMatches) return;
+    const staleToken = proxyDialog.token;
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      setProxyDialog((current) => (current && current.token === staleToken ? null : current));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [flows.connectionFingerprint, proxyCardMatchesDialog, proxyDialog]);
 
   const targetProviderCard = useMemo(
     () => (targetProviderId ? flows.providerCards.find((item) => item.id === targetProviderId) ?? null : null),
@@ -514,6 +652,14 @@ export function OAuthPage() {
           <div className={styles.tileGrid}>
             {[...flows.builtInProviders, ...flows.pluginProviders].map((card) => {
               const tile = getTilePresentation(card);
+              const providerState = flows.states[card.id] ?? {};
+              const view = resolveFlowView(providerState);
+              const activeProxyUrl =
+                (view === 'flow' || view === 'failed') &&
+                providerState.proxyMode === 'explicit' &&
+                providerState.proxyDisplayUrl
+                  ? providerState.proxyDisplayUrl
+                  : undefined;
               return (
                 <ProviderTile
                   key={card.id}
@@ -528,6 +674,18 @@ export function OAuthPage() {
                   extension={card.kind === 'plugin'}
                   extensionLabel={t('auth_login.plugin_extension_badge', { defaultValue: 'Plugin' })}
                   onClick={() => openProviderFlow(card.id)}
+                  proxyDisplayText={activeProxyUrl ?? t('auth_login.tile_proxy_follow_cpa')}
+                  proxyActive={Boolean(activeProxyUrl)}
+                  proxyActionLabel={t('auth_login.tile_proxy_aria_label', {
+                    provider: tile.title,
+                  })}
+                  proxyActionTitle={
+                    view === 'flow'
+                      ? t('auth_login.tile_proxy_locked_tooltip')
+                      : t('auth_login.tile_proxy_configure_tooltip')
+                  }
+                  proxyTestId={`oauth-proxy-trigger-${card.id}`}
+                  onConfigureProxy={() => openProxyConfig(card.id)}
                 />
               );
             })}
@@ -592,6 +750,21 @@ export function OAuthPage() {
         onStart={() => {
           if (focusedCard) void flows.startAuth(focusedCard.id);
         }}
+        onRetry={() => {
+          if (focusedCard) void flows.retryAuth(focusedCard.id);
+        }}
+        onAddAnother={() => {
+          if (focusedCard) void flows.startAuth(focusedCard.id);
+        }}
+        onChangeProxy={() => {
+          if (!focusedCard) return;
+          const providerId = focusedCard.id;
+          const currentProxy = getAttemptProxyUrl(providerId);
+          dismissFailed(providerId);
+          focusedModalTokenRef.current += 1;
+          setFocusedModal(null);
+          openProxyConfig(providerId, currentProxy);
+        }}
         onCancel={() => {
           if (!focusedCard) return;
           const providerId = focusedCard.id;
@@ -621,6 +794,20 @@ export function OAuthPage() {
         }}
         onClose={closeProviderFlow}
       />
+
+      {proxyCard && proxyDialog ? (
+        <OAuthProxyDialog
+          key={`${proxyDialog.token}:${proxyCard.id}`}
+          card={proxyCard}
+          initialProxyUrl={proxyDialog.initialProxyUrl}
+          theme={theme}
+          connected={connected}
+          onStartWithProxy={(proxyUrl) => {
+            handleStartWithProxy(proxyCard.id, proxyUrl);
+          }}
+          onClose={closeProxyDialog}
+        />
+      ) : null}
 
       <VertexImportDialog
         open={vertexDialogOpen}

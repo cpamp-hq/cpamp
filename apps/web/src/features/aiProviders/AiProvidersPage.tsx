@@ -2532,6 +2532,7 @@ export function AiProvidersPage() {
         rows={healthCheckTargetRows}
         allRows={rows}
         scopeMode={healthCheckScope}
+        globalProxyUrl={config?.proxyUrl}
         actionsDisabled={actionsDisabled}
         onApplyResultActions={applyProviderEnabledActions}
         onSetProviderEnabled={async (providerKey, enabled) => {

@@ -264,6 +264,17 @@ export function Modal({
         handleClose();
         return;
       }
+      if (
+        (phaseRef.current === 'closing' || isClosing) &&
+        (event.key === 'Enter' || event.key === ' ')
+      ) {
+        const token = modalTokenRef.current;
+        if (token && isTopmostModal(token)) {
+          event.preventDefault();
+          event.stopImmediatePropagation?.();
+          return;
+        }
+      }
       if (event.key !== 'Tab') return;
 
       const token = modalTokenRef.current;
@@ -330,6 +341,18 @@ export function Modal({
         aria-modal="true"
         aria-labelledby={title ? titleId : undefined}
         tabIndex={-1}
+        onClickCapture={(event) => {
+          if (phaseRef.current === 'closing' || isClosing) {
+            event.preventDefault();
+            event.stopPropagation();
+          }
+        }}
+        onKeyDownCapture={(event) => {
+          if (phaseRef.current === 'closing' || isClosing) {
+            event.preventDefault();
+            event.stopPropagation();
+          }
+        }}
       >
         <button
           ref={closeButtonRef}

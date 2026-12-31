@@ -159,9 +159,10 @@ func lookupCPAV8ManagementAllowedMethods(requestPath string) ([]string, bool) {
 	case cpaV8CredentialsStatusPath,
 		cpaV8CredentialsFieldsPath:
 		return []string{http.MethodPatch}, true
+	case cpaV8OAuthAuthURLPath:
+		return []string{http.MethodGet, http.MethodPost}, true
 	case cpaV8CredentialsDownloadPath,
 		cpaV8CredentialsModelsPath,
-		cpaV8OAuthAuthURLPath,
 		cpaV8ObservabilityLogsErrorsPath,
 		cpaV8ObservabilityUsageAPIKeysPath,
 		cpaV8PluginsPrefix,

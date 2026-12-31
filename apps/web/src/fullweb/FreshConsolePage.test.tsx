@@ -140,7 +140,9 @@ describe('Fresh installation and Console authority boundary', () => {
     vi.spyOn(apiKeysApi, 'list').mockResolvedValue([]);
     read = vi
       .fn<typeof fetch>()
-      .mockImplementation(() => Promise.resolve(Response.json(operation)));
+      .mockImplementation((url) => Promise.resolve(Response.json(
+        String(url).endsWith('/api/v2/labs') ? { features: [] } : operation
+      )));
     // CI runs with an English browser: make the language chain start from 'en'
     // instead of whatever locale the developer machine happens to have.
     vi.stubGlobal('navigator', { language: 'en-US', languages: ['en-US'] });
@@ -408,7 +410,10 @@ describe('Fresh installation and Console authority boundary', () => {
     await useAuthStore.persist.rehydrate();
     read.mockClear();
     await mount();
-    expect(read).toHaveBeenCalledTimes(1);
+    expect(read.mock.calls.map(([url]) => url)).toEqual([
+      'https://manager.example/console/api/v2/operation',
+      'https://manager.example/console/api/v2/labs',
+    ]);
     expect(has('legacy-console')).toBe(true);
     await act(async () => logout().props.onClick());
     await act(async () => renderer.unmount());

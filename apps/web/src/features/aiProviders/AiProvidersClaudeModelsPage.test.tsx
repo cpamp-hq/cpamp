@@ -211,4 +211,26 @@ describe('Claude model page actual discovery requests', () => {
     expect(mocks.request).toHaveBeenCalledTimes(2);
     expect(JSON.stringify(renderer.toJSON())).not.toContain('[diag:');
   });
+
+  it('uses a bounded safe failure and omits auth diag when proxy carries userinfo', async () => {
+    const sentinel = 'STUB_SENTINEL_CLAUDE_MODELS';
+    const credProxy = `http://user:${sentinel}@proxy.example:8080`;
+    mocks.request.mockResolvedValueOnce({
+      statusCode: 401,
+      hasStatusCode: true,
+      header: {},
+      body: { error: { message: `proxyconnect ${sentinel}` } },
+      bodyText: `proxyconnect ${sentinel}`,
+    });
+    const renderer = await renderPage({
+      apiKey: 'private-key-for-test',
+      authIndex: 'auth-1',
+      baseUrl: 'https://gateway.example.com',
+      proxyUrl: credProxy,
+    });
+    const text = JSON.stringify(renderer.toJSON());
+    expect(text).toContain('HTTP 401');
+    expect(text).not.toContain(sentinel);
+    expect(text).not.toContain('[diag:');
+  });
 });

@@ -11,6 +11,11 @@ import {
   markPersistedOpenAIKeyEntry,
 } from '@/utils/openAIKeyEntries';
 import { attachDiscoveryCompleteness } from '@/services/api/models';
+import { createHostProxySlotFixture, SELECTED_PROXY } from '@/features/labs/hostProxySlotFixture';
+import { LabsAuthorityContext, type LabsAuthorityContextValue } from '@/features/labs/LabsAuthorityContext';
+import { createLabRegistry } from '@/features/labs/registry';
+import type { LabFeatureState } from '@/features/labs/types';
+import ProxyUrlComboboxSlot from '@/features/labs/proxyDirectory/ProxyUrlCombobox';
 
 const mocks = vi.hoisted(() => ({
   getGeminiKeys: vi.fn(),
@@ -4987,5 +4992,427 @@ describe('ProviderWorkspaceDrawer', () => {
     expect(
       multiRenderer.root.findAllByProps({ 'data-testid': 'drawer-missing-models-panel' })
     ).toHaveLength(0);
+  });
+
+  it('hides credential-bearing proxy URLs in overview/connectivity and redacts Claude 401 error body and auth diagnostics', async () => {
+    const sentinel = 'STUB_SENTINEL_DRAWER_PROXY';
+    const credProxy = `http://user:${sentinel}@proxy.example:8080`;
+    mocks.apiCallRequest.mockResolvedValueOnce({
+      statusCode: 401,
+      body: {
+        type: 'error',
+        error: { type: 'authentication_error', message: `proxyconnect ${sentinel}` },
+      },
+      bodyText: `{"error":{"message":"proxyconnect ${sentinel}"}}`,
+    });
+
+    const rows = buildProviderRows({
+      gemini: [],
+      codex: [],
+      claude: [
+        {
+          name: 'Claude Cred Proxy',
+          apiKey: 'sk-ant-demo-key',
+          baseUrl: 'https://api.anthropic.com',
+          proxyUrl: credProxy,
+          models: [{ name: 'claude-sonnet-4-5', alias: 'sonnet' }],
+        },
+      ],
+      xai: [],
+      vertex: [],
+      openai: [],
+      usageByProvider: emptyUsageByProvider,
+    });
+
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(
+        <ProviderWorkspaceDrawer
+          open
+          mode="view-edit"
+          row={rows[0]}
+          initialTab="overview"
+          usageByProvider={emptyUsageByProvider}
+          onClose={vi.fn()}
+          onSaved={vi.fn()}
+          onToggleEnabled={vi.fn()}
+          onDelete={vi.fn()}
+        />
+      );
+    });
+    renderers.push(renderer);
+    await flush();
+    expect(extractText(renderer.root)).not.toContain(sentinel);
+    expect(JSON.stringify(renderer.toJSON())).not.toContain(sentinel);
+
+    const connectivityTabBtn = findButtonByText(
+      renderer.root,
+      i18n.t('ai_providers.drawer_tab_connectivity', { defaultValue: '连通测试' })
+    );
+    await act(async () => {
+      connectivityTabBtn!.props.onClick();
+    });
+    await flush();
+    expect(extractText(renderer.root)).not.toContain(sentinel);
+
+    const sendBtn = findButtonByText(
+      renderer.root,
+      i18n.t('ai_providers.send_test_request_btn', { defaultValue: '立即发送测试请求' })
+    );
+    await act(async () => {
+      sendBtn!.props.onClick();
+    });
+    await flush();
+    const renderedJson = JSON.stringify(renderer.toJSON());
+    expect(extractText(renderer.root)).toContain('HTTP 401');
+    expect(renderedJson).not.toContain(sentinel);
+    expect(renderer.root.findAllByProps({ 'data-testid': 'auth-diagnostic-chips' })).toHaveLength(0);
+  });
+
+  it('renders only bounded diagnostics when saving a provider with an authenticated proxy fails', async () => {
+    const proxyUrl = 'http://fixture-user:fixture-password@relay.example:8080';
+    const rows = buildProviderRows({
+      gemini: [], codex: [], vertex: [], openai: [],
+      claude: [{ name: 'Claude', apiKey: 'fixture-key', baseUrl: 'https://api.anthropic.com', proxyUrl }],
+      usageByProvider: emptyUsageByProvider,
+    });
+    mocks.getClaudeConfigs.mockResolvedValue([rows[0].raw]);
+    mocks.updateClaudeConfig.mockRejectedValueOnce(Object.assign(new Error(proxyUrl), { status: 400 }));
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(<ProviderWorkspaceDrawer open mode="view-edit" row={rows[0]} initialTab="config"
+        usageByProvider={emptyUsageByProvider} onClose={vi.fn()} onSaved={vi.fn()} />);
+    });
+    renderers.push(renderer);
+    await flush();
+    const name = findInputByLabel(renderer.root, i18n.t('ai_providers.name_label', { defaultValue: '名称 / 别名' }));
+    await act(async () => { name!.props.onChange({ target: { value: 'New name' } }); });
+    const save = findButtonByText(renderer.root, i18n.t('ai_providers.drawer_save_config', { defaultValue: '保存配置' }));
+    await act(async () => { await save!.props.onClick(); });
+
+    expect(mocks.updateClaudeConfig.mock.calls[0][1]).toMatchObject({ proxyUrl });
+    expect(extractText(renderer.root)).toContain('HTTP 400');
+    expect(extractText(renderer.root)).not.toContain('fixture-password');
+    expect(JSON.stringify(mocks.showNotification.mock.calls)).not.toContain('fixture-password');
+  });
+
+  it('wires ProxyUrlLabInput in ProviderConfigurationTab for Claude and retains drafts when Labs disables', async () => {
+    const { Harness, load } = createHostProxySlotFixture();
+    const claudeRows = buildProviderRows({
+      gemini: [], codex: [], vertex: [], openai: [],
+      claude: [{ name: 'Claude', apiKey: 'fixture-key', baseUrl: 'https://api.anthropic.com', proxyUrl: '' }],
+      usageByProvider: emptyUsageByProvider,
+    });
+    mocks.getClaudeConfigs.mockResolvedValue([claudeRows[0].raw]);
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(
+        <Harness>
+          <ProviderWorkspaceDrawer
+            open
+            mode="view-edit"
+            row={claudeRows[0]}
+            initialTab="config"
+            usageByProvider={emptyUsageByProvider}
+            onClose={vi.fn()}
+            onSaved={vi.fn()}
+          />
+        </Harness>
+      );
+    });
+    renderers.push(renderer);
+    await flush();
+    expect(load).not.toHaveBeenCalled();
+
+    const toggle = renderer.root.find((n) => n.props['data-testid'] === 'proxy-slot-toggle');
+    await act(async () => { toggle.props.onClick(); });
+    await flush();
+    const select = renderer.root.find((n) => n.props['data-testid'] === 'proxy-slot-select');
+    expect(select.props['data-credentials']).toBe('true');
+    expect(select.props['data-empty-fallback']).toBe('true');
+    await act(async () => { select.props.onClick(); });
+
+    await act(async () => { toggle.props.onClick(); });
+    await flush();
+    const proxyInput = findInputByLabel(
+      renderer.root,
+      i18n.t('ai_providers.proxy_url_label', { defaultValue: '代理地址' })
+    );
+    expect(proxyInput?.props.value).toBe(SELECTED_PROXY);
+  });
+
+  it('discards an in-flight OpenAI proxy resolve when a clean server refresh replaces the key collection', async () => {
+    let resolveDeferred!: (value: { proxy_url: string }) => void;
+    const deferredResolve = new Promise<{ proxy_url: string }>((resolve) => {
+      resolveDeferred = resolve;
+    });
+    const proxyRegistry = createLabRegistry([{
+      id: 'proxy_directory',
+      lifecycle: 'experimental',
+      kind: 'composite',
+      nameKey: 'labs.proxy_directory.title',
+      descriptionKey: 'labs.proxy_directory.description',
+      slotId: 'form.proxy-url',
+      loadComponent: () => Promise.resolve({ default: () => null }),
+      loadSlotComponent: () => Promise.resolve({ default: ProxyUrlComboboxSlot }),
+    }]);
+    const featureState: LabFeatureState = {
+      id: 'proxy_directory',
+      lifecycle: 'experimental',
+      kind: 'composite',
+      supported: true,
+      enabled: true,
+      configured: true,
+      effective: true,
+      revision: 1,
+      config: {},
+      reason: '',
+      updated_at_ms: 1700000000000,
+    };
+    const authority: LabsAuthorityContextValue = {
+      available: true,
+      status: 'loaded',
+      featuresById: { proxy_directory: featureState },
+      featureOrder: ['proxy_directory'],
+      loadError: null,
+      pendingById: {},
+      mutationErrorById: {},
+      registry: proxyRegistry,
+      refreshAll: async () => {},
+      refreshFeature: async () => featureState,
+      setFeatureEnabled: async () => ({ ok: true, state: featureState }),
+      setFeatureConfig: async () => ({ ok: true, state: featureState }),
+      clearMutationError: () => {},
+      requestForFeature: async (_featureId, _rev, op) =>
+        op(
+          {
+            get: async () => ({
+              revision: 1,
+              items: [{
+                id: 'auth-1',
+                name: 'Auth SOCKS',
+                display_url: 'socks5://relay.example:1080',
+                scheme: 'socks5',
+                host: 'relay.example',
+                port: 1080,
+                has_credentials: true,
+                global_compatible: false,
+                enabled: true,
+                tags: [],
+                note: '',
+                fallback_group: '',
+                updated_at_ms: 1700000000000,
+              }],
+            }),
+            post: async () => deferredResolve,
+            put: async () => ({}),
+          } as unknown as Parameters<typeof op>[0],
+          { kind: 'admin', value: 'fixture-token' }
+        ),
+    };
+
+    const initialRow = buildProviderRows({
+      gemini: [], codex: [], vertex: [], claude: [],
+      openai: [{
+        name: 'OpenAI Group',
+        baseUrl: 'https://api.openai.com/v1',
+        authIndex: 'oa-group-1',
+        apiKeyEntries: [
+          markPersistedOpenAIKeyEntry({ apiKey: 'sk-first', proxyUrl: '', authIndex: 'k-1' }, 0),
+          markPersistedOpenAIKeyEntry({ apiKey: 'sk-second', proxyUrl: '', authIndex: 'k-2' }, 1),
+        ],
+      }],
+      usageByProvider: emptyUsageByProvider,
+    })[0];
+
+    const refreshedRow = buildProviderRows({
+      gemini: [], codex: [], vertex: [], claude: [],
+      openai: [{
+        name: 'OpenAI Group',
+        baseUrl: 'https://api.openai.com/v1',
+        authIndex: 'oa-group-1',
+        apiKeyEntries: [
+          markPersistedOpenAIKeyEntry({ apiKey: 'sk-second', proxyUrl: '', authIndex: 'k-2' }, 0),
+          markPersistedOpenAIKeyEntry({ apiKey: 'sk-first', proxyUrl: '', authIndex: 'k-1' }, 1),
+        ],
+      }],
+      usageByProvider: emptyUsageByProvider,
+    })[0];
+
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(
+        <LabsAuthorityContext.Provider value={authority}>
+          <ProviderWorkspaceDrawer
+            open
+            mode="view-edit"
+            row={initialRow}
+            initialTab="config"
+            usageByProvider={emptyUsageByProvider}
+            onClose={vi.fn()}
+            onSaved={vi.fn()}
+          />
+        </LabsAuthorityContext.Provider>
+      );
+    });
+    renderers.push(renderer);
+    await flush();
+    await flush();
+
+    const triggers = renderer.root.findAll((n) => n.props['data-testid'] === 'proxy-combobox-trigger');
+    expect(triggers.length).toBe(2);
+    await act(async () => { triggers[0].props.onClick(); });
+    await flush();
+    const authOption = renderer.root.find((n) => n.props['data-testid'] === 'proxy-combobox-option-auth-1');
+    await act(async () => { authOption.props.onClick(); });
+
+    await act(async () => {
+      renderer.update(
+        <LabsAuthorityContext.Provider value={authority}>
+          <ProviderWorkspaceDrawer
+            open
+            mode="view-edit"
+            row={refreshedRow}
+            initialTab="config"
+            usageByProvider={emptyUsageByProvider}
+            onClose={vi.fn()}
+            onSaved={vi.fn()}
+          />
+        </LabsAuthorityContext.Provider>
+      );
+    });
+    await flush();
+
+    await act(async () => {
+      resolveDeferred({ proxy_url: 'socks5://u:p@relay.example:1080' });
+      await Promise.resolve();
+    });
+    await flush();
+
+    const proxyInputs = renderer.root.findAll(
+      (n) => n.type === 'input' && n.props.placeholder === i18n.t('ai_providers.openai_proxy_placeholder')
+    );
+    expect(proxyInputs.map((input) => input.props.value)).toEqual(['', '']);
+  });
+
+  it('rejects a stale captured OpenAI proxy onChange callback fired after a clean refresh before cleanup runs', async () => {
+    const capturedOnChanges: Array<(value: string) => void> = [];
+    const captureRegistry = createLabRegistry([{
+      id: 'proxy_directory',
+      lifecycle: 'experimental',
+      kind: 'composite',
+      nameKey: 'labs.proxy_directory.title',
+      descriptionKey: 'labs.proxy_directory.description',
+      slotId: 'form.proxy-url',
+      loadComponent: () => Promise.resolve({ default: () => null }),
+      loadSlotComponent: () => Promise.resolve({
+        default: ({ slotProps }) => {
+          const props = slotProps as unknown as { onChange: (value: string) => void; value: string };
+          capturedOnChanges.push(props.onChange);
+          return <input data-testid="captured-proxy-slot" value={props.value} readOnly />;
+        },
+      }),
+    }]);
+    const featureState: LabFeatureState = {
+      id: 'proxy_directory',
+      lifecycle: 'experimental',
+      kind: 'composite',
+      supported: true,
+      enabled: true,
+      configured: true,
+      effective: true,
+      revision: 1,
+      config: {},
+      reason: '',
+      updated_at_ms: 1700000000000,
+    };
+    const authority: LabsAuthorityContextValue = {
+      available: true,
+      status: 'loaded',
+      featuresById: { proxy_directory: featureState },
+      featureOrder: ['proxy_directory'],
+      loadError: null,
+      pendingById: {},
+      mutationErrorById: {},
+      registry: captureRegistry,
+      refreshAll: async () => {},
+      refreshFeature: async () => featureState,
+      setFeatureEnabled: async () => ({ ok: true, state: featureState }),
+      setFeatureConfig: async () => ({ ok: true, state: featureState }),
+      clearMutationError: () => {},
+    };
+
+    const initialRow = buildProviderRows({
+      gemini: [], codex: [], vertex: [], claude: [],
+      openai: [{
+        name: 'OpenAI Group',
+        baseUrl: 'https://api.openai.com/v1',
+        authIndex: 'oa-group-1',
+        apiKeyEntries: [
+          markPersistedOpenAIKeyEntry({ apiKey: 'sk-first', proxyUrl: '', authIndex: 'k-1' }, 0),
+          markPersistedOpenAIKeyEntry({ apiKey: 'sk-second', proxyUrl: '', authIndex: 'k-2' }, 1),
+        ],
+      }],
+      usageByProvider: emptyUsageByProvider,
+    })[0];
+    const refreshedRow = buildProviderRows({
+      gemini: [], codex: [], vertex: [], claude: [],
+      openai: [{
+        name: 'OpenAI Group',
+        baseUrl: 'https://api.openai.com/v1',
+        authIndex: 'oa-group-1',
+        apiKeyEntries: [
+          markPersistedOpenAIKeyEntry({ apiKey: 'sk-second', proxyUrl: '', authIndex: 'k-2' }, 0),
+          markPersistedOpenAIKeyEntry({ apiKey: 'sk-first', proxyUrl: '', authIndex: 'k-1' }, 1),
+        ],
+      }],
+      usageByProvider: emptyUsageByProvider,
+    })[0];
+
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(
+        <LabsAuthorityContext.Provider value={authority}>
+          <ProviderWorkspaceDrawer
+            open
+            mode="view-edit"
+            row={initialRow}
+            initialTab="config"
+            usageByProvider={emptyUsageByProvider}
+            onClose={vi.fn()}
+            onSaved={vi.fn()}
+          />
+        </LabsAuthorityContext.Provider>
+      );
+    });
+    renderers.push(renderer);
+    await flush();
+    const staleFirstKeyOnChange = capturedOnChanges[0];
+    expect(typeof staleFirstKeyOnChange).toBe('function');
+
+    await act(async () => {
+      renderer.update(
+        <LabsAuthorityContext.Provider value={authority}>
+          <ProviderWorkspaceDrawer
+            open
+            mode="view-edit"
+            row={refreshedRow}
+            initialTab="config"
+            usageByProvider={emptyUsageByProvider}
+            onClose={vi.fn()}
+            onSaved={vi.fn()}
+          />
+        </LabsAuthorityContext.Provider>
+      );
+    });
+    await flush();
+
+    await act(async () => {
+      staleFirstKeyOnChange('socks5://u:p@relay.example:1080');
+    });
+    await flush();
+
+    const slotInputs = renderer.root.findAll((n) => n.props['data-testid'] === 'captured-proxy-slot');
+    expect(slotInputs.map((n) => n.props.value)).toEqual(['', '']);
   });
 });

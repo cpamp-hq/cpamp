@@ -26,11 +26,26 @@ import {
 import {
   createAccountCredentialMutationBaseline,
   recordAccountCredentialMutationMarker,
+  resolveAccountCredentialMutationFiles,
   type AccountCredentialMutationBaseline,
 } from '@/features/accounts/model/accountCredentialMutationMarker';
+import {
+  readAuthFileStatusAuthIndex,
+  readAuthFileStatusPhysicalName,
+  readAuthFileStatusProvider,
+  readAuthFileStatusRuntimeId,
+} from '@/utils/authFileCredentialIdentity';
 import { resolveCallbackUrl, validateDevinCallback } from '../callbackUrl';
 import type { ProviderFlowState } from '../flowView';
 import { createOAuthAttempts, type OAuthAttempt } from '../oauthAttempts';
+import {
+  areOAuthProxyUrlsEquivalent,
+  extractCredentialProxyUrl,
+  extractSafeOAuthErrorDetail,
+  hasOAuthProxyCredentials,
+  maskOAuthProxyUrl,
+  sanitizeOAuthErrorMessage,
+} from '../oauthProxy';
 import {
   isOAuthPollingScopeCurrent,
   isOAuthProviderAttemptCurrent,
@@ -61,8 +76,14 @@ interface ScopedProviderAttempt extends OAuthProviderAttempt {
   ownerPluginId?: string;
   ownerInstanceKey?: string;
   credentialBaseline?: AccountCredentialMutationBaseline;
+  baselinePhysicalNames?: Set<string>;
   credentialProvider?: string;
   credentialProviders?: string[];
+  proxyUrl?: string;
+}
+
+export interface StartOAuthOptions {
+  proxyUrl?: string;
 }
 interface UseOAuthFlowsOptions {
   search: string;
@@ -109,7 +130,19 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
     [accountReauthSessionId, connectionFingerprint, search]
   );
 
-  const scopeKey = `${connectionFingerprint ?? ''}\u0000${accountReauthSessionId ?? ''}`;
+  const rawScopeKey = `${connectionFingerprint ?? ''}\u0000${accountReauthSessionId ?? ''}`;
+  const [scopeTracker, setScopeTracker] = useState<{
+    rawScopeKey: string;
+    generation: number;
+  }>(() => ({ rawScopeKey, generation: 1 }));
+  if (scopeTracker.rawScopeKey !== rawScopeKey) {
+    setScopeTracker({ rawScopeKey, generation: scopeTracker.generation + 1 });
+  }
+  const scopeGeneration =
+    scopeTracker.rawScopeKey === rawScopeKey
+      ? scopeTracker.generation
+      : scopeTracker.generation + 1;
+  const scopeKey = `${rawScopeKey}\u0000${scopeGeneration}`;
 
   const [statesEntry, setStatesEntry] = useState<{
     scopeKey: string;
@@ -178,19 +211,27 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
   const providerAttemptsRef = useRef(createOAuthAttempts());
   const callbackAttemptsRef = useRef(createOAuthAttempts());
   const successResetAttemptsRef = useRef(createOAuthAttempts());
+  const readbackAttemptsRef = useRef(createOAuthAttempts());
   const providerAttemptVersionsRef = useRef<Partial<Record<string, number>>>({});
   const callbackAttemptVersionsRef = useRef<Partial<Record<string, number>>>({});
+  const readbackAttemptVersionsRef = useRef<Partial<Record<string, number>>>({});
   const providerScopedAttemptsRef = useRef<Partial<Record<string, ScopedProviderAttempt>>>({});
   const pluginProviderStateOwnerRef = useRef<Partial<Record<string, ActivePluginOAuthOwner>>>({});
+  // Ephemeral, memory-only storage for active/retryable per-attempt proxy URLs.
+  // Never persisted to browser storage, URL parameters, or logs.
+  const attemptProxyUrlRef = useRef<Partial<Record<string, string>>>({});
 
   const invalidateAllFlowAttempts = useCallback(() => {
     providerAttemptsRef.current.invalidateAll();
     callbackAttemptsRef.current.invalidateAll();
     successResetAttemptsRef.current.invalidateAll();
+    readbackAttemptsRef.current.invalidateAll();
     providerAttemptVersionsRef.current = {};
     callbackAttemptVersionsRef.current = {};
+    readbackAttemptVersionsRef.current = {};
     providerScopedAttemptsRef.current = {};
     pluginProviderStateOwnerRef.current = {};
+    attemptProxyUrlRef.current = {};
   }, []);
 
   useLayoutEffect(() => {
@@ -369,6 +410,9 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
   const beginProviderAttempt = useCallback(
     (provider: OAuthProvider, explicitOwner?: ActivePluginOAuthOwner): ScopedProviderAttempt => {
       successResetAttemptsRef.current.invalidate(provider);
+      readbackAttemptsRef.current.invalidate(provider);
+      readbackAttemptVersionsRef.current[provider] =
+        (readbackAttemptVersionsRef.current[provider] ?? 0) + 1;
       callbackAttemptsRef.current.invalidate(provider);
       callbackAttemptVersionsRef.current[provider] =
         (callbackAttemptVersionsRef.current[provider] ?? 0) + 1;
@@ -451,12 +495,16 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
       providerAttemptsRef.current.invalidate(provider);
       callbackAttemptsRef.current.invalidate(provider);
       successResetAttemptsRef.current.invalidate(provider);
+      readbackAttemptsRef.current.invalidate(provider);
       providerAttemptVersionsRef.current[provider] =
         (providerAttemptVersionsRef.current[provider] ?? 0) + 1;
       callbackAttemptVersionsRef.current[provider] =
         (callbackAttemptVersionsRef.current[provider] ?? 0) + 1;
+      readbackAttemptVersionsRef.current[provider] =
+        (readbackAttemptVersionsRef.current[provider] ?? 0) + 1;
       delete providerScopedAttemptsRef.current[provider];
       delete pluginProviderStateOwnerRef.current[provider];
+      delete attemptProxyUrlRef.current[provider];
       setStatesEntry((prev) => {
         const current = prev.scopeKey === scopeKey ? prev.value : {};
         if (!Object.prototype.hasOwnProperty.call(current, provider)) {
@@ -518,8 +566,250 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
     [resetProviderAttempt]
   );
 
+  const dismissFailed = useCallback(
+    (provider: OAuthProvider) => {
+      if (statesRef.current[provider]?.status === 'error') {
+        resetProviderAttempt(provider);
+      }
+    },
+    [resetProviderAttempt]
+  );
+
+  const getAttemptProxyUrl = useCallback((provider: OAuthProvider): string => {
+    return attemptProxyUrlRef.current[provider] ?? '';
+  }, []);
+
+  const formatAttemptError = useCallback(
+    (errorOrMessage: unknown, proxyUrl?: string): string => {
+      if (hasOAuthProxyCredentials(proxyUrl)) {
+        const maskedProxy = maskOAuthProxyUrl(proxyUrl) || '***';
+        const safeDetail = extractSafeOAuthErrorDetail(errorOrMessage);
+        return safeDetail
+          ? t('auth_login.proxy_auth_error_masked_detail', {
+              proxy: maskedProxy,
+              detail: safeDetail,
+            })
+          : t('auth_login.proxy_auth_error_masked', { proxy: maskedProxy });
+      }
+      const rawMessage = getErrorMessage(errorOrMessage);
+      return rawMessage ? sanitizeOAuthErrorMessage(rawMessage, proxyUrl) : '';
+    },
+    [t]
+  );
+
+  const verifyCredentialProxyReadback = useCallback(
+    async ({
+      provider,
+      expectedProxyUrl,
+      completionAuthId,
+      requestScope: attemptRequestScope,
+      baseline,
+      baselinePhysicalNames,
+      credentialProvider,
+      credentialProviders,
+      connectionFingerprint: completionFingerprint,
+      scope,
+      ownerPluginId,
+      ownerInstanceKey,
+    }: {
+      provider: OAuthProvider;
+      expectedProxyUrl: string;
+      completionAuthId?: string;
+      requestScope: ApiClientRequestScope;
+      baseline?: AccountCredentialMutationBaseline;
+      baselinePhysicalNames?: ReadonlySet<string>;
+      credentialProvider: string;
+      credentialProviders: string[];
+      connectionFingerprint: string;
+      scope: OAuthPollingScope;
+      ownerPluginId?: string;
+      ownerInstanceKey?: string;
+    }) => {
+      const readbackVersion = (readbackAttemptVersionsRef.current[provider] ?? 0) + 1;
+      readbackAttemptVersionsRef.current[provider] = readbackVersion;
+      const readbackHandle = readbackAttemptsRef.current.begin(provider);
+
+      const isReadbackCurrent = () =>
+        readbackHandle.isCurrent() &&
+        readbackAttemptVersionsRef.current[provider] === readbackVersion &&
+        isConnectionActive(completionFingerprint) &&
+        isPluginOwnerCurrent(provider, ownerPluginId, ownerInstanceKey) &&
+        isOAuthPollingScopeCurrent(scope, oauthPollingScopeRef.current);
+
+      const normalizedCompletionAuthId =
+        typeof completionAuthId === 'string' ? completionAuthId.trim() : '';
+      if (
+        typeof authFilesApi.list !== 'function' ||
+        (!normalizedCompletionAuthId && !baseline)
+      ) {
+        if (isReadbackCurrent()) {
+          updateProviderState(provider, { proxyReadback: { status: 'unconfirmed' } });
+        }
+        return;
+      }
+
+      try {
+        const postList = await authFilesApi.list(attemptRequestScope);
+        if (!isReadbackCurrent()) return;
+
+        const postFiles = postList.files ?? [];
+        let matchedFile: (typeof postFiles)[number] | null = null;
+
+        if (normalizedCompletionAuthId) {
+          const allowedProviders = new Set(
+            [credentialProvider, ...credentialProviders]
+              .map((value) => value.trim().toLowerCase().replace(/_/g, '-'))
+              .map((value) =>
+                value === 'anthropic'
+                  ? 'claude'
+                  : value === 'x-ai' || value === 'grok'
+                    ? 'xai'
+                    : value
+              )
+              .filter(Boolean)
+          );
+          const exactMatches = postFiles.filter((file) => {
+            const rawProv = readAuthFileStatusProvider(file)
+              .trim()
+              .toLowerCase()
+              .replace(/_/g, '-');
+            const normProv =
+              rawProv === 'anthropic'
+                ? 'claude'
+                : rawProv === 'x-ai' || rawProv === 'grok'
+                  ? 'xai'
+                  : rawProv;
+            if (!allowedProviders.has(normProv)) return false;
+            return (
+              readAuthFileStatusRuntimeId(file) === normalizedCompletionAuthId ||
+              readAuthFileStatusPhysicalName(file) === normalizedCompletionAuthId
+            );
+          });
+          if (exactMatches.length === 1) {
+            matchedFile = exactMatches[0];
+          }
+        } else if (baseline) {
+          const matchedFiles = resolveAccountCredentialMutationFiles(
+            {
+              id: `oauth-proxy-readback:${readbackVersion}`,
+              connectionFingerprint: completionFingerprint,
+              provider: credentialProvider,
+              ...(credentialProviders.length > 1 ? { providers: credentialProviders } : {}),
+              createdAtMs: Date.now(),
+              baseline,
+              requireObservedMutation: true,
+            },
+            postFiles
+          );
+          const postBaseline = createAccountCredentialMutationBaseline(
+            postFiles,
+            credentialProvider,
+            credentialProviders.length > 1 ? credentialProviders : undefined
+          );
+          const postByKey = new Map(
+            (postBaseline?.credentials ?? []).map((entry) => [entry.identityKey, entry])
+          );
+          const allBaselineIntact = baseline.credentials.every((prev) => {
+            const post = postByKey.get(prev.identityKey);
+            if (!post) return false;
+            return (
+              post.updatedAtMs === prev.updatedAtMs &&
+              post.credentialRefreshAtMs === prev.credentialRefreshAtMs
+            );
+          });
+
+          const candidate = matchedFiles.length === 1 ? matchedFiles[0] : null;
+          const candidatePhysicalName = candidate
+            ? readAuthFileStatusPhysicalName(candidate)
+            : '';
+          const isReusedPhysicalFile =
+            Boolean(candidatePhysicalName) &&
+            Boolean(baselinePhysicalNames?.has(candidatePhysicalName));
+
+          // Strict deterministic match only: require every baseline identity to survive
+          // unchanged alongside a single newly observed credential with a new physical filename.
+          if (candidate && allBaselineIntact && !isReusedPhysicalFile) {
+            matchedFile = candidate;
+          }
+        }
+
+        if (!matchedFile) {
+          updateProviderState(provider, { proxyReadback: { status: 'unconfirmed' } });
+          return;
+        }
+
+        const matchedRecord = matchedFile as Record<string, unknown>;
+        const isRuntimeOnly =
+          matchedFile.runtimeOnly === true ||
+          matchedFile.runtimeOnly === 'true' ||
+          matchedRecord.runtime_only === true ||
+          matchedRecord.runtime_only === 'true' ||
+          matchedRecord.source === 'memory';
+
+        const physicalName = readAuthFileStatusPhysicalName(matchedFile);
+        let readResult: { found: true; proxyUrl: string } | { found: false } = { found: false };
+
+        // Never treat a runtime-only synthesized name as a disk download target.
+        if (!isRuntimeOnly && physicalName && typeof authFilesApi.downloadText === 'function') {
+          try {
+            const rawText = await authFilesApi.downloadText(physicalName, attemptRequestScope);
+            if (!isReadbackCurrent()) return;
+            readResult = extractCredentialProxyUrl(
+              rawText,
+              readAuthFileStatusAuthIndex(matchedFile)
+            );
+          } catch {
+            if (!isReadbackCurrent()) return;
+          }
+        }
+
+        if (!readResult.found) {
+          for (const key of ['proxy_url', 'proxyUrl', 'proxy-url']) {
+            if (
+              Object.prototype.hasOwnProperty.call(matchedRecord, key) &&
+              typeof matchedRecord[key] === 'string'
+            ) {
+              readResult = {
+                found: true,
+                proxyUrl: matchedRecord[key].trim(),
+              };
+              break;
+            }
+          }
+        }
+
+        if (!readResult.found) {
+          updateProviderState(provider, { proxyReadback: { status: 'unconfirmed' } });
+          return;
+        }
+
+        const actualProxyUrl = readResult.proxyUrl;
+        const actualMode = actualProxyUrl ? 'explicit' : 'inherit';
+        const actualDisplayUrl = actualProxyUrl ? maskOAuthProxyUrl(actualProxyUrl) : undefined;
+        const matchedExpected = areOAuthProxyUrlsEquivalent(expectedProxyUrl, actualProxyUrl);
+
+        updateProviderState(provider, {
+          proxyReadback: {
+            status: matchedExpected ? 'confirmed' : 'mismatch',
+            actualMode,
+            actualDisplayUrl,
+          },
+        });
+      } catch {
+        if (isReadbackCurrent()) {
+          updateProviderState(provider, { proxyReadback: { status: 'unconfirmed' } });
+        }
+      }
+    },
+    [isPluginOwnerCurrent, updateProviderState]
+  );
+
   const completeProviderAuth = useCallback(
-    (provider: OAuthProvider, attempt: ScopedProviderAttempt): boolean => {
+    (
+      provider: OAuthProvider,
+      attempt: ScopedProviderAttempt,
+      completionAuthId?: string
+    ): boolean => {
       if (!isProviderAttemptCurrent(provider, attempt)) return false;
       const currentScope = oauthPollingScopeRef.current;
       const completionConnectionFingerprint = attempt.scope.connectionFingerprint;
@@ -541,6 +831,11 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
         reauthCandidates.length > 1 ? reauthCandidates : provider,
         completionConnectionFingerprint
       );
+      const expectedProxyUrl = attempt.proxyUrl ?? '';
+      // Clear ephemeral per-attempt proxy selection immediately on success so
+      // subsequent launches or "add another" never reuse it unexpectedly.
+      delete attemptProxyUrlRef.current[provider];
+
       recordAccountCredentialMutationMarker({
         connectionFingerprint: completionConnectionFingerprint,
         provider: credentialProvider,
@@ -583,6 +878,22 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
         callbackError: undefined,
         callbackValidation: undefined,
         reauthCompleted,
+        proxyReadback: { status: 'checking' },
+      });
+
+      void verifyCredentialProxyReadback({
+        provider,
+        expectedProxyUrl,
+        completionAuthId,
+        requestScope: attempt.requestScope,
+        baseline: attempt.credentialBaseline,
+        baselinePhysicalNames: attempt.baselinePhysicalNames,
+        credentialProvider,
+        credentialProviders,
+        connectionFingerprint: completionConnectionFingerprint,
+        scope: attempt.scope,
+        ownerPluginId: attempt.ownerPluginId,
+        ownerInstanceKey: attempt.ownerInstanceKey,
       });
 
       // Keep the success receipt visible while the dialog is focused; when completed
@@ -602,6 +913,7 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
       recordCredentialAdded,
       resetProviderAttempt,
       updateProviderState,
+      verifyCredentialProxyReadback,
     ]
   );
 
@@ -614,11 +926,15 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
     ): 'completed' | 'waiting' | 'error' | 'stale' => {
       if (!isProviderAttemptCurrent(provider, attempt)) return 'stale';
       if (response.status === 'ok') {
-        if (!completeProviderAuth(provider, attempt)) return 'stale';
+        if (!completeProviderAuth(provider, attempt, response.auth_id)) return 'stale';
         showNotification(successMessage, 'success');
         return 'completed';
       }
       if (response.status === 'error') {
+        const safeError =
+          response.error || hasOAuthProxyCredentials(attempt.proxyUrl)
+            ? formatAttemptError(response.error || '', attempt.proxyUrl) || undefined
+            : undefined;
         finishProviderAttempt(provider, attempt);
         callbackAttemptsRef.current.invalidate(provider);
         delete callbackAttemptVersionsRef.current[provider];
@@ -628,18 +944,18 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
           state: undefined,
           expiresAtMs: undefined,
           status: 'error',
-          error: response.error,
+          error: safeError,
           polling: false,
           pollingError: undefined,
           cancelling: false,
           callbackUrl: '',
           callbackSubmitting: false,
           callbackStatus: 'error',
-          callbackError: response.error,
+          callbackError: safeError,
           callbackValidation: undefined,
         });
         showNotification(
-          `${providerText(provider, 'oauth_status_error')} ${response.error || ''}`.trim(),
+          `${providerText(provider, 'oauth_status_error')} ${safeError || ''}`.trim(),
           'error'
         );
         return 'error';
@@ -650,6 +966,7 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
     [
       completeProviderAuth,
       finishProviderAttempt,
+      formatAttemptError,
       isProviderAttemptCurrent,
       providerText,
       showNotification,
@@ -678,13 +995,21 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
           // checks or submit a manual callback URL after a transient network glitch.
           updateProviderState(provider, {
             polling: false,
-            pollingError: getErrorMessage(err) || providerText(provider, 'oauth_status_error'),
+            pollingError:
+              formatAttemptError(err, attempt.proxyUrl) ||
+              providerText(provider, 'oauth_status_error'),
           });
         },
         POLL_INTERVAL_MS
       );
     },
-    [handleProviderAuthStatus, isProviderAttemptCurrent, providerText, updateProviderState]
+    [
+      formatAttemptError,
+      handleProviderAuthStatus,
+      isProviderAttemptCurrent,
+      providerText,
+      updateProviderState,
+    ]
   );
 
   const resumePolling = useCallback(
@@ -700,7 +1025,7 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
   );
 
   const startAuth = useCallback(
-    async (provider: OAuthProvider) => {
+    async (provider: OAuthProvider, options?: StartOAuthOptions) => {
       // Devin sessions hold a server-side callback listener; require cancelling an
       // active Devin session before starting a replacement.
       if (
@@ -724,7 +1049,17 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
       ) {
         return;
       }
+
+      const normalizedProxyUrl =
+        typeof options?.proxyUrl === 'string' ? options.proxyUrl.trim() : '';
+      if (normalizedProxyUrl) {
+        attemptProxyUrlRef.current[provider] = normalizedProxyUrl;
+      } else {
+        delete attemptProxyUrlRef.current[provider];
+      }
+
       const attempt = beginProviderAttempt(provider, owner);
+      attempt.proxyUrl = normalizedProxyUrl || undefined;
       updateProviderState(provider, {
         url: undefined,
         userCode: undefined,
@@ -743,6 +1078,12 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
         callbackError: undefined,
         callbackValidation: undefined,
         reauthCompleted: false,
+        proxyMode: normalizedProxyUrl ? 'explicit' : 'inherit',
+        proxyDisplayUrl: normalizedProxyUrl ? maskOAuthProxyUrl(normalizedProxyUrl) : undefined,
+        proxyHasCredentials: normalizedProxyUrl
+          ? hasOAuthProxyCredentials(normalizedProxyUrl)
+          : false,
+        proxyReadback: undefined,
       });
 
       try {
@@ -760,11 +1101,18 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
               credentialProvider,
               credentialProviders.length > 1 ? credentialProviders : undefined
             ) ?? undefined;
+          attempt.baselinePhysicalNames = new Set(
+            response.files.map((file) => readAuthFileStatusPhysicalName(file)).filter(Boolean)
+          );
         } catch {
           if (!isProviderAttemptCurrent(provider, attempt)) return;
           // OAuth remains available, but completion will fail closed without a mutation marker.
         }
-        const res = await oauthApi.startAuth(provider, attempt.requestScope, attempt.handle.signal);
+        const res = normalizedProxyUrl
+          ? await oauthApi.startAuth(provider, attempt.requestScope, attempt.handle.signal, {
+              proxyUrl: normalizedProxyUrl,
+            })
+          : await oauthApi.startAuth(provider, attempt.requestScope, attempt.handle.signal);
         if (!isProviderAttemptCurrent(provider, attempt)) return;
 
         if (!res.state) {
@@ -800,7 +1148,7 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
         startPolling(provider, res.state, attempt);
       } catch (err: unknown) {
         if (!isProviderAttemptCurrent(provider, attempt)) return;
-        const message = getErrorMessage(err);
+        const message = formatAttemptError(err, attempt.proxyUrl);
         finishProviderAttempt(provider, attempt);
         updateProviderState(provider, {
           url: undefined,
@@ -819,6 +1167,7 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
     [
       beginProviderAttempt,
       finishProviderAttempt,
+      formatAttemptError,
       getProviderCard,
       isPluginOwnerCurrent,
       isProviderAttemptCurrent,
@@ -828,6 +1177,20 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
       t,
       updateProviderState,
     ]
+  );
+
+  const retryAuth = useCallback(
+    async (provider: OAuthProvider) => {
+      const currentState = statesRef.current[provider];
+      const lockedProxyUrl = attemptProxyUrlRef.current[provider];
+      if (currentState?.proxyMode === 'explicit' && !lockedProxyUrl) {
+        // Fail closed: never downgrade an explicit-proxy retry to default egress.
+        resetProviderAttempt(provider);
+        return;
+      }
+      return startAuth(provider, lockedProxyUrl ? { proxyUrl: lockedProxyUrl } : undefined);
+    },
+    [resetProviderAttempt, startAuth]
   );
 
   const cancelAuth = useCallback(
@@ -862,8 +1225,10 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
       }
       const attempt = beginProviderAttempt(provider, previousOwner);
       attempt.credentialBaseline = previousAttempt?.credentialBaseline;
+      attempt.baselinePhysicalNames = previousAttempt?.baselinePhysicalNames;
       attempt.credentialProvider = previousAttempt?.credentialProvider;
       attempt.credentialProviders = previousAttempt?.credentialProviders;
+      attempt.proxyUrl = previousAttempt?.proxyUrl ?? attemptProxyUrlRef.current[provider];
       updateProviderState(provider, {
         cancelling: true,
         cancelError: undefined,
@@ -911,7 +1276,7 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
           showNotification(t('auth_login.oauth_session_cancelled'), 'info');
           return true;
         }
-        const message = getErrorMessage(err);
+        const message = formatAttemptError(err, attempt.proxyUrl);
         updateProviderState(provider, {
           cancelling: false,
           cancelError: message || t('auth_login.oauth_cancel_error'),
@@ -934,6 +1299,7 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
     },
     [
       beginProviderAttempt,
+      formatAttemptError,
       handleProviderAuthStatus,
       isPluginOwnerCurrent,
       isProviderAttemptCurrent,
@@ -1082,12 +1448,12 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
             updateProviderState(provider, {
               callbackSubmitting: false,
               callbackStatus: 'error',
-              callbackError: getErrorMessage(probeError) || undefined,
+              callbackError: formatAttemptError(probeError, providerAttempt.proxyUrl) || undefined,
             });
           }
           return;
         }
-        const message = getErrorMessage(err);
+        const message = formatAttemptError(err, providerAttempt.proxyUrl);
         const errorMessage =
           status === 404
             ? t('auth_login.oauth_callback_upgrade_hint', {
@@ -1109,6 +1475,7 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
     [
       beginCallbackAttempt,
       finishCallbackAttempt,
+      formatAttemptError,
       handleProviderAuthStatus,
       isCallbackAttemptCurrent,
       isProviderAttemptCurrent,
@@ -1140,10 +1507,13 @@ export function useOAuthFlows({ search, isFocused }: UseOAuthFlowsOptions) {
     loadPluginProviders,
     providerText,
     startAuth,
+    retryAuth,
     cancelAuth,
     resumePolling,
     setCallbackInput,
     submitCallback,
     dismissSuccess,
+    dismissFailed,
+    getAttemptProxyUrl,
   };
 }

@@ -12,7 +12,12 @@ vi.mock('./client', () => ({
   },
 }));
 
-import { apiCallApi, getApiCallErrorDetails, type ApiCallResult } from './apiCall';
+import {
+  apiCallApi,
+  getApiCallErrorDetails,
+  getApiCallErrorMessage,
+  type ApiCallResult,
+} from './apiCall';
 
 beforeEach(() => {
   mocks.post.mockReset();
@@ -92,6 +97,38 @@ describe('apiCallApi', () => {
     ).rejects.toBe(badRequest);
     expect(mocks.post).toHaveBeenCalledTimes(3);
   });
+
+  it('converts rejected requests with credential-bearing proxyUrl into safe errors', async () => {
+    const sentinel = 'STUB_SENTINEL_APICALL_CRED';
+    const credProxy = `http://user:${sentinel}@proxy.example:8080`;
+    const rawError = Object.assign(new Error(`proxyconnect ${credProxy}`), {
+      status: 502,
+      code: 'ECONNRESET',
+      details: { proxy: credProxy },
+      cause: new Error(sentinel),
+    });
+    mocks.post.mockRejectedValueOnce(rawError);
+
+    let caught: unknown;
+    try {
+      await apiCallApi.request({
+        method: 'GET',
+        url: 'https://api.example.com/models',
+        proxyUrl: credProxy,
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toMatchObject({
+      isSafeProxyError: true,
+      status: 502,
+      code: 'ECONNRESET',
+      message: 'HTTP 502',
+    });
+    expect(String(caught)).not.toContain(sentinel);
+    expect(typeof caught === 'object' && caught !== null && 'cause' in caught).toBe(false);
+  });
 });
 
 const buildResult = (overrides: Partial<ApiCallResult> = {}): ApiCallResult => ({
@@ -135,5 +172,27 @@ describe('getApiCallErrorDetails', () => {
 
   it('returns the summary when the response body is empty', () => {
     expect(getApiCallErrorDetails(buildResult())).toBe('HTTP 401');
+  });
+
+  it('redacts downstream message and body when redactDiagnostics is enabled', () => {
+    const sentinel = 'STUB_SENTINEL_APICALL_BODY';
+    const result = buildResult({
+      statusCode: 407,
+      bodyText: `proxyconnect ${sentinel}`,
+      body: { error: { message: `proxyconnect ${sentinel}` } },
+    });
+
+    expect(getApiCallErrorMessage(result, { redactDiagnostics: true })).toBe('HTTP 407');
+    expect(getApiCallErrorDetails(result, { redactDiagnostics: true })).toBe('HTTP 407');
+    expect(getApiCallErrorDetails(result, { redactDiagnostics: true })).not.toContain(sentinel);
+
+    const noStatus = buildResult({
+      statusCode: 0,
+      hasStatusCode: false,
+      bodyText: `dial tcp ${sentinel}`,
+      body: { error: { message: `dial tcp ${sentinel}` } },
+    });
+    expect(getApiCallErrorMessage(noStatus, { redactDiagnostics: true })).toBe('Request failed');
+    expect(getApiCallErrorDetails(noStatus, { redactDiagnostics: true })).toBe('Request failed');
   });
 });

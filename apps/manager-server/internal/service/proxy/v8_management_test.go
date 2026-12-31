@@ -32,7 +32,7 @@ func fullV8ManagementRouteMatrix() []v8RouteMatrixCase {
 		{name: "oauth_callback", path: "/v8/management/oauth/callback", allowedMethods: []string{http.MethodPost}, disallowedMethod: http.MethodGet},
 		{name: "oauth_status", path: "/v8/management/oauth/status", allowedMethods: []string{http.MethodGet}, disallowedMethod: http.MethodPost},
 		{name: "oauth_session", path: "/v8/management/oauth/session", allowedMethods: []string{http.MethodDelete}, disallowedMethod: http.MethodGet},
-		{name: "oauth_auth_url", path: "/v8/management/oauth/auth-url", allowedMethods: []string{http.MethodGet}, disallowedMethod: http.MethodPost},
+		{name: "oauth_auth_url", path: "/v8/management/oauth/auth-url", allowedMethods: []string{http.MethodGet, http.MethodPost}, disallowedMethod: http.MethodPut},
 		{name: "oauth_import", path: "/v8/management/oauth/import", allowedMethods: []string{http.MethodPost}, disallowedMethod: http.MethodGet},
 		{name: "plugins_root", path: "/v8/management/plugins", allowedMethods: []string{http.MethodGet}, disallowedMethod: http.MethodPost},
 		{name: "plugins_item_delete", path: "/v8/management/plugins/workbuddy", allowedMethods: []string{http.MethodDelete}, disallowedMethod: http.MethodGet},
@@ -103,6 +103,11 @@ func TestCPAV8ManagementAllowlistAndMethods(t *testing.T) {
 	for _, disallowedMethod := range []string{http.MethodPatch, http.MethodDelete} {
 		if CPAV8ManagementMethodAllowed("/v8/management/config/access/api-keys", disallowedMethod) {
 			t.Fatalf("CPAV8ManagementMethodAllowed(/v8/management/config/access/api-keys, %s) = true, want false", disallowedMethod)
+		}
+	}
+	for _, disallowedMethod := range []string{http.MethodPut, http.MethodPatch, http.MethodDelete} {
+		if CPAV8ManagementMethodAllowed("/v8/management/oauth/auth-url", disallowedMethod) {
+			t.Fatalf("CPAV8ManagementMethodAllowed(/v8/management/oauth/auth-url, %s) = true, want false", disallowedMethod)
 		}
 	}
 }
@@ -247,6 +252,7 @@ func TestProxyV8ManagementForwardingAndSanitization(t *testing.T) {
 		{method: http.MethodPost, target: "/v8/management/routing/cooldown/reset", body: `{}`, wantPath: "/v8/management/routing/cooldown/reset"},
 		{method: http.MethodGet, target: "/v8/management/routing/model-definitions/claude", wantPath: "/v8/management/routing/model-definitions/claude"},
 		{method: http.MethodGet, target: "/v8/management/oauth/auth-url?provider=codex", wantPath: "/v8/management/oauth/auth-url", wantQuery: "provider=codex"},
+		{method: http.MethodPost, target: "/v8/management/oauth/auth-url", body: `{"provider":"codex","proxy_url":"http://proxy.example:8080","is_webui":true}`, wantPath: "/v8/management/oauth/auth-url"},
 		{method: http.MethodPost, target: "/v8/management/oauth/import", body: `{"provider":"vertex"}`, wantPath: "/v8/management/oauth/import"},
 		{method: http.MethodGet, target: "/v8/management/observability/logs?after=1", wantPath: "/v8/management/observability/logs", wantQuery: "after=1"},
 		{method: http.MethodDelete, target: "/v8/management/observability/logs", wantPath: "/v8/management/observability/logs"},
@@ -314,6 +320,8 @@ func TestProxyV8ManagementForwardingAndSanitization(t *testing.T) {
 	}{
 		{http.MethodPatch, "/v8/management/config/access/api-keys"},
 		{http.MethodDelete, "/v8/management/config/access/api-keys"},
+		{http.MethodPut, "/v8/management/oauth/auth-url"},
+		{http.MethodDelete, "/v8/management/oauth/auth-url"},
 		{http.MethodDelete, "/v8/management/plugins/store"},
 	} {
 		seen = nil

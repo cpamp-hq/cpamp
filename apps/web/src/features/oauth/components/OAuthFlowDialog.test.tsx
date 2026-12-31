@@ -1,7 +1,20 @@
 import type { ButtonHTMLAttributes, ReactNode } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { OAuthProviderCard } from '../providers';
 import { OAuthFlowDialog } from './OAuthFlowDialog';
+
+const CODEX_CARD: OAuthProviderCard = {
+  id: 'codex',
+  kind: 'builtin',
+  label: 'Codex',
+  titleKey: 'auth_login.codex_oauth_title',
+  hintKey: 'auth_login.codex_oauth_hint',
+  urlLabelKey: 'auth_login.codex_oauth_url_label',
+  flow: 'browser',
+  supportsCallback: true,
+  icon: { light: '', dark: '' },
+};
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -36,6 +49,7 @@ vi.mock('@/components/ui/icons', () => ({
   IconInfo: () => null,
   IconKey: () => null,
   IconRefreshCw: () => null,
+  IconSatellite: () => null,
 }));
 
 vi.mock('@/utils/clipboard', () => ({
@@ -146,5 +160,179 @@ describe('OAuthFlowDialog authorization URL scheme guard', () => {
       });
     }
     expect(openSpy).not.toHaveBeenCalled();
+  });
+
+  it('displays the read-only masked locked proxy indicator and browser network reminder while waiting', async () => {
+    await act(async () => {
+      renderer = create(
+        <OAuthFlowDialog
+          card={CODEX_CARD}
+          state={{
+            url: 'https://auth.openai.com/oauth/authorize?state=st-1',
+            state: 'st-1',
+            status: 'waiting',
+            polling: true,
+            proxyMode: 'explicit',
+            proxyDisplayUrl: 'socks5://hk.proxy.example:1080',
+            proxyHasCredentials: true,
+          }}
+          theme="light"
+          connected
+          isReauthTarget={false}
+          providerText={(_, suffix) => suffix}
+          onStart={vi.fn()}
+          onCancel={vi.fn()}
+          onResumePolling={vi.fn()}
+          onCallbackChange={vi.fn()}
+          onSubmitCallback={vi.fn()}
+          onNavigateAccounts={vi.fn()}
+          onClose={vi.fn()}
+        />
+      );
+    });
+
+    const indicator = renderer!.root.findByProps({ 'data-testid': 'oauth-flow-proxy-indicator' });
+    const indicatorText = textContent(indicator);
+    expect(indicatorText).toContain('auth_login.proxy_locked_label');
+    expect(indicatorText).toContain('socks5://hk.proxy.example:1080');
+    expect(indicatorText).toContain('auth_login.proxy_credentials_hidden');
+
+    const networkHint = renderer!.root.findByProps({
+      'data-testid': 'oauth-flow-browser-network-hint',
+    });
+    expect(textContent(networkHint)).toContain('auth_login.proxy_browser_network_hint');
+  });
+
+  it('renders confirmed, mismatch, and unconfirmed post-auth proxy readback states cleanly', async () => {
+    const cases = [
+      {
+        readback: {
+          status: 'confirmed' as const,
+          actualMode: 'explicit' as const,
+          actualDisplayUrl: 'socks5://hk.proxy.example:1080',
+        },
+        expectedText: 'auth_login.proxy_readback_confirmed_explicit',
+      },
+      {
+        readback: {
+          status: 'confirmed' as const,
+          actualMode: 'inherit' as const,
+        },
+        expectedText: 'auth_login.proxy_readback_confirmed_follow_cpa',
+      },
+      {
+        readback: {
+          status: 'mismatch' as const,
+          actualMode: 'explicit' as const,
+          actualDisplayUrl: 'http://other.proxy.example:8080',
+        },
+        expectedText: 'auth_login.proxy_readback_mismatch_explicit',
+      },
+      {
+        readback: {
+          status: 'mismatch' as const,
+          actualMode: 'inherit' as const,
+        },
+        expectedText: 'auth_login.proxy_readback_mismatch_follow_cpa',
+      },
+      {
+        readback: {
+          status: 'unconfirmed' as const,
+        },
+        expectedText: 'auth_login.proxy_readback_unconfirmed',
+      },
+    ];
+
+    for (const testCase of cases) {
+      const onAddAnother = vi.fn();
+      await act(async () => {
+        renderer = create(
+          <OAuthFlowDialog
+            card={CODEX_CARD}
+            state={{
+              status: 'success',
+              proxyMode: 'explicit',
+              proxyDisplayUrl: 'socks5://hk.proxy.example:1080',
+              proxyReadback: testCase.readback,
+            }}
+            theme="light"
+            connected
+            isReauthTarget={false}
+            providerText={(_, suffix) => suffix}
+            onStart={vi.fn()}
+            onAddAnother={onAddAnother}
+            onCancel={vi.fn()}
+            onResumePolling={vi.fn()}
+            onCallbackChange={vi.fn()}
+            onSubmitCallback={vi.fn()}
+            onNavigateAccounts={vi.fn()}
+            onClose={vi.fn()}
+          />
+        );
+      });
+
+      const readbackNode = renderer!.root.findByProps({
+        'data-testid': 'oauth-flow-proxy-readback',
+      });
+      expect(readbackNode.props['data-readback-status']).toBe(testCase.readback.status);
+      expect(textContent(readbackNode)).toContain(testCase.expectedText);
+
+      const addAnotherBtn = renderer!.root
+        .findAllByType('button')
+        .find((node) => textContent(node).includes('auth_login.login_another_account'));
+      expect(addAnotherBtn).toBeDefined();
+      addAnotherBtn!.props.onClick();
+      expect(onAddAnother).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        renderer?.unmount();
+      });
+      renderer = null;
+    }
+  });
+
+  it('wires Retry Login and Change Proxy callbacks distinctly in failed view', async () => {
+    const onRetry = vi.fn();
+    const onChangeProxy = vi.fn();
+
+    await act(async () => {
+      renderer = create(
+        <OAuthFlowDialog
+          card={CODEX_CARD}
+          state={{
+            status: 'error',
+            error: 'Proxy connection refused',
+            proxyMode: 'explicit',
+            proxyDisplayUrl: 'http://bad.proxy.example:8080',
+          }}
+          theme="light"
+          connected
+          isReauthTarget={false}
+          providerText={(_, suffix) => suffix}
+          onStart={vi.fn()}
+          onRetry={onRetry}
+          onChangeProxy={onChangeProxy}
+          onCancel={vi.fn()}
+          onResumePolling={vi.fn()}
+          onCallbackChange={vi.fn()}
+          onSubmitCallback={vi.fn()}
+          onNavigateAccounts={vi.fn()}
+          onClose={vi.fn()}
+        />
+      );
+    });
+
+    const retryBtn = renderer!.root
+      .findAllByType('button')
+      .find((node) => textContent(node).includes('auth_login.retry_login'));
+    const changeProxyBtn = renderer!.root.findByProps({
+      'data-testid': 'oauth-flow-change-proxy-button',
+    });
+
+    retryBtn!.props.onClick();
+    changeProxyBtn.props.onClick();
+
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    expect(onChangeProxy).toHaveBeenCalledTimes(1);
   });
 });

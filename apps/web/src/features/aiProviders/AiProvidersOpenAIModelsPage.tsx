@@ -11,6 +11,11 @@ import { SecondaryScreenShell } from '@/components/common/SecondaryScreenShell';
 import { usePageTransitionLayer } from '@/components/common/PageTransitionLayer';
 import { useEdgeSwipeBack } from '@/hooks/useEdgeSwipeBack';
 import { modelsApi } from '@/services/api';
+import {
+  formatSafeProxyError,
+  isCredentialBearingProxyContext,
+  isSafeProxyFailureError,
+} from '@/utils/proxyDiagnostics';
 import type { ModelInfo } from '@/utils/models';
 import { normalizeAuthIndex } from '@/utils/authIndex';
 import { getOpenAIModelDiscoveryEntry } from '@/utils/openAIKeyEntries';
@@ -41,6 +46,8 @@ export function AiProvidersOpenAIModelsPage() {
     saving,
     form,
     mergeDiscoveredModels,
+    globalProxyUrl,
+    resolveSavedProxyUrl,
   } = useOutletContext<OpenAIEditOutletContext>();
 
   const [endpoint, setEndpoint] = useState('');
@@ -118,12 +125,17 @@ export function AiProvidersOpenAIModelsPage() {
 
     setFetching(true);
     setError('');
+    const headerObject = buildHeaderObject(form.headers);
+    const firstEntry = getOpenAIModelDiscoveryEntry(form.apiKeyEntries);
+    const firstKey = firstEntry?.apiKey?.trim();
+    const authIndex = normalizeAuthIndex(firstEntry?.authIndex) ?? undefined;
+    const hasAuthHeader = hasHeader(headerObject, 'authorization');
+    const usesCredentialProxy = isCredentialBearingProxyContext(
+      firstEntry?.proxyUrl,
+      authIndex ? resolveSavedProxyUrl?.(authIndex) : undefined,
+      globalProxyUrl
+    );
     try {
-      const headerObject = buildHeaderObject(form.headers);
-      const firstEntry = getOpenAIModelDiscoveryEntry(form.apiKeyEntries);
-      const firstKey = firstEntry?.apiKey?.trim();
-      const authIndex = normalizeAuthIndex(firstEntry?.authIndex) ?? undefined;
-      const hasAuthHeader = hasHeader(headerObject, 'authorization');
       const list = await modelsApi.fetchModelsViaApiCall(
         trimmedBaseUrl,
         hasAuthHeader ? undefined : firstKey,
@@ -138,11 +150,23 @@ export function AiProvidersOpenAIModelsPage() {
     } catch (err: unknown) {
       if (!isCurrentDiscovery()) return;
 
-      setError(`${t('ai_providers.openai_models_fetch_error')}: ${getErrorMessage(err)}`);
+      const message =
+        usesCredentialProxy || isSafeProxyFailureError(err)
+          ? formatSafeProxyError(err, t('common.unknown_error'))
+          : getErrorMessage(err);
+      setError(`${t('ai_providers.openai_models_fetch_error')}: ${message}`);
     } finally {
       if (isCurrentDiscovery()) setFetching(false);
     }
-  }, [discoveryScope, form.apiKeyEntries, form.baseUrl, form.headers, t]);
+  }, [
+    discoveryScope,
+    form.apiKeyEntries,
+    form.baseUrl,
+    form.headers,
+    globalProxyUrl,
+    resolveSavedProxyUrl,
+    t,
+  ]);
 
   useEffect(() => {
     if (initialLoading) return;

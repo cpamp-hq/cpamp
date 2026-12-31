@@ -2784,6 +2784,95 @@ describe('providersApi CPA v8 api-keys support', () => {
     );
   });
 
+  it.each([
+    { transport: 'raw', authenticated: true },
+    { transport: 'body', authenticated: true },
+    { transport: 'raw', authenticated: false },
+  ])('projects selected v8 write failures ($transport PUT, authenticated sibling: $authenticated)', async ({
+    transport,
+    authenticated,
+  }) => {
+    const put = transport === 'raw' ? vi.fn() : mocks.putV8;
+    if (transport === 'raw') Reflect.set(apiClient, 'putRawV8', put);
+    const proxyUrl = authenticated
+      ? 'http://sentinel-user:sentinel-password@proxy.example:8080'
+      : 'http://proxy.example:8080';
+    mocks.getRawV8.mockResolvedValueOnce({
+      data: [
+        { name: 'Selected', 'base-url': 'https://selected.example/v1', keys: [] },
+        {
+          name: 'Other',
+          'base-url': 'https://other.example/v1',
+          keys: [{ 'api-key': 'other-key', proxy_url: proxyUrl }],
+        },
+      ],
+      headers: { etag: '"before-write"' },
+    });
+    const failure = Object.assign(new Error(`downstream sentinel: ${proxyUrl}`), {
+      status: 412,
+      code: 'ERR_BAD_REQUEST',
+      etag: '"after-conflict"',
+      details: { proxyUrl },
+      cause: new Error(proxyUrl),
+    });
+    put.mockRejectedValueOnce(failure);
+
+    const error = await providersApi
+      .updateOpenAIProvider('Selected', 0, {
+        name: 'Selected',
+        baseUrl: 'https://selected.example/v1',
+        apiKeyEntries: [],
+        priority: 9,
+      })
+      .catch((error: unknown) => error);
+
+    expect(put).toHaveBeenCalledWith(
+      '/config/api-keys/openai-compatibility',
+      [
+        expect.objectContaining({ name: 'Selected', priority: 9, keys: [] }),
+        expect.objectContaining({ name: 'Other', keys: [{ 'api-key': 'other-key', 'proxy-url': proxyUrl }] }),
+      ],
+      { headers: { 'If-Match': '"before-write"' } }
+    );
+    expect(mocks.put).not.toHaveBeenCalled();
+    expect(providersApi.getLatestV8ConfigEtag()).toBe('"after-conflict"');
+    if (authenticated) {
+      expect(error).toMatchObject({
+        isSafeProxyError: true,
+        message: 'HTTP 412',
+        status: 412,
+        code: 'ERR_BAD_REQUEST',
+      });
+      expect(error).not.toHaveProperty('details');
+      expect(error).not.toHaveProperty('cause');
+    } else {
+      expect(error).toBe(failure);
+    }
+  });
+
+  it('projects a v0 collection PUT failure when an untouched row carries proxy credentials', async () => {
+    const proxyUrl = 'http://sentinel-user:sentinel-password@proxy.example:8080';
+    const sibling = { 'api-key': 'other-key', proxyUrl };
+    mocks.get.mockResolvedValueOnce({
+      'claude-api-key': [{ 'api-key': 'selected-key' }, sibling],
+    });
+    mocks.put.mockRejectedValueOnce(
+      Object.assign(new Error(`downstream sentinel: ${proxyUrl}`), { code: 'ECONNRESET' })
+    );
+
+    await expect(
+      providersApi.updateClaudeConfig({ apiKey: 'selected-key' }, { apiKey: 'selected-key', priority: 9 })
+    ).rejects.toMatchObject({
+      isSafeProxyError: true,
+      message: 'Request failed (ECONNRESET)',
+      code: 'ECONNRESET',
+    });
+    expect(mocks.put).toHaveBeenCalledWith('/claude-api-key', [
+      expect.objectContaining({ 'api-key': 'selected-key', priority: 9 }),
+      sibling,
+    ]);
+  });
+
   it('writes first v8 group when empty family returns 404 not_found and falls back to v0 delete on v8 404', async () => {
     mocks.getRawV8.mockRejectedValueOnce(
       Object.assign(new Error('not_found'), {

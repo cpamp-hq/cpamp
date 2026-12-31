@@ -265,6 +265,7 @@ func TestV8MigA2FreshManagedBridgeAndSanitizers(t *testing.T) {
 		{http.MethodPost, "cpamp/v8/management/routing/cooldown/reset", `{}`},
 		{http.MethodGet, "cpamp/v8/management/routing/model-definitions/codex", ``},
 		{http.MethodGet, "cpamp/v8/management/oauth/auth-url?provider=codex", ``},
+		{http.MethodPost, "cpamp/v8/management/oauth/auth-url", `{"provider":"codex","proxy_url":"http://127.0.0.1:7890","is_webui":true}`},
 		{http.MethodPost, "cpamp/v8/management/oauth/import", `{"provider":"vertex"}`},
 		{http.MethodGet, "cpamp/v8/management/observability/logs", ``},
 		{http.MethodDelete, "cpamp/v8/management/observability/logs", ``},

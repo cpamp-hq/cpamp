@@ -11,6 +11,7 @@ import {
   IconInfo,
   IconKey,
   IconRefreshCw,
+  IconSatellite,
 } from '@/components/ui/icons';
 import { copyToClipboard } from '@/utils/clipboard';
 import { normalizeSafeHttpUrl } from '@/utils/httpUrl';
@@ -31,6 +32,9 @@ export interface OAuthFlowDialogProps {
   isReauthTarget: boolean;
   providerText: (provider: string, suffix: string) => string;
   onStart: () => void;
+  onRetry?: () => void;
+  onAddAnother?: () => void;
+  onChangeProxy?: () => void;
   onCancel: () => void;
   onResumePolling: () => void;
   onCallbackChange: (value: string) => void;
@@ -66,6 +70,9 @@ export function OAuthFlowDialog({
   isReauthTarget,
   providerText,
   onStart,
+  onRetry,
+  onAddAnother,
+  onChangeProxy,
   onCancel,
   onResumePolling,
   onCallbackChange,
@@ -147,6 +154,39 @@ export function OAuthFlowDialog({
   const callbackErrorText =
     state.callbackValidation || (state.callbackStatus === 'error' ? state.callbackError : undefined);
   const isWaitingForStart = view === 'flow' && !state.url && !state.userCode;
+  const hasExplicitProxy = state.proxyMode === 'explicit' && Boolean(state.proxyDisplayUrl);
+  const handleRetryAction = onRetry ?? onStart;
+  const handleAddAnotherAction = onAddAnother ?? onStart;
+
+  const lockedProxyIndicator = (
+    <div
+      className={[
+        styles.proxyIndicatorBar,
+        hasExplicitProxy ? styles.proxyIndicatorExplicit : '',
+      ]
+        .filter(Boolean)
+        .join(' ')}
+      data-testid="oauth-flow-proxy-indicator"
+    >
+      <IconSatellite size={13} className={styles.proxyIndicatorIcon} aria-hidden="true" />
+      {hasExplicitProxy ? (
+        <>
+          <span className={styles.proxyIndicatorLabel}>{t('auth_login.proxy_locked_label')}</span>
+          <code className={styles.proxyIndicatorUrl}>{state.proxyDisplayUrl}</code>
+          {state.proxyHasCredentials ? (
+            <span className={styles.proxyCredBadge}>
+              <IconKey size={11} aria-hidden="true" />
+              <span>{t('auth_login.proxy_credentials_hidden')}</span>
+            </span>
+          ) : null}
+        </>
+      ) : (
+        <span className={styles.proxyIndicatorLabel}>
+          {t('auth_login.proxy_follow_cpa_badge')}
+        </span>
+      )}
+    </div>
+  );
 
   const modalTitle = (
     <div className={styles.dialogHeader}>
@@ -232,12 +272,14 @@ export function OAuthFlowDialog({
             <LoadingSpinner size={24} />
             <div className={styles.dialogStateTitle}>{t('auth_login.starting_auth')}</div>
             <p className={styles.dialogStateHint}>{hint}</p>
+            {hasExplicitProxy ? lockedProxyIndicator : null}
           </div>
         )}
 
         {view === 'flow' && !isWaitingForStart && (
           <div className={styles.flowSteps}>
             <p className={styles.flowHint}>{hint}</p>
+            {lockedProxyIndicator}
 
             {/* Step 1: Open Authorization URL */}
             {state.url && (
@@ -292,7 +334,7 @@ export function OAuthFlowDialog({
                   <Button
                     variant="secondary"
                     size="sm"
-                    onClick={onStart}
+                    onClick={handleRetryAction}
                     disabled={!connected || Boolean(state.cancelling) || isDevinActive}
                     title={isDevinActive ? t('auth_login.devin_cancel_before_restart') : undefined}
                   >
@@ -300,6 +342,16 @@ export function OAuthFlowDialog({
                     <span>{t('auth_login.regenerate_link')}</span>
                   </Button>
                 </div>
+
+                {hasExplicitProxy ? (
+                  <p
+                    className={styles.browserNetworkHint}
+                    data-testid="oauth-flow-browser-network-hint"
+                  >
+                    <IconInfo size={13} aria-hidden="true" />
+                    <span>{t('auth_login.proxy_browser_network_hint')}</span>
+                  </p>
+                ) : null}
               </div>
             )}
 
@@ -447,6 +499,56 @@ export function OAuthFlowDialog({
                 ? t('auth_login.reauth_completed_hint')
                 : t('auth_login.oauth_completed_hint')}
             </p>
+            {state.proxyReadback ? (
+              <div
+                className={[
+                  styles.proxyReadbackCard,
+                  state.proxyReadback.status === 'confirmed'
+                    ? styles.proxyReadbackConfirmed
+                    : state.proxyReadback.status === 'mismatch'
+                      ? styles.proxyReadbackMismatch
+                      : styles.proxyReadbackPending,
+                ]
+                  .filter(Boolean)
+                  .join(' ')}
+                data-testid="oauth-flow-proxy-readback"
+                data-readback-status={state.proxyReadback.status}
+              >
+                {state.proxyReadback.status === 'checking' ? (
+                  <>
+                    <LoadingSpinner size={13} />
+                    <span>{t('auth_login.proxy_readback_checking')}</span>
+                  </>
+                ) : state.proxyReadback.status === 'confirmed' ? (
+                  <>
+                    <IconCheck size={14} aria-hidden="true" />
+                    <span>
+                      {state.proxyReadback.actualMode === 'explicit'
+                        ? t('auth_login.proxy_readback_confirmed_explicit', {
+                            proxy: state.proxyReadback.actualDisplayUrl || state.proxyDisplayUrl || '',
+                          })
+                        : t('auth_login.proxy_readback_confirmed_follow_cpa')}
+                    </span>
+                  </>
+                ) : state.proxyReadback.status === 'mismatch' ? (
+                  <>
+                    <IconInfo size={14} aria-hidden="true" />
+                    <span>
+                      {state.proxyReadback.actualMode === 'explicit'
+                        ? t('auth_login.proxy_readback_mismatch_explicit', {
+                            proxy: state.proxyReadback.actualDisplayUrl || '',
+                          })
+                        : t('auth_login.proxy_readback_mismatch_follow_cpa')}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <IconInfo size={14} aria-hidden="true" />
+                    <span>{t('auth_login.proxy_readback_unconfirmed')}</span>
+                  </>
+                )}
+              </div>
+            ) : null}
             <div className={styles.dialogStateActions}>
               <Button
                 variant="primary"
@@ -457,7 +559,12 @@ export function OAuthFlowDialog({
                   ? t('auth_login.return_to_accounts')
                   : t('auth_login.view_credentials')}
               </Button>
-              <Button variant="secondary" size="sm" onClick={onStart} disabled={!connected}>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={handleAddAnotherAction}
+                disabled={!connected}
+              >
                 {t('auth_login.login_another_account')}
               </Button>
             </div>
@@ -472,12 +579,30 @@ export function OAuthFlowDialog({
             <div className={styles.dialogStateTitle}>
               {providerText(card.id, 'oauth_status_error')}
             </div>
+            {hasExplicitProxy ? lockedProxyIndicator : null}
             {state.error && <p className={styles.dialogErrorDetail}>{state.error}</p>}
             <div className={styles.dialogStateActions}>
-              <Button variant="primary" size="sm" onClick={onStart} disabled={!connected}>
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={handleRetryAction}
+                disabled={!connected}
+              >
                 <IconRefreshCw size={14} />
                 <span>{t('auth_login.retry_login')}</span>
               </Button>
+              {onChangeProxy ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={onChangeProxy}
+                  disabled={!connected}
+                  data-testid="oauth-flow-change-proxy-button"
+                >
+                  <IconSatellite size={14} />
+                  <span>{t('auth_login.proxy_change_button')}</span>
+                </Button>
+              ) : null}
               <Button variant="secondary" size="sm" onClick={onClose}>
                 {t('common.close')}
               </Button>

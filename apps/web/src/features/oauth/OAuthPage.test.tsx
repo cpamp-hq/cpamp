@@ -49,6 +49,7 @@ const { pageMocks } = vi.hoisted(() => {
       siwcCallback: vi.fn(),
       siwcCancel: vi.fn(),
       authFilesList: vi.fn(),
+      authFilesDownloadText: vi.fn(),
       pluginsList: vi.fn(),
       catalogPlugins: [] as PluginListEntry[],
       catalogManifests: {} as Record<string, Record<string, unknown>>,
@@ -198,6 +199,7 @@ vi.mock('@/services/api', () => ({
   },
   authFilesApi: {
     list: pageMocks.authFilesList,
+    downloadText: pageMocks.authFilesDownloadText,
   },
   pluginsApi: {
     list: pageMocks.pluginsList,
@@ -207,6 +209,7 @@ vi.mock('@/services/api', () => ({
 vi.mock('@/services/api/authFiles', () => ({
   authFilesApi: {
     list: pageMocks.authFilesList,
+    downloadText: pageMocks.authFilesDownloadText,
   },
 }));
 
@@ -335,6 +338,8 @@ describe('OAuthPage request lifecycle and refactored flows', () => {
     );
     pageMocks.authFilesList.mockReset();
     pageMocks.authFilesList.mockResolvedValue({ files: [] });
+    pageMocks.authFilesDownloadText.mockReset();
+    pageMocks.authFilesDownloadText.mockRejectedValue(new Error('not configured'));
     pageMocks.pluginsList.mockReset();
     pageMocks.pluginsList.mockResolvedValue({ plugins: [] });
     pageMocks.catalogPlugins = [];
@@ -1515,6 +1520,665 @@ describe('OAuthPage request lifecycle and refactored flows', () => {
       await Promise.resolve();
     });
     expect(scrollIntoView).toHaveBeenCalledTimes(1);
+  });
+
+  it('supports per-attempt OAuth proxy via sibling button without browser storage writes, preserves on retry, clears on cancel/exit/success/add-another, and confirms readback', async () => {
+    const localStorageSet = vi.fn();
+    const sessionStorageSet = vi.fn();
+    const currentWindow = globalThis.window as unknown as Record<string, unknown>;
+    vi.stubGlobal('window', {
+      ...currentWindow,
+      localStorage: {
+        getItem: vi.fn(() => null),
+        setItem: localStorageSet,
+        removeItem: vi.fn(),
+      },
+      sessionStorage: {
+        getItem: vi.fn(() => null),
+        setItem: sessionStorageSet,
+        removeItem: vi.fn(),
+      },
+    });
+    vi.stubGlobal('localStorage', {
+      getItem: vi.fn(() => null),
+      setItem: localStorageSet,
+      removeItem: vi.fn(),
+    });
+    vi.stubGlobal('sessionStorage', {
+      getItem: vi.fn(() => null),
+      setItem: sessionStorageSet,
+      removeItem: vi.fn(),
+    });
+
+    const rawProxy = 'socks5://alice:super-secret@hk.proxy.example:1080';
+    const existingCodex = {
+      name: 'codex-existing.json',
+      provider: 'codex',
+      account: 'existing@example.com',
+      authIndex: 'idx-existing',
+    };
+    const newCodex = {
+      name: 'codex-new.json',
+      provider: 'codex',
+      account: 'new@example.com',
+      authIndex: 'idx-new',
+    };
+
+    pageMocks.authFilesList
+      .mockResolvedValueOnce({ files: [existingCodex] }) // 1st start (fails)
+      .mockResolvedValueOnce({ files: [existingCodex] }) // retry (succeeds)
+      .mockResolvedValueOnce({ files: [existingCodex, newCodex] }) // post-auth readback
+      .mockResolvedValueOnce({ files: [existingCodex, newCodex] }); // add another
+    pageMocks.authFilesDownloadText.mockResolvedValueOnce(
+      JSON.stringify({ email: 'new@example.com', proxy_url: rawProxy })
+    );
+    pageMocks.startAuth
+      .mockRejectedValueOnce(new Error(`dial ${rawProxy} refused`))
+      .mockResolvedValueOnce({ url: 'https://auth.openai.com/oauth/authorize', state: 'st-proxy-1' })
+      .mockResolvedValueOnce({ url: 'https://auth.openai.com/oauth/authorize', state: 'st-plain-2' });
+    pageMocks.getAuthStatus.mockResolvedValueOnce({ status: 'ok' });
+
+    await act(async () => {
+      renderer = create(<OAuthPage />);
+      await Promise.resolve();
+    });
+
+    // Sibling proxy trigger must NOT be nested inside the main launch button
+    const mainButton = findTileButton(renderer!, 'Codex');
+    const proxyTrigger = renderer!.root.findByProps({
+      'data-testid': 'oauth-proxy-trigger-codex',
+    });
+    expect(mainButton.findAllByProps({ 'data-testid': 'oauth-proxy-trigger-codex' })).toHaveLength(
+      0
+    );
+
+    // Open proxy dialog and cancel -> MUST NOT call startAuth
+    await act(async () => {
+      proxyTrigger.props.onClick();
+    });
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'oauth-proxy-cancel-button' }).props.onClick();
+    });
+    expect(pageMocks.startAuth).not.toHaveBeenCalled();
+
+    // Open proxy dialog, enter authenticated proxy, and launch
+    await act(async () => {
+      proxyTrigger.props.onClick();
+    });
+    await act(async () => {
+      renderer!.root
+        .findByProps({ 'data-testid': 'oauth-proxy-input' })
+        .props.onChange({ target: { value: rawProxy } });
+    });
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'oauth-proxy-start-button' }).props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(pageMocks.startAuth).toHaveBeenNthCalledWith(
+      1,
+      'codex',
+      { apiBase: 'http://cpa-a.local:8317', managementKey: 'manager-key' },
+      expect.any(AbortSignal),
+      { proxyUrl: rawProxy }
+    );
+    // Error UI and notifications must never expose raw credentials or arbitrary response prose
+    const failedText = readText(renderer!.toJSON());
+    expect(failedText).toContain('socks5://hk.proxy.example:1080');
+    expect(failedText).toContain('auth_login.proxy_auth_error_masked');
+    expect(failedText).not.toContain('super-secret');
+    expect(failedText).not.toContain('refused');
+    expect(pageMocks.showNotification).toHaveBeenCalledWith(
+      expect.stringContaining('auth_login.proxy_auth_error_masked'),
+      'error'
+    );
+    expect(pageMocks.showNotification).not.toHaveBeenCalledWith(
+      expect.stringContaining('super-secret'),
+      expect.anything()
+    );
+
+    // Retry on failed attempt preserves the exact per-attempt proxy
+    await act(async () => {
+      findButtonByText(renderer!, 'auth_login.retry_login').props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(pageMocks.startAuth).toHaveBeenNthCalledWith(
+      2,
+      'codex',
+      { apiBase: 'http://cpa-a.local:8317', managementKey: 'manager-key' },
+      expect.any(AbortSignal),
+      { proxyUrl: rawProxy }
+    );
+
+    // Waiting dialog displays masked proxy and browser network reminder, never plaintext password
+    const waitingText = readText(renderer!.toJSON());
+    expect(waitingText).toContain('socks5://hk.proxy.example:1080');
+    expect(waitingText).toContain('auth_login.proxy_browser_network_hint');
+    expect(waitingText).not.toContain('super-secret');
+
+    // Complete auth -> deterministic readback confirms binding
+    await act(async () => {
+      pageMocks.scheduledPolls[pageMocks.scheduledPolls.length - 1]();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(pageMocks.authFilesDownloadText).toHaveBeenCalledWith('codex-new.json', {
+      apiBase: 'http://cpa-a.local:8317',
+      managementKey: 'manager-key',
+    });
+    const readback = renderer!.root.findByProps({ 'data-testid': 'oauth-flow-proxy-readback' });
+    expect(readback.props['data-readback-status']).toBe('confirmed');
+    const successText = readText(renderer!.toJSON());
+    expect(successText).toContain('auth_login.proxy_readback_confirmed_explicit');
+    expect(successText).not.toContain('super-secret');
+
+    // "Log in another account" clears ephemeral proxy and launches proxy-less GET (3 args)
+    await act(async () => {
+      findButtonByText(renderer!, 'auth_login.login_another_account').props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(pageMocks.startAuth).toHaveBeenNthCalledWith(
+      3,
+      'codex',
+      { apiBase: 'http://cpa-a.local:8317', managementKey: 'manager-key' },
+      expect.any(AbortSignal)
+    );
+
+    // Zero browser storage writes containing proxy URL or credentials
+    for (const call of [...localStorageSet.mock.calls, ...sessionStorageSet.mock.calls]) {
+      const serialized = JSON.stringify(call);
+      expect(serialized).not.toContain('hk.proxy.example');
+      expect(serialized).not.toContain('super-secret');
+    }
+  });
+
+  it('reports honest mismatch and unconfirmed readback states without guessing or overwriting, and clears proxy on cancel/exit-failed', async () => {
+    const existing = {
+      name: 'codex-old.json',
+      provider: 'codex',
+      account: 'old@example.com',
+      authIndex: 'idx-old',
+    };
+    const newOne = {
+      name: 'codex-1.json',
+      provider: 'codex',
+      account: 'one@example.com',
+      authIndex: 'idx-1',
+    };
+    const newTwo = {
+      name: 'codex-2.json',
+      provider: 'codex',
+      account: 'two@example.com',
+      authIndex: 'idx-2',
+    };
+
+    // Case 1: Mismatch (expected explicit proxy, saved credential has empty proxy_url)
+    pageMocks.authFilesList
+      .mockResolvedValueOnce({ files: [existing] })
+      .mockResolvedValueOnce({ files: [existing, newOne] })
+      // Case 2: Ambiguous (2 new files -> unconfirmed, never guesses)
+      .mockResolvedValueOnce({ files: [existing] })
+      .mockResolvedValueOnce({ files: [existing, newOne, newTwo] })
+      // Case 3: Failed -> exit clears proxy
+      .mockResolvedValueOnce({ files: [existing] })
+      .mockResolvedValueOnce({ files: [existing] });
+
+    pageMocks.authFilesDownloadText.mockResolvedValueOnce(
+      JSON.stringify({ email: 'one@example.com' })
+    );
+    pageMocks.startAuth
+      .mockResolvedValueOnce({ url: 'https://auth.openai.com/oauth/authorize', state: 'st-mismatch' })
+      .mockResolvedValueOnce({ url: 'https://auth.openai.com/oauth/authorize', state: 'st-ambig' })
+      .mockRejectedValueOnce(new Error('proxy down'))
+      .mockResolvedValueOnce({ url: 'https://auth.openai.com/oauth/authorize', state: 'st-clean' });
+    pageMocks.getAuthStatus
+      .mockResolvedValueOnce({ status: 'ok' })
+      .mockResolvedValueOnce({ status: 'ok' });
+
+    await act(async () => {
+      renderer = create(<OAuthPage />);
+      await Promise.resolve();
+    });
+
+    // Launch with proxy -> mismatch readback
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'oauth-proxy-trigger-codex' }).props.onClick();
+    });
+    await act(async () => {
+      renderer!.root
+        .findByProps({ 'data-testid': 'oauth-proxy-input' })
+        .props.onChange({ target: { value: 'http://hk.proxy.example:8080' } });
+    });
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'oauth-proxy-start-button' }).props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      pageMocks.scheduledPolls[pageMocks.scheduledPolls.length - 1]();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'oauth-flow-proxy-readback' }).props[
+        'data-readback-status'
+      ]
+    ).toBe('mismatch');
+
+    // Launch second attempt -> 2 new files -> unconfirmed (does not call downloadText)
+    await act(async () => {
+      findButtonByText(renderer!, 'auth_login.login_another_account').props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      pageMocks.scheduledPolls[pageMocks.scheduledPolls.length - 1]();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'oauth-flow-proxy-readback' }).props[
+        'data-readback-status'
+      ]
+    ).toBe('unconfirmed');
+    expect(pageMocks.authFilesDownloadText).toHaveBeenCalledTimes(1);
+
+    // Close success dialog
+    const successModal = renderer!.root.findByProps({ 'data-testid': 'modal' }).parent;
+    await act(async () => {
+      successModal?.props.onClose();
+    });
+
+    // Start with proxy that fails -> close failed dialog -> ephemeral proxy cleared
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'oauth-proxy-trigger-codex' }).props.onClick();
+    });
+    await act(async () => {
+      renderer!.root
+        .findByProps({ 'data-testid': 'oauth-proxy-input' })
+        .props.onChange({ target: { value: 'http://bad.proxy.example:8080' } });
+    });
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'oauth-proxy-start-button' }).props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const failedModal = renderer!.root.findByProps({ 'data-testid': 'modal' }).parent;
+    await act(async () => {
+      failedModal?.props.onClose();
+    });
+
+    // Next click on tile starts clean without leftover proxy
+    await act(async () => {
+      findTileButton(renderer!, 'Codex').props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(pageMocks.startAuth).toHaveBeenLastCalledWith(
+      'codex',
+      { apiBase: 'http://cpa-a.local:8317', managementKey: 'manager-key' },
+      expect.any(AbortSignal)
+    );
+  });
+
+  it('preserves explicit proxy on background failure reopen, clears failed attempt on Change Proxy, and invalidates open proxy editor across A -> B -> A connection switches', async () => {
+    const rawProxy = 'socks5://alice:s3cr3t@hk.proxy.example:1080';
+    pageMocks.startAuth.mockResolvedValueOnce({
+      url: 'https://auth.openai.com/oauth/authorize',
+      state: 'st-bg-fail',
+    });
+    pageMocks.getAuthStatus.mockResolvedValueOnce({
+      status: 'error',
+      error: 'upstream rejected s3cr3t',
+    });
+
+    await act(async () => {
+      renderer = create(<OAuthPage />);
+      await Promise.resolve();
+    });
+
+    // Launch with explicit proxy
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'oauth-proxy-trigger-codex' }).props.onClick();
+    });
+    await act(async () => {
+      renderer!.root
+        .findByProps({ 'data-testid': 'oauth-proxy-input' })
+        .props.onChange({ target: { value: rawProxy } });
+    });
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'oauth-proxy-start-button' }).props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Move flow to background before polling fails
+    const waitingModal = renderer!.root.findByProps({ 'data-testid': 'modal' }).parent;
+    await act(async () => {
+      waitingModal?.props.onClose();
+    });
+
+    // Background poll fails -> tile enters failed state with explicit proxy
+    await act(async () => {
+      pageMocks.scheduledPolls[pageMocks.scheduledPolls.length - 1]();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(pageMocks.startAuth).toHaveBeenCalledTimes(1);
+
+    // Clicking the main tile button must reopen the failed receipt WITHOUT silently launching proxy-less startAuth
+    await act(async () => {
+      findTileButton(renderer!, 'Codex').props.onClick();
+      await Promise.resolve();
+    });
+    expect(pageMocks.startAuth).toHaveBeenCalledTimes(1);
+    const failedReceiptText = readText(renderer!.toJSON());
+    expect(failedReceiptText).toContain('socks5://hk.proxy.example:1080');
+    expect(failedReceiptText).not.toContain('s3cr3t');
+
+    // Clicking Change Proxy transfers URL into editor and IMMEDIATELY clears failed attempt
+    await act(async () => {
+      renderer!.root
+        .findByProps({ 'data-testid': 'oauth-flow-change-proxy-button' })
+        .props.onClick();
+    });
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'oauth-proxy-input' }).props.value
+    ).toBe(rawProxy);
+
+    // Switch connection A -> B -> A while editor is open -> editor MUST invalidate and NEVER reopen on A
+    pageMocks.apiBase = 'http://cpa-b.local:8317';
+    pageMocks.managementKey = 'manager-key-b';
+    await act(async () => {
+      renderer!.update(<OAuthPage />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'oauth-proxy-input' })).toHaveLength(0);
+
+    pageMocks.apiBase = 'http://cpa-a.local:8317';
+    pageMocks.managementKey = 'manager-key';
+    await act(async () => {
+      renderer!.update(<OAuthPage />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'oauth-proxy-input' })).toHaveLength(0);
+    // And tile is back to clean idle state (no failed proxy leftover)
+    expect(readText(renderer!.toJSON())).not.toContain('socks5://hk.proxy.example:1080');
+  });
+
+  it('redacts callback & 409-probe errors for credential-bearing proxy attempts and enforces strict readback attribution', async () => {
+    const rawProxy = 'socks5://alice:top-pw@hk.proxy.example:1080';
+    const existing = {
+      name: 'codex-old.json',
+      id: 'codex-old.json',
+      provider: 'codex',
+      account: 'old@example.com',
+      authIndex: 'idx-old',
+      updated_at: '2026-12-29T00:00:00Z',
+    };
+    const existingMutated = {
+      ...existing,
+      updated_at: '2026-12-29T00:05:00Z',
+    };
+    const concurrentNew = {
+      name: 'codex-other.json',
+      id: 'codex-other.json',
+      provider: 'codex',
+      account: 'other@example.com',
+      authIndex: 'idx-other',
+    };
+    const runtimeOnlyNew = {
+      name: 'codex-runtime.json',
+      id: 'codex-runtime.json',
+      provider: 'codex',
+      account: 'rt@example.com',
+      authIndex: 'idx-rt',
+      runtime_only: true,
+    };
+
+    // Attempt 1: callback failure + 409 probe failure redact credentials, then authoritative auth_id readback skips runtime_only download
+    pageMocks.authFilesList
+      .mockResolvedValueOnce({ files: [existing] }) // start 1 baseline
+      .mockResolvedValueOnce({ files: [existing, runtimeOnlyNew] }) // readback 1 (auth_id -> runtime_only)
+      .mockResolvedValueOnce({ files: [existing] }) // start 2 baseline
+      .mockResolvedValueOnce({ files: [existingMutated, concurrentNew] }); // readback 2 (no auth_id, concurrent update -> unconfirmed)
+    pageMocks.startAuth
+      .mockResolvedValueOnce({ url: 'https://auth.openai.com/oauth/authorize', state: 'st-cb-1' })
+      .mockResolvedValueOnce({ url: 'https://auth.openai.com/oauth/authorize', state: 'st-conc-2' });
+    pageMocks.submitCallback
+      .mockRejectedValueOnce(Object.assign(new Error('callback failed top-pw'), { status: 502 }))
+      .mockRejectedValueOnce(Object.assign(new Error('conflict top-pw'), { status: 409 }));
+    pageMocks.getAuthStatus
+      .mockRejectedValueOnce(Object.assign(new Error('probe failed top-pw'), { status: 503 }))
+      .mockResolvedValueOnce({ status: 'ok', auth_id: 'codex-runtime.json' })
+      .mockResolvedValueOnce({ status: 'ok' });
+
+    await act(async () => {
+      renderer = create(<OAuthPage />);
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'oauth-proxy-trigger-codex' }).props.onClick();
+    });
+    await act(async () => {
+      renderer!.root
+        .findByProps({ 'data-testid': 'oauth-proxy-input' })
+        .props.onChange({ target: { value: rawProxy } });
+    });
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'oauth-proxy-start-button' }).props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Direct callback failure must hide arbitrary prose / credentials
+    const callbackInput = renderer!.root
+      .findAllByType(Input)
+      .find((node) => node.props.placeholder === 'auth_login.oauth_callback_placeholder')!;
+    await act(async () => {
+      callbackInput.props.onChange({ target: { value: 'http://localhost:1455/callback?code=1' } });
+    });
+    await act(async () => {
+      renderer!.root.findByType('form').props.onSubmit({ preventDefault: vi.fn() });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(readText(renderer!.toJSON())).not.toContain('top-pw');
+    expect(readText(renderer!.toJSON())).toContain('auth_login.proxy_auth_error_masked_detail');
+
+    // 409 probe failure must also hide arbitrary prose / credentials
+    await act(async () => {
+      renderer!.root.findByType('form').props.onSubmit({ preventDefault: vi.fn() });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(readText(renderer!.toJSON())).not.toContain('top-pw');
+    expect(readText(renderer!.toJSON())).toContain('auth_login.proxy_auth_error_masked_detail');
+
+    // Completion with auth_id targeting a runtime_only credential MUST skip downloadText and report unconfirmed
+    await act(async () => {
+      pageMocks.scheduledPolls[pageMocks.scheduledPolls.length - 1]();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(pageMocks.authFilesDownloadText).not.toHaveBeenCalled();
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'oauth-flow-proxy-readback' }).props[
+        'data-readback-status'
+      ]
+    ).toBe('unconfirmed');
+
+    // Second attempt without auth_id: pre-existing credential mutated + another added -> MUST report unconfirmed without downloading
+    await act(async () => {
+      findButtonByText(renderer!, 'auth_login.login_another_account').props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      pageMocks.scheduledPolls[pageMocks.scheduledPolls.length - 1]();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(pageMocks.authFilesDownloadText).not.toHaveBeenCalled();
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'oauth-flow-proxy-readback' }).props[
+        'data-readback-status'
+      ]
+    ).toBe('unconfirmed');
+  });
+
+  it('retires stale failed explicit flow UI across mounted A -> B -> A switches and treats [A] -> [B] baseline deletion as unconfirmed without auth_id', async () => {
+    const rawProxy = 'socks5://alice:s3cr3t@hk.proxy.example:1080';
+    const credA = {
+      name: 'codex-a.json',
+      id: 'codex-a.json',
+      provider: 'codex',
+      account: 'a@example.com',
+      authIndex: 'idx-a',
+    };
+    const credB = {
+      name: 'codex-b.json',
+      id: 'codex-b.json',
+      provider: 'codex',
+      account: 'b@example.com',
+      authIndex: 'idx-b',
+    };
+
+    const credAReusedFilename = {
+      name: 'codex-a.json',
+      id: 'codex-a-v2',
+      provider: 'codex',
+      account: 'a2@example.com',
+      authIndex: 'idx-a-2',
+    };
+
+    pageMocks.authFilesList
+      .mockResolvedValueOnce({ files: [credA] }) // 1st start (fails)
+      .mockResolvedValueOnce({ files: [credA] }) // 2nd start after A -> B -> A
+      .mockResolvedValueOnce({ files: [credB] }) // [A] -> [B] deletion + unrelated add
+      .mockResolvedValueOnce({ files: [credA] }) // 3rd start
+      .mockResolvedValueOnce({ files: [credA, credAReusedFilename] }); // reused physical filename
+    pageMocks.startAuth
+      .mockRejectedValueOnce(new Error('proxy down'))
+      .mockResolvedValueOnce({ url: 'https://auth.openai.com/oauth/authorize', state: 'st-ab' })
+      .mockResolvedValueOnce({ url: 'https://auth.openai.com/oauth/authorize', state: 'st-reuse' });
+    pageMocks.getAuthStatus
+      .mockResolvedValueOnce({ status: 'ok' })
+      .mockResolvedValueOnce({ status: 'ok' });
+
+    await act(async () => {
+      renderer = create(<OAuthPage />);
+      await Promise.resolve();
+    });
+
+    // Trigger failed explicit-proxy flow on A (keep failed receipt open/present — NOT transferred via Change Proxy)
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'oauth-proxy-trigger-codex' }).props.onClick();
+    });
+    await act(async () => {
+      renderer!.root
+        .findByProps({ 'data-testid': 'oauth-proxy-input' })
+        .props.onChange({ target: { value: rawProxy } });
+    });
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'oauth-proxy-start-button' }).props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(readText(renderer!.toJSON())).toContain('socks5://hk.proxy.example:1080');
+
+    // Switch connection A -> B -> A while failed receipt is still present
+    pageMocks.apiBase = 'http://cpa-b.local:8317';
+    pageMocks.managementKey = 'manager-key-b';
+    await act(async () => {
+      renderer!.update(<OAuthPage />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    pageMocks.apiBase = 'http://cpa-a.local:8317';
+    pageMocks.managementKey = 'manager-key';
+    await act(async () => {
+      renderer!.update(<OAuthPage />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Stale failed receipt & explicit proxy MUST NOT resurrect on A
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'modal' })).toHaveLength(0);
+    expect(readText(renderer!.toJSON())).not.toContain('socks5://hk.proxy.example:1080');
+    expect(readText(renderer!.toJSON())).not.toContain('auth_login.tile_status_error');
+
+    // Now test [A] -> [B] baseline deletion without auth_id -> unconfirmed, zero downloadText
+    await act(async () => {
+      findTileButton(renderer!, 'Codex').props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      pageMocks.scheduledPolls[pageMocks.scheduledPolls.length - 1]();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(pageMocks.authFilesDownloadText).not.toHaveBeenCalled();
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'oauth-flow-proxy-readback' }).props[
+        'data-readback-status'
+      ]
+    ).toBe('unconfirmed');
+
+    // Reused physical filename without auth_id MUST also report unconfirmed without downloading
+    await act(async () => {
+      findButtonByText(renderer!, 'auth_login.login_another_account').props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      pageMocks.scheduledPolls[pageMocks.scheduledPolls.length - 1]();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(pageMocks.authFilesDownloadText).not.toHaveBeenCalled();
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'oauth-flow-proxy-readback' }).props[
+        'data-readback-status'
+      ]
+    ).toBe('unconfirmed');
   });
 });
 

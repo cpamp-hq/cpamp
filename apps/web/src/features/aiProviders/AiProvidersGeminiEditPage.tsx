@@ -16,6 +16,13 @@ import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 import { SecondaryScreenShell } from '@/components/common/SecondaryScreenShell';
 import { usePageTransitionLayer } from '@/components/common/PageTransitionLayer';
 import { modelsApi, providersApi } from '@/services/api';
+import {
+  formatSafeProxyError,
+  hasProxyUrlCredentials,
+  isCredentialBearingProxyContext,
+  isSafeProxyFailureError,
+} from '@/utils/proxyDiagnostics';
+import { ProxyUrlLabInput } from '@/features/labs/proxyDirectorySlot';
 import { useAuthStore, useConfigStore, useNotificationStore } from '@/stores';
 import {
   coolingPolicyFromOverride,
@@ -375,12 +382,18 @@ export function AiProvidersGeminiEditPage() {
     setModelDiscoveryFetching(true);
     setModelDiscoveryError('');
     const headerObject = buildHeaderObject(form.headers);
+    const authIndex = normalizeAuthIndex(form.authIndex) ?? undefined;
+    const usesCredentialProxy = isCredentialBearingProxyContext(
+      form.proxyUrl,
+      authIndex ? initialData?.proxyUrl : undefined,
+      config?.proxyUrl
+    );
     try {
       const list = await modelsApi.fetchGeminiModelsViaApiCall(
         form.baseUrl ?? '',
         form.apiKey.trim() || undefined,
         headerObject,
-        normalizeAuthIndex(form.authIndex) ?? undefined,
+        authIndex,
         form.proxyUrl
       );
       if (!isCurrentDiscovery()) return;
@@ -389,24 +402,43 @@ export function AiProvidersGeminiEditPage() {
     } catch (err: unknown) {
       if (!isCurrentDiscovery()) return;
 
-      const message = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
-      const hasCustomXGoogApiKey = Object.keys(headerObject).some(
-        (key) => key.toLowerCase() === 'x-goog-api-key'
-      );
-      const hasAuthorization = Object.keys(headerObject).some(
-        (key) => key.toLowerCase() === 'authorization'
-      );
-      const shouldAttachDiag = message.toLowerCase().includes('api key') || message.includes('401');
-      const diag = shouldAttachDiag
-        ? ` [diag: apiKeyField=${form.apiKey.trim() ? 'yes' : 'no'}, customXGoogApiKey=${
-            hasCustomXGoogApiKey ? 'yes' : 'no'
-          }, customAuthorization=${hasAuthorization ? 'yes' : 'no'}]`
-        : '';
-      setModelDiscoveryError(`${t('ai_providers.gemini_models_fetch_error')}: ${message}${diag}`);
+      if (usesCredentialProxy || isSafeProxyFailureError(err)) {
+        setModelDiscoveryError(
+          `${t('ai_providers.gemini_models_fetch_error')}: ${formatSafeProxyError(
+            err,
+            t('common.unknown_error')
+          )}`
+        );
+      } else {
+        const message = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+        const hasCustomXGoogApiKey = Object.keys(headerObject).some(
+          (key) => key.toLowerCase() === 'x-goog-api-key'
+        );
+        const hasAuthorization = Object.keys(headerObject).some(
+          (key) => key.toLowerCase() === 'authorization'
+        );
+        const shouldAttachDiag = message.toLowerCase().includes('api key') || message.includes('401');
+        const diag = shouldAttachDiag
+          ? ` [diag: apiKeyField=${form.apiKey.trim() ? 'yes' : 'no'}, customXGoogApiKey=${
+              hasCustomXGoogApiKey ? 'yes' : 'no'
+            }, customAuthorization=${hasAuthorization ? 'yes' : 'no'}]`
+          : '';
+        setModelDiscoveryError(`${t('ai_providers.gemini_models_fetch_error')}: ${message}${diag}`);
+      }
     } finally {
       if (isCurrentDiscovery()) setModelDiscoveryFetching(false);
     }
-  }, [discoveryScope, form.apiKey, form.authIndex, form.baseUrl, form.headers, form.proxyUrl, t]);
+  }, [
+    config?.proxyUrl,
+    discoveryScope,
+    form.apiKey,
+    form.authIndex,
+    form.baseUrl,
+    form.headers,
+    form.proxyUrl,
+    initialData?.proxyUrl,
+    t,
+  ]);
 
   useEffect(() => {
     if (!modelDiscoveryOpen) {
@@ -603,7 +635,9 @@ export function AiProvidersGeminiEditPage() {
       setBaseline(buildGeminiBaseline(form));
       handleBack();
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : '';
+      const message = hasProxyUrlCredentials(form.proxyUrl)
+        ? formatSafeProxyError(err, t('common.unknown_error'))
+        : err instanceof Error ? err.message : '';
       setError(message);
       showNotification(`${t('notification.update_failed')}: ${message}`, 'error');
     } finally {
@@ -721,12 +755,16 @@ export function AiProvidersGeminiEditPage() {
               onChange={(e) => setForm((prev) => ({ ...prev, baseUrl: e.target.value }))}
               disabled={disableControls || saving}
             />
-            <Input
+            <ProxyUrlLabInput
+              allowCredentials
+              allowEmptyGlobalFallback
+              instanceKey={String(editIndex ?? 'new')}
+              active={isCurrentLayer}
               label={t('ai_providers.gemini_add_modal_proxy_label')}
               placeholder={t('ai_providers.gemini_add_modal_proxy_placeholder')}
               value={form.proxyUrl ?? ''}
-              onChange={(e) => setForm((prev) => ({ ...prev, proxyUrl: e.target.value }))}
-              hint={t('ai_providers.model_discovery_proxy_version_hint')}
+              onChange={(value) => setForm((prev) => ({ ...prev, proxyUrl: value }))}
+              helperText={t('ai_providers.model_discovery_proxy_version_hint')}
               disabled={disableControls || saving}
             />
             <HeaderInputList

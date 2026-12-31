@@ -13,6 +13,7 @@ import {
 import { maskApiKey } from '@/utils/format';
 import { buildHeaderObject } from '@/utils/headers';
 import { hasOpenAIKeyEntryConfiguration } from '@/utils/openAIKeyEntries';
+import { hasProxyUrlCredentials } from '@/utils/proxyDiagnostics';
 import { ProviderFailurePopover } from '../ProviderFailurePopover';
 import {
   formatCompactTimestamp,
@@ -306,9 +307,13 @@ export function ProviderConnectivityTab({
       : form.authIndex.trim()
         ? `#${form.authIndex.trim()}`
         : t('ai_providers.overview_keyless_entry', { defaultValue: '无静态密钥' });
-    const proxySummary = form.proxyUrl.trim()
-      ? `${t('ai_providers.proxy_configured', { defaultValue: '已配代理' })} (${form.proxyUrl.trim()})`
-      : t('ai_providers.connectivity_direct_upstream', { defaultValue: '直连上游' });
+  const trimmedFormProxyUrl = form.proxyUrl.trim();
+  const proxyConfiguredLabel = t('ai_providers.proxy_configured', { defaultValue: '已配代理' });
+  const proxySummary = trimmedFormProxyUrl
+    ? hasProxyUrlCredentials(trimmedFormProxyUrl)
+      ? proxyConfiguredLabel
+      : `${proxyConfiguredLabel} (${trimmedFormProxyUrl})`
+    : t('ai_providers.connectivity_direct_upstream', { defaultValue: '直连上游' });
     const parts = [authSummary, proxySummary];
     if (activeKind === 'claude' && form.cloak) {
       parts.push(
@@ -768,7 +773,14 @@ export function ProviderConnectivityTab({
                               })}
                         </code>
                         {entry.proxyUrl?.trim() && (
-                          <span className={styles.officialBadge} title={entry.proxyUrl.trim()}>
+                          <span
+                            className={styles.officialBadge}
+                            title={
+                              hasProxyUrlCredentials(entry.proxyUrl)
+                                ? undefined
+                                : entry.proxyUrl.trim()
+                            }
+                          >
                             {t('ai_providers.proxy_configured', { defaultValue: '已配代理' })}
                           </span>
                         )}

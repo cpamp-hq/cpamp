@@ -305,4 +305,136 @@ describe('oauthApi v8-first + v0 fallback', () => {
       );
     }
   });
+
+  it('uses POST /oauth/auth-url with JSON proxy_url when proxyUrl is provided and never falls back to v0', async () => {
+    const controller = new AbortController();
+    const requestScope = {
+      apiBase: 'http://cpa-v8.local:8317',
+      managementKey: 'v8-secret',
+    };
+
+    mocks.post
+      .mockResolvedValueOnce({ url: 'https://auth.example/codex', state: 'st-codex-proxy' })
+      .mockResolvedValueOnce({ url: 'https://auth.example/claude', state: 'st-claude-proxy' })
+      .mockResolvedValueOnce({
+        url: 'https://kimi.com/device',
+        state: 'st-kimi-proxy',
+        user_code: 'ABCD-1234',
+        flow: 'device',
+      })
+      .mockResolvedValueOnce({ url: 'https://auth.example/plugin', state: 'st-plugin-proxy' });
+
+    await expect(
+      oauthApi.startAuth('codex', requestScope, controller.signal, {
+        proxyUrl: '  socks5://alice:secret@hk.proxy.example:1080  ',
+      })
+    ).resolves.toEqual({
+      url: 'https://auth.example/codex',
+      state: 'st-codex-proxy',
+    });
+
+    await oauthApi.startAuth('anthropic', undefined, undefined, {
+      proxyUrl: 'http://jp.proxy.example:8080',
+    });
+    await oauthApi.startAuth('kimi', undefined, undefined, {
+      proxyUrl: 'http://sg.proxy.example:8080',
+    });
+    await oauthApi.startAuth('sample-provider', undefined, undefined, {
+      proxyUrl: 'https://eu.proxy.example:8443',
+    });
+
+    expect(mocks.get).not.toHaveBeenCalled();
+    expect(mocks.post).toHaveBeenNthCalledWith(
+      1,
+      '/oauth/auth-url',
+      {
+        provider: 'codex',
+        proxy_url: 'socks5://alice:secret@hk.proxy.example:1080',
+        is_webui: true,
+      },
+      {
+        baseURL: 'http://cpa-v8.local:8317/v8/management',
+        headers: { Authorization: 'Bearer v8-secret' },
+        cpampScopedRequest: true,
+        cpampV8Namespace: true,
+        signal: controller.signal,
+      }
+    );
+    expect(mocks.post).toHaveBeenNthCalledWith(
+      2,
+      '/oauth/auth-url',
+      {
+        provider: 'claude',
+        proxy_url: 'http://jp.proxy.example:8080',
+        is_webui: true,
+      },
+      { cpampV8Namespace: true }
+    );
+    expect(mocks.post).toHaveBeenNthCalledWith(
+      3,
+      '/oauth/auth-url',
+      {
+        provider: 'kimi',
+        proxy_url: 'http://sg.proxy.example:8080',
+      },
+      { cpampV8Namespace: true }
+    );
+    expect(mocks.post).toHaveBeenNthCalledWith(
+      4,
+      '/oauth/auth-url',
+      {
+        provider: 'sample-provider',
+        proxy_url: 'https://eu.proxy.example:8443',
+      },
+      { cpampV8Namespace: true }
+    );
+  });
+
+  it('propagates 404/405/error on proxy POST without falling back to v0 or proxy-less GET', async () => {
+    for (const status of [404, 405, 400, 500]) {
+      const error = Object.assign(new Error(`HTTP ${status}`), { status });
+      mocks.post.mockRejectedValueOnce(error);
+
+      await expect(
+        oauthApi.startAuth('codex', undefined, undefined, {
+          proxyUrl: 'http://hk.proxy.example:8080',
+        })
+      ).rejects.toBe(error);
+    }
+
+    expect(mocks.post).toHaveBeenCalledTimes(4);
+    expect(mocks.get).not.toHaveBeenCalled();
+  });
+
+  it('keeps GET + v0 fallback when proxyUrl is omitted or blank whitespace', async () => {
+    mocks.get
+      .mockRejectedValueOnce(Object.assign(new Error('Not Found'), { status: 404 }))
+      .mockResolvedValueOnce({ url: 'https://auth.example/codex-v0', state: 'st-v0' });
+
+    await expect(
+      oauthApi.startAuth('codex', undefined, undefined, { proxyUrl: '   ' })
+    ).resolves.toEqual({
+      url: 'https://auth.example/codex-v0',
+      state: 'st-v0',
+    });
+
+    expect(mocks.post).not.toHaveBeenCalled();
+    expect(mocks.get).toHaveBeenNthCalledWith(1, '/oauth/auth-url', {
+      cpampV8Namespace: true,
+      params: { provider: 'codex', is_webui: true },
+    });
+    expect(mocks.get).toHaveBeenNthCalledWith(2, '/codex-auth-url', {
+      params: { is_webui: true },
+    });
+  });
+
+  it('rejects unsafe authorization URLs returned from proxy POST startAuth', async () => {
+    mocks.post.mockResolvedValueOnce({ url: 'javascript:alert(1)', state: 'st-bad' });
+
+    await expect(
+      oauthApi.startAuth('codex', undefined, undefined, {
+        proxyUrl: 'http://hk.proxy.example:8080',
+      })
+    ).rejects.toThrow('Invalid OAuth authorization URL');
+  });
 });

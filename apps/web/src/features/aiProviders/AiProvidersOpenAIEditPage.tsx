@@ -18,6 +18,14 @@ import { useEdgeSwipeBack } from '@/hooks/useEdgeSwipeBack';
 import type { AxiosRequestConfig } from 'axios';
 import { useAuthStore, useNotificationStore } from '@/stores';
 import { apiCallApi, getApiCallErrorDetails } from '@/services/api';
+import {
+  createSafeProxyError,
+  formatSafeProxyError,
+  isCredentialBearingProxyContext,
+  isSafeProxyFailureError,
+  isTimeoutErrorCode,
+} from '@/utils/proxyDiagnostics';
+import { ProxyUrlLabSlot } from '@/features/labs/proxyDirectorySlot';
 import { apiClient, createScopedApiRequestConfig } from '@/services/api/client';
 import { normalizeAuthIndex } from '@/utils/authIndex';
 import { requestOpenAIConnectivityTest } from '@/utils/openAIConnectivityTest';
@@ -92,6 +100,8 @@ export function AiProvidersOpenAIEditPage() {
     availableModels,
     handleBack,
     handleSave,
+    globalProxyUrl,
+    resolveSavedProxyUrl,
   } = useOutletContext<OpenAIEditOutletContext>();
 
   const title = hasIndexParam
@@ -102,6 +112,8 @@ export function AiProvidersOpenAIEditPage() {
   const isCurrentLayer = pageTransitionLayer ? pageTransitionLayer.isCurrentLayer : true;
   const swipeRef = useEdgeSwipeBack({ onBack: handleBack });
   const [isTestingKeys, setIsTestingKeys] = useState(false);
+  // An in-flight selection belongs to the original row, not its former index.
+  const [proxySlotGeneration, setProxySlotGeneration] = useState(0);
   const authApiBase = useAuthStore((state) => state?.apiBase ?? '');
   const authManagementKey = useAuthStore((state) => state?.managementKey ?? '');
   const authConnectionStatus = useAuthStore((state) => state?.connectionStatus ?? 'disconnected');
@@ -340,6 +352,11 @@ export function AiProvidersOpenAIEditPage() {
             }
           : { timeout: OPENAI_TEST_TIMEOUT_MS };
 
+      const usesCredentialProxy = isCredentialBearingProxyContext(
+        keyEntry.proxyUrl,
+        keyAuthIndex ? resolveSavedProxyUrl?.(keyAuthIndex) : undefined,
+        globalProxyUrl
+      );
       try {
         const result = await requestOpenAIConnectivityTest(
           async (payload, config) => {
@@ -364,6 +381,9 @@ export function AiProvidersOpenAIEditPage() {
         }
 
         if (result.statusCode < 200 || result.statusCode >= 300) {
+          if (usesCredentialProxy) {
+            throw createSafeProxyError({ status: result.statusCode });
+          }
           throw new Error(getApiCallErrorDetails(result));
         }
 
@@ -373,19 +393,26 @@ export function AiProvidersOpenAIEditPage() {
         if (err instanceof StaleConnectivityTestError || !isConnectivitySessionCurrent(session)) {
           return false;
         }
-        const message = getErrorMessage(err);
-        const errorCode =
-          typeof err === 'object' &&
-          err !== null &&
-          'code' in err &&
-          err.code !== undefined &&
-          err.code !== null
-            ? String(err.code)
-            : '';
-        const isTimeout = errorCode === 'ECONNABORTED' || message.toLowerCase().includes('timeout');
-        const errorMessage = isTimeout
-          ? t('ai_providers.openai_test_timeout', { seconds: OPENAI_TEST_TIMEOUT_MS / 1000 })
-          : message;
+        let errorMessage: string;
+        if (usesCredentialProxy || isSafeProxyFailureError(err)) {
+          errorMessage = isTimeoutErrorCode(err)
+            ? t('ai_providers.openai_test_timeout', { seconds: OPENAI_TEST_TIMEOUT_MS / 1000 })
+            : formatSafeProxyError(err, t('ai_providers.openai_test_failed'));
+        } else {
+          const message = getErrorMessage(err);
+          const errorCode =
+            typeof err === 'object' &&
+            err !== null &&
+            'code' in err &&
+            err.code !== undefined &&
+            err.code !== null
+              ? String(err.code)
+              : '';
+          const isTimeout = errorCode === 'ECONNABORTED' || message.toLowerCase().includes('timeout');
+          errorMessage = isTimeout
+            ? t('ai_providers.openai_test_timeout', { seconds: OPENAI_TEST_TIMEOUT_MS / 1000 })
+            : message;
+        }
         setDraftKeyTestStatus(keyIndex, { status: 'error', message: errorMessage });
         return false;
       }
@@ -398,7 +425,9 @@ export function AiProvidersOpenAIEditPage() {
       form.apiKeyEntries,
       form.baseUrl,
       form.headers,
+      globalProxyUrl,
       isConnectivitySessionCurrent,
+      resolveSavedProxyUrl,
       setDraftKeyTestStatus,
       showNotification,
       t,
@@ -546,6 +575,7 @@ export function AiProvidersOpenAIEditPage() {
     };
 
     const removeEntry = (idx: number) => {
+      setProxySlotGeneration((value) => value + 1);
       const next = list.filter((_, i) => i !== idx);
       setForm((prev) => ({
         ...prev,
@@ -650,13 +680,26 @@ export function AiProvidersOpenAIEditPage() {
 
                 {/* Proxy 输入框 */}
                 <div className={styles.keyTableColProxy}>
-                  <input
-                    type="text"
+                  <ProxyUrlLabSlot
+                    instanceKey={`${editIndex ?? 'new'}:${proxySlotGeneration}`}
+                    active={isCurrentLayer}
+                    allowCredentials
+                    allowEmptyGlobalFallback
+                    label={`${t('common.proxy_url')} ${index + 1}`}
                     value={entry.proxyUrl ?? ''}
-                    onChange={(e) => updateEntry(index, 'proxyUrl', e.target.value)}
+                    onChange={(value) => updateEntry(index, 'proxyUrl', value)}
                     disabled={saving || disableControls || isTestingKeys}
-                    className={`input ${styles.keyTableInput}`}
                     placeholder={t('ai_providers.openai_proxy_placeholder')}
+                    fallback={
+                      <input
+                        type="text"
+                        value={entry.proxyUrl ?? ''}
+                        onChange={(e) => updateEntry(index, 'proxyUrl', e.target.value)}
+                        disabled={saving || disableControls || isTestingKeys}
+                        className={`input ${styles.keyTableInput}`}
+                        placeholder={t('ai_providers.openai_proxy_placeholder')}
+                      />
+                    }
                   />
                 </div>
 

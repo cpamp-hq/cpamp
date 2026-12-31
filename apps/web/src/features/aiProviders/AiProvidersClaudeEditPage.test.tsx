@@ -10,6 +10,8 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ProviderFormState } from '@/components/providers/types';
 import type { ClaudeEditOutletContext } from './AiProvidersClaudeEditLayout';
+import { createHostProxySlotFixture, SELECTED_PROXY } from '@/features/labs/hostProxySlotFixture';
+import { Input } from '@/components/ui/Input';
 
 const mocks = vi.hoisted(() => ({
   context: null as ClaudeEditOutletContext | null,
@@ -66,7 +68,11 @@ const flush = async () => {
     await Promise.resolve();
   });
 };
-const renderPage = async (overrides: Partial<ProviderFormState> = {}) => {
+const renderPage = async (
+  overrides: Partial<ProviderFormState> = {},
+  Harness?: (props: { children: ReactNode }) => ReactNode,
+  extraContext: Partial<ClaudeEditOutletContext> = {}
+) => {
   function Wrapper() {
     const [form, setForm] = useState({ ...emptyForm(), ...overrides });
     const [testModel, setTestModel] = useState('claude-test');
@@ -92,6 +98,7 @@ const renderPage = async (overrides: Partial<ProviderFormState> = {}) => {
       handleBack: mocks.navigate,
       handleSave: async () => undefined,
       mergeDiscoveredModels: () => undefined,
+      ...extraContext,
     };
     useEffect(() => {
       mocks.context = context;
@@ -104,7 +111,7 @@ const renderPage = async (overrides: Partial<ProviderFormState> = {}) => {
   }
   let renderer: ReactTestRenderer | undefined;
   await act(async () => {
-    renderer = create(createElement(Wrapper));
+    renderer = create(Harness ? createElement(Harness, null, createElement(Wrapper)) : createElement(Wrapper));
   });
   renderers.push(renderer!);
   await flush();
@@ -128,6 +135,27 @@ beforeEach(() => {
 afterEach(async () => {
   for (const renderer of renderers.splice(0)) await act(async () => renderer.unmount());
   vi.unstubAllGlobals();
+});
+
+describe('Claude proxy Lab integration', () => {
+  it('preserves the form draft across enable and disable and applies a selection', async () => {
+    const fixture = createHostProxySlotFixture();
+    const renderer = await renderPage({ proxyUrl: 'http://draft.example:8080' }, fixture.Harness);
+    const proxyInput = () => renderer.root.findAllByType(Input).find((input) => input.props.value === mocks.context?.form.proxyUrl)!;
+    expect(proxyInput().props.value).toBe('http://draft.example:8080');
+    expect(fixture.load).not.toHaveBeenCalled();
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'proxy-slot-toggle' }).props.onClick());
+    const selection = renderer.root.findByProps({ 'data-testid': 'proxy-slot-select' });
+    expect(selection.props['data-value']).toBe('http://draft.example:8080');
+    expect(selection.props['data-credentials']).toBe('true');
+    expect(selection.props['data-empty-fallback']).toBe('true');
+    await act(async () => selection.props.onClick());
+    expect(mocks.context?.form.proxyUrl).toBe(SELECTED_PROXY);
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'proxy-slot-toggle' }).props.onClick());
+    expect(proxyInput().props.value).toBe(SELECTED_PROXY);
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'proxy-slot-toggle' }).props.onClick());
+    expect(renderer.root.findByProps({ 'data-testid': 'proxy-slot-select' }).props['data-value']).toBe(SELECTED_PROXY);
+  });
 });
 
 describe('Claude edit page connectivity authentication', () => {
@@ -243,5 +271,45 @@ describe('Claude edit page connectivity authentication', () => {
     await testConnection(renderer);
     expect(mocks.context?.testStatus).toBe('error');
     expect(mocks.context?.testMessage).toBe(message);
+  });
+
+  it('sanitizes downstream error body for credential-bearing proxyUrl', async () => {
+    const sentinel = 'STUB_SENTINEL_CLAUDE_PROXY';
+    const credProxy = `http://user:${sentinel}@proxy.example:8080`;
+    mocks.request.mockResolvedValueOnce({
+      statusCode: 407,
+      hasStatusCode: true,
+      header: {},
+      body: { error: { message: `proxyconnect ${sentinel}` } },
+      bodyText: `proxyconnect ${sentinel}`,
+    });
+    const renderer = await renderPage({ apiKey: 'plain-key', proxyUrl: credProxy });
+    await testConnection(renderer);
+    expect(mocks.context?.testStatus).toBe('error');
+    expect(mocks.context?.testMessage).toBe('ai_providers.claude_test_failed: HTTP 407');
+    expect(mocks.context?.testMessage).not.toContain(sentinel);
+    expect(mocks.notify).toHaveBeenLastCalledWith(
+      'ai_providers.claude_test_failed: HTTP 407',
+      'error'
+    );
+  });
+
+  it('sanitizes inherited credential-bearing global proxy timeout errors without leaking message text', async () => {
+    const sentinel = 'STUB_SENTINEL_CLAUDE_GLOBAL';
+    mocks.request.mockRejectedValueOnce(
+      Object.assign(new Error(`timeout via ${sentinel}`), {
+        code: 'ECONNABORTED',
+        cause: new Error(sentinel),
+      })
+    );
+    const renderer = await renderPage(
+      { apiKey: 'plain-key' },
+      undefined,
+      { globalProxyUrl: `socks5://user:${sentinel}@global.example:1080` }
+    );
+    await testConnection(renderer);
+    expect(mocks.context?.testStatus).toBe('error');
+    expect(mocks.context?.testMessage).toBe('ai_providers.claude_test_timeout');
+    expect(mocks.context?.testMessage).not.toContain(sentinel);
   });
 });

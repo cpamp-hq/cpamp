@@ -1,5 +1,13 @@
 import type { OAuthFlowKind } from './providers';
 
+export type OAuthProxyMode = 'inherit' | 'explicit';
+
+export interface OAuthProxyReadbackState {
+  status: 'checking' | 'confirmed' | 'mismatch' | 'unconfirmed';
+  actualMode?: OAuthProxyMode;
+  actualDisplayUrl?: string;
+}
+
 export interface ProviderFlowState {
   url?: string;
   userCode?: string;
@@ -18,6 +26,10 @@ export interface ProviderFlowState {
   callbackError?: string;
   callbackValidation?: string;
   reauthCompleted?: boolean;
+  proxyMode?: OAuthProxyMode;
+  proxyDisplayUrl?: string;
+  proxyHasCredentials?: boolean;
+  proxyReadback?: OAuthProxyReadbackState;
 }
 
 export type FlowView = 'idle' | 'flow' | 'success' | 'failed';

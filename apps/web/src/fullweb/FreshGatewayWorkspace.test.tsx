@@ -1,3 +1,4 @@
+import { createHostProxySlotFixture, SELECTED_PROXY } from '@/features/labs/hostProxySlotFixture';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import type { ReactNode, Ref } from 'react';
 import type * as ReactModule from 'react';
@@ -976,6 +977,34 @@ describe('FreshGatewayWorkspace', () => {
       { path: 'routing.session-affinity-subagents', action: 'set', value: false },
     ]);
     void fake;
+  });
+
+  it('retains the global proxy draft across Lab toggles and passes global policy', async () => {
+    const fixture = createHostProxySlotFixture();
+    const fake = fakeClient(buildView());
+    await act(async () => {
+      renderer = create(<fixture.Harness><FreshGatewayWorkspace
+        client={fake.client} credential="admin-credential" onUnauthorized={vi.fn()}
+        onPending={vi.fn()} onDirtyChange={vi.fn()} onRebind={vi.fn()}
+      /></fixture.Harness>);
+    });
+    await openTab('network');
+    await act(async () => testId('gateway-field-requests.proxy-url').findByType('input').props.onChange({ target: { value: 'http://draft.example:8080' } }));
+    expect(fixture.load).not.toHaveBeenCalled();
+    await act(async () => testId('proxy-slot-toggle').props.onClick());
+    const slot = testId('proxy-slot-select');
+    expect(slot.props['data-value']).toBe('http://draft.example:8080');
+    expect(slot.props['data-credentials']).toBe('false');
+    expect(slot.props['data-empty-fallback']).toBe('false');
+    await act(async () => slot.props.onClick());
+    await act(async () => testId('proxy-slot-toggle').props.onClick());
+    expect(testId('gateway-field-requests.proxy-url').findByType('input').props.value).toBe(SELECTED_PROXY);
+    await act(async () => testId('proxy-slot-toggle').props.onClick());
+    expect(testId('proxy-slot-select').props['data-value']).toBe(SELECTED_PROXY);
+    await save('request');
+    expect(fake.calls.filter((call) => call.method === 'post')[0].body).toMatchObject({
+      edits: [{ path: 'requests.proxy-url', action: 'set', value: SELECTED_PROXY }],
+    });
   });
 
   it('saves a proxy URL with inline userinfo as an ordinary string leaf', async () => {

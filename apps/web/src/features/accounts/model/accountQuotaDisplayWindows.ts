@@ -73,6 +73,8 @@ export interface AccountQuotaDisplayWindow {
   cycleEndMs?: number | null;
   modelScope?: QuotaModelScope;
   providerWindowAliases?: string[];
+  stale?: boolean;
+  availability?: string;
 }
 
 export type TranslateQuotaWindowLabel = (

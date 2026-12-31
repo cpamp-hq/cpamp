@@ -36,6 +36,7 @@ import {
   classifyRawCredentialStatusEvidence,
   getAccountRequestCredentialEvidence,
   hasAccountQuotaLimitEvidence,
+  isAccountAvailabilityQuotaCurrent,
   isAccountCredentialStatusProblemCurrent,
   isAccountInspectionHealthyEvidence,
   isAccountInspectionActionable,
@@ -200,6 +201,8 @@ export interface AccountRow {
   updatedAtMs: number | null;
   subscriptionUntilMs: number | null;
   authenticationAtMs: number;
+  /** Positive availability evidence must belong to this credential generation. */
+  availabilityBoundaryAtMs: number;
   rawCredentialStatusSuperseded: boolean;
   quota: AccountQuotaSummary;
   usage: AccountUsageSummary;
@@ -415,6 +418,18 @@ const buildUsageSummary = (file: AuthFileItem): AccountUsageSummary => {
   };
 };
 
+export const getAccountAvailabilityBoundaryAtMs = (
+  file: AuthFileItem,
+  evidenceBoundary?: AccountCredentialEvidenceBoundary,
+  statusBoundary?: AccountCredentialEvidenceBoundary
+): number =>
+  Math.max(
+    0,
+    evidenceBoundary?.authenticationAtMs ?? 0,
+    statusBoundary?.authenticationAtMs ?? 0,
+    readAuthFileCredentialRefreshAtMs(file) ?? 0
+  );
+
 export const buildAccountRows = (
   files: AuthFileItem[],
   stores: AccountQuotaStores,
@@ -461,6 +476,12 @@ export const buildAccountRows = (
       evidenceBoundary?.authenticationAtMs ?? 0,
       statusBoundary?.authenticationAtMs ?? 0
     );
+    const credentialRefreshAtMs = readAuthFileCredentialRefreshAtMs(file) ?? 0;
+    const availabilityBoundaryAtMs = Math.max(
+      0,
+      credentialAuthenticationBoundaryAtMs,
+      credentialRefreshAtMs
+    );
     const persistedQuotaAuthAtMs = getConfirmedApiQueryQuotaSnapshotAtMs(
       overrides?.quotaSnapshotsBySelectionKey?.get(selectionKey)
     );
@@ -472,7 +493,7 @@ export const buildAccountRows = (
       providerQuota: codexQuota,
       inspection,
       authenticationBoundaryAtMs: credentialAuthenticationBoundaryAtMs,
-      credentialRefreshAtMs: readAuthFileCredentialRefreshAtMs(file) ?? 0,
+      credentialRefreshAtMs,
       datedAuthProofAtMs,
     }).authenticationAtMs;
     const rawStatusMessage = resolveStatusMessage(file);
@@ -557,6 +578,7 @@ export const buildAccountRows = (
       updatedAtMs,
       subscriptionUntilMs,
       authenticationAtMs,
+      availabilityBoundaryAtMs,
       rawCredentialStatusSuperseded,
       quota,
       usage: buildUsageSummary(file),
@@ -603,20 +625,6 @@ const hasOperationalItems = (
 
 const hasPartialGroupedQuota = (row: AccountRow): boolean =>
   row.quota.groupedAvailabilityState === 'partial';
-
-const getAccountQuotaEvidenceAtMs = (row: AccountRow): number | null => {
-  const value =
-    row.quota.source === 'observed-header'
-      ? (row.quota.observedQuotaAtMs ?? row.quota.observedAtMs ?? row.quota.fetchedAtMs)
-      : (row.quota.fetchedAtMs ?? row.quota.observedQuotaAtMs ?? row.quota.observedAtMs);
-  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
-};
-
-const hasCurrentAccountQuotaEvidence = (row: AccountRow): boolean => {
-  if (row.authenticationAtMs <= 0) return true;
-  const observedAtMs = getAccountQuotaEvidenceAtMs(row);
-  return observedAtMs !== null && observedAtMs >= row.authenticationAtMs;
-};
 
 const getRowRequestHealthEvidence = (
   row: AccountRow,
@@ -677,7 +685,7 @@ const hasConfirmedAvailableEvidence = (
 ): boolean => {
   const requestEvidence = getRowRequestHealthEvidence(row, context.requestEvidenceBySelectionKey);
   return (
-    (row.quota.status === 'ok' && hasCurrentAccountQuotaEvidence(row)) ||
+    (row.quota.status === 'ok' && isAccountAvailabilityQuotaCurrent(row)) ||
     isAccountInspectionHealthyEvidence(row) ||
     (isAccountRequestHealthEvidenceCurrent(row, requestEvidence) &&
       requestEvidence?.kind === 'success')

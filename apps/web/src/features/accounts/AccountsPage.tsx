@@ -109,6 +109,7 @@ import {
   filterSuppressedAccountInspectionResults,
   findAccountRowForInspectionTarget,
   filterAccountRows,
+  getAccountAvailabilityBoundaryAtMs,
   getHandledAccountInspectionResultKeys,
   getPlanOptionLabel,
   getPlanOptionValue,
@@ -4013,15 +4014,25 @@ export function AccountsPage() {
   );
   const getLatestPositiveRequestAtMs = useCallback(
     (file: AuthFileItem): number | null => {
+      const selectionKey = getAuthFileSelectionKey(file);
       const requestEvidence = resolveAccountRequestHealthEvidence(
-        requestEvidenceBySelectionKey.get(getAuthFileSelectionKey(file))
+        requestEvidenceBySelectionKey.get(selectionKey)
       );
       const requestCredentialEvidence = getAccountRequestCredentialEvidence(requestEvidence);
-      return requestCredentialEvidence?.direction === 'positive'
-        ? requestCredentialEvidence.request.timestamp_ms
-        : null;
+      if (requestCredentialEvidence?.direction !== 'positive') return null;
+      if (requestCredentialEvidence.kind === 'success') {
+        const availabilityBoundaryAtMs = getAccountAvailabilityBoundaryAtMs(
+          file,
+          getCredentialEvidenceBoundary(file),
+          credentialStatusBoundaries.get(selectionKey)
+        );
+        if (requestCredentialEvidence.request.timestamp_ms <= availabilityBoundaryAtMs) {
+          return null;
+        }
+      }
+      return requestCredentialEvidence.request.timestamp_ms;
     },
-    [requestEvidenceBySelectionKey]
+    [credentialStatusBoundaries, getCredentialEvidenceBoundary, requestEvidenceBySelectionKey]
   );
   const persistedQuotaAuthAtMsByAccountKeyRef = useRef<Map<string, number>>(new Map());
   const persistedQuotaAuthAtMsByAccountKey = useMemo(() => {
@@ -5369,9 +5380,16 @@ export function AccountsPage() {
     return result;
   }, [quotaDisplayWindowsByRowKey]);
   const effectiveQuotaWindowDefinitionsByRowKey = useMemo(() => {
+    const providerByRowKey = new Map<string, string>();
+    pageRows.forEach((row) => {
+      providerByRowKey.set(row.selectionKey, row.provider);
+    });
+    if (selectedRow) {
+      providerByRowKey.set(selectedRow.selectionKey, selectedRow.provider);
+    }
     const result = new Map<string, AccountQuotaWindowDefinition[]>();
     quotaWindowDefinitionsByRowKey.forEach((definitions, rowKey) => {
-      const provider = selectedRow?.selectionKey === rowKey ? selectedRow.provider : undefined;
+      const provider = providerByRowKey.get(rowKey);
       result.set(
         rowKey,
         mergeAccountQuotaSnapshotWindows(
@@ -5385,7 +5403,7 @@ export function AccountsPage() {
       );
     });
     return result;
-  }, [quotaSnapshotWindowsByRowKey, quotaWindowDefinitionsByRowKey, selectedRow, t]);
+  }, [pageRows, quotaSnapshotWindowsByRowKey, quotaWindowDefinitionsByRowKey, selectedRow, t]);
   const accountWindowUsageTargets = useMemo(() => {
     if (!selectedRow) return [];
     const windowsByRowKey = new Map<string, AccountQuotaWindowDefinition[]>();
@@ -11590,8 +11608,53 @@ export function AccountsPage() {
   const resolveAccountRowContext = (row: AccountRow) => {
     const recommendation = recommendationBySelectionKey.get(row.selectionKey) ?? null;
     const accountHistory = verifiedAccountHistoryByRowKey.get(row.selectionKey) ?? null;
-    const quotaWindows =
+    const liveQuotaWindows =
       quotaDisplayWindowsByRowKey.get(row.selectionKey) ?? buildQuotaDisplayWindows(row);
+    const effectiveDefinitions = effectiveQuotaWindowDefinitionsByRowKey.get(row.selectionKey);
+    const activeEffectiveDefinitions = effectiveDefinitions?.filter(
+      (definition) =>
+        definition.availability !== 'pending_absent' && definition.availability !== 'inactive'
+    );
+    const preferredDefinitions =
+      activeEffectiveDefinitions && activeEffectiveDefinitions.length > 0
+        ? activeEffectiveDefinitions
+        : effectiveDefinitions;
+    const quotaWindows = (() => {
+      if (!preferredDefinitions || preferredDefinitions.length === 0) {
+        return liveQuotaWindows;
+      }
+      const mergedByKey = new Map<string, AccountQuotaDisplayWindow>();
+      const consumedKeys = new Set<string>();
+      for (const definition of preferredDefinitions) {
+        const mergedWindow: AccountQuotaDisplayWindow = {
+          ...definition.display,
+          resetAtMs: definition.cycleEndMs ?? definition.display.resetAtMs,
+          observationSource: definition.observationSource ?? definition.display.observationSource,
+          observedAtMs: definition.observedAtMs ?? definition.display.observedAtMs,
+          quotaProgressObservedAtMs:
+            definition.quotaProgressObservedAtMs ?? definition.display.quotaProgressObservedAtMs,
+          stale: definition.stale,
+          availability: definition.availability,
+        };
+        mergedByKey.set(definition.display.key, mergedWindow);
+      }
+      const orderedWindows: AccountQuotaDisplayWindow[] = [];
+      for (const liveWindow of liveQuotaWindows) {
+        const mergedWindow = mergedByKey.get(liveWindow.key);
+        if (mergedWindow) {
+          orderedWindows.push(mergedWindow);
+          consumedKeys.add(liveWindow.key);
+        }
+      }
+      for (const definition of preferredDefinitions) {
+        if (consumedKeys.has(definition.display.key)) continue;
+        const mergedWindow = mergedByKey.get(definition.display.key);
+        if (mergedWindow) {
+          orderedWindows.push(mergedWindow);
+        }
+      }
+      return orderedWindows;
+    })();
     const quotaLifecycleBarOverride = getAccountQuotaLifecycleBarOverride(row.quota.status);
     const mainListWindows = selectAccountQuotaMainListWindows(
       row,
@@ -12599,6 +12662,8 @@ export function AccountsPage() {
       toMs: definition.cycleEndMs,
       observationSource: definition.observationSource,
       observedAtMs: definition.observedAtMs,
+      quotaProgressObservedAtMs:
+        definition.quotaProgressObservedAtMs ?? definition.display.quotaProgressObservedAtMs,
       windowMode: definition.windowMode,
       cycleStartMs: definition.cycleStartMs,
       cycleEndMs: definition.cycleEndMs,

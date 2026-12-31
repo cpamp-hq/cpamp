@@ -40,6 +40,7 @@ type Repository interface {
 	QueryRange(ctx context.Context, filter Filter) (RangeResult, error)
 	QueryRangeTx(ctx context.Context, tx *sql.Tx, filter Filter) (RangeResult, error)
 	StreamSummaryTx(ctx context.Context, tx *sql.Tx, filter Filter, visit func(Row) error) (Coverage, error)
+	QueryWrappedHourlyTx(ctx context.Context, tx *sql.Tx, filter WrappedFilter, snapshot WrappedSnapshot) (WrappedRangeResult, error)
 }
 
 type State struct {

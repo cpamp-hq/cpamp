@@ -724,4 +724,36 @@ describe('quotaRecommendations', () => {
     ]);
     expect(getRecommendationRank('critical')).toBeGreaterThan(getRecommendationRank('high'));
   });
+
+  it('clears stale exhausted disable recommendation when a newer persisted snapshot restores capacity', () => {
+    const t1 = Date.parse('2026-12-31T02:00:00Z');
+    const t2 = Date.parse('2026-12-31T04:00:00Z');
+    const row = makeRow({
+      fileName: 'kimi-recovered.json',
+      provider: 'kimi',
+      quota: {
+        status: 'exhausted',
+        remainingPercent: 0,
+        usedPercent: 100,
+        resetLabel: '-',
+        planType: null,
+        source: 'cache',
+        fetchedAtMs: t1,
+      },
+      quotaSnapshotEvidence: {
+        state: 'available',
+        low: false,
+        remainingPercent: 70,
+        usedPercent: 30,
+        resetLabel: '5d',
+        resetAtMs: null,
+        resetAccuracy: 'exact',
+        observedAtMs: t2,
+        observationSource: 'api_query',
+        antigravityAvailability: null,
+      },
+    });
+
+    expect(buildAccountRecommendations([row])).toEqual([]);
+  });
 });

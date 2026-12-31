@@ -21,6 +21,7 @@ export interface AccountQuotaCycleDefinition {
   endReason: string;
   parentCycleId: number | null;
   forecastEligible: boolean;
+  historyOnly?: boolean;
 }
 
 export interface AccountQuotaWindowDefinition {
@@ -35,6 +36,7 @@ export interface AccountQuotaWindowDefinition {
   observationSource: QuotaObservationSource;
   observedAtMs: number | null;
   quotaProgressObservedAtMs: number | null;
+  fieldSources?: Record<string, { source: QuotaObservationSource; observed_at_ms: number }>;
   boundaryAccuracy: AccountQuotaBoundaryAccuracy;
   cycleStartMs: number | null;
   cycleEndMs: number | null;

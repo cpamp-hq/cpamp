@@ -115,9 +115,12 @@ import {
   getPlanOptionValue,
   getPlanOptions,
   getProviderOptions,
+  hasAuthFileVerifiedAutomaticRefreshProvenance,
   isAccountCodexStatusFilter,
   normalizeAccountProvider,
+  readAuthFileAvailabilityRefreshBoundaryAtMs,
   readAuthFileCredentialRefreshAtMs,
+  readAuthFileUnverifiedAdoptedReplacementAtMs,
   readAuthFileVerifiedAuthAtMs,
   readAuthFileUpdatedAtMs,
   sortAccountRows,
@@ -683,6 +686,31 @@ const keepAuthenticationRecoveryBoundary = (
   fallbackHeaderBaselinePending: false,
 });
 
+const recordObservedExternalReplacementBoundaries = (
+  current: Map<string, AccountCredentialEvidenceBoundary>,
+  files: readonly AuthFileItem[]
+): Map<string, AccountCredentialEvidenceBoundary> => {
+  let next: Map<string, AccountCredentialEvidenceBoundary> | null = null;
+  files.forEach((file) => {
+    // Check refresh provenance independently of transient disabled/unavailable/cooldown
+    // states so viewing a renewed credential during cooldown or disable never persists
+    // its renewal-stamped adopted_at as a permanent grant replacement.
+    if (hasAuthFileVerifiedAutomaticRefreshProvenance(file)) return;
+    const observedReplacementAtMs = readAuthFileUnverifiedAdoptedReplacementAtMs(file);
+    if (observedReplacementAtMs <= 0) return;
+    const key = getAuthFileSelectionKey(file);
+    const existing = current.get(key);
+    const existingAvailabilityAtMs = existing?.availabilityAtMs ?? 0;
+    if (existingAvailabilityAtMs >= observedReplacementAtMs) return;
+    if (!next) next = new Map(current);
+    next.set(key, {
+      ...(existing ?? EMPTY_ACCOUNT_CREDENTIAL_EVIDENCE_BOUNDARY),
+      availabilityAtMs: observedReplacementAtMs,
+    });
+  });
+  return next ?? current;
+};
+
 const releaseObservedRawStatusBoundaries = (
   current: Map<string, AccountCredentialEvidenceBoundary>,
   files: readonly AuthFileItem[]
@@ -694,6 +722,14 @@ const releaseObservedRawStatusBoundaries = (
     const uniqueFileNameFallback = key.startsWith(
       CREDENTIAL_EVIDENCE_UNIQUE_FILE_NAME_BOUNDARY_PREFIX
     );
+    if (
+      boundaryRawStatusMessages.length === 0 &&
+      boundaryRawStatusCodes.length === 0 &&
+      (!uniqueFileNameFallback ||
+        (boundary.authenticationAtMs === 0 && boundary.rawStatusAtMs === 0))
+    ) {
+      return;
+    }
     let matchingFiles: readonly AuthFileItem[];
     if (key.startsWith(CREDENTIAL_EVIDENCE_SOURCE_FILE_BOUNDARY_PREFIX)) {
       const fileName = key.slice(CREDENTIAL_EVIDENCE_SOURCE_FILE_BOUNDARY_PREFIX.length);
@@ -952,6 +988,7 @@ const mergeAccountCredentialEvidenceBoundaries = (
   let fallbackCooldownAtMs = 0;
   let fallbackCooldownBaselinePending = false;
   let authenticationAtMs = 0;
+  let availabilityAtMs = 0;
   let rawStatusAtMs = 0;
   boundaries.forEach((boundary) => {
     if (!boundary) return;
@@ -987,6 +1024,7 @@ const mergeAccountCredentialEvidenceBoundaries = (
     fallbackCooldownBaselinePending =
       fallbackCooldownBaselinePending || boundary.fallbackCooldownBaselinePending === true;
     authenticationAtMs = Math.max(authenticationAtMs, boundary.authenticationAtMs ?? 0);
+    availabilityAtMs = Math.max(availabilityAtMs, boundary.availabilityAtMs ?? 0);
     rawStatusAtMs = Math.max(rawStatusAtMs, boundary.rawStatusAtMs);
     (boundary.rawStatusMessages ?? []).forEach((message) => rawStatusMessages.add(message));
     (boundary.rawStatusCodes ?? []).forEach((statusCode) => rawStatusCodes.add(statusCode));
@@ -1004,6 +1042,7 @@ const mergeAccountCredentialEvidenceBoundaries = (
     fallbackActionAtMs === 0 &&
     fallbackCooldownAtMs === 0 &&
     authenticationAtMs === 0 &&
+    availabilityAtMs === 0 &&
     rawStatusAtMs === 0 &&
     rawStatusMessages.size === 0 &&
     rawStatusCodes.size === 0
@@ -1033,6 +1072,7 @@ const mergeAccountCredentialEvidenceBoundaries = (
     fallbackCooldownAtMs,
     fallbackCooldownBaselinePending,
     authenticationAtMs,
+    ...(availabilityAtMs > 0 ? { availabilityAtMs } : {}),
     rawStatusAtMs,
     rawStatusMessages: Array.from(rawStatusMessages),
     rawStatusCodes: Array.from(rawStatusCodes),
@@ -2630,7 +2670,10 @@ export function AccountsPage() {
   useEffect(() => {
     if (loading || error) return;
     setCredentialEvidenceBoundaries((current) =>
-      releaseObservedRawStatusBoundaries(current, files)
+      recordObservedExternalReplacementBoundaries(
+        releaseObservedRawStatusBoundaries(current, files),
+        files
+      )
     );
     setCredentialStatusBoundaries((current) => releaseObservedRawStatusBoundaries(current, files));
   }, [error, files, loading, setCredentialEvidenceBoundaries, setCredentialStatusBoundaries]);
@@ -4372,10 +4415,18 @@ export function AccountsPage() {
       }
       const providerQuota = getActiveCodexQuota(file);
       const headerQuota = getFreshCodexHeaderQuota(file);
+      const isAuthFailureInspection = hasActiveCodexInspectionAuthenticationFailure(inspection);
+      const observedAvailabilityBoundaryAtMs = Math.max(
+        readAuthFileAvailabilityRefreshBoundaryAtMs(file),
+        getCredentialEvidenceBoundary(file).availabilityAtMs ?? 0,
+        credentialStatusBoundaries.get(selectionKey)?.availabilityAtMs ?? 0
+      );
       const cutoffs = getAccountCredentialEvidenceCutoffs({
         providerQuota,
         headerQuota,
-        credentialRefreshAtMs: readAuthFileCredentialRefreshAtMs(file) ?? 0,
+        credentialRefreshAtMs: isAuthFailureInspection
+          ? (readAuthFileCredentialRefreshAtMs(file) ?? 0)
+          : observedAvailabilityBoundaryAtMs,
       });
       const provider401AtMs =
         providerQuota?.status === 'error' && providerQuota.errorStatus === 401
@@ -4387,7 +4438,7 @@ export function AccountsPage() {
       );
       const datedAuthProofAtMs = getDatedAuthProofAtMs(file);
       const datedAuthInspectionCutoffAtMs =
-        hasActiveCodexInspectionAuthenticationFailure(inspection) &&
+        isAuthFailureInspection &&
         datedAuthProofAtMs > 0 &&
         (authenticationBoundaryAtMs <= 0 || datedAuthProofAtMs > authenticationBoundaryAtMs)
           ? datedAuthProofAtMs
@@ -5394,7 +5445,7 @@ export function AccountsPage() {
         rowKey,
         mergeAccountQuotaSnapshotWindows(
           definitions,
-          quotaSnapshotWindowsByRowKey.get(rowKey) ?? [],
+          accountQuotaOverrides.quotaSnapshotsBySelectionKey?.get(rowKey) ?? [],
           {
             provider,
             getLabel: (snapshot) => resolveAccountQuotaSnapshotLabel(snapshot, provider, t),
@@ -5403,7 +5454,13 @@ export function AccountsPage() {
       );
     });
     return result;
-  }, [pageRows, quotaSnapshotWindowsByRowKey, quotaWindowDefinitionsByRowKey, selectedRow, t]);
+  }, [
+    accountQuotaOverrides.quotaSnapshotsBySelectionKey,
+    pageRows,
+    quotaWindowDefinitionsByRowKey,
+    selectedRow,
+    t,
+  ]);
   const accountWindowUsageTargets = useMemo(() => {
     if (!selectedRow) return [];
     const windowsByRowKey = new Map<string, AccountQuotaWindowDefinition[]>();
@@ -5454,18 +5511,95 @@ export function AccountsPage() {
     historyRevision: accountHistoryRefreshRevision,
     quotaRevision: accountQuotaRefreshRevision,
   });
+  const selectEffectiveRowQuotaDefinitions = useCallback(
+    (rowKey: string): AccountQuotaWindowDefinition[] | undefined => {
+      const effectiveDefinitions = effectiveQuotaWindowDefinitionsByRowKey.get(rowKey);
+      if (!effectiveDefinitions || effectiveDefinitions.length === 0) return effectiveDefinitions;
+      const activeEffectiveDefinitions = effectiveDefinitions.filter(
+        (definition) =>
+          definition.availability !== 'pending_absent' && definition.availability !== 'inactive'
+      );
+      return activeEffectiveDefinitions.length > 0
+        ? activeEffectiveDefinitions
+        : effectiveDefinitions;
+    },
+    [effectiveQuotaWindowDefinitionsByRowKey]
+  );
+
+  const buildMergedRowQuotaDisplayWindows = useCallback(
+    (
+      liveQuotaWindows: AccountQuotaDisplayWindow[],
+      preferredDefinitions: AccountQuotaWindowDefinition[] | undefined
+    ): AccountQuotaDisplayWindow[] => {
+      if (!preferredDefinitions || preferredDefinitions.length === 0) {
+        return liveQuotaWindows;
+      }
+      const mergedByKey = new Map<string, AccountQuotaDisplayWindow>();
+      const consumedKeys = new Set<string>();
+      for (const definition of preferredDefinitions) {
+        const hasQuotaProgress =
+          (typeof definition.usedPercent === 'number' && Number.isFinite(definition.usedPercent)) ||
+          (typeof definition.remainingPercent === 'number' &&
+            Number.isFinite(definition.remainingPercent));
+        const mergedWindow: AccountQuotaDisplayWindow = {
+          ...definition.display,
+          resetAtMs: definition.cycleEndMs ?? definition.display.resetAtMs,
+          cycleStartMs: definition.cycleStartMs ?? definition.display.cycleStartMs,
+          cycleEndMs: definition.cycleEndMs ?? definition.display.cycleEndMs,
+          fromMs: definition.cycleStartMs ?? definition.display.fromMs,
+          toMs: definition.cycleEndMs ?? definition.display.toMs,
+          observationSource:
+            (hasQuotaProgress ? definition.fieldSources?.quota?.source : undefined) ??
+            definition.observationSource ??
+            definition.display.observationSource,
+          observedAtMs: definition.observedAtMs ?? definition.display.observedAtMs,
+          quotaObservedAtMs:
+            (hasQuotaProgress ? definition.fieldSources?.quota?.observed_at_ms : undefined) ??
+            definition.display.quotaObservedAtMs,
+          quotaProgressObservedAtMs:
+            definition.quotaProgressObservedAtMs ?? definition.display.quotaProgressObservedAtMs,
+          stale: definition.stale,
+          availability: definition.availability,
+        };
+        mergedByKey.set(definition.display.key, mergedWindow);
+      }
+      const orderedWindows: AccountQuotaDisplayWindow[] = [];
+      for (const liveWindow of liveQuotaWindows) {
+        const mergedWindow = mergedByKey.get(liveWindow.key);
+        if (mergedWindow) {
+          orderedWindows.push(mergedWindow);
+          consumedKeys.add(liveWindow.key);
+        }
+      }
+      for (const definition of preferredDefinitions) {
+        if (consumedKeys.has(definition.display.key)) continue;
+        const mergedWindow = mergedByKey.get(definition.display.key);
+        if (mergedWindow) {
+          orderedWindows.push(mergedWindow);
+        }
+      }
+      return orderedWindows;
+    },
+    []
+  );
+
   const listQuotaWindowsByRowKey = useMemo(() => {
     const result = new Map<string, AccountQuotaWindowDefinition[]>();
     for (const row of pageRows) {
-      const quotaWindows =
+      const liveQuotaWindows =
         quotaDisplayWindowsByRowKey.get(row.selectionKey) ??
         buildQuotaDisplayWindows(row);
+      const preferredDefinitions = selectEffectiveRowQuotaDefinitions(row.selectionKey);
+      const quotaWindows = buildMergedRowQuotaDisplayWindows(liveQuotaWindows, preferredDefinitions);
       const mainListWindows = selectAccountQuotaMainListWindows(
         row,
         quotaWindows,
         getMainListQuotaWindowLimit(effectiveLayoutMode, row)
       );
-      const existingDefinitions = quotaWindowDefinitionsByRowKey.get(row.selectionKey);
+      const existingDefinitions =
+        preferredDefinitions && preferredDefinitions.length > 0
+          ? preferredDefinitions
+          : quotaWindowDefinitionsByRowKey.get(row.selectionKey);
       let definitions: AccountQuotaWindowDefinition[];
       if (existingDefinitions && existingDefinitions.length > 0) {
         const selectedKeys = new Set(mainListWindows.map((w) => w.key));
@@ -5479,10 +5613,12 @@ export function AccountsPage() {
     }
     return result;
   }, [
+    buildMergedRowQuotaDisplayWindows,
     buildQuotaDisplayWindows,
     pageRows,
     quotaDisplayWindowsByRowKey,
     quotaWindowDefinitionsByRowKey,
+    selectEffectiveRowQuotaDefinitions,
     effectiveLayoutMode,
   ]);
   // The auth index can stay unchanged while the credential account changes.
@@ -11447,9 +11583,12 @@ export function AccountsPage() {
     const relativeReset = formatQuotaResetRelative(window.resetAtMs, resetLabel, i18n.language);
     const readableLabel = getQuotaWindowReadableLabel(window, t);
     const barClass = getFallbackWindowBarClass(quotaLifecycleBarOverride, windowRemaining);
+    const listWindowDefinition = listQuotaWindowsByRowKey
+      .get(row.selectionKey)
+      ?.find((definition) => definition.display?.key === window.key || definition.key === window.key);
     const windowUsageData = resolveAccountQuotaWindowUsageAndForecast(
       row,
-      window,
+      listWindowDefinition ?? window,
       matchingListWindowUsageByKey
     );
     const hasActual =
@@ -11610,51 +11749,8 @@ export function AccountsPage() {
     const accountHistory = verifiedAccountHistoryByRowKey.get(row.selectionKey) ?? null;
     const liveQuotaWindows =
       quotaDisplayWindowsByRowKey.get(row.selectionKey) ?? buildQuotaDisplayWindows(row);
-    const effectiveDefinitions = effectiveQuotaWindowDefinitionsByRowKey.get(row.selectionKey);
-    const activeEffectiveDefinitions = effectiveDefinitions?.filter(
-      (definition) =>
-        definition.availability !== 'pending_absent' && definition.availability !== 'inactive'
-    );
-    const preferredDefinitions =
-      activeEffectiveDefinitions && activeEffectiveDefinitions.length > 0
-        ? activeEffectiveDefinitions
-        : effectiveDefinitions;
-    const quotaWindows = (() => {
-      if (!preferredDefinitions || preferredDefinitions.length === 0) {
-        return liveQuotaWindows;
-      }
-      const mergedByKey = new Map<string, AccountQuotaDisplayWindow>();
-      const consumedKeys = new Set<string>();
-      for (const definition of preferredDefinitions) {
-        const mergedWindow: AccountQuotaDisplayWindow = {
-          ...definition.display,
-          resetAtMs: definition.cycleEndMs ?? definition.display.resetAtMs,
-          observationSource: definition.observationSource ?? definition.display.observationSource,
-          observedAtMs: definition.observedAtMs ?? definition.display.observedAtMs,
-          quotaProgressObservedAtMs:
-            definition.quotaProgressObservedAtMs ?? definition.display.quotaProgressObservedAtMs,
-          stale: definition.stale,
-          availability: definition.availability,
-        };
-        mergedByKey.set(definition.display.key, mergedWindow);
-      }
-      const orderedWindows: AccountQuotaDisplayWindow[] = [];
-      for (const liveWindow of liveQuotaWindows) {
-        const mergedWindow = mergedByKey.get(liveWindow.key);
-        if (mergedWindow) {
-          orderedWindows.push(mergedWindow);
-          consumedKeys.add(liveWindow.key);
-        }
-      }
-      for (const definition of preferredDefinitions) {
-        if (consumedKeys.has(definition.display.key)) continue;
-        const mergedWindow = mergedByKey.get(definition.display.key);
-        if (mergedWindow) {
-          orderedWindows.push(mergedWindow);
-        }
-      }
-      return orderedWindows;
-    })();
+    const preferredDefinitions = selectEffectiveRowQuotaDefinitions(row.selectionKey);
+    const quotaWindows = buildMergedRowQuotaDisplayWindows(liveQuotaWindows, preferredDefinitions);
     const quotaLifecycleBarOverride = getAccountQuotaLifecycleBarOverride(row.quota.status);
     const mainListWindows = selectAccountQuotaMainListWindows(
       row,
@@ -12660,8 +12756,19 @@ export function AccountsPage() {
             : ('unknown' as const),
       fromMs: definition.cycleStartMs,
       toMs: definition.cycleEndMs,
-      observationSource: definition.observationSource,
+      observationSource:
+        ((typeof definition.usedPercent === 'number' && Number.isFinite(definition.usedPercent)) ||
+        (typeof definition.remainingPercent === 'number' &&
+          Number.isFinite(definition.remainingPercent))
+          ? definition.fieldSources?.quota?.source
+          : undefined) ?? definition.observationSource,
       observedAtMs: definition.observedAtMs,
+      quotaObservedAtMs:
+        ((typeof definition.usedPercent === 'number' && Number.isFinite(definition.usedPercent)) ||
+        (typeof definition.remainingPercent === 'number' &&
+          Number.isFinite(definition.remainingPercent))
+          ? definition.fieldSources?.quota?.observed_at_ms
+          : undefined) ?? definition.display.quotaObservedAtMs,
       quotaProgressObservedAtMs:
         definition.quotaProgressObservedAtMs ?? definition.display.quotaProgressObservedAtMs,
       windowMode: definition.windowMode,

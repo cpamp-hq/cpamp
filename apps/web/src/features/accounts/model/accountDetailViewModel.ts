@@ -50,7 +50,10 @@ import { buildAccountSubscriptionPresentation } from './accountSubscriptionPrese
 import {
   classifyAccountCredentialStatusEvidence,
   classifyAccountQuotaRefreshEvidence,
+  evaluateAccountQuotaWindowEvidence,
+  filterEligibleAccountQuotaWindows,
   getAccountRequestCredentialEvidence,
+  getEffectiveAccountQuota,
   isAccountCredentialStatusProblemCurrent,
   isAccountInspectionAuthenticationFailure,
   isAccountInspectionHealthyEvidence,
@@ -976,10 +979,11 @@ const buildOverviewCapacity = (
   quotaWindows: AccountDetailQuotaWindowInput[],
   listItem: AccountListPresentationItem
 ): AccountDetailOverviewCapacity => {
+  const effectiveQuotaWindows = filterEligibleAccountQuotaWindows(row, quotaWindows);
   const groupedAvailability =
     row.provider === 'antigravity'
       ? summarizeGroupedQuotaAvailability(
-          quotaWindows.map((window) => ({
+          effectiveQuotaWindows.map((window) => ({
             groupLabel: window.groupLabel,
             kind: window.kind,
             remainingPercent: window.remainingPercent,
@@ -989,7 +993,14 @@ const buildOverviewCapacity = (
           }))
         )
       : null;
-  const observedAtMs = getQuotaObservedAtMs(row);
+  const effectiveWindowEvaluation =
+    effectiveQuotaWindows.length > 0
+      ? evaluateAccountQuotaWindowEvidence(row, effectiveQuotaWindows)
+      : (row.quotaSnapshotEvidence ?? null);
+  const effectiveQuota = getEffectiveAccountQuota(row, effectiveWindowEvaluation);
+  const observedAtMs = effectiveQuota.fromSnapshot
+    ? (effectiveQuota.observedAtMs ?? getQuotaObservedAtMs(row))
+    : getQuotaObservedAtMs(row);
 
   if (groupedAvailability) {
     const limitedGroups = groupedAvailability.groups
@@ -1006,7 +1017,7 @@ const buildOverviewCapacity = (
           : groupedAvailability.state === 'exhausted'
             ? 'accounts.quota_status_exhausted'
             : 'accounts.quota_status_ok',
-      remainingPercent: row.quota.remainingPercent,
+      remainingPercent: groupedAvailability.remainingPercent ?? effectiveQuota.remainingPercent,
       availableGroupCount: groupedAvailability.availableGroupCount,
       totalGroupCount: groupedAvailability.totalGroupCount,
       hasData: true,
@@ -1025,7 +1036,12 @@ const buildOverviewCapacity = (
           resetValue,
           typeof resetValue === 'number' ? 'quota_reset' : 'text'
         ),
-        field('source', 'accounts.detail_source', quotaSourceLabelKey(row.quota.source), 'i18n'),
+        field(
+          'source',
+          'accounts.detail_source',
+          quotaSourceLabelKey(effectiveQuota.source),
+          'i18n'
+        ),
         field(
           'overviewQuotaObservedAt',
           'accounts.detail_overview_capacity_checked',
@@ -1037,7 +1053,15 @@ const buildOverviewCapacity = (
     };
   }
 
-  const quotaWindow = selectOverviewQuotaWindow(quotaWindows, listItem.health.status);
+  const overviewDisplayWindows =
+    effectiveQuotaWindows.length > 0
+      ? effectiveQuotaWindows
+      : row.provider === 'xai' &&
+          !isConfirmedPaidXaiPlan(row.planType) &&
+          listItem.quota.remainingPercent !== null
+        ? quotaWindows
+        : effectiveQuotaWindows;
+  const quotaWindow = selectOverviewQuotaWindow(overviewDisplayWindows, listItem.health.status);
   const resetValue = quotaWindow
     ? (quotaWindow.resetAtMs ?? presentOverviewText(quotaWindow.resetLabel))
     : (row.quota.resetAtMs ?? presentOverviewText(row.quota.resetLabel));
@@ -1049,7 +1073,9 @@ const buildOverviewCapacity = (
   return {
     kind: 'percent',
     statusLabelKey: listItem.quota.statusLabelKey,
-    remainingPercent: row.quota.remainingPercent ??
+    remainingPercent:
+      listItem.quota.remainingPercent ??
+      row.quota.remainingPercent ??
       (row.provider === 'xai' ? quotaWindow?.remainingPercent ?? null : null),
     availableGroupCount: null,
     totalGroupCount: null,
@@ -1074,7 +1100,12 @@ const buildOverviewCapacity = (
         resetValue,
         typeof resetValue === 'number' ? 'quota_reset' : 'text'
       ),
-      field('source', 'accounts.detail_source', quotaSourceLabelKey(row.quota.source), 'i18n'),
+      field(
+        'source',
+        'accounts.detail_source',
+        quotaSourceLabelKey(effectiveQuota.source),
+        'i18n'
+      ),
       field(
         'overviewQuotaObservedAt',
         'accounts.detail_overview_capacity_checked',

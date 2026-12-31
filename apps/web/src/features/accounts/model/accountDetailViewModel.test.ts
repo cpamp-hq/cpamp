@@ -48,6 +48,7 @@ const makeRow = (overrides: AccountRowOverrides = {}): AccountRow => {
     createdAtMs: null,
     updatedAtMs: null,
     authenticationAtMs: 0,
+    availabilityBoundaryAtMs: 0,
     rawCredentialStatusSuperseded: false,
     quota: {
       status: 'ok',
@@ -3094,6 +3095,170 @@ describe('accountDetailViewModel', () => {
     ).toMatchObject({
       value: 'common.quota_update_required',
     });
+  });
+
+  it('matches list availability and observation basis in detail overview for fresh persisted response_header snapshots when row quota is unknown', () => {
+    const observedAtMs = Date.parse('2026-12-31T04:10:00Z');
+    const detail = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'codex',
+        authenticationAtMs: 0,
+        availabilityBoundaryAtMs: 0,
+        quota: {
+          status: 'unknown',
+          remainingPercent: null,
+          usedPercent: null,
+          resetLabel: '-',
+          resetAtMs: null,
+          resetAccuracy: 'unknown',
+          planType: 'pro',
+          source: 'none',
+        },
+      }),
+      {
+        quotaWindows: [
+          {
+            key: 'weekly',
+            label: 'Weekly',
+            kind: 'weekly',
+            remainingPercent: 90,
+            usedPercent: 10,
+            resetLabel: '5d',
+            resetAtMs: null,
+            resetAccuracy: 'exact',
+            modelScope: { kind: 'family', key: 'codex_main', complete: true },
+            observationSource: 'response_header',
+            observedAtMs,
+            quotaObservedAtMs: observedAtMs,
+            quotaProgressObservedAtMs: observedAtMs,
+            stale: false,
+            availability: 'active',
+          },
+        ],
+      }
+    );
+
+    expect(detail.overview.decision.status).toBe('available');
+    expect(detail.overview.decision.basisLabelKey).toBe('accounts.quota_source_observed_header');
+    expect(detail.overview.decision.observedAtMs).toBe(observedAtMs);
+    expect(detail.overview.capacity.remainingPercent).toBe(90);
+    expect(detail.overview.capacity.statusLabelKey).toBe('accounts.quota_status_ok');
+    expect(detail.overview.capacity.hasData).toBe(true);
+    expect(
+      detail.overview.capacity.fields.find((item) => item.key === 'source')?.value
+    ).toBe('accounts.quota_source_observed_header');
+    expect(
+      detail.overview.capacity.fields.find((item) => item.key === 'overviewQuotaObservedAt')?.value
+    ).toBe(observedAtMs);
+  });
+
+  it('excludes stale Antigravity buckets from overview capacity while keeping fresh group availability consistent with list status', () => {
+    const staleAtMs = Date.parse('2026-12-31T01:00:00Z');
+    const freshAtMs = Date.parse('2026-12-31T04:00:00Z');
+    const detail = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'antigravity',
+        fileName: 'ag-stale-vs-fresh.json',
+        quota: {
+          status: 'unknown',
+          remainingPercent: null,
+          usedPercent: null,
+          resetLabel: '-',
+          resetAtMs: null,
+          resetAccuracy: 'unknown',
+          planType: null,
+          source: 'none',
+        },
+      }),
+      {
+        quotaWindows: [
+          {
+            key: 'gemini:5h',
+            label: '5h',
+            kind: 'five_hour',
+            groupLabel: 'gemini',
+            remainingPercent: 0,
+            usedPercent: 100,
+            resetLabel: '1h',
+            resetAtMs: null,
+            resetAccuracy: 'exact',
+            observationSource: 'api_query',
+            observedAtMs: staleAtMs,
+            quotaObservedAtMs: staleAtMs,
+            quotaProgressObservedAtMs: staleAtMs,
+            stale: true,
+            availability: 'active',
+          },
+          {
+            key: 'gemini:weekly',
+            label: 'Weekly',
+            kind: 'weekly',
+            groupLabel: 'gemini',
+            remainingPercent: 70,
+            usedPercent: 30,
+            resetLabel: '5d',
+            resetAtMs: null,
+            resetAccuracy: 'exact',
+            observationSource: 'api_query',
+            observedAtMs: freshAtMs,
+            quotaObservedAtMs: freshAtMs,
+            quotaProgressObservedAtMs: freshAtMs,
+            stale: false,
+            availability: 'active',
+          },
+        ],
+      }
+    );
+
+    expect(detail.overview.decision.status).toBe('available');
+    expect(detail.overview.capacity.kind).toBe('group_availability');
+    expect(detail.overview.capacity.statusLabelKey).toBe('accounts.quota_status_ok');
+    expect(detail.overview.capacity.remainingPercent).toBe(70);
+    expect(detail.overview.capacity.availableGroupCount).toBe(1);
+    expect(detail.overview.capacity.totalGroupCount).toBe(1);
+
+    // Informational xAI window with unconfirmed plan keeps display capacity consistent with its percent
+    const xaiDetail = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'xai',
+        planType: null,
+        fileName: 'xai-unconfirmed-plan.json',
+        quota: {
+          status: 'unknown',
+          remainingPercent: null,
+          usedPercent: null,
+          resetLabel: '-',
+          resetAtMs: null,
+          resetAccuracy: 'unknown',
+          planType: null,
+          source: 'none',
+        },
+      }),
+      {
+        quotaWindows: [
+          {
+            key: 'monthly',
+            label: 'Monthly',
+            kind: 'monthly',
+            remainingPercent: 98,
+            usedPercent: 2,
+            resetLabel: '28d',
+            resetAtMs: null,
+            resetAccuracy: 'exact',
+            observationSource: 'api_query',
+            observedAtMs: freshAtMs,
+            quotaObservedAtMs: freshAtMs,
+            quotaProgressObservedAtMs: freshAtMs,
+            stale: false,
+            availability: 'active',
+          },
+        ],
+      }
+    );
+    expect(xaiDetail.overview.decision.status).toBe('raw');
+    expect(xaiDetail.overview.capacity.remainingPercent).toBe(98);
+    expect(xaiDetail.overview.capacity.hasData).toBe(true);
+    expect(xaiDetail.overview.capacity.descriptionKey).toBe('accounts.detail_overview_capacity_desc');
   });
 });
 

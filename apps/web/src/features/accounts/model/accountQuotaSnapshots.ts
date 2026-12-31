@@ -141,6 +141,15 @@ const resolveDefinitionQuotaEvidenceObservedAtMs = (
     isFiniteQuotaProgress(definition.usedPercent) ||
     isFiniteQuotaProgress(definition.remainingPercent)
   ) {
+    if (definition.display?.quotaObservedAtMs !== undefined) {
+      return isValidQuotaProgressObservedAtMs(definition.display.quotaObservedAtMs)
+        ? definition.display.quotaObservedAtMs
+        : null;
+    }
+    const fieldObservedAtMs = definition.fieldSources?.quota?.observed_at_ms;
+    if (isValidQuotaProgressObservedAtMs(fieldObservedAtMs)) {
+      return fieldObservedAtMs;
+    }
     return isValidQuotaProgressObservedAtMs(definition.observedAtMs)
       ? definition.observedAtMs
       : null;
@@ -669,6 +678,43 @@ const compareSnapshotFreshness = (
   return leftKey < rightKey ? -1 : 1;
 };
 
+const snapshotSourcePriority = (source: AccountQuotaSnapshotWindow['source'] | undefined): number => {
+  if (source === 'api_query') return 3;
+  if (source === 'inspection') return 2;
+  if (source === 'response_body') return 1;
+  if (source === 'response_header') return 0;
+  return -1;
+};
+
+const compareEvidenceSnapshotFreshness = (
+  left: AccountQuotaSnapshotWindow,
+  right: AccountQuotaSnapshotWindow
+): number => {
+  const leftHasProgress =
+    isFiniteQuotaProgress(left.used_percent) || isFiniteQuotaProgress(left.remaining_percent);
+  const rightHasProgress =
+    isFiniteQuotaProgress(right.used_percent) || isFiniteQuotaProgress(right.remaining_percent);
+  if (leftHasProgress !== rightHasProgress) {
+    return leftHasProgress ? 1 : -1;
+  }
+  const leftObservedAtMs = leftHasProgress
+    ? (resolveSnapshotQuotaEvidenceObservedAtMs(left) ?? 0)
+    : left.observed_at_ms;
+  const rightObservedAtMs = rightHasProgress
+    ? (resolveSnapshotQuotaEvidenceObservedAtMs(right) ?? 0)
+    : right.observed_at_ms;
+  if (leftObservedAtMs !== rightObservedAtMs) {
+    return leftObservedAtMs - rightObservedAtMs;
+  }
+  const leftSource =
+    (leftHasProgress ? left.field_sources?.quota?.source : undefined) ?? left.source;
+  const rightSource =
+    (rightHasProgress ? right.field_sources?.quota?.source : undefined) ?? right.source;
+  const priorityDiff = snapshotSourcePriority(leftSource) - snapshotSourcePriority(rightSource);
+  if (priorityDiff !== 0) return priorityDiff;
+  return compareSnapshotFreshness(left, right);
+};
+
 export const mergeAccountQuotaSnapshotWindows = (
   definitions: AccountQuotaWindowDefinition[],
   snapshots: AccountQuotaSnapshotWindow[],
@@ -797,7 +843,7 @@ export const mergeAccountQuotaSnapshotWindows = (
   compatibleSnapshots.forEach((snapshot) => {
     const key = snapshotScopeKey(snapshot);
     const current = snapshotsByKey.get(key);
-    if (!current || compareSnapshotFreshness(current, snapshot) < 0) {
+    if (!current || compareEvidenceSnapshotFreshness(current, snapshot) < 0) {
       snapshotsByKey.set(key, snapshot);
     }
   });
@@ -868,6 +914,10 @@ export const mergeAccountQuotaSnapshotWindows = (
     let mergedRemainingPercent = definitionRemainingPercent;
     let quotaProgressObservedAtMs =
       definitionUsedPercent !== null ? definitionQuotaProgressObservedAtMs : null;
+    let quotaObservedAtMs =
+      definitionUsedPercent !== null || definitionRemainingPercent !== null
+        ? definitionQuotaProgressObservedAtMs
+        : null;
     let quotaChanged = false;
 
     if (snapshotCanSupersedeDifferentCycle) {
@@ -877,14 +927,17 @@ export const mergeAccountQuotaSnapshotWindows = (
         mergedRemainingPercent =
           snapshotRemainingPercent ?? remainingPercentFromUsed(snapshotUsedPercent);
         quotaProgressObservedAtMs = snapshotQuotaProgressObservedAtMs;
+        quotaObservedAtMs = snapshotQuotaEvidenceObservedAtMs;
       } else if (quotaEvidenceKind === 'remaining-only') {
         mergedUsedPercent = null;
         mergedRemainingPercent = snapshotRemainingPercent;
         quotaProgressObservedAtMs = null;
+        quotaObservedAtMs = snapshotQuotaEvidenceObservedAtMs;
       } else {
         mergedUsedPercent = null;
         mergedRemainingPercent = null;
         quotaProgressObservedAtMs = null;
+        quotaObservedAtMs = null;
       }
     } else if (quotaEvidenceKind === 'used-bearing' && snapshotQuotaIsAtLeastLive) {
       quotaChanged = true;
@@ -892,11 +945,13 @@ export const mergeAccountQuotaSnapshotWindows = (
       mergedRemainingPercent =
         snapshotRemainingPercent ?? remainingPercentFromUsed(snapshotUsedPercent);
       quotaProgressObservedAtMs = snapshotQuotaProgressObservedAtMs;
+      quotaObservedAtMs = snapshotQuotaEvidenceObservedAtMs;
     } else if (quotaEvidenceKind === 'remaining-only' && snapshotQuotaIsAtLeastLive) {
       quotaChanged = true;
       mergedUsedPercent = null;
       mergedRemainingPercent = snapshotRemainingPercent;
       quotaProgressObservedAtMs = null;
+      quotaObservedAtMs = snapshotQuotaEvidenceObservedAtMs;
     }
 
     const useSnapshotMetadata = snapshotMetadataIsNewer || snapshotCanSupersedeDifferentCycle;
@@ -917,6 +972,7 @@ export const mergeAccountQuotaSnapshotWindows = (
             durationSeconds: currentCycle?.durationSeconds ?? snapshot.duration_seconds ?? null,
             modelScope: mergedModelScope,
             stale: snapshot.stale,
+            ...(snapshot.field_sources ? { fieldSources: snapshot.field_sources } : {}),
             ...snapshotLifecycleDefinition(snapshot),
           }
         : {}),
@@ -932,6 +988,7 @@ export const mergeAccountQuotaSnapshotWindows = (
               modelScope: mergedModelScope,
             }
           : {}),
+        quotaObservedAtMs,
         quotaProgressObservedAtMs,
         remainingPercent: mergedRemainingPercent,
         usedPercent: mergedUsedPercent,
@@ -948,6 +1005,19 @@ export const mergeAccountQuotaSnapshotWindows = (
       (appendedProviderCounts.get(snapshot.provider_window_id) ?? 0) + 1
     );
   });
+  const liveGroupLabelByGroupId = new Map<string, string>();
+  if (options.provider === 'antigravity') {
+    compatibleDefinitions.forEach((definition) => {
+      const groupLabel = definition.display.groupLabel?.trim();
+      if (!groupLabel) return;
+      const groupId = extractAntigravityGroupId(
+        definition.providerWindowId || definition.display.key
+      );
+      if (groupId && !liveGroupLabelByGroupId.has(groupId.toLowerCase())) {
+        liveGroupLabelByGroupId.set(groupId.toLowerCase(), groupLabel);
+      }
+    });
+  }
   const usedDisplayKeys = new Set(compatibleDefinitions.map((definition) => definition.key));
   const appended = unmatchedSnapshots.map((snapshot) => {
     const providerKey = snapshot.provider_window_id;
@@ -955,7 +1025,7 @@ export const mergeAccountQuotaSnapshotWindows = (
       usedDisplayKeys.has(providerKey) || (appendedProviderCounts.get(providerKey) ?? 0) > 1;
     const key = requiresScopedKey ? snapshotDisplayKey(snapshot) : providerKey;
     usedDisplayKeys.add(key);
-    return snapshotDefinition(snapshot, options, key);
+    return snapshotDefinition(snapshot, options, key, liveGroupLabelByGroupId);
   });
   return [...merged, ...appended].sort((left, right) => {
     const leftRank = definitionSortRank(left);
@@ -1059,13 +1129,40 @@ const definitionSortRank = (definition: AccountQuotaWindowDefinition): number =>
   return definition.durationSeconds ?? Number.MAX_SAFE_INTEGER - 1;
 };
 
+const extractAntigravityGroupId = (windowId: string): string | null => {
+  const trimmed = windowId.trim();
+  const separatorIndex = trimmed.indexOf(':');
+  if (separatorIndex > 0) {
+    const groupId = trimmed.slice(0, separatorIndex).trim();
+    if (groupId) return groupId;
+  }
+  return null;
+};
+
+const resolveAntigravitySnapshotGroupLabel = (
+  snapshot: AccountQuotaSnapshotWindow,
+  modelScope: QuotaModelScope,
+  liveGroupLabelByGroupId?: Map<string, string>
+): string => {
+  const groupId = extractAntigravityGroupId(snapshot.provider_window_id);
+  if (groupId) {
+    return liveGroupLabelByGroupId?.get(groupId.toLowerCase()) ?? groupId;
+  }
+  const scopeKey = modelScope.key?.trim();
+  if (scopeKey) {
+    return liveGroupLabelByGroupId?.get(scopeKey.toLowerCase()) ?? scopeKey;
+  }
+  return snapshot.provider_window_id.trim();
+};
+
 const snapshotDefinition = (
   snapshot: AccountQuotaSnapshotWindow,
   options: {
     provider?: string;
     getLabel?: (snapshot: AccountQuotaSnapshotWindow) => string;
   },
-  key: string
+  key: string,
+  liveGroupLabelByGroupId?: Map<string, string>
 ): AccountQuotaWindowDefinition => {
   const provider: AccountQuotaWindowSource =
     options.provider === 'codex' ||
@@ -1107,9 +1204,22 @@ const snapshotDefinition = (
       snapshot.used_value !== undefined && snapshot.limit_value !== undefined
         ? `${snapshot.used_value} / ${snapshot.limit_value}${snapshot.quota_unit ? ` ${snapshot.quota_unit}` : ''}`
         : undefined,
+    ...(options.provider === 'antigravity'
+      ? {
+          groupLabel: resolveAntigravitySnapshotGroupLabel(
+            snapshot,
+            modelScope,
+            liveGroupLabelByGroupId
+          ),
+        }
+      : {}),
     source: provider,
     observationSource: snapshot.source,
     observedAtMs: snapshot.observed_at_ms,
+    quotaObservedAtMs:
+      usedPercent !== null || remainingPercent !== null
+        ? resolveSnapshotQuotaEvidenceObservedAtMs(snapshot)
+        : null,
     quotaProgressObservedAtMs,
     windowMode: snapshot.window_mode,
     cycleStartMs: currentStartMs,
@@ -1129,6 +1239,7 @@ const snapshotDefinition = (
     observationSource: snapshot.source,
     observedAtMs: snapshot.observed_at_ms,
     quotaProgressObservedAtMs,
+    ...(snapshot.field_sources ? { fieldSources: snapshot.field_sources } : {}),
     boundaryAccuracy: snapshot.boundary_accuracy,
     cycleStartMs: currentStartMs,
     cycleEndMs: currentEndMs,
@@ -1138,6 +1249,49 @@ const snapshotDefinition = (
     stale: snapshot.stale,
     ...lifecycle,
     display,
+  };
+};
+
+export const toAccountQuotaWindowEvidenceInputFromDefinition = (
+  definition: AccountQuotaWindowDefinition
+) => {
+  const usedPercent = isFiniteQuotaProgress(definition.usedPercent)
+    ? definition.usedPercent
+    : isFiniteQuotaProgress(definition.display.usedPercent)
+      ? definition.display.usedPercent
+      : null;
+  const remainingPercent = isFiniteQuotaProgress(definition.remainingPercent)
+    ? definition.remainingPercent
+    : isFiniteQuotaProgress(definition.display.remainingPercent)
+      ? definition.display.remainingPercent
+      : usedPercent !== null
+        ? remainingPercentFromUsed(usedPercent)
+        : null;
+  const hasProgress = usedPercent !== null || remainingPercent !== null;
+  return {
+    key: definition.display.key || definition.providerWindowId,
+    label: definition.display.label || definition.providerWindowId,
+    kind: definition.display.kind ?? null,
+    ...(definition.display.groupLabel ? { groupLabel: definition.display.groupLabel } : {}),
+    remainingPercent,
+    usedPercent,
+    resetLabel: definition.display.resetLabel,
+    resetAtMs: definition.cycleEndMs ?? definition.display.resetAtMs ?? null,
+    resetAccuracy: definition.display.resetAccuracy ?? 'unknown',
+    modelScope: definition.modelScope,
+    observationSource:
+      (hasProgress ? definition.fieldSources?.quota?.source : undefined) ??
+      definition.observationSource ??
+      definition.display.observationSource,
+    observedAtMs: definition.observedAtMs ?? definition.display.observedAtMs,
+    quotaObservedAtMs:
+      (hasProgress ? definition.fieldSources?.quota?.observed_at_ms : undefined) ??
+      definition.display.quotaObservedAtMs,
+    quotaProgressObservedAtMs:
+      definition.quotaProgressObservedAtMs ?? definition.display.quotaProgressObservedAtMs,
+    stale: definition.stale === true,
+    availability: definition.availability,
+    historyOnly: definition.currentCycle?.historyOnly === true,
   };
 };
 

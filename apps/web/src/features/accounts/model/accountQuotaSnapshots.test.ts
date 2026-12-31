@@ -15,7 +15,9 @@ import {
   getConfirmedApiQueryQuotaSnapshotAtMs,
   mergeCodexResetCreditsFromQuotaSnapshots,
   mergeAccountQuotaSnapshotWindows,
+  toAccountQuotaWindowEvidenceInputFromDefinition,
 } from './accountQuotaSnapshots';
+import { evaluateAccountQuotaWindowEvidence } from './accountHealthEvidence';
 import { CODEX_CONFIG } from '@/components/quota/quotaConfigs';
 import type { CodexQuotaData } from '@/utils/quota/providerRequests';
 import type { AccountRow } from './accountRows';
@@ -3468,5 +3470,172 @@ describe('getConfirmedApiQueryQuotaSnapshotAtMs', () => {
         makeSnapshot({ provider_window_id: 'valid', source: 'api_query', observed_at_ms: 8_200 }),
       ])
     ).toBe(8_200);
+  });
+
+  it('preserves quota progress observation timestamp for remaining-only snapshots without letting metadata updates revive stale progress', () => {
+    const quotaAtMs = Date.parse('2026-12-31T04:00:00Z');
+    const metadataAtMs = Date.parse('2026-12-31T05:00:00Z');
+    const merged = mergeAccountQuotaSnapshotWindows(
+      [],
+      [
+        {
+          provider_window_id: 'weekly',
+          window_kind: 'weekly',
+          window_mode: 'fixed',
+          model_scope_kind: 'all',
+          source: 'api_query',
+          observed_at_ms: metadataAtMs,
+          boundary_accuracy: 'exact',
+          duration_seconds: 604_800,
+          remaining_percent: 80,
+          field_sources: {
+            quota: { source: 'api_query', observed_at_ms: quotaAtMs },
+            boundary: { source: 'api_query', observed_at_ms: metadataAtMs },
+          },
+          stale: false,
+          availability: 'active',
+        },
+      ],
+      { provider: 'kimi' }
+    );
+
+    expect(merged).toHaveLength(1);
+    expect(merged[0].remainingPercent).toBe(80);
+    expect(merged[0].observedAtMs).toBe(metadataAtMs);
+    expect(merged[0].quotaProgressObservedAtMs).toBeNull();
+    expect(merged[0].display.quotaObservedAtMs).toBe(quotaAtMs);
+  });
+
+  it('preserves stable Antigravity group identity across multi-bucket snapshots independent of generic window labels', () => {
+    const observedAtMs = Date.parse('2026-12-31T04:00:00Z');
+    const merged = mergeAccountQuotaSnapshotWindows(
+      [],
+      [
+        {
+          provider_window_id: 'gemini:5h',
+          window_kind: 'five_hour',
+          window_mode: 'rolling',
+          model_scope_kind: 'models',
+          model_ids: ['gemini-2.5-pro'],
+          source: 'api_query',
+          observed_at_ms: observedAtMs,
+          boundary_accuracy: 'exact',
+          duration_seconds: 18_000,
+          used_percent: 100,
+          remaining_percent: 0,
+          stale: false,
+          availability: 'active',
+        },
+        {
+          provider_window_id: 'gemini:weekly',
+          window_kind: 'weekly',
+          window_mode: 'fixed',
+          model_scope_kind: 'models',
+          model_ids: ['gemini-2.5-pro'],
+          source: 'api_query',
+          observed_at_ms: observedAtMs,
+          boundary_accuracy: 'exact',
+          duration_seconds: 604_800,
+          used_percent: 30,
+          remaining_percent: 70,
+          stale: false,
+          availability: 'active',
+        },
+        {
+          provider_window_id: 'claude:5h',
+          window_kind: 'five_hour',
+          window_mode: 'rolling',
+          model_scope_kind: 'models',
+          model_ids: ['claude-sonnet'],
+          source: 'api_query',
+          observed_at_ms: observedAtMs,
+          boundary_accuracy: 'exact',
+          duration_seconds: 18_000,
+          used_percent: 20,
+          remaining_percent: 80,
+          stale: false,
+          availability: 'active',
+        },
+      ],
+      {
+        provider: 'antigravity',
+        getLabel: (snapshot) => (snapshot.window_kind === 'five_hour' ? '5h' : 'Weekly'),
+      }
+    );
+
+    const byId = new Map(merged.map((def) => [def.providerWindowId, def]));
+    expect(byId.get('gemini:5h')?.display.groupLabel).toBe('gemini');
+    expect(byId.get('gemini:weekly')?.display.groupLabel).toBe('gemini');
+    expect(byId.get('claude:5h')?.display.groupLabel).toBe('claude');
+
+    // Mixed live localized groupLabel ("Gemini Pro", 0% exhausted) + appended persisted snapshot ("gemini:5h" = 70%)
+    // must share the exact same group identity and collapse to one exhausted group, not two partial groups.
+    const liveGeminiWeekly = buildAccountQuotaWindowDefinitions(
+      [
+        {
+          key: 'gemini:weekly',
+          label: 'Weekly',
+          kind: 'weekly',
+          groupLabel: 'Gemini Pro',
+          remainingPercent: 0,
+          usedPercent: 100,
+          resetLabel: '5d',
+          resetAccuracy: 'exact',
+          limitWindowSeconds: 604_800,
+          resetAtMs: observedAtMs + 604_800_000,
+          fromMs: observedAtMs,
+          toMs: observedAtMs + 604_800_000,
+          source: 'antigravity',
+          observationSource: 'api_query',
+          observedAtMs,
+          quotaProgressObservedAtMs: observedAtMs,
+          windowMode: 'fixed',
+          cycleStartMs: observedAtMs,
+          cycleEndMs: observedAtMs + 604_800_000,
+          modelScope: { kind: 'models', models: ['gemini-2.5-pro'], complete: true },
+        },
+      ],
+      observedAtMs
+    );
+    const mixed = mergeAccountQuotaSnapshotWindows(
+      liveGeminiWeekly,
+      [
+        {
+          provider_window_id: 'gemini:5h',
+          window_kind: 'five_hour',
+          window_mode: 'rolling',
+          model_scope_kind: 'models',
+          model_ids: ['gemini-2.5-pro'],
+          source: 'api_query',
+          observed_at_ms: observedAtMs,
+          boundary_accuracy: 'exact',
+          duration_seconds: 18_000,
+          used_percent: 30,
+          remaining_percent: 70,
+          stale: false,
+          availability: 'active',
+        },
+      ],
+      {
+        provider: 'antigravity',
+        getLabel: () => '5h',
+      }
+    );
+    expect(mixed).toHaveLength(2);
+    expect(mixed.map((def) => def.display.groupLabel)).toEqual(['Gemini Pro', 'Gemini Pro']);
+    expect(mixed.every((def) => def.stale === false)).toBe(true);
+    const mixedEval = evaluateAccountQuotaWindowEvidence(
+      { provider: 'antigravity', planType: null, availabilityBoundaryAtMs: 0 },
+      mixed.map(toAccountQuotaWindowEvidenceInputFromDefinition)
+    );
+    expect(mixedEval).toMatchObject({
+      state: 'exhausted',
+      remainingPercent: 0,
+      antigravityAvailability: {
+        state: 'exhausted',
+        availableGroupCount: 0,
+        totalGroupCount: 1,
+      },
+    });
   });
 });

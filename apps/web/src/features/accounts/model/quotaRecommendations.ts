@@ -2,6 +2,7 @@ import type { AccountRow } from './accountRows';
 import { isSpendControlSnapshotCurrent } from './accountQuotaSummary';
 import {
   getAccountRequestCredentialEvidence,
+  getEffectiveAccountQuota,
   hasAccountNonSpendControlQuotaLimitEvidence,
   hasAccountQuotaLimitEvidence,
   isAccountInspectionHealthyEvidence,
@@ -159,7 +160,9 @@ export const buildAccountRecommendation = (
     };
   }
 
-  if (row.quota.status === 'exhausted') {
+  const effectiveQuota = getEffectiveAccountQuota(row);
+
+  if (effectiveQuota.status === 'exhausted') {
     return {
       row,
       action: row.disabled ? 'enable' : 'disable',
@@ -191,7 +194,7 @@ export const buildAccountRecommendation = (
     };
   }
 
-  if (row.quota.status === 'low') {
+  if (effectiveQuota.status === 'low') {
     return {
       row,
       action: 'refresh',

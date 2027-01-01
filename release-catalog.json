@@ -3627,5 +3627,144 @@
       }
     },
     "digest": "sha256:5c30a6eaacbde05c975df427ddee7c2f707738914a02a5f0ff982f437eaba7e1"
+  },
+  "v2.0.4": {
+    "info": {
+      "schema_version": 2,
+      "release": {
+        "version": "v2.0.4",
+        "stage": "stable",
+        "source_commit": "0af1e8f45c37ca6df780cf48c66f984f4052799f"
+      },
+      "content": {
+        "summary": {
+          "zh": "修复 CPA 8.2.0 下仪表盘刷新和账号凭证下载时的 404 错误。数据库索引优化可一键启动，CPA 更新说明更简洁。",
+          "en": "Fixes dashboard refresh and credential download errors with CPA 8.2.0. Database index optimization now starts in one click, and CPA release notes are easier to scan.",
+          "ja": "CPA 8.2.0 でダッシュボードの更新や認証ファイルのダウンロードに失敗する問題を修正しました。データベースのインデックス最適化をワンクリックで開始でき、CPA の更新内容も読みやすくなりました。"
+        },
+        "notes": {
+          "zh": "https://github.com/cpamp-hq/cpamp/blob/v2.0.4/docs/release-notes/v2.0.4-zh.md",
+          "en": "https://github.com/cpamp-hq/cpamp/blob/v2.0.4/docs/release-notes/v2.0.4-en.md",
+          "ja": "https://github.com/cpamp-hq/cpamp/blob/v2.0.4/docs/release-notes/v2.0.4-ja.md"
+        }
+      },
+      "update": {
+        "breaking": false,
+        "migration_required": false,
+        "minimum_direct_upgrade_version": "v2.0.0-beta.1",
+        "upgrade_guide_url": "https://cpamp-docs.seakee.dev/operations/update.html"
+      },
+      "distribution": {
+        "docker": {
+          "version_tag": "2.0.4",
+          "images": [
+            {
+              "role": "slim",
+              "name": "seakee/cpamp",
+              "tag": "2.0.4",
+              "digest": "sha256:4e22d63f58afaeecbe321d78c3dddd74a3c44743550263ea34ea7c21b7e4942e",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            },
+            {
+              "role": "full",
+              "name": "seakee/cpamp",
+              "tag": "2.0.4-full",
+              "digest": "sha256:c44dfd91f410e69677da689f72897fc50d29381b7810387cf36550a97f928ddb",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            },
+            {
+              "role": "slim",
+              "name": "ghcr.io/cpamp-hq/cpamp",
+              "tag": "2.0.4",
+              "digest": "sha256:4e22d63f58afaeecbe321d78c3dddd74a3c44743550263ea34ea7c21b7e4942e",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            },
+            {
+              "role": "full",
+              "name": "ghcr.io/cpamp-hq/cpamp",
+              "tag": "2.0.4-full",
+              "digest": "sha256:c44dfd91f410e69677da689f72897fc50d29381b7810387cf36550a97f928ddb",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            }
+          ]
+        },
+        "native": {
+          "assets": [
+            "cpamp-native-v2_v2.0.4_linux_amd64.tar.gz",
+            "cpamp-native-v2_v2.0.4_linux_arm64.tar.gz",
+            "cpamp-native-v2_v2.0.4_darwin_amd64.tar.gz",
+            "cpamp-native-v2_v2.0.4_darwin_arm64.tar.gz",
+            "cpamp-native-v2_v2.0.4_windows_amd64.zip",
+            "cpamp-native-v2_v2.0.4_windows_arm64.zip"
+          ]
+        },
+        "compose": {
+          "filename": "docker-compose.v2-embedded.yml",
+          "sha256": "sha256:abec1a51151ae25f0c663cd35f4ff513cf9c1c45f149c3b9f52be3836848a4df"
+        },
+        "slot": {
+          "assets": [
+            {
+              "name": "cpamp-slot_v2.0.4_linux_amd64.tar.gz",
+              "platform": "linux/amd64",
+              "sha256": "sha256:a1dbca00c9eedd9dfe0ac2fbf25ba68f882575d2f2f8515be05e20e249615c14",
+              "size": 31871520,
+              "min_base_epoch": 1,
+              "schema_generation": 1
+            },
+            {
+              "name": "cpamp-slot_v2.0.4_linux_arm64.tar.gz",
+              "platform": "linux/arm64",
+              "sha256": "sha256:2384a78cd3a0cf8f00c487fa810671a0f57d6204d1d7de1b823eea04ac351a38",
+              "size": 29447623,
+              "min_base_epoch": 1,
+              "schema_generation": 1
+            }
+          ]
+        }
+      },
+      "compatibility": {
+        "minimum_cpa_version": "v8.1.29"
+      },
+      "supported_modes": [
+        "docker",
+        "native",
+        "panel-only"
+      ],
+      "supported_platforms": {
+        "docker": [
+          "linux/amd64",
+          "linux/arm64"
+        ],
+        "native": [
+          "linux/amd64",
+          "linux/arm64",
+          "darwin/amd64",
+          "darwin/arm64",
+          "windows/amd64",
+          "windows/arm64"
+        ]
+      },
+      "pairing": {
+        "filename": "embedded-release-pairing.json",
+        "source_commit": "0af1e8f45c37ca6df780cf48c66f984f4052799f",
+        "fullweb_manifest_sha256": "sha256:150952692c7d2e09dcb46a1e1f52ed0dbdc8ec8b1e42fd89a8452fd1191c77b9",
+        "api_contract_sha256": "sha256:3c58e25f608451675f2ab7c68f5dcfcc410680e0d4fcf355de9352d442cbd8d5",
+        "compose_sha256": "sha256:abec1a51151ae25f0c663cd35f4ff513cf9c1c45f149c3b9f52be3836848a4df"
+      }
+    },
+    "digest": "sha256:0f717755a5016c5db7296d401b97930cf54c94bf3d1360d264bbaa47b3908ee8"
   }
 }

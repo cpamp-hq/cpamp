@@ -8177,6 +8177,7 @@
     "last_five_hour": "上次 5 小时重置：{{time}}",
     "last_week": "上次每周重置：{{time}}",
     "error_auth": "凭证被拒绝或缺少运行时认证索引。请刷新 AI 提供商。",
+    "error_rejected": "Z.AI 拒绝了本次重置：{{message}}",
     "error_response": "无法验证重置卡响应，未确认重置成功。",
     "error_unavailable": "所选卡已不可用，请刷新列表。",
     "error_uncertain": "重置结果未确认。请使用已保存的请求 ID 重试同一卡，不要发起另一次重置。",

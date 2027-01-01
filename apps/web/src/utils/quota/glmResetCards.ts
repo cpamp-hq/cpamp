@@ -18,9 +18,16 @@ export interface GlmResetCardList {
 }
 export class GlmResetError extends Error {
   constructor(
-    public readonly reason: 'auth' | 'response' | 'unavailable' | 'uncertain' | 'storage'
+    public readonly reason:
+      | 'auth'
+      | 'response'
+      | 'unavailable'
+      | 'uncertain'
+      | 'storage'
+      | 'rejected',
+    message?: string
   ) {
-    super(reason);
+    super(message ?? reason);
   }
 }
 
@@ -58,6 +65,13 @@ function validateResponse(result: ApiCallResult): Record<string, unknown> {
     (isRecord(payload) && [401, 403, 1001].includes(Number(payload.code)))
   )
     throw new GlmResetError('auth');
+  if (
+    isRecord(payload) &&
+    payload.success === false &&
+    typeof payload.msg === 'string' &&
+    payload.msg.trim()
+  )
+    throw new GlmResetError('rejected', payload.msg.trim());
   if (result.statusCode < 200 || result.statusCode >= 300 || !validEnvelope(payload)) {
     throw new GlmResetError('response');
   }
@@ -287,7 +301,17 @@ export async function redeemGlmResetCard(
         return;
       }
     } catch (error) {
-      if (error instanceof GlmResetError && error.reason === 'auth') throw error;
+      const definitive =
+        error instanceof GlmResetError && (error.reason === 'auth' || error.reason === 'rejected');
+      if (error instanceof GlmResetError && error.reason === 'rejected') {
+        attempts.delete(key);
+        try {
+          sessionStorage.removeItem(key);
+        } catch {
+          throw new GlmResetError('storage');
+        }
+      }
+      if (definitive) throw error;
       throw new GlmResetError('uncertain');
     }
   })();

@@ -115,6 +115,20 @@ describe('GLM reset cards', () => {
     expect(writes).toHaveLength(2);
     expect(writes[0][0].data).toBe(writes[1][0].data);
   });
+  it('surfaces a definitive upstream rejection and clears the pending attempt', async () => {
+    const index = account();
+    mocks.request
+      .mockResolvedValueOnce(result(envelope([{ recordId: 123 }])))
+      .mockResolvedValueOnce(
+        result({ success: false, code: 400, msg: 'The specified reset attempt is unavailable.' })
+      );
+    await expect(redeemGlmResetCard(index, card, scope)).rejects.toMatchObject({
+      reason: 'rejected',
+      message: 'The specified reset attempt is unavailable.',
+    });
+    expect(getPendingGlmCards(index, scope)).toEqual([]);
+  });
+
   it('does not consume unavailable cards or accept authentication errors as success', async () => {
     mocks.request.mockResolvedValue(result(envelope()));
     await expect(redeemGlmResetCard(account(), card, scope)).rejects.toThrow('unavailable');

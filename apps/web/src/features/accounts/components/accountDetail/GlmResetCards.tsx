@@ -51,7 +51,9 @@ export function GlmResetCards({
   const message = useCallback(
     (cause: unknown) =>
       cause instanceof GlmResetError
-        ? t(`glm_reset.error_${cause.reason}`)
+        ? cause.reason === 'rejected'
+          ? t('glm_reset.error_rejected', { message: cause.message })
+          : t(`glm_reset.error_${cause.reason}`)
         : t('glm_reset.error_response'),
     [t]
   );

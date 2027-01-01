@@ -8178,6 +8178,7 @@
     "last_five_hour": "Last 5-hour reset: {{time}}",
     "last_week": "Last weekly reset: {{time}}",
     "error_auth": "The credential was rejected or has no runtime auth index. Refresh AI Providers.",
+    "error_rejected": "Z.AI rejected the reset: {{message}}",
     "error_response": "Could not verify the reset-card response. No successful reset is confirmed.",
     "error_unavailable": "The selected reset card is no longer available. Refresh the card list.",
     "error_uncertain": "Reset outcome is unconfirmed. Retry the same card with the saved request ID; do not start another reset.",

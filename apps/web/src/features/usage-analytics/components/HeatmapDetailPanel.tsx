@@ -37,6 +37,7 @@ import type {
   UsageHeatmapMetricKey,
   UsageHeatmapRangeContext,
 } from '../model/types';
+import { AnalyticsEntityIcon } from './AnalyticsEntityIcon';
 import styles from '../UsageAnalyticsPage.module.scss';
 
 function HeatmapDateTabs({
@@ -93,7 +94,14 @@ function HeatmapContributorGroup({
           return (
             <div key={`${kind}-${row.key}`} className={styles.heatmapContributorRow}>
               <div className={styles.heatmapContributorMain}>
-                <span>
+                <span className={styles.heatmapContributorNameRow}>
+                  {kind === 'model' || kind === 'provider' ? (
+                    <AnalyticsEntityIcon
+                      candidates={[label, row.key]}
+                      kind={kind}
+                      size={14}
+                    />
+                  ) : null}
                   <strong>{label}</strong>
                   <b>{compactNumber(row.requestCount)}</b>
                 </span>
@@ -484,12 +492,32 @@ export function HeatmapDetailPanel({
 
   return (
     <PricingUnavailableContext.Provider value={pricingUnavailable}>
-      <div className={`${styles.panel} ${styles.heatmapDetailPanel}`}>
+      <div
+        className={`${styles.panelCard} ${styles.insightsPanelCard} ${styles.rhythmInspectorPanel} ${styles.heatmapDetailPanel}`}
+      >
+        <div className={styles.rhythmInspectorTopBar}>
+          <button
+            type="button"
+            className={styles.rhythmInspectorBackBtn}
+            onClick={onClear}
+          >
+            ← {t('usage_analytics.rhythm_back_to_focus')}
+          </button>
+          {detail ? (
+            <div className={styles.heatmapRankBadge}>
+              <span>{t('usage_analytics.heatmap_rank')}</span>
+              <strong>
+                {metric === 'estimatedCost' && pricingUnavailable
+                  ? UNAVAILABLE_COST_DISPLAY
+                  : `${detail.rank}/${detail.totalCells}`}
+              </strong>
+            </div>
+          ) : null}
+        </div>
         <div className={styles.heatmapDetailHero}>
           <div>
-            <span>{t('usage_analytics.heatmap_detail_title')}</span>
-            <h2>{selectedWindowLabel}</h2>
-            <p>
+            <h2 className={styles.panelTitle}>{selectedWindowLabel}</h2>
+            <p className={styles.panelSubtitle}>
               {t('usage_analytics.heatmap_detail_summary_meta', {
                 count: dateCount,
                 timeZone,
@@ -497,16 +525,6 @@ export function HeatmapDetailPanel({
             </p>
           </div>
           <div className={styles.heatmapDetailHeroActions}>
-            {detail ? (
-              <div className={styles.heatmapRankBadge}>
-                <span>{t('usage_analytics.heatmap_rank')}</span>
-                <strong>
-                  {metric === 'estimatedCost' && pricingUnavailable
-                    ? UNAVAILABLE_COST_DISPLAY
-                    : `${detail.rank}/${detail.totalCells}`}
-                </strong>
-              </div>
-            ) : null}
             <Button
               type="button"
               variant="secondary"
@@ -517,9 +535,6 @@ export function HeatmapDetailPanel({
             >
               {t('usage_analytics.heatmap_view_monitoring_details')}
             </Button>
-            <button type="button" onClick={onClear}>
-              {t('usage_analytics.heatmap_clear_selection')}
-            </button>
           </div>
         </div>
         <HeatmapDateTabs

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usageidentity"
 )
@@ -119,6 +120,25 @@ func queryStoredCodexLegacyIdentityEvidence(ctx context.Context, queryer SQLQuer
 	return groups, true, nil
 }
 
+func isExactMissingSQLiteTableErr(err error, tableName string) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	const marker = "no such table:"
+	idx := strings.Index(lower, marker)
+	if idx < 0 {
+		return false
+	}
+	rest := strings.TrimSpace(lower[idx+len(marker):])
+	if sep := strings.IndexAny(rest, " \t\r\n;,)"); sep >= 0 {
+		rest = rest[:sep]
+	}
+	rest = strings.Trim(rest, `"'`+"`")
+	rest = strings.TrimPrefix(rest, "main.")
+	return rest == strings.ToLower(tableName)
+}
+
 func codexLegacyIdentityEvidenceReadState(ctx context.Context, queryer SQLQueryer) (int64, int64, bool, error) {
 	rows, err := queryer.QueryContext(ctx, `select
 		s.schema_version, s.structure_revision, s.status, s.coverage_event_id, s.target_event_id,
@@ -128,6 +148,9 @@ func codexLegacyIdentityEvidenceReadState(ctx context.Context, queryer SQLQuerye
 		select 1 from sqlite_master where type = 'table' and name = ?
 	)`, CodexLegacyIdentityRollupName, CodexLegacyIdentityEvidenceTable)
 	if err != nil {
+		if isExactMissingSQLiteTableErr(err, "usage_monitoring_rollup_state") {
+			return 0, 0, false, nil
+		}
 		return 0, 0, false, err
 	}
 	var version int

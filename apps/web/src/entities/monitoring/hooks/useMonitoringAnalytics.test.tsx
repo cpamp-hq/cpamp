@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { StrictMode, useEffect } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -63,6 +63,7 @@ interface HarnessProps {
   searchQuery?: string;
   filters?: MonitoringAnalyticsFilters;
   include?: MonitoringAnalyticsInclude;
+  throttleMs?: number;
   allowWhenDisabled?: boolean;
   paused?: boolean;
   keepPreviousData?: boolean;
@@ -131,6 +132,7 @@ describe('useMonitoringAnalytics', () => {
     searchQuery,
     filters,
     include = { summary: true },
+    throttleMs = 0,
     allowWhenDisabled,
     paused,
     keepPreviousData,
@@ -145,7 +147,7 @@ describe('useMonitoringAnalytics', () => {
       searchQuery,
       filters,
       include,
-      throttleMs: 0,
+      throttleMs,
       allowWhenDisabled,
       paused,
       keepPreviousData,
@@ -789,5 +791,45 @@ describe('useMonitoringAnalytics', () => {
     expect(renders[0]?.lastRefreshedAt).toBeNull();
     expect(renders[0]?.dataStale).toBe(false);
     expect(renders[0]?.isTransitioning).toBe(false);
+  });
+
+  it('clears aborted in-flight tracking on StrictMode remount so the second mount fetches and settles', async () => {
+    const requests: Array<{
+      signal?: AbortSignal;
+      resolve: (value: MonitoringAnalyticsResponse) => void;
+    }> = [];
+    getAnalyticsMock.mockImplementation(
+      (_base, _key, _request, signal) =>
+        new Promise<MonitoringAnalyticsResponse>((resolve, reject) => {
+          signal?.addEventListener(
+            'abort',
+            () => reject(new DOMException('Aborted', 'AbortError')),
+            { once: true }
+          );
+          requests.push({ signal, resolve });
+        })
+    );
+
+    await act(async () => {
+      renderer = create(
+        <StrictMode>
+          <Harness dataScopeKey="range:strict-rhythm" fromMs={1} toMs={10_000} throttleMs={5_000} />
+        </StrictMode>
+      );
+      await flushPromises();
+    });
+
+    expect(getAnalyticsMock).toHaveBeenCalledTimes(2);
+    expect(requests[0]?.signal?.aborted).toBe(true);
+    expect(requests[1]?.signal?.aborted).toBe(false);
+    expect(latestResult?.loading).toBe(true);
+
+    await act(async () => {
+      requests[1]?.resolve(createResponse(99));
+      await flushPromises();
+    });
+
+    expect(latestResult?.loading).toBe(false);
+    expect(latestResult?.data?.generated_at_ms).toBe(99);
   });
 });

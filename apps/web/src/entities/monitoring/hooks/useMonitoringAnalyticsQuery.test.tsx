@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from 'react';
+import { StrictMode, useEffect, useMemo } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -1058,5 +1058,40 @@ describe('useMonitoringAnalyticsQuery', () => {
     expect(latest?.loading).toBe(false);
     expect(latest?.error).toBe('');
     expect(latest?.data).toEqual({ id: 'recovered' });
+  });
+
+  it('re-issues the initial fetch instead of hanging on skeleton after React StrictMode effect cleanup', async () => {
+    const deferreds: Array<Deferred<TestResponse>> = [];
+    const fetcher = vi.fn<HarnessProps['fetcher']>(() => {
+      const d = createDeferred<TestResponse>();
+      deferreds.push(d);
+      return d.promise;
+    });
+
+    await act(async () => {
+      renderer = create(
+        <StrictMode>
+          <Harness
+            dataScopeKey="strict-mode-cold-start"
+            securityScopeKey="tenant-a"
+            swrCacheKeyPrefix="monitoring-analytics:telemetry"
+            fetcher={fetcher}
+          />
+        </StrictMode>
+      );
+      await flushPromises();
+    });
+
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(deferreds[0].promise).toBeDefined();
+
+    await act(async () => {
+      deferreds[1].resolve({ id: 'strict-ok' });
+      await flushPromises();
+    });
+
+    expect(latest?.loading).toBe(false);
+    expect(latest?.error).toBe('');
+    expect(latest?.data).toEqual({ id: 'strict-ok' });
   });
 });

@@ -19,7 +19,10 @@ import {
   IconModelCluster,
   IconRefreshCw,
 } from '@/components/ui/icons';
-import type { AccountDetailViewModel } from '@/features/accounts/model/accountDetailViewModel';
+import type {
+  AccountDetailQuotaWindow,
+  AccountDetailViewModel,
+} from '@/features/accounts/model/accountDetailViewModel';
 import {
   formatPercent,
   formatQuotaResetTimestamp,
@@ -208,6 +211,7 @@ interface AccountQuotaTabProps {
   };
   claudeResetControl?: ReactNode;
   claudeResetStatus?: ClaudeResetStatus | null;
+  onOpenQuotaHistory?: (window?: AccountDetailQuotaWindow) => void;
 }
 
 export function AccountQuotaTab({
@@ -225,6 +229,7 @@ export function AccountQuotaTab({
   clearProxyCooldown,
   claudeResetControl,
   claudeResetStatus,
+  onOpenQuotaHistory,
 }: AccountQuotaTabProps) {
   const { t, i18n } = useTranslation();
   const history = detailView.history;
@@ -325,17 +330,29 @@ export function AccountQuotaTab({
           </span>
         }
         metaActions={
-          <Button
-            variant="secondary"
-            size="xs"
-            onClick={onRefreshHistory}
-            disabled={!historyAvailable || historyRefreshing}
-            loading={historyRefreshing}
-            title={!historyAvailable ? t('accounts.history_unavailable') : undefined}
-          >
-            {!historyRefreshing ? <IconRefreshCw size={13} /> : null}
-            {t('accounts.refresh_history')}
-          </Button>
+          <div className={styles.quotaResetHeaderActions}>
+            {onOpenQuotaHistory ? (
+              <Button
+                variant="secondary"
+                size="xs"
+                onClick={() => onOpenQuotaHistory()}
+                data-account-quota-history-btn="true"
+              >
+                {t('quota_history.open_button')}
+              </Button>
+            ) : null}
+            <Button
+              variant="secondary"
+              size="xs"
+              onClick={onRefreshHistory}
+              disabled={!historyAvailable || historyRefreshing}
+              loading={historyRefreshing}
+              title={!historyAvailable ? t('accounts.history_unavailable') : undefined}
+            >
+              {!historyRefreshing ? <IconRefreshCw size={13} /> : null}
+              {t('accounts.refresh_history')}
+            </Button>
+          </div>
         }
         dataAttributes={{ 'data-account-quota-usage-summary': 'true' }}
       >
@@ -412,6 +429,7 @@ export function AccountQuotaTab({
                   mode="standard"
                   nowMs={nowMs}
                   locale={i18n.language}
+                  onOpenHistory={onOpenQuotaHistory}
                 />
               ))}
             </div>
@@ -439,6 +457,7 @@ export function AccountQuotaTab({
                 mode="model"
                 nowMs={nowMs}
                 locale={i18n.language}
+                onOpenHistory={onOpenQuotaHistory}
               />
             ))}
           </div>
@@ -741,6 +760,7 @@ export function AccountQuotaTab({
                     window={window}
                     mode={getAccountQuotaSemanticGroup(window)}
                     locale={i18n.language}
+                    onOpenHistory={onOpenQuotaHistory}
                   />
                 ))}
               </div>

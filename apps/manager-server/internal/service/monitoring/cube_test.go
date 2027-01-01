@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagecube"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/pricing"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
@@ -114,8 +115,8 @@ func TestAnalyticsCubeParityBetweenCubeAndRawWithTokenAnatomyAndPricing(t *testi
 	if cubeResp.Source != "cube" {
 		t.Fatalf("source = %q, want cube", cubeResp.Source)
 	}
-	if len(cubeResp.Columns) != 24 {
-		t.Fatalf("len(columns) = %d, want 24", len(cubeResp.Columns))
+	if len(cubeResp.Columns) != 28 {
+		t.Fatalf("len(columns) = %d, want 28", len(cubeResp.Columns))
 	}
 	if cubeResp.Window.FirstStoredMS == nil || *cubeResp.Window.FirstStoredMS != hourStart {
 		t.Fatalf("first_stored_ms = %v, want %d", cubeResp.Window.FirstStoredMS, hourStart)
@@ -139,10 +140,10 @@ func TestAnalyticsCubeParityBetweenCubeAndRawWithTokenAnatomyAndPricing(t *testi
 		t.Fatalf("source = %q, want raw", rawResp.Source)
 	}
 
-	// Compare totals across all 24 columns.
+	// Compare totals across all 28 columns.
 	sumCube := sumCubeRows(t, cubeResp.Rows)
 	sumRaw := sumCubeRows(t, rawResp.Rows)
-	for col := 6; col < 24; col++ {
+	for col := 6; col < 28; col++ {
 		if math.Abs(sumCube[col]-sumRaw[col]) > 1e-9 {
 			t.Fatalf("cube/raw parity mismatch at col %d (%s): cube=%.9f raw=%.9f",
 				col, AnalyticsCubeColumns[col], sumCube[col], sumRaw[col])
@@ -656,14 +657,14 @@ func TestAnalyticsCubePartialHourEdgeChecksDeletedRaw(t *testing.T) {
 	}
 }
 
-func sumCubeRows(t *testing.T, rows [][]any) [24]float64 {
+func sumCubeRows(t *testing.T, rows [][]any) [28]float64 {
 	t.Helper()
-	var sums [24]float64
+	var sums [28]float64
 	for _, row := range rows {
-		if len(row) != 24 {
-			t.Fatalf("row length = %d, want 24", len(row))
+		if len(row) != 28 {
+			t.Fatalf("row length = %d, want 28", len(row))
 		}
-		for i := 6; i < 24; i++ {
+		for i := 6; i < 28; i++ {
 			switch v := row[i].(type) {
 			case int:
 				sums[i] += float64(v)
@@ -1394,5 +1395,807 @@ func TestAnalyticsCubeSourceAndGroupLimits(t *testing.T) {
 				t.Fatalf("source over budget: %v", err)
 			}
 		})
+	}
+}
+
+func TestCubeComparisonEntityConservationAndOverflow(t *testing.T) {
+	for _, unavailable := range []bool{false, true} {
+		t.Run(fmt.Sprintf("unavailable=%v", unavailable), func(t *testing.T) {
+			rows := make([]cubeSourceEvaluatedRow, 205)
+			for i := range rows {
+				rows[i] = cubeSourceEvaluatedRow{row: usagecube.Row{BucketMS: cubeHourMS, AnalyticsModel: fmt.Sprintf("model-%03d", i), Provider: "provider", APIKeyHash: "hash", AuthFileSnapshot: "file", Calls: 1, TotalTokens: 10}, pricedCalls: 1, costUSD: float64(i)}
+			}
+			_, totals, entities, err := summarizeCubeForGranularity(context.Background(), rows, cubeGranularityHour, time.UTC, maxCubeRows)
+			if err != nil {
+				t.Fatal(err)
+			}
+			finalizeCubeComparisonEntities(entities, unavailable)
+			for name, group := range map[string]AnalyticsCubeComparisonEntityGroup{"models": entities.Models, "providers": entities.Providers, "api_keys": entities.APIKeys, "credentials": entities.Credentials} {
+				var sum AnalyticsCubeComparisonEntityTotals
+				for _, row := range group.Items {
+					sum.Calls += row.Calls
+					sum.PricedCalls += row.PricedCalls
+					sum.TotalTokens += row.TotalTokens
+					sum.CostUSD += row.CostUSD
+				}
+				if group.Overflow != nil {
+					sum.Calls += group.Overflow.Calls
+					sum.PricedCalls += group.Overflow.PricedCalls
+					sum.TotalTokens += group.Overflow.TotalTokens
+					sum.CostUSD += group.Overflow.CostUSD
+				}
+				cost := totals.costUSD
+				if unavailable {
+					cost = 0
+				}
+				if sum.Calls != totals.calls || sum.PricedCalls != totals.pricedCalls || sum.TotalTokens != totals.totalTokens || sum.CostUSD != cost {
+					t.Fatalf("%s totals=%+v expected=%+v cost=%v", name, sum, totals, cost)
+				}
+			}
+			if len(entities.Models.Items) != 200 || entities.Models.Overflow == nil || entities.Models.Overflow.Calls != 5 {
+				t.Fatalf("models=%+v", entities.Models)
+			}
+			first := "model-204"
+			if unavailable {
+				first = "model-000"
+			}
+			if entities.Models.Items[0].Key != first {
+				t.Fatalf("first=%q want %q", entities.Models.Items[0].Key, first)
+			}
+		})
+	}
+}
+
+func TestAnalyticsCubeComparisonEntitiesWindowAndDimensions(t *testing.T) {
+	ctx := context.Background()
+	db := newMonitoringTestStore(t)
+	start := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC).UnixMilli()
+	var events []usage.Event
+	for _, tc := range []struct {
+		model             string
+		previous, current int
+	}{
+		{"exited", 1, 0}, {"increased", 1, 2}, {"decreased", 2, 1}, {"new", 0, 1},
+	} {
+		for i := range tc.previous + tc.current {
+			ts := start + 1000 + int64(i)
+			if i >= tc.previous {
+				ts += cubeHourMS
+			}
+			ev := monitoringEvent(fmt.Sprintf("entity-%s-%d", tc.model, i), ts, tc.model, "index", "source", false, 10, 5, 0, 0, 15, nil)
+			ev.Provider, ev.AuthProviderSnapshot, ev.AuthFileSnapshot = "openai", "openai", "credential.json"
+			events = append(events, ev)
+		}
+	}
+	if _, err := db.UsageEvents.InsertBatch(ctx, events); err != nil {
+		t.Fatal(err)
+	}
+	svc := New(db, false)
+	for _, source := range []string{cubeSourceRaw, cubeSourceCube} {
+		t.Run(source, func(t *testing.T) {
+			if source == cubeSourceCube {
+				catchUpMonitoringCube(t, ctx, db, start+2*cubeHourMS)
+			}
+			resp, err := svc.AnalyticsCube(ctx, AnalyticsCubeRequest{FromMS: start + cubeHourMS, ToMS: start + 2*cubeHourMS, Granularity: "hour"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.Source != source || resp.Comparison == nil || resp.Comparison.Entities == nil {
+				t.Fatalf("response = %+v", resp)
+			}
+			entities := resp.Comparison.Entities
+			previous := make(map[string]int64)
+			for _, row := range entities.Models.Items {
+				previous[row.Key] = row.Calls
+			}
+			if previous["exited"] != 1 || previous["increased"] != 1 || previous["decreased"] != 2 || previous["new"] != 0 {
+				t.Fatalf("previous models = %+v", previous)
+			}
+			if len(entities.Credentials.Items) != 1 || entities.Credentials.Items[0].Key != "credential.json" || len(resp.Dims.Credentials) != 1 || resp.Dims.Credentials[0] != entities.Credentials.Items[0].Key {
+				t.Fatalf("credential keys current=%+v previous=%+v", resp.Dims.Credentials, entities.Credentials)
+			}
+			if len(entities.APIKeys.Items) != 1 || len(resp.Dims.APIKeys) != 1 || entities.APIKeys.Items[0].Key != resp.Dims.APIKeys[0] {
+				t.Fatalf("api key dimensions current=%+v previous=%+v", resp.Dims.APIKeys, entities.APIKeys)
+			}
+		})
+	}
+	resp, err := svc.AnalyticsCube(ctx, AnalyticsCubeRequest{FromMS: 1, ToMS: cubeHourMS + 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Comparison == nil || resp.Comparison.Entities != nil {
+		t.Fatalf("unavailable comparison = %+v", resp.Comparison)
+	}
+}
+
+func TestCubeCostAndCacheSimulationColumns(t *testing.T) {
+	wantColumns := []string{"priced_total_tokens", "cache_sim_calls", "cache_sim_actual_cost_usd", "cache_sim_no_cache_cost_usd"}
+	if len(AnalyticsCubeColumns) != 28 || !slices.Equal(AnalyticsCubeColumns[24:], wantColumns) {
+		t.Fatalf("cube columns: %v", AnalyticsCubeColumns)
+	}
+	prices := map[string]store.ModelPrice{
+		"plain":   {Prompt: 2, CacheRead: 1, CacheCreation: 4},
+		"tiered":  {Prompt: 2, CacheRead: 1, ContextTiers: []model.ModelPriceContextTier{{ThresholdTokens: 100, Prompt: 3, PromptConfigured: true}}},
+		"gpt-5.5": {Prompt: 2, CacheRead: 1},
+	}
+	rows := []usagecube.Row{
+		{
+			AnalyticsModel: "shared", BillingModel: "plain", Calls: 2, TotalTokens: 1_000_010,
+			NormalizedTotalInputTokens: 1_000_000, NormalizedUncachedInputTokens: 600_000,
+			NormalizedCacheReadTokens: 400_000, CacheReadTokens: 400_000,
+		},
+		{
+			AnalyticsModel: "shared", BillingModel: "plain", Calls: 3, TotalTokens: 1_000_020,
+			NormalizedTotalInputTokens: 1_000_000, NormalizedUncachedInputTokens: 700_000,
+			NormalizedCacheCreationTokens: 300_000, CacheCreationTokens: 300_000,
+		},
+		{
+			AnalyticsModel: "shared", BillingModel: "unpriced", Calls: 4, TotalTokens: 123,
+			NormalizedTotalInputTokens: 100, NormalizedUncachedInputTokens: 100,
+		},
+		{
+			AnalyticsModel: "shared", BillingModel: "plain", Calls: 1, TotalTokens: 20,
+			NormalizedTotalInputTokens: 10, NormalizedUncachedInputTokens: 0,
+			NormalizedCacheReadTokens: 11, CacheReadTokens: 11,
+		},
+	}
+	check := func(payload encodedCubePayload, priced, calls int64, actual, noCache float64) {
+		t.Helper()
+		if len(payload.rows) != 1 {
+			t.Fatalf("got %d rows, want 1", len(payload.rows))
+		}
+		row := payload.rows[0]
+		if row[24] != priced || row[25] != calls || math.Abs(row[26].(float64)-actual) > 1e-9 || math.Abs(row[27].(float64)-noCache) > 1e-9 {
+			t.Fatalf("simulation columns = %v, want %d %d %v %v", row[24:], priced, calls, actual, noCache)
+		}
+	}
+	encode := func(rows []usagecube.Row, unavailable, partial bool) encodedCubePayload {
+		t.Helper()
+		payload, err := encodeCubeRows(t.Context(), rows, prices, unavailable, partial, cubeGranularityHour, false, time.UTC, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return payload
+	}
+	check(encode(rows, false, false), 2_000_050, 5, 4.2, 4)
+	check(encode(rows, true, false), 0, 0, 0, 0)
+	check(encode(rows[3:], false, false), 20, 0, 0, 0)
+
+	bandRows := []usagecube.Row{
+		{
+			AnalyticsModel: "shared", BillingModel: "tiered", Calls: 1, TotalTokens: 1_000_000,
+			NormalizedTotalInputTokens: 1_000_000, NormalizedUncachedInputTokens: 500_000,
+			NormalizedCacheReadTokens: 500_000, CacheReadTokens: 500_000, ContextThresholdTokens: 100,
+		},
+		{
+			AnalyticsModel: "shared", BillingModel: "gpt-5.5", Calls: 2, TotalTokens: 1_000_000,
+			NormalizedTotalInputTokens: 1_000_000, NormalizedUncachedInputTokens: 500_000,
+			NormalizedCacheReadTokens: 500_000, CacheReadTokens: 500_000,
+		},
+		{
+			AnalyticsModel: "shared", BillingModel: "plain", Calls: 3, TotalTokens: 1_000_000,
+			NormalizedTotalInputTokens: 1_000_000, NormalizedUncachedInputTokens: 500_000,
+			NormalizedCacheReadTokens: 500_000, CacheReadTokens: 500_000,
+		},
+	}
+	check(encode(bandRows, false, true), 3_000_000, 3, 1.5, 2)
+}
+
+func TestAnalyticsCubeCacheSimExcludesMixedValidAndInvalidOverlapOnCubeAndRaw(t *testing.T) {
+	db := newMonitoringTestStore(t)
+	ctx := context.Background()
+	hourStart := time.Date(2026, 7, 1, 14, 0, 0, 0, time.UTC).UnixMilli()
+
+	prices := map[string]store.ModelPrice{
+		"gpt-5": {
+			Prompt:        2,
+			Completion:    8,
+			CacheRead:     0.5,
+			CacheCreation: 2.5,
+		},
+		"claude-sonnet-4-5": {
+			Prompt:        3,
+			Completion:    15,
+			CacheRead:     0.3,
+			CacheCreation: 3.75,
+		},
+	}
+	if err := db.SaveModelPrices(ctx, prices); err != nil {
+		t.Fatalf("SaveModelPrices: %v", err)
+	}
+
+	// Mixed bucket for gpt-5: one malformed included-cache event (input=10, cache_read=11)
+	// grouped with one valid uncached event (input=10, cache_read=0) in the same hour and dimensions.
+	evInvalid := monitoringEvent("mix-invalid", hourStart+1000, "gpt-5", "a-oa", "s-oa", false, 10, 0, 0, 0, 10, nil)
+	evInvalid.Provider = "openai"
+	evInvalid.AuthProviderSnapshot = "openai"
+	evInvalid.AuthFileSnapshot = "openai-key.json"
+	evInvalid.CacheReadTokens = 11
+	evInvalid.ClientCategory = "codex-cli"
+
+	evValidUncached := monitoringEvent("mix-valid", hourStart+2000, "gpt-5", "a-oa", "s-oa", false, 10, 0, 0, 0, 10, nil)
+	evValidUncached.Provider = "openai"
+	evValidUncached.AuthProviderSnapshot = "openai"
+	evValidUncached.AuthFileSnapshot = "openai-key.json"
+	evValidUncached.ClientCategory = "codex-cli"
+
+	// Clean bucket for claude-sonnet-4-5: valid cached + valid uncached events.
+	evCleanCached := monitoringEvent("clean-cached", hourStart+3000, "claude-sonnet-4-5", "a-ant", "s-ant", false, 600_000, 0, 0, 0, 1_000_000, nil)
+	evCleanCached.Provider = "anthropic"
+	evCleanCached.AuthProviderSnapshot = "anthropic"
+	evCleanCached.AuthFileSnapshot = "claude-key.json"
+	evCleanCached.CacheReadTokens = 400_000
+	evCleanCached.ClientCategory = "codex-cli"
+
+	evCleanUncached := monitoringEvent("clean-uncached", hourStart+4000, "claude-sonnet-4-5", "a-ant", "s-ant", false, 1_000_000, 0, 0, 0, 1_000_000, nil)
+	evCleanUncached.Provider = "anthropic"
+	evCleanUncached.AuthProviderSnapshot = "anthropic"
+	evCleanUncached.AuthFileSnapshot = "claude-key.json"
+	evCleanUncached.ClientCategory = "codex-cli"
+
+	if _, err := db.UsageEvents.InsertBatch(ctx, []usage.Event{evInvalid, evValidUncached, evCleanCached, evCleanUncached}); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	catchUpMonitoringCube(t, ctx, db, hourStart+10_000)
+
+	svc := New(db, false)
+	includeComp := false
+
+	assertResponse := func(label string, resp *AnalyticsCubeResponse) {
+		t.Helper()
+		byModel := make(map[string][]any)
+		for _, r := range resp.Rows {
+			modelIdx := r[1].(int)
+			byModel[resp.Dims.Models[modelIdx]] = r
+		}
+		mixed := byModel["gpt-5"]
+		if mixed == nil {
+			t.Fatalf("%s: missing gpt-5 row", label)
+		}
+		if mixed[16] != int64(2) || mixed[25] != int64(0) || mixed[26].(float64) != 0 || mixed[27].(float64) != 0 {
+			t.Fatalf("%s: mixed gpt-5 row priced_calls=%v sim=%v, want priced_calls=2 sim=[0,0,0]", label, mixed[16], mixed[25:28])
+		}
+		clean := byModel["claude-sonnet-4-5"]
+		if clean == nil {
+			t.Fatalf("%s: missing claude-sonnet-4-5 row", label)
+		}
+		// 2M total input: 1.6M uncached * $3 + 0.4M cache_read * $0.3 = $4.80 + $0.12 = $4.92; no-cache = 2M * $3 = $6.00
+		if clean[16] != int64(2) || clean[25] != int64(2) || math.Abs(clean[26].(float64)-4.92) > 1e-9 || math.Abs(clean[27].(float64)-6.0) > 1e-9 {
+			t.Fatalf("%s: clean claude row priced_calls=%v sim=%v, want priced_calls=2 sim=[2,4.92,6.0]", label, clean[16], clean[25:28])
+		}
+	}
+
+	cubeResp, err := svc.AnalyticsCube(ctx, AnalyticsCubeRequest{
+		FromMS:            hourStart,
+		ToMS:              hourStart + cubeHourMS,
+		Timezone:          "UTC",
+		Granularity:       cubeGranularityHour,
+		IncludeComparison: &includeComp,
+	})
+	if err != nil {
+		t.Fatalf("AnalyticsCube(cube): %v", err)
+	}
+	if cubeResp.Source != "cube" {
+		t.Fatalf("source = %q, want cube", cubeResp.Source)
+	}
+	assertResponse("cube", cubeResp)
+
+	// client_category filter forces raw usage_events SQL aggregation path.
+	rawResp, err := svc.AnalyticsCube(ctx, AnalyticsCubeRequest{
+		FromMS:            hourStart,
+		ToMS:              hourStart + cubeHourMS,
+		Timezone:          "UTC",
+		Granularity:       cubeGranularityHour,
+		Filters:           Filters{ClientCategories: []string{"codex-cli"}},
+		IncludeComparison: &includeComp,
+	})
+	if err != nil {
+		t.Fatalf("AnalyticsCube(raw): %v", err)
+	}
+	if rawResp.Source != "raw" {
+		t.Fatalf("source = %q, want raw", rawResp.Source)
+	}
+	assertResponse("raw", rawResp)
+}
+
+func TestAnalyticsCubeCacheSimExcludesRestoredCancellingNormalizedEventsOnCubeAndRaw(t *testing.T) {
+	db := newMonitoringTestStore(t)
+	ctx := context.Background()
+	hourStart := time.Date(2026, 7, 1, 15, 0, 0, 0, time.UTC).UnixMilli()
+
+	prices := map[string]store.ModelPrice{
+		"gpt-5": {
+			Prompt:        2,
+			Completion:    8,
+			CacheRead:     0.5,
+			CacheCreation: 2.5,
+		},
+		"claude-sonnet-4-5": {
+			Prompt:        3,
+			Completion:    15,
+			CacheRead:     0.3,
+			CacheCreation: 3.75,
+		},
+	}
+	if err := db.SaveModelPrices(ctx, prices); err != nil {
+		t.Fatalf("SaveModelPrices: %v", err)
+	}
+
+	// Two archive-restored rows in the same bucket & dimensions whose per-event
+	// normalized deficits (+1 and -1) cancel after SUM:
+	//   row1: (uncached=0, norm_read=11, total=10)
+	//   row2: (uncached=9, norm_read=0,  total=10)
+	//   sum : (uncached=9, norm_read=11, total=20)
+	evRestoredBadOverlap := monitoringEvent("restored-overlap", hourStart+1000, "gpt-5", "a-oa", "s-oa", false, 10, 0, 0, 0, 10, nil)
+	evRestoredBadOverlap.Provider = "openai"
+	evRestoredBadOverlap.AuthProviderSnapshot = "openai"
+	evRestoredBadOverlap.AuthFileSnapshot = "openai-key.json"
+	evRestoredBadOverlap.CacheInputMode = usage.CacheInputModeIncluded
+	evRestoredBadOverlap.CacheReadTokens = 11
+	evRestoredBadOverlap.NormalizedUncachedInputTokens = 0
+	evRestoredBadOverlap.NormalizedTotalInputTokens = 10
+	evRestoredBadOverlap.NormalizedCacheReadTokens = 11
+	evRestoredBadOverlap.NormalizedCacheCreationTokens = 0
+	evRestoredBadOverlap.PreserveArchiveDerivedFields = true
+	evRestoredBadOverlap.ClientCategory = "codex-cli"
+
+	evRestoredUnder := monitoringEvent("restored-under", hourStart+2000, "gpt-5", "a-oa", "s-oa", false, 10, 0, 0, 0, 10, nil)
+	evRestoredUnder.Provider = "openai"
+	evRestoredUnder.AuthProviderSnapshot = "openai"
+	evRestoredUnder.AuthFileSnapshot = "openai-key.json"
+	evRestoredUnder.CacheInputMode = usage.CacheInputModeIncluded
+	evRestoredUnder.CacheReadTokens = 0
+	evRestoredUnder.NormalizedUncachedInputTokens = 9
+	evRestoredUnder.NormalizedTotalInputTokens = 10
+	evRestoredUnder.NormalizedCacheReadTokens = 0
+	evRestoredUnder.NormalizedCacheCreationTokens = 0
+	evRestoredUnder.PreserveArchiveDerivedFields = true
+	evRestoredUnder.ClientCategory = "codex-cli"
+
+	// Clean restored event in another model should remain eligible on both paths.
+	evRestoredClean := monitoringEvent("restored-clean", hourStart+3000, "claude-sonnet-4-5", "a-ant", "s-ant", false, 600_000, 0, 0, 0, 1_000_000, nil)
+	evRestoredClean.Provider = "anthropic"
+	evRestoredClean.AuthProviderSnapshot = "anthropic"
+	evRestoredClean.AuthFileSnapshot = "claude-key.json"
+	evRestoredClean.CacheInputMode = usage.CacheInputModeSeparate
+	evRestoredClean.CacheReadTokens = 400_000
+	evRestoredClean.NormalizedUncachedInputTokens = 600_000
+	evRestoredClean.NormalizedTotalInputTokens = 1_000_000
+	evRestoredClean.NormalizedCacheReadTokens = 400_000
+	evRestoredClean.NormalizedCacheCreationTokens = 0
+	evRestoredClean.PreserveArchiveDerivedFields = true
+	evRestoredClean.ClientCategory = "codex-cli"
+
+	if _, err := db.UsageEvents.InsertBatch(ctx, []usage.Event{evRestoredBadOverlap, evRestoredUnder, evRestoredClean}); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	catchUpMonitoringCube(t, ctx, db, hourStart+10_000)
+
+	svc := New(db, false)
+	includeComp := false
+
+	assertResponse := func(label string, resp *AnalyticsCubeResponse) {
+		t.Helper()
+		byModel := make(map[string][]any)
+		for _, r := range resp.Rows {
+			modelIdx := r[1].(int)
+			byModel[resp.Dims.Models[modelIdx]] = r
+		}
+		mixed := byModel["gpt-5"]
+		if mixed == nil {
+			t.Fatalf("%s: missing gpt-5 row", label)
+		}
+		if mixed[16] != int64(2) || mixed[25] != int64(0) || mixed[26].(float64) != 0 || mixed[27].(float64) != 0 {
+			t.Fatalf("%s: cancelling restored gpt-5 row priced_calls=%v sim=%v, want priced_calls=2 sim=[0,0,0]", label, mixed[16], mixed[25:28])
+		}
+		clean := byModel["claude-sonnet-4-5"]
+		if clean == nil {
+			t.Fatalf("%s: missing claude-sonnet-4-5 row", label)
+		}
+		// 600k uncached * $3 + 400k cache_read * $0.3 = $1.80 + $0.12 = $1.92; no-cache = 1M * $3 = $3.00
+		if clean[16] != int64(1) || clean[25] != int64(1) || math.Abs(clean[26].(float64)-1.92) > 1e-9 || math.Abs(clean[27].(float64)-3.0) > 1e-9 {
+			t.Fatalf("%s: clean restored claude row priced_calls=%v sim=%v, want priced_calls=1 sim=[1,1.92,3.0]", label, clean[16], clean[25:28])
+		}
+	}
+
+	cubeResp, err := svc.AnalyticsCube(ctx, AnalyticsCubeRequest{
+		FromMS:            hourStart,
+		ToMS:              hourStart + cubeHourMS,
+		Timezone:          "UTC",
+		Granularity:       cubeGranularityHour,
+		IncludeComparison: &includeComp,
+	})
+	if err != nil {
+		t.Fatalf("AnalyticsCube(cube): %v", err)
+	}
+	if cubeResp.Source != "cube" {
+		t.Fatalf("source = %q, want cube", cubeResp.Source)
+	}
+	assertResponse("cube", cubeResp)
+
+	rawResp, err := svc.AnalyticsCube(ctx, AnalyticsCubeRequest{
+		FromMS:            hourStart,
+		ToMS:              hourStart + cubeHourMS,
+		Timezone:          "UTC",
+		Granularity:       cubeGranularityHour,
+		Filters:           Filters{ClientCategories: []string{"codex-cli"}},
+		IncludeComparison: &includeComp,
+	})
+	if err != nil {
+		t.Fatalf("AnalyticsCube(raw): %v", err)
+	}
+	if rawResp.Source != "raw" {
+		t.Fatalf("source = %q, want raw", rawResp.Source)
+	}
+	assertResponse("raw", rawResp)
+}
+
+func TestAnalyticsCubeCacheSimProvenanceWorkBudgetAndNarrowFilter(t *testing.T) {
+	db := newMonitoringTestStore(t)
+	ctx := context.Background()
+	baseHour := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+	dayMS := 24 * cubeHourMS
+
+	prices := map[string]store.ModelPrice{
+		"claude-sonnet-4-5": {
+			Prompt:        3,
+			Completion:    15,
+			CacheRead:     0.3,
+			CacheCreation: 3.75,
+		},
+		"gpt-5": {
+			Prompt:        2,
+			Completion:    8,
+			CacheRead:     0.5,
+			CacheCreation: 2.5,
+		},
+	}
+	if err := db.SaveModelPrices(ctx, prices); err != nil {
+		t.Fatalf("SaveModelPrices: %v", err)
+	}
+
+	// Narrow API key has 2 clean cached calls across a multi-day range.
+	var events []usage.Event
+	for i := range 2 {
+		ev := monitoringEvent(
+			fmt.Sprintf("narrow-%d", i),
+			baseHour+int64(i)*dayMS+1000,
+			"claude-sonnet-4-5",
+			"key-narrow",
+			"src-narrow",
+			false,
+			600_000,
+			0,
+			0,
+			0,
+			1_000_000,
+			nil,
+		)
+		ev.Provider = "anthropic"
+		ev.AuthProviderSnapshot = "anthropic"
+		ev.AuthFileSnapshot = "claude-key.json"
+		ev.CacheReadTokens = 400_000
+		events = append(events, ev)
+	}
+	// Unrelated API keys generate additional events (including invalid overlap rows)
+	// outside the narrow filter across the same multi-day range.
+	for i := range 8 {
+		ev := monitoringEvent(
+			fmt.Sprintf("other-%d", i),
+			baseHour+int64(i%3)*dayMS+int64(i+1)*2000,
+			"gpt-5",
+			fmt.Sprintf("key-other-%d", i),
+			"src-other",
+			false,
+			10,
+			0,
+			0,
+			0,
+			10,
+			nil,
+		)
+		ev.Provider = "openai"
+		ev.AuthProviderSnapshot = "openai"
+		ev.AuthFileSnapshot = "openai-key.json"
+		ev.CacheReadTokens = 11 // invalid overlap on unrelated key
+		events = append(events, ev)
+	}
+
+	if _, err := db.UsageEvents.InsertBatch(ctx, events); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	catchUpMonitoringCube(t, ctx, db, baseHour+4*dayMS)
+
+	svc := New(db, false)
+	includeComp := false
+	narrowReq := AnalyticsCubeRequest{
+		FromMS:            baseHour,
+		ToMS:              baseHour + 3*dayMS,
+		Timezone:          "UTC",
+		Granularity:       cubeGranularityDay,
+		Filters:           Filters{APIKeyHashes: []string{events[0].APIKeyHash}},
+		IncludeComparison: &includeComp,
+	}
+
+	// 1. Within budget: narrow API-key query is scoped to key-narrow and simulates both calls.
+	inBudgetResp, err := svc.AnalyticsCube(ctx, narrowReq)
+	if err != nil {
+		t.Fatalf("AnalyticsCube(in budget): %v", err)
+	}
+	if inBudgetResp.Source != cubeSourceCube {
+		t.Fatalf("source = %q, want cube", inBudgetResp.Source)
+	}
+	inBudgetSums := sumCubeRows(t, inBudgetResp.Rows)
+	if inBudgetSums[6] != 2 || inBudgetSums[16] != 2 || inBudgetSums[25] != 2 || math.Abs(inBudgetSums[26]-3.84) > 1e-9 || math.Abs(inBudgetSums[27]-6.0) > 1e-9 {
+		t.Fatalf("in-budget narrow sums = calls=%.0f priced=%.0f sim=%.0f actual=%.4f noCache=%.4f, want 2/2/2/3.84/6.0",
+			inBudgetSums[6], inBudgetSums[16], inBudgetSums[25], inBudgetSums[26], inBudgetSums[27])
+	}
+	if inBudgetResp.Pricing.CacheSimUnavailableReason != "" {
+		t.Fatalf("in-budget CacheSimUnavailableReason = %q, want empty", inBudgetResp.Pricing.CacheSimUnavailableReason)
+	}
+
+	// 2. Exceeding raw-event work budget: cube query still succeeds with full calls/pricing,
+	//    while gracefully marking cache simulation unavailable (sim_calls=0) with reason.
+	origRawBudget := cubeCacheSimProvenanceRawEventBudget
+	cubeCacheSimProvenanceRawEventBudget = 5
+	t.Cleanup(func() { cubeCacheSimProvenanceRawEventBudget = origRawBudget })
+
+	overBudgetResp, err := svc.AnalyticsCube(ctx, narrowReq)
+	if err != nil {
+		t.Fatalf("AnalyticsCube(over raw budget): %v", err)
+	}
+	if overBudgetResp.Source != cubeSourceCube {
+		t.Fatalf("source = %q, want cube", overBudgetResp.Source)
+	}
+	overBudgetSums := sumCubeRows(t, overBudgetResp.Rows)
+	if overBudgetSums[6] != 2 || overBudgetSums[16] != 2 || overBudgetSums[25] != 0 || overBudgetSums[26] != 0 || overBudgetSums[27] != 0 {
+		t.Fatalf("over-budget narrow sums = calls=%.0f priced=%.0f sim=%.0f actual=%.4f noCache=%.4f, want 2/2/0/0/0",
+			overBudgetSums[6], overBudgetSums[16], overBudgetSums[25], overBudgetSums[26], overBudgetSums[27])
+	}
+	if overBudgetResp.Pricing.CacheSimUnavailableReason != "budget_exceeded" {
+		t.Fatalf("over-budget CacheSimUnavailableReason = %q, want budget_exceeded", overBudgetResp.Pricing.CacheSimUnavailableReason)
+	}
+	//    - narrow API-key request stays scoped to key-narrow and still simulates both calls;
+	//    - broad unfiltered request hits the key cap and gracefully degrades simulation to 0.
+	cubeCacheSimProvenanceRawEventBudget = origRawBudget
+	origKeyLimit := cubeCacheSimProvenanceKeyLimit
+	cubeCacheSimProvenanceKeyLimit = 2
+	t.Cleanup(func() { cubeCacheSimProvenanceKeyLimit = origKeyLimit })
+
+	narrowUnderLowKeyCapResp, err := svc.AnalyticsCube(ctx, narrowReq)
+	if err != nil {
+		t.Fatalf("AnalyticsCube(narrow under low key cap): %v", err)
+	}
+	narrowUnderLowKeyCapSums := sumCubeRows(t, narrowUnderLowKeyCapResp.Rows)
+	if narrowUnderLowKeyCapSums[6] != 2 || narrowUnderLowKeyCapSums[16] != 2 || narrowUnderLowKeyCapSums[25] != 2 || math.Abs(narrowUnderLowKeyCapSums[26]-3.84) > 1e-9 || math.Abs(narrowUnderLowKeyCapSums[27]-6.0) > 1e-9 {
+		t.Fatalf("narrow under low key cap sums = calls=%.0f priced=%.0f sim=%.0f actual=%.4f noCache=%.4f, want 2/2/2/3.84/6.0",
+			narrowUnderLowKeyCapSums[6], narrowUnderLowKeyCapSums[16], narrowUnderLowKeyCapSums[25], narrowUnderLowKeyCapSums[26], narrowUnderLowKeyCapSums[27])
+	}
+
+	overKeyCapResp, err := svc.AnalyticsCube(ctx, AnalyticsCubeRequest{
+		FromMS:            baseHour,
+		ToMS:              baseHour + 3*dayMS,
+		Timezone:          "UTC",
+		Granularity:       cubeGranularityDay,
+		IncludeComparison: &includeComp,
+	})
+	if err != nil {
+		t.Fatalf("AnalyticsCube(over key cap): %v", err)
+	}
+	overKeySums := sumCubeRows(t, overKeyCapResp.Rows)
+	if overKeySums[6] != 10 || overKeySums[25] != 0 || overKeySums[26] != 0 || overKeySums[27] != 0 {
+		t.Fatalf("over-key-cap sums = calls=%.0f sim=%.0f actual=%.4f noCache=%.4f, want 10/0/0/0",
+			overKeySums[6], overKeySums[25], overKeySums[26], overKeySums[27])
+	}
+	if overKeyCapResp.Pricing.CacheSimUnavailableReason != "key_limit" {
+		t.Fatalf("over-key-cap CacheSimUnavailableReason = %q, want key_limit", overKeyCapResp.Pricing.CacheSimUnavailableReason)
+	}
+}
+
+func TestAnalyticsCubeCacheSimPurgedHourDeclinesWhileRetainedHourSimulates(t *testing.T) {
+	db := newMonitoringTestStore(t)
+	ctx := context.Background()
+	baseHour := time.Date(2026, 7, 2, 10, 0, 0, 0, time.UTC).UnixMilli()
+
+	prices := map[string]store.ModelPrice{
+		"claude-sonnet-4-5": {
+			Prompt:        3,
+			Completion:    15,
+			CacheRead:     0.3,
+			CacheCreation: 3.75,
+		},
+	}
+	if err := db.SaveModelPrices(ctx, prices); err != nil {
+		t.Fatalf("SaveModelPrices: %v", err)
+	}
+
+	evPurged := monitoringEvent("purged-h1", baseHour+30*60_000, "claude-sonnet-4-5", "a-ant", "s-ant", false, 600_000, 0, 0, 0, 1_000_000, nil)
+	evPurged.Provider = "anthropic"
+	evPurged.AuthProviderSnapshot = "anthropic"
+	evPurged.AuthFileSnapshot = "claude-key.json"
+	evPurged.CacheReadTokens = 400_000
+
+	evRetained := monitoringEvent("retained-h2", baseHour+cubeHourMS+30*60_000, "claude-sonnet-4-5", "a-ant", "s-ant", false, 600_000, 0, 0, 0, 1_000_000, nil)
+	evRetained.Provider = "anthropic"
+	evRetained.AuthProviderSnapshot = "anthropic"
+	evRetained.AuthFileSnapshot = "claude-key.json"
+	evRetained.CacheReadTokens = 400_000
+
+	if _, err := db.UsageEvents.InsertBatch(ctx, []usage.Event{evPurged, evRetained}); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	catchUpMonitoringCube(t, ctx, db, baseHour+2*cubeHourMS)
+
+	// Archive + delete only Hour 1 (10:30), keeping Hour 2 (11:30) intact in usage_events.
+	for _, stmt := range []struct {
+		query string
+		args  []any
+	}{
+		{`update usage_event_identity_ledger set raw_event_id = null where event_hash = ?`, []any{evPurged.EventHash}},
+		{`insert into usage_archive_runs (id, mode, schema_version, format, status, cutoff_timestamp_ms, target_event_id, event_count, created_at_ms, updated_at_ms) values ('run-purge-sim', 'manual', 1, 'gzip-jsonl-v1', 'completed', ?, 1, 1, ?, ?)`, []any{baseHour + cubeHourMS, baseHour, baseHour}},
+		{`insert into usage_archive_segments (run_id, sequence, status, file_name, first_event_id, last_event_id, min_timestamp_ms, max_timestamp_ms, event_count, uncompressed_bytes, compressed_bytes, content_sha256, event_hash_digest, created_at_ms) values ('run-purge-sim', 1, 'verified', 'seg-purge-sim.jsonl.gz', 1, 1, ?, ?, 1, 100, 50, 'sha', 'digest', ?)`, []any{evPurged.TimestampMS, evPurged.TimestampMS, baseHour}},
+		{`insert into usage_archive_event_refs (event_hash, run_id, segment_sequence, raw_event_id, timestamp_ms, archived_at_ms, raw_deleted_at_ms) values (?, 'run-purge-sim', 1, 1, ?, ?, ?)`, []any{evPurged.EventHash, evPurged.TimestampMS, baseHour, baseHour + 1000}},
+		{`delete from usage_events where event_hash = ?`, []any{evPurged.EventHash}},
+	} {
+		if _, err := db.SQLDB().ExecContext(ctx, stmt.query, stmt.args...); err != nil {
+			t.Fatalf("mark purged (%s): %v", stmt.query, err)
+		}
+	}
+
+	svc := New(db, false)
+	includeComp := false
+	resp, err := svc.AnalyticsCube(ctx, AnalyticsCubeRequest{
+		FromMS:            baseHour,
+		ToMS:              baseHour + 2*cubeHourMS,
+		Timezone:          "UTC",
+		Granularity:       cubeGranularityHour,
+		IncludeComparison: &includeComp,
+	})
+	if err != nil {
+		t.Fatalf("AnalyticsCube(purged+retained): %v", err)
+	}
+	if resp.Source != cubeSourceCube {
+		t.Fatalf("source = %q, want cube", resp.Source)
+	}
+	byBucket := make(map[int64][]any)
+	for _, r := range resp.Rows {
+		byBucket[r[0].(int64)] = r
+	}
+	h1 := byBucket[baseHour]
+	if h1 == nil {
+		t.Fatalf("missing purged hour row %d", baseHour)
+	}
+	if h1[16] != int64(1) || h1[25] != int64(0) || h1[26].(float64) != 0 || h1[27].(float64) != 0 {
+		t.Fatalf("purged hour h1 priced_calls=%v sim=%v, want priced_calls=1 sim=[0,0,0]", h1[16], h1[25:28])
+	}
+	h2 := byBucket[baseHour+cubeHourMS]
+	if h2 == nil {
+		t.Fatalf("missing retained hour row %d", baseHour+cubeHourMS)
+	}
+	if h2[16] != int64(1) || h2[25] != int64(1) || math.Abs(h2[26].(float64)-1.92) > 1e-9 || math.Abs(h2[27].(float64)-3.0) > 1e-9 {
+		t.Fatalf("retained hour h2 priced_calls=%v sim=%v, want priced_calls=1 sim=[1,1.92,3.0]", h2[16], h2[25:28])
+	}
+}
+
+func TestAnalyticsCubeRejectsPartialCardAndMissingPromptCacheSim(t *testing.T) {
+	ctx := context.Background()
+	db := newMonitoringTestStore(t)
+	hourStart := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC).UnixMilli()
+
+	// Model A: missing Completion rate -> output tokens must NOT be treated as completely priced $0.
+	// Model B: only CacheRead rate (no Prompt rate) on an all-cache request -> actual is priced, cache sim must be 0.
+	if err := db.SaveModelPrices(ctx, map[string]store.ModelPrice{
+		"partial-no-out": {
+			Prompt:           2.0,
+			PromptConfigured: true,
+		},
+		"cache-only-model": {
+			CacheRead:           0.5,
+			CacheReadConfigured: true,
+		},
+	}); err != nil {
+		t.Fatalf("SaveModelPrices: %v", err)
+	}
+
+	evPartial := monitoringEvent("partial-1", hourStart+1000, "partial-no-out", "a1", "s1", false, 1_000_000, 500_000, 0, 0, 1_500_000, nil)
+	evPartial.Provider = "openai"
+	evPartial.AuthProviderSnapshot = "openai"
+
+	evCacheOnly := monitoringEvent("cache-only-1", hourStart+2000, "cache-only-model", "a1", "s1", false, 1_000_000, 0, 0, 0, 1_000_000, nil)
+	evCacheOnly.Provider = "openai"
+	evCacheOnly.AuthProviderSnapshot = "openai"
+	evCacheOnly.CacheReadTokens = 1_000_000
+	evCacheOnly.NormalizedTotalInputTokens = 1_000_000
+	evCacheOnly.NormalizedUncachedInputTokens = 0
+	evCacheOnly.NormalizedCacheReadTokens = 1_000_000
+	evCacheOnly.NormalizedCacheCreationTokens = 0
+
+	if _, err := db.UsageEvents.InsertBatch(ctx, []model.UsageEvent{evPartial, evCacheOnly}); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	catchUpMonitoringCube(t, ctx, db, hourStart+10_000)
+
+	svc := New(db, false)
+	includeComp := false
+	resp, err := svc.AnalyticsCube(ctx, AnalyticsCubeRequest{
+		FromMS:            hourStart,
+		ToMS:              hourStart + cubeHourMS,
+		Timezone:          "UTC",
+		Granularity:       cubeGranularityHour,
+		IncludeComparison: &includeComp,
+	})
+	if err != nil {
+		t.Fatalf("AnalyticsCube: %v", err)
+	}
+	rowByModel := make(map[string][]any)
+	for _, r := range resp.Rows {
+		modelIdx := r[1].(int)
+		rowByModel[resp.Dims.Models[modelIdx]] = r
+	}
+	if r := rowByModel["partial-no-out"]; r == nil || r[16] != int64(0) || r[15].(float64) != 0 || r[25] != int64(0) {
+		t.Fatalf("partial-no-out should be excluded from priced_calls and cache_sim, got %v", r)
+	}
+	if r := rowByModel["cache-only-model"]; r == nil || r[16] != int64(1) || math.Abs(r[15].(float64)-0.5) > 1e-9 || r[25] != int64(0) || r[26].(float64) != 0 || r[27].(float64) != 0 {
+		t.Fatalf("cache-only-model should be priced at $0.50 with sim=[0,0,0], got %v", r)
+	}
+}
+
+func TestAnalyticsCubeAndRhythmAlignOnLordHoweSpringForwardHalfHourWindow(t *testing.T) {
+	ctx := context.Background()
+	db := newMonitoringTestStore(t)
+
+	// Australia/Lord_Howe springs forward at 2025-10-04T15:30:00Z (+10:30 -> +11:00).
+	// Window [15:30Z, 16:00Z) has pure +11:00 offset inside, but lies inside UTC hour [15:00Z, 16:00Z).
+	fromMS := time.Date(2025, 10, 4, 15, 30, 0, 0, time.UTC).UnixMilli()
+	toMS := time.Date(2025, 10, 4, 16, 0, 0, 0, time.UTC).UnixMilli()
+	eventTS := time.Date(2025, 10, 4, 15, 40, 0, 0, time.UTC).UnixMilli()
+
+	ev := monitoringEvent("lh-spring-1", eventTS, "gpt-5", "a1", "s1", false, 1000, 500, 0, 0, 1500, nil)
+	ev.Provider = "openai"
+	ev.AuthProviderSnapshot = "openai"
+	ev.APIKeyHash = sessionFixtureKeyA
+	ev.SessionID = "sess-lh-spring"
+	if _, err := db.UsageEvents.InsertBatch(ctx, []model.UsageEvent{ev}); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	catchUpMonitoringCube(t, ctx, db, toMS+10_000)
+
+	svc := New(db, false)
+	includeComp := false
+	cubeResp, err := svc.AnalyticsCube(ctx, AnalyticsCubeRequest{
+		FromMS:            fromMS,
+		ToMS:              toMS,
+		Timezone:          "Australia/Lord_Howe",
+		Granularity:       cubeGranularityHour,
+		IncludeComparison: &includeComp,
+	})
+	if err != nil {
+		t.Fatalf("AnalyticsCube: %v", err)
+	}
+	if len(cubeResp.Rows) != 1 || cubeResp.Rows[0][0].(int64) != fromMS {
+		t.Fatalf("AnalyticsCube rows = %v, want single row at bucket %d (15:30Z)", cubeResp.Rows, fromMS)
+	}
+
+	rhythmResp, err := svc.AnalyticsRhythm(ctx, AnalyticsRhythmRequest{
+		Mode:        rhythmModeActiveSessions,
+		FromMS:      fromMS,
+		ToMS:        toMS,
+		Granularity: cubeGranularityHour,
+		Timezone:    "Australia/Lord_Howe",
+	})
+	if err != nil {
+		t.Fatalf("AnalyticsRhythm: %v", err)
+	}
+	if len(rhythmResp.SessionBuckets) != 1 || rhythmResp.SessionBuckets[0].BucketMS != fromMS {
+		t.Fatalf("AnalyticsRhythm buckets = %+v, want single bucket at %d (15:30Z)", rhythmResp.SessionBuckets, fromMS)
+	}
+
+	// Whole-hour DST transitions (e.g. America/New_York) must NOT force sub-hour raw fallback.
+	if ny, err := time.LoadLocation("America/New_York"); err == nil {
+		nyFrom := time.Date(2026, 3, 8, 5, 0, 0, 0, time.UTC).UnixMilli()
+		nyTo := time.Date(2026, 3, 8, 9, 0, 0, 0, time.UTC).UnixMilli()
+		if locationHasSubHourOffset(ny, nyFrom, nyTo) {
+			t.Fatalf("America/New_York whole-hour DST transition should not trigger sub-hour offset fallback")
+		}
 	}
 }

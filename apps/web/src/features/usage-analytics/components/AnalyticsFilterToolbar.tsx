@@ -16,6 +16,7 @@ import {
   IconX,
 } from '@/components/ui/icons';
 import { UsageTimeRangeControl } from '@/components/usage/UsageTimeRangeControl';
+import type { AnalyticsTpsMode } from '@/services/api/usageService';
 import type { UseUsageAnalyticsReturn } from '../hooks/useUsageAnalytics';
 import {
   type StableUsageOptionCache,
@@ -73,7 +74,7 @@ export function AnalyticsFilterToolbar({
 
   const incomingOptionCache = useMemo<StableUsageOptionCache>(() => {
     const apiKeys = mergeSelectOptions([
-      ...usage.facetOptions.apiKeys,
+      ...(usage.activeTab === 'sessions' ? [] : usage.facetOptions.apiKeys),
       ...(usage.filterOptions?.api_key_hashes ?? []).flatMap((value) => {
         const hash = getSelectableApiKeyHash(value);
         return hash
@@ -90,12 +91,12 @@ export function AnalyticsFilterToolbar({
 
     return {
       models: buildOptionValues([
-        ...usage.facetOptions.models.map((item) => item.value),
+        ...(usage.activeTab === 'sessions' ? [] : usage.facetOptions.models.map((item) => item.value)),
         ...(usage.filterOptions?.models ?? []),
         ...(usage.filterOptions?.model_stats ?? []).map((row) => row.model),
       ]),
       providers: buildOptionValues([
-        ...usage.facetOptions.providers.map((item) => item.value),
+        ...(usage.activeTab === 'sessions' ? [] : usage.facetOptions.providers.map((item) => item.value)),
         ...(usage.filterOptions?.providers ?? []),
       ]),
       authFiles: buildOptionValues([
@@ -105,6 +106,7 @@ export function AnalyticsFilterToolbar({
       apiKeys,
     };
   }, [
+    usage.activeTab,
     usage.apiKeyDisplayMap,
     usage.authFiles,
     usage.facetOptions.apiKeys,
@@ -190,7 +192,7 @@ export function AnalyticsFilterToolbar({
   );
 
   const credentialOptions = useMemo<SelectOption[]>(() => {
-    const base = usage.facetOptions.credentials.map((opt) => ({
+    const base = (usage.activeTab === 'sessions' ? [] : usage.facetOptions.credentials).map((opt) => ({
       value: opt.value,
       label: opt.label,
     }));
@@ -200,7 +202,7 @@ export function AnalyticsFilterToolbar({
         ? [...base, { value: active, label: active }]
         : base;
     return [{ value: 'all', label: allCredentialOptionLabel }, ...merged];
-  }, [allCredentialOptionLabel, usage.facetOptions.credentials, usage.filters.credential]);
+  }, [allCredentialOptionLabel, usage.activeTab, usage.facetOptions.credentials, usage.filters.credential]);
 
   const clientCategoryOptions = useMemo<SelectOption[]>(() => {
     const base = (usage.clientsData?.categories ?? []).map((row) => ({
@@ -234,6 +236,7 @@ export function AnalyticsFilterToolbar({
       ),
     [allAuthFileOptionLabel, displayOptionCache.authFiles, usage.filters.authFile]
   );
+  const useAuthFilePrimary = usage.activeTab === 'sessions' && credentialOptions.length === 1;
 
   const statusOptions: SelectOption[] = [
     { value: 'all', label: allStatusOptionLabel },
@@ -328,6 +331,7 @@ export function AnalyticsFilterToolbar({
     });
   }
 
+  const isRhythmTab = usage.activeTab === 'rhythm' || usage.activeTab === 'sessions';
   const hasAnyActiveFilter =
     removableChips.length > 0 ||
     Boolean(usage.filters.searchQuery.trim()) ||
@@ -335,13 +339,12 @@ export function AnalyticsFilterToolbar({
     usage.filters.timeRange !== USAGE_ANALYTICS_DEFAULT_FILTERS.timeRange ||
     usage.filters.granularity !== 'auto' ||
     usage.filters.apiKeyHash === '__no_matching_api_key_id__';
-  const isRhythmTab = usage.activeTab === 'rhythm';
   const activeMobileFilterCount =
     removableChips.length + (!isRhythmTab && usage.filters.granularity !== 'auto' ? 1 : 0);
   const activeResolvedGranularity =
     usage.activeTab === 'rhythm'
       ? usage.resolvedGranularity
-      : usage.activeTab === 'performance'
+      : usage.activeTab === 'performance' || usage.activeTab === 'stability'
         ? (usage.telemetryData?.window.granularity ?? usage.resolvedGranularity)
         : usage.cubeResolvedGranularity;
   const activeResolvedGranularityLabel = t(
@@ -354,7 +357,6 @@ export function AnalyticsFilterToolbar({
       : `${activeResolvedGranularityLabel} · ${t('common.all_filters', {
           defaultValue: 'All filters',
         })}`;
-
   const renderPrimaryFilterSelects = (): ReactNode => (
     <>
       <Select
@@ -383,13 +385,23 @@ export function AnalyticsFilterToolbar({
         size="sm"
         triggerClassName={styles.filterSelectTrigger}
       />
-      <Select
-        value={usage.filters.credential}
-        options={credentialOptions}
-        onChange={(credential) => updateFilters({ credential })}
-        ariaLabel={t('usage_analytics.filter_credential')}
-        triggerClassName={styles.filterSelectTrigger}
-      />
+      {useAuthFilePrimary ? (
+        <Select
+          value={usage.filters.authFile}
+          options={authFileOptions}
+          onChange={(authFile) => updateFilters({ authFile })}
+          ariaLabel={t('usage_analytics.filter_auth_file')}
+          triggerClassName={styles.filterSelectTrigger}
+        />
+      ) : (
+        <Select
+          value={usage.filters.credential}
+          options={credentialOptions}
+          onChange={(credential) => updateFilters({ credential })}
+          ariaLabel={t('usage_analytics.filter_credential')}
+          triggerClassName={styles.filterSelectTrigger}
+        />
+      )}
       <Select
         value={usage.filters.clientCategory}
         options={clientCategoryOptions}
@@ -409,6 +421,7 @@ export function AnalyticsFilterToolbar({
 
   const renderAdvancedFilterSelects = (): ReactNode => (
     <>
+      {!useAuthFilePrimary ? (
       <label className={styles.filterGroup}>
         <Select
           value={usage.filters.authFile}
@@ -417,6 +430,7 @@ export function AnalyticsFilterToolbar({
           ariaLabel={t('usage_analytics.filter_auth_file')}
         />
       </label>
+      ) : null}
       <label className={styles.filterGroup}>
         <Select
           value={usage.filters.minLatencyMs}
@@ -485,6 +499,32 @@ export function AnalyticsFilterToolbar({
               {t('usage_analytics.compare_toggle')}
             </Button>
           ) : null}
+          {usage.activeTab === 'performance' ? (
+            <div
+              className={styles.tpsModeControl}
+              title={t(
+                (usage.telemetryData?.tps_mode ?? usage.tpsMode) === 'include_ttft'
+                  ? 'usage_analytics.telemetry_tps_scope_include_ttft'
+                  : 'usage_analytics.telemetry_tps_scope_exclude_ttft'
+              )}
+              data-testid="telemetry-tps-mode-control"
+            >
+              <SegmentedTabs<AnalyticsTpsMode>
+                items={[
+                  { id: 'include_ttft', label: t('usage_analytics.telemetry_tps_include_ttft') },
+                  { id: 'exclude_ttft', label: t('usage_analytics.telemetry_tps_exclude_ttft') },
+                ]}
+                activeTab={usage.tpsMode}
+                ariaLabel={t('usage_analytics.telemetry_tps_mode_label')}
+                onChange={usage.setTpsMode}
+                variant="joined"
+                responsiveFullWidth={false}
+                roleMode="group"
+                idBase="perf-tps-mode"
+                className={styles.tpsModeTabs}
+              />
+            </div>
+          ) : null}
           <Button
             variant="secondary"
             size="sm"
@@ -495,7 +535,11 @@ export function AnalyticsFilterToolbar({
               usage.activeDataStale || usage.isTransitioning
                 ? t('usage_analytics.transitioning_hint')
                 : canExportCsv
-                  ? t('usage_analytics.export_csv_hint')
+                  ? t(
+                      usage.activeTab === 'sessions'
+                        ? 'usage_analytics.sessions_export_hint'
+                        : 'usage_analytics.export_csv_hint'
+                    )
                   : t('usage_analytics.export_empty')
             }
           >
@@ -531,7 +575,6 @@ export function AnalyticsFilterToolbar({
                   }
                 />
               </div>
-
               {!isRhythmTab ? (
                 <SegmentedTabs<UsageAnalyticsGranularity>
                   variant="joined"
@@ -573,7 +616,6 @@ export function AnalyticsFilterToolbar({
                   }
                 />
               </div>
-
               <div className={styles.refreshControls}>
                 {hasAnyActiveFilter ? (
                   <Button type="button" variant="secondary" size="sm" onClick={usage.resetFilters}>
@@ -666,7 +708,7 @@ export function AnalyticsFilterToolbar({
               usage.resetFilters();
               setMobileFiltersOpen(false);
             }}
-            resetDisabled={activeMobileFilterCount === 0 && !usage.filters.searchQuery.trim()}
+            resetDisabled={!hasAnyActiveFilter}
           >
             <div className={styles.mobileFilterSheetStack}>
               {!isRhythmTab ? (

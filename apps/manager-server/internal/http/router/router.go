@@ -203,6 +203,10 @@ func rootHandler(
 			middleware.WithCORS(appCtx.Config, monitoringHandler.HandleAnalyticsTelemetry)(w, r)
 			return
 		}
+		if cleanMonitoringPath == "/v0/management/monitoring/analytics/rhythm" {
+			middleware.WithCORS(appCtx.Config, monitoringHandler.HandleAnalyticsRhythm)(w, r)
+			return
+		}
 		if cleanMonitoringPath == "/v0/management/monitoring/analytics/wrapped/summary" {
 			middleware.WithCORS(appCtx.Config, monitoringHandler.HandleAnalyticsWrappedSummary)(w, r)
 			return

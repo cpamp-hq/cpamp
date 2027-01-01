@@ -313,7 +313,7 @@ $include-wrapped: true !default;
   --chart-heatmap-1: var(--data-blue-light-9);
   --chart-heatmap-2: var(--data-blue-light-5);
   --chart-heatmap-3: var(--data-blue-base);
-  --chart-heatmap-4: #0f766e;
+  --chart-heatmap-4: var(--primary-solid-hover);
 
   --primary-color: var(--color-primary);
   --primary-hover: var(--color-primary-light-3);

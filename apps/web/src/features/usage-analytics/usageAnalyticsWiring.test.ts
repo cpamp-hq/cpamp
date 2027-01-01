@@ -8,28 +8,35 @@ import layoutSource from '@/components/layout/MainLayout.tsx?raw';
 import { buildCanonicalNavModel, type NavSidebarIconSet } from '@/components/layout/navRegistry';
 import routesSource from '@/router/MainRoutes.tsx?raw';
 import pageSource from './UsageAnalyticsPage.tsx?raw';
+import sharedChartThemeSource from '@/components/charts/chartTheme.ts?raw';
 import chartThemeSource from './charts/chartTheme.ts?raw';
+import costAttributionWaterfallSource from './charts/CostAttributionWaterfall.tsx?raw';
+import costEfficiencyScatterChartSource from './charts/CostEfficiencyScatterChart.tsx?raw';
 import cubeTrendChartSource from './charts/CubeTrendChart.tsx?raw';
 import performanceChartSource from './charts/PerformanceChart.tsx?raw';
 import sankeyFlowChartSource from './charts/SankeyFlowChart.tsx?raw';
-import usageHeatmapChartSource from './charts/UsageHeatmapChart.tsx?raw';
+import rhythmDateGridChartSource from './charts/RhythmDateGridChart.tsx?raw';
 import toolbarSource from './components/AnalyticsFilterToolbar.tsx?raw';
-import clientAttributionCardSource from './components/ClientAttributionCard.tsx?raw';
+import efficiencyTabSource from './components/EfficiencyTab.tsx?raw';
+import entityBreakdownWorkbenchSource from './components/EntityBreakdownWorkbench.tsx?raw';
 import entityDetailDrawerSource from './components/EntityDetailDrawer.tsx?raw';
-import entityRankingGridSource from './components/EntityRankingGrid.tsx?raw';
 import headlineMetricTilesSource from './components/HeadlineMetricTiles.tsx?raw';
 import heatmapDetailPanelSource from './components/HeatmapDetailPanel.tsx?raw';
 import heatmapTabSource from './components/HeatmapTab.tsx?raw';
 import insightsTabSource from './components/InsightsTab.tsx?raw';
-import keyComparisonPanelSource from './components/KeyComparisonPanel.tsx?raw';
 import modelProviderMatrixPanelSource from './components/ModelProviderMatrixPanel.tsx?raw';
 import moversPanelSource from './components/MoversPanel.tsx?raw';
+import overviewBreakdownStripSource from './components/OverviewBreakdownStrip.tsx?raw';
 import performanceTabSource from './components/PerformanceTab.tsx?raw';
 import stabilityLanesPanelSource from './components/StabilityLanesPanel.tsx?raw';
+import stabilitySummaryStripSource from './components/StabilitySummaryStrip.tsx?raw';
+import stabilityTabSource from './components/StabilityTab.tsx?raw';
+import telemetryCoverageBannerSource from './components/TelemetryCoverageBanner.tsx?raw';
 import substitutionPairsPanelSource from './components/SubstitutionPairsPanel.tsx?raw';
 import tokenAnatomyStripSource from './components/TokenAnatomyStrip.tsx?raw';
 import usageHookSource from './hooks/useUsageAnalytics.ts?raw';
 import usageMetaHookSource from './hooks/useUsageAnalyticsMeta.ts?raw';
+import costAttributionModelSource from './model/costAttribution.ts?raw';
 const usageAnalyticsPageImport = `import { UsageAnalyticsPage } from '${[
   '@',
   'pages',
@@ -135,12 +142,14 @@ describe('usage analytics app wiring', () => {
   });
 
   it('escapes HTML-sensitive chart labels inside ECharts tooltip formatters', () => {
-    expect(chartThemeSource).toContain('export const escapeHtml =');
+    expect(sharedChartThemeSource).toContain('export const escapeHtml =');
+    expect(chartThemeSource).toContain('escapeHtml');
     expect(cubeTrendChartSource).toContain('escapeHtml(');
     expect(performanceChartSource).toContain('escapeHtml(');
     expect(stabilityLanesPanelSource).toContain('escapeHtml(');
-    expect(keyComparisonPanelSource).toContain('escapeHtml(');
-    expect(usageHeatmapChartSource).toContain('escapeHtml(');
+    expect(rhythmDateGridChartSource).toContain('escapeHtml(');
+    expect(costAttributionWaterfallSource).toContain('escapeHtml(');
+    expect(costEfficiencyScatterChartSource).toContain('escapeHtml(');
   });
   it('renders SankeyFlowChart as pure SVG without importing echarts', () => {
     expect(sankeyFlowChartSource).not.toContain('echarts');
@@ -156,17 +165,23 @@ describe('usage analytics app wiring', () => {
       insightsTabSource,
       performanceTabSource,
       performanceChartSource,
+      costAttributionWaterfallSource,
+      costEfficiencyScatterChartSource,
+      efficiencyTabSource,
+      costAttributionModelSource,
       modelProviderMatrixPanelSource,
       moversPanelSource,
       stabilityLanesPanelSource,
+      stabilityTabSource,
+      stabilitySummaryStripSource,
+      telemetryCoverageBannerSource,
       substitutionPairsPanelSource,
       heatmapTabSource,
       heatmapDetailPanelSource,
       headlineMetricTilesSource,
+      overviewBreakdownStripSource,
       tokenAnatomyStripSource,
-      entityRankingGridSource,
-      clientAttributionCardSource,
-      keyComparisonPanelSource,
+      entityBreakdownWorkbenchSource,
       entityDetailDrawerSource,
     ]) {
       expect(source).not.toContain('@/features/monitoring');
@@ -176,8 +191,15 @@ describe('usage analytics app wiring', () => {
   it('keeps all usage_analytics i18n keys identical across en, zh-CN, zh-TW, and ru locales', () => {
     const enKeys = Object.keys(en.usage_analytics).sort();
     expect(enKeys).toContain('tab_insights');
+    expect(enKeys).toContain('tab_efficiency');
+    expect(enKeys).toContain('efficiency_strip_cache_savings');
+    expect(enKeys).toContain('efficiency_scatter_title');
     expect(enKeys).toContain('tab_performance');
+    expect(enKeys).toContain('tab_stability');
     expect(enKeys).toContain('tab_rhythm');
+    expect(enKeys).toContain('cost_attribution_title');
+    expect(enKeys).toContain('telemetry_view_perf_cost');
+    expect(enKeys).toContain('telemetry_compare_tab_multi');
     expect(enKeys).toContain('heatmap_view_monitoring_details');
     expect(enKeys).toContain('heatmap_before_first_stored');
     expect(enKeys).toContain('client_category');

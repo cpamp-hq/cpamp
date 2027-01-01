@@ -26,7 +26,7 @@ import type { PluginProviderBrand } from '@/stores/usePluginCatalogStore';
 import { isReservedBuiltInProvider } from '@/utils/providerKeys';
 
 export type AccountsView = 'accounts' | 'health' | 'oauth';
-export type DetailTab = 'overview' | 'quota' | 'config' | 'models' | 'diagnostics';
+export type DetailTab = 'overview' | 'quota' | 'cycles' | 'config' | 'models' | 'diagnostics';
 export type PluginDetailTabId = `plugin:${string}:${string}`;
 export type AccountDetailActiveTab = DetailTab | PluginDetailTabId;
 export type SortableAccountColumn = Extract<

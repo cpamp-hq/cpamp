@@ -749,4 +749,49 @@ describe('swrCache', () => {
       expect(readSwrSnapshot(scopeB, [prefix, 'v1'])?.isStale).toBe(false);
     }
   });
+
+  it('bounds heavy analytics cube entries by LRU cap without waiting for 120 total entries', () => {
+    const scope = buildSwrScopeKey(['http://cube:8317', 'k1']);
+    for (let i = 1; i <= 6; i += 1) {
+      writeSwrSnapshot(scope, ['monitoring-analytics:cube', `q-${i}`], { rows: [i] });
+    }
+    expect(readSwrSnapshot(scope, ['monitoring-analytics:cube', 'q-1'])).toBeNull();
+    expect(readSwrSnapshot(scope, ['monitoring-analytics:cube', 'q-2'])).toBeNull();
+    expect(readSwrSnapshot(scope, ['monitoring-analytics:cube', 'q-3'])?.data).toEqual({ rows: [3] });
+    expect(readSwrSnapshot(scope, ['monitoring-analytics:cube', 'q-6'])?.data).toEqual({ rows: [6] });
+  });
+
+  it('preserves write version barriers after heavy-prefix eviction so stale tokens cannot overwrite', () => {
+    const scope = buildSwrScopeKey(['http://cube-barrier:8317', 'k1']);
+    const staleToken = captureSwrWriteToken(scope, ['monitoring-analytics:cube', 'q-target']);
+    expect(
+      writeSwrSnapshot(scope, ['monitoring-analytics:cube', 'q-target'], { version: 'newer' })
+    ).toBe(true);
+    // Evict q-target via 4 subsequent cube entries.
+    for (let i = 1; i <= 4; i += 1) {
+      writeSwrSnapshot(scope, ['monitoring-analytics:cube', `q-other-${i}`], { rows: [i] });
+    }
+    expect(readSwrSnapshot(scope, ['monitoring-analytics:cube', 'q-target'])).toBeNull();
+    // Stale token captured before the newer write must still be rejected after eviction.
+    expect(
+      writeSwrSnapshot(
+        scope,
+        ['monitoring-analytics:cube', 'q-target'],
+        { version: 'stale' },
+        staleToken
+      )
+    ).toBe(false);
+    expect(readSwrSnapshot(scope, ['monitoring-analytics:cube', 'q-target'])).toBeNull();
+  });
+
+  it('preserves write version barriers after TTL pruneSwrCache eviction', () => {
+    const scope = buildSwrScopeKey(['http://ttl-barrier:8317', 'k1']);
+    const staleToken = captureSwrWriteToken(scope, ['generic-prefix', 'item-1']);
+    expect(writeSwrSnapshot(scope, ['generic-prefix', 'item-1'], { version: 'newer' })).toBe(true);
+    pruneSwrCache(0);
+    expect(readSwrSnapshot(scope, ['generic-prefix', 'item-1'])).toBeNull();
+    expect(
+      writeSwrSnapshot(scope, ['generic-prefix', 'item-1'], { version: 'stale' }, staleToken)
+    ).toBe(false);
+  });
 });

@@ -54,6 +54,10 @@ export const ANALYTICS_CUBE_COLUMNS = [
   'stream_calls',
   'stream_output_tokens',
   'stream_decode_ms_sum',
+  'priced_total_tokens',
+  'cache_sim_calls',
+  'cache_sim_actual_cost_usd',
+  'cache_sim_no_cache_cost_usd',
 ] as const;
 
 export type AnalyticsCubeColumn = (typeof ANALYTICS_CUBE_COLUMNS)[number];

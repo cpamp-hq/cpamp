@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -125,6 +126,38 @@ func assertBridgeContainmentAndSanitization(
 	doReq func(method, resource, body string) (int, []byte),
 ) {
 	t.Helper()
+
+	for _, endpoint := range []string{"sessions", "session-detail"} {
+		resource := "cpamp/v0/management/monitoring/analytics/" + endpoint
+		status, body := doReq(http.MethodPost, resource, `{}`)
+		if status != http.StatusBadRequest || !bytes.Contains(body, []byte(`"invalid_session_request"`)) {
+			t.Fatalf("[%s] POST %s did not reach the session handler: %d %s", modeLabel, resource, status, body)
+		}
+		status, body = doReq(http.MethodGet, resource, "")
+		if status != http.StatusNotFound {
+			t.Fatalf("[%s] GET %s should not be bridged: %d %s", modeLabel, resource, status, body)
+		}
+	}
+
+	{
+		resource := "cpamp/v0/management/monitoring/quota-history"
+		beforeWrites := upstream.writeHits.Load()
+		status, body := doReq(
+			http.MethodPost,
+			resource,
+			`{"account":{"auth_file_snapshot":"acct.json"},"provider":"codex","days":7}`,
+		)
+		if status != http.StatusOK || !bytes.Contains(body, []byte(`"windows"`)) {
+			t.Fatalf("[%s] POST %s did not reach quota-history handler: %d %s", modeLabel, resource, status, body)
+		}
+		status, body = doReq(http.MethodGet, resource, "")
+		if status != http.StatusNotFound {
+			t.Fatalf("[%s] GET %s should not be bridged: %d %s", modeLabel, resource, status, body)
+		}
+		if delta := upstream.writeHits.Load() - beforeWrites; delta != 0 {
+			t.Fatalf("[%s] %s forwarded %d writes to CPA", modeLabel, resource, delta)
+		}
+	}
 
 	// 1. All client-key write routes are refused with 409 and zero upstream write requests.
 	for _, writeCase := range []struct {
@@ -371,6 +404,27 @@ func TestFreshCPAMPBridgeContainmentAcrossManagedAdoptAndExternal(t *testing.T) 
 			resp := gatewayRequest(t, app, method, resource, body, "application/json")
 			return resp.Code, resp.Body.Bytes()
 		})
+		// Unauthorized / invalid-key POST to bridged quota-history must fail closed with 401 and zero upstream hits.
+		beforeHits := upstream.writeHits.Load()
+		for _, authHeader := range []string{"", "Bearer cmp_admin_wrong_key"} {
+			req := httptest.NewRequest(
+				http.MethodPost,
+				currentInstallManagementAPIV2Prefix+"cpamp/v0/management/monitoring/quota-history",
+				strings.NewReader(`{"account":{"auth_file_snapshot":"acct.json"},"provider":"codex","days":7}`),
+			)
+			req.Header.Set("Content-Type", "application/json")
+			if authHeader != "" {
+				req.Header.Set("Authorization", authHeader)
+			}
+			rec := httptest.NewRecorder()
+			app.canonicalAPI(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("[connect_external] unauthorized POST quota-history (auth=%q) = %d, want 401", authHeader, rec.Code)
+			}
+		}
+		if delta := upstream.writeHits.Load() - beforeHits; delta != 0 {
+			t.Fatalf("[connect_external] unauthorized POST quota-history forwarded %d requests upstream", delta)
+		}
 	})
 }
 

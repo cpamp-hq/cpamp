@@ -81,6 +81,10 @@ const USAGE_SERVICE_ERROR_CODES = new Set([
   'startup_write_freeze',
   'operation_mismatch',
   'history_stale',
+  'invalid_session_request',
+  'session_query_budget_exceeded',
+  'session_index_preparing',
+  'session_snapshot_expired',
 ]);
 
 export interface UsageServiceApiError extends Error {
@@ -1059,6 +1063,154 @@ export interface MonitoringAnalyticsFilters {
   cache_status?: string;
 }
 
+export interface SessionMetrics {
+  requests: number;
+  failed_requests: number;
+  total_tokens: number;
+  cost_usd: number | null;
+  priced_requests: number;
+  cache_hit_rate: number | null;
+}
+
+export interface AnalyticsSessionRow {
+  ref: string;
+  reconcile_key?: string;
+  label: string;
+  first_ms: number;
+  last_ms: number;
+  child_count: number;
+  client_categories: string[];
+  models: string[];
+  own: SessionMetrics;
+  inclusive: SessionMetrics;
+  anomalies: string[];
+}
+
+export type AnalyticsSessionsRequest =
+  | { from_ms: number; to_ms: number; timezone?: string; filters?: MonitoringAnalyticsFilters; search_query?: string; search_api_key_hash?: string; sort?: 'recent' | 'cost' | 'requests'; limit?: number; page?: number; selected_key?: string }
+  | { cursor: string; limit?: number };
+
+export interface AnalyticsSessionsResponse {
+  generated_at_ms: number;
+  window: { from_ms: number; to_ms: number };
+  coverage: { retained_requests: number; attributed_requests: number; is_truncated_by_retention: boolean; is_incomplete?: boolean; retention_start_ms?: number | null };
+  summary: { active_roots: number; unattributed_requests: number; root_metrics: SessionMetrics; child_metrics: SessionMetrics; anomalies: Record<string, number> };
+  total: number;
+  rows: AnalyticsSessionRow[];
+  page?: number;
+  previous_cursor?: string | null;
+  selected_session?: AnalyticsSessionRow | null;
+  next_cursor: string | null;
+}
+
+export type AnalyticsSessionSection = 'tree' | 'timeline' | 'composition' | 'requests';
+export type AnalyticsSessionDetailScopeMode = 'window' | 'full_retention';
+export interface AnalyticsSessionDetailRequest {
+  session_ref: string;
+  section: AnalyticsSessionSection;
+  scope_mode?: AnalyticsSessionDetailScopeMode;
+  cursor?: string;
+  limit?: number;
+}
+export interface AnalyticsSessionCompositionRow {
+  dimension: 'model' | 'credential';
+  label: string;
+  provider?: string;
+  credential_id?: string;
+  auth_file?: string;
+  auth_index?: string;
+  auth_label?: string;
+  account?: string;
+  metrics: SessionMetrics;
+}
+export interface AnalyticsSessionDetailResponse {
+  session: AnalyticsSessionRow;
+  section: AnalyticsSessionSection;
+  scope_mode?: AnalyticsSessionDetailScopeMode;
+  window?: { from_ms: number; to_ms: number };
+  coverage?: { retained_requests: number; attributed_requests: number; is_truncated_by_retention: boolean; is_incomplete?: boolean; retention_start_ms?: number | null };
+  total?: number;
+  nodes: Array<{ ref: string; parent_ref: string | null; label: string; depth: number; own: SessionMetrics; inclusive: SessionMetrics; anomalies: string[] }>;
+  timeline: Array<{ from_ms: number; to_ms: number; metrics: SessionMetrics }>;
+  timeline_bucket_ms?: number;
+  composition: AnalyticsSessionCompositionRow[];
+  requests: Array<{
+    ref: string;
+    timestamp_ms: number;
+    model: string;
+    provider: string;
+    node_ref?: string;
+    node_label?: string;
+    is_root?: boolean;
+    failed: boolean;
+    total_tokens: number;
+    cost_usd: number | null;
+    cache_hit_rate?: number | null;
+  }>;
+  next_cursor: string | null;
+}
+
+export type AnalyticsRhythmMode = 'year_grid' | 'active_sessions';
+export interface AnalyticsRhythmRequest {
+  mode: AnalyticsRhythmMode;
+  from_ms: number;
+  to_ms: number;
+  granularity?: 'hour' | 'day';
+  timezone?: string;
+  filters?: MonitoringAnalyticsFilters;
+  search_query?: string;
+  search_api_key_hash?: string;
+}
+export interface AnalyticsRhythmDayBucket {
+  day_ms: number;
+  date_key?: string;
+  calls: number;
+  failed_calls: number;
+  total_tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  cached_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+  cost_usd: number;
+  priced_calls: number;
+  latency_sum_ms: number;
+  latency_samples: number;
+  ttft_sum_ms: number;
+  ttft_samples: number;
+  stream_calls: number;
+  stream_output_tokens: number;
+  stream_decode_ms_sum: number;
+}
+export interface AnalyticsRhythmSessionBucket {
+  bucket_ms: number;
+  active_sessions: number;
+  attributed_requests: number;
+}
+export interface AnalyticsRhythmSessionCoverage {
+  retained_requests: number;
+  attributed_requests: number;
+  unattributed_requests: number;
+  is_truncated_by_retention: boolean;
+  is_incomplete?: boolean;
+  retention_start_ms?: number | null;
+}
+export interface AnalyticsRhythmResponse {
+  mode: AnalyticsRhythmMode;
+  generated_at_ms: number;
+  window: { from_ms: number; to_ms: number; granularity: string; timezone: string };
+  first_stored_ms?: number | null;
+  coverage_start_ms?: number | null;
+  pre_cube_deleted_history?: boolean;
+  pricing?: AnalyticsCubeResponse['pricing'];
+  degraded_reason?: string;
+  unsupported_filters?: string[];
+  days?: AnalyticsRhythmDayBucket[];
+  session_buckets?: AnalyticsRhythmSessionBucket[];
+  session_coverage?: AnalyticsRhythmSessionCoverage;
+}
+
 export interface MonitoringAnalyticsEventsPageRequest {
   limit?: number;
   before_ms?: number | null;
@@ -1232,6 +1384,200 @@ export interface MonitoringAccountWindowUsageItem {
 export interface MonitoringAccountWindowUsageResponse {
   generated_at_ms: number;
   items: MonitoringAccountWindowUsageItem[];
+}
+
+export interface MonitoringQuotaHistoryAccountTarget {
+  account_snapshot?: string;
+  auth_label_snapshot?: string;
+  auth_file_snapshot?: string;
+  auth_provider_snapshot?: string;
+  auth_account_id_snapshot?: string;
+  auth_project_id_snapshot?: string;
+  auth_index?: string;
+  source?: string;
+}
+
+export interface MonitoringQuotaHistoryRequest {
+  account: MonitoringQuotaHistoryAccountTarget;
+  provider?: string;
+  logical_window_id?: number;
+  activation_id?: number;
+  provider_window_id?: string;
+  model_scope_key?: string;
+  days?: number;
+  from_ms?: number;
+  to_ms?: number;
+  limit?: number;
+  cursor?: string;
+  detail_cycle_id?: number;
+}
+
+export interface MonitoringQuotaHistoryActivationItem {
+  id: number;
+  generation: number;
+  status: string;
+  activated_at_ms: number;
+  deactivated_at_ms?: number | null;
+  cycle_count: number;
+}
+
+export interface MonitoringQuotaHistoryWindowItem {
+  logical_window_id: number;
+  provider: string;
+  provider_window_id: string;
+  window_label?: string;
+  window_kind: string;
+  window_mode: string;
+  model_scope_kind: string;
+  model_scope_key?: string;
+  model_ids?: string[];
+  availability: string;
+  generation: number;
+  first_seen_at_ms: number;
+  last_seen_at_ms: number;
+  activations: MonitoringQuotaHistoryActivationItem[];
+}
+
+export interface MonitoringQuotaHistoryUsageBucket {
+  requests: number;
+  success_calls: number;
+  failure_calls: number;
+  total_tokens: number;
+  priced_calls: number;
+  cost_usd?: number | null;
+  cost_coverage: 'empty' | 'complete' | 'partial' | 'unavailable' | string;
+}
+
+export interface MonitoringQuotaHistoryAdjacentComparison {
+  previous_cycle_id: number;
+  previous_actual_start_ms: number;
+  previous_actual_end_ms?: number | null;
+  previous_total_tokens: number;
+  previous_total_requests: number;
+  previous_observed_drop_pp?: number | null;
+  tokens_delta: number;
+  tokens_delta_ratio?: number | null;
+  requests_delta: number;
+  observed_drop_pp_delta?: number | null;
+}
+
+export interface MonitoringQuotaHistoryCycleItem {
+  cycle_id: number;
+  logical_window_id: number;
+  activation_id: number;
+  activation_generation: number;
+  provider: string;
+  provider_window_id: string;
+  window_label?: string;
+  window_kind: string;
+  window_mode: string;
+  model_scope_kind: string;
+  model_scope_key?: string;
+  model_ids?: string[];
+  state: 'active' | 'closed' | 'provisional' | string;
+  boundary_accuracy: AccountQuotaSnapshotBoundaryAccuracy | string;
+  end_reason?: string;
+  scheduled_start_ms?: number | null;
+  scheduled_end_ms?: number | null;
+  actual_start_ms: number;
+  actual_end_ms?: number | null;
+  effective_end_ms: number;
+  duration_seconds?: number | null;
+  snapshot_count: number;
+  snapshot_count_capped?: boolean;
+  first_observed_at_ms?: number | null;
+  last_observed_at_ms?: number | null;
+  first_remaining_percent?: number | null;
+  last_remaining_percent?: number | null;
+  observed_drop_pp?: number | null;
+  plan_type?: string;
+  scope_match_status: 'complete' | 'partial' | 'unmatched' | string;
+  unmatched_requests?: number;
+  is_lineage_ancestor?: boolean;
+  has_lineage_overlap?: boolean;
+  usage: MonitoringQuotaHistoryUsageBucket;
+  adjacent_comparison?: MonitoringQuotaHistoryAdjacentComparison | null;
+}
+
+export interface MonitoringQuotaHistoryCurvePoint {
+  snapshot_id: number;
+  observed_at_ms: number;
+  remaining_percent: number | null;
+  source: string;
+  break_before?: string;
+}
+
+export interface MonitoringQuotaHistorySegment extends MonitoringQuotaHistoryUsageBucket {
+  index: number;
+  kind: 'single_point' | 'interval_mean' | 'sub_point' | 'break' | string;
+  break_reason?: string;
+  from_ms: number;
+  to_ms: number;
+  source?: string;
+  to_source?: string;
+  start_remaining_percent?: number | null;
+  end_remaining_percent?: number | null;
+  drop_pp?: number | null;
+  snapshot_samples: number;
+  boundary_uncertain: boolean;
+  boundary_event_count?: number;
+}
+
+export interface MonitoringQuotaHistoryYieldSummary {
+  eligible: boolean;
+  ineligible_reason?: string;
+  valid_segment_count: number;
+  single_point_segments: number;
+  interval_mean_segments: number;
+  sub_point_segments: number;
+  break_segment_count: number;
+  valid_drop_pp: number;
+  valid_requests: number;
+  valid_tokens: number;
+  valid_priced_calls: number;
+  valid_cost_usd?: number | null;
+  tokens_per_pp?: number | null;
+  requests_per_pp?: number | null;
+  cost_per_pp?: number | null;
+  cost_coverage: 'empty' | 'complete' | 'partial' | 'unavailable' | string;
+  boundary_uncertain_count: number;
+  break_reasons?: string[];
+}
+
+export interface MonitoringQuotaHistoryCycleDetail {
+  cycle_id: number;
+  logical_window_id: number;
+  activation_id: number;
+  snapshot_count: number;
+  snapshots_truncated: boolean;
+  events_truncated: boolean;
+  degraded_reason?: string;
+  gap_threshold_ms: number;
+  curve_points: MonitoringQuotaHistoryCurvePoint[];
+  curve_downsampled: boolean;
+  segments: MonitoringQuotaHistorySegment[];
+  pre_baseline: MonitoringQuotaHistoryUsageBucket;
+  pending_tail: MonitoringQuotaHistoryUsageBucket;
+  cycle_observed: MonitoringQuotaHistoryUsageBucket;
+  yield: MonitoringQuotaHistoryYieldSummary;
+}
+
+export interface MonitoringQuotaHistoryResponse {
+  generated_at_ms: number;
+  account_key: string;
+  provider: string;
+  from_ms: number;
+  to_ms: number;
+  scope_disclaimer: string;
+  selected_window_id?: number;
+  selected_activation_id?: number;
+  windows: MonitoringQuotaHistoryWindowItem[];
+  cycles: MonitoringQuotaHistoryCycleItem[];
+  detail?: MonitoringQuotaHistoryCycleDetail | null;
+  has_more: boolean;
+  cycles_truncated?: boolean;
+  next_cursor?: string;
+  pricing_unavailable: boolean;
 }
 
 export type AccountQuotaSnapshotWindowMode =
@@ -2213,6 +2559,7 @@ export interface AnalyticsCubePricing {
   priced_ratio: number;
   historical_banding_partial: boolean;
   degraded_reason?: string;
+  cache_sim_unavailable_reason?: 'budget_exceeded' | 'archive_coverage' | 'key_limit' | string;
 }
 
 export interface AnalyticsCubeComparisonSeriesPoint {
@@ -2223,6 +2570,29 @@ export interface AnalyticsCubeComparisonSeriesPoint {
   cost_usd: number;
   priced_calls?: number;
   avg_latency_ms: number | null;
+}
+
+export interface AnalyticsCubeComparisonEntityTotals {
+  calls: number;
+  priced_calls: number;
+  total_tokens: number;
+  cost_usd: number;
+}
+
+export interface AnalyticsCubeComparisonEntityRow extends AnalyticsCubeComparisonEntityTotals {
+  key: string;
+}
+
+export interface AnalyticsCubeComparisonEntityGroup {
+  items: AnalyticsCubeComparisonEntityRow[];
+  overflow?: AnalyticsCubeComparisonEntityTotals;
+}
+
+export interface AnalyticsCubeComparisonEntities {
+  models: AnalyticsCubeComparisonEntityGroup;
+  providers: AnalyticsCubeComparisonEntityGroup;
+  api_keys: AnalyticsCubeComparisonEntityGroup;
+  credentials: AnalyticsCubeComparisonEntityGroup;
 }
 
 export interface AnalyticsCubeComparison {
@@ -2239,6 +2609,7 @@ export interface AnalyticsCubeComparison {
     avg_latency_ms: AnalyticsComparisonMetric;
   };
   series: AnalyticsCubeComparisonSeriesPoint[];
+  entities?: AnalyticsCubeComparisonEntities;
 }
 
 export interface AnalyticsCubeResponse {
@@ -2289,6 +2660,41 @@ export interface AnalyticsClientsResponse {
   categories: AnalyticsClientCategoryRow[];
 }
 
+export type AnalyticsTelemetrySeriesBy = 'model' | 'model_provider' | 'provider' | 'credential';
+
+export type AnalyticsTelemetrySeriesKey =
+  | {
+      key: string;
+      secondary_key?: string;
+    };
+
+export interface AnalyticsTelemetrySeriesPoint {
+  bucket_ms: number;
+  calls: number;
+  failed_calls: number;
+  latency_samples: number;
+  latency_sampled: boolean;
+  latency_avg_ms: number | null;
+  latency_p50_ms: number | null;
+  latency_p95_ms: number | null;
+  ttft_samples: number;
+  ttft_sampled: boolean;
+  ttft_avg_ms: number | null;
+  ttft_p50_ms: number | null;
+  ttft_p95_ms: number | null;
+  tps_samples: number;
+  tps_sampled: boolean;
+  tps_avg: number | null;
+  tps_p50: number | null;
+  tps_p95: number | null;
+}
+
+export interface AnalyticsTelemetryGroupedSeries {
+  key: string;
+  secondary_key?: string;
+  points: AnalyticsTelemetrySeriesPoint[];
+}
+
 export interface AnalyticsTelemetryRequest {
   from_ms: number;
   to_ms: number;
@@ -2296,6 +2702,8 @@ export interface AnalyticsTelemetryRequest {
   granularity?: 'auto' | 'hour' | 'day';
   tps_mode?: AnalyticsTpsMode;
   dimension?: AnalyticsTelemetryDimension;
+  series_by?: AnalyticsTelemetrySeriesBy;
+  series_keys?: AnalyticsTelemetrySeriesKey[];
   search_query?: string;
   search_api_key_hash?: string;
   filters?: MonitoringAnalyticsFilters;
@@ -2304,7 +2712,9 @@ export interface AnalyticsTelemetryRequest {
 export interface AnalyticsDistributionStats {
   samples: number;
   sampled: boolean;
+  min?: number | null;
   avg: number | null;
+  max?: number | null;
   p50: number | null;
   p95: number | null;
 }
@@ -2313,10 +2723,19 @@ export interface AnalyticsTelemetryBucket {
   bucket_ms: number;
   calls: number;
   failed_calls: number;
+  latency_min_ms?: number | null;
+  latency_avg_ms?: number | null;
+  latency_max_ms?: number | null;
   latency_p50_ms: number | null;
   latency_p95_ms: number | null;
+  ttft_min_ms?: number | null;
+  ttft_avg_ms?: number | null;
+  ttft_max_ms?: number | null;
   ttft_p50_ms: number | null;
   ttft_p95_ms: number | null;
+  tps_min?: number | null;
+  tps_avg?: number | null;
+  tps_max?: number | null;
   tps_p50: number | null;
   tps_p95: number | null;
   rate_limit_429: number;
@@ -2415,6 +2834,9 @@ export interface AnalyticsTelemetryResponse {
   };
   failure_groups: AnalyticsFailureGroup[];
   substitution_pairs: AnalyticsSubstitutionPair[];
+  series_by?: AnalyticsTelemetrySeriesBy;
+  series?: AnalyticsTelemetryGroupedSeries[];
+  series_unavailable_reason?: string;
 }
 
 const USAGE_SERVICE_TIMEOUT_MS = 30 * 1000;
@@ -3930,6 +4352,25 @@ export const monitoringAnalyticsApi = {
       return response.data;
     });
   },
+  getQuotaHistory: async (
+    base: string,
+    managementKey: string | undefined,
+    request: MonitoringQuotaHistoryRequest,
+    signal?: AbortSignal
+  ): Promise<MonitoringQuotaHistoryResponse> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.post<MonitoringQuotaHistoryResponse>(
+        buildUrl(base, '/v0/management/monitoring/quota-history'),
+        request,
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+          signal,
+        }
+      );
+      return response.data;
+    });
+  },
   getAnalytics: async (
     base: string,
     managementKey: string | undefined,
@@ -3949,6 +4390,42 @@ export const monitoringAnalyticsApi = {
       return response.data;
     });
   },
+  getAnalyticsSessions: async (
+    base: string,
+    managementKey: string | undefined,
+    request: AnalyticsSessionsRequest,
+    signal?: AbortSignal
+  ): Promise<AnalyticsSessionsResponse> => withUsageServiceError(async () => {
+    const response = await usageAxios.post<AnalyticsSessionsResponse>(
+      buildUrl(base, '/v0/management/monitoring/analytics/sessions'), request,
+      { timeout: USAGE_SERVICE_TIMEOUT_MS, headers: authHeaders(managementKey), signal }
+    );
+    return response.data;
+  }),
+  getAnalyticsSessionDetail: async (
+    base: string,
+    managementKey: string | undefined,
+    request: AnalyticsSessionDetailRequest,
+    signal?: AbortSignal
+  ): Promise<AnalyticsSessionDetailResponse> => withUsageServiceError(async () => {
+    const response = await usageAxios.post<AnalyticsSessionDetailResponse>(
+      buildUrl(base, '/v0/management/monitoring/analytics/session-detail'), request,
+      { timeout: USAGE_SERVICE_TIMEOUT_MS, headers: authHeaders(managementKey), signal }
+    );
+    return response.data;
+  }),
+  getAnalyticsRhythm: async (
+    base: string,
+    managementKey: string | undefined,
+    request: AnalyticsRhythmRequest,
+    signal?: AbortSignal
+  ): Promise<AnalyticsRhythmResponse> => withUsageServiceError(async () => {
+    const response = await usageAxios.post<AnalyticsRhythmResponse>(
+      buildUrl(base, '/v0/management/monitoring/analytics/rhythm'), request,
+      { timeout: USAGE_SERVICE_TIMEOUT_MS, headers: authHeaders(managementKey), signal }
+    );
+    return response.data;
+  }),
   getAnalyticsCube: async (
     base: string,
     managementKey: string | undefined,

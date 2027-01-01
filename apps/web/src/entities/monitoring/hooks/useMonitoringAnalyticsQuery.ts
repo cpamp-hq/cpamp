@@ -521,6 +521,13 @@ export function useMonitoringAnalyticsQuery<TReq, TRes>({
       mountedRef.current = false;
       abortControllerRef.current?.abort();
       abortControllerRef.current = null;
+      if (inFlightIdRef.current !== 0) {
+        requestIdRef.current += 1;
+        inFlightScopeRef.current = '';
+        inFlightRequestKeyRef.current = '';
+        inFlightIdRef.current = 0;
+        inFlightWriteTokenRef.current = undefined;
+      }
     };
   }, []);
 

@@ -284,6 +284,8 @@ import {
   buildAccountDetailViewModel,
   buildOverviewRecentStatus,
 } from '@/features/accounts/model/accountDetailViewModel';
+import type { AccountDetailQuotaWindow } from '@/features/accounts/model/accountDetailViewModel';
+import { QuotaHistoryPanel, type QuotaHistoryTargetContext } from '@/features/quota-history';
 import { ClaudeQuotaReset } from '@/features/accounts/components/ClaudeQuotaReset';
 import { hasClaudeResetPending } from '@/services/api/claudeQuotaReset';
 import { getClaudeResetsRemaining } from '@/utils/quota/claudeReset';
@@ -1725,6 +1727,19 @@ export function AccountsPage() {
   );
   const requestHistoryAvailable =
     managerStorageAvailable && featureAvailability.requestMonitoringAvailable;
+  const quotaHistoryScopeKey = `${connectionFingerprint}|${managerConnectionFingerprint ?? ''}|${
+    requestHistoryAvailable ? (featureAvailability.managerServiceBase ?? '') : ''
+  }`;
+  const [cyclesWindowHintState, setCyclesWindowHintState] = useState<{
+    scopeKey: string;
+    selectionKey: string;
+    logicalWindowId?: number;
+    providerWindowId?: string;
+    modelScopeKey?: string;
+  } | null>(null);
+  if (cyclesWindowHintState && cyclesWindowHintState.scopeKey !== quotaHistoryScopeKey) {
+    setCyclesWindowHintState(null);
+  }
   const credentialMutationHandlerRef = useRef<(mutation: AuthFilesCredentialMutation) => void>(
     () => undefined
   );
@@ -6735,6 +6750,20 @@ export function AccountsPage() {
       pluginCatalogPending,
       selectedRowKey,
     ]
+  );
+  const openQuotaHistoryForRow = useCallback(
+    (row: AccountRow, window?: AccountDetailQuotaWindow) => {
+      if (!requestHistoryAvailable) return;
+      setCyclesWindowHintState({
+        scopeKey: quotaHistoryScopeKey,
+        selectionKey: row.selectionKey,
+        logicalWindowId: window?.logicalWindowId ?? undefined,
+        providerWindowId: window?.providerWindowId ?? undefined,
+        modelScopeKey: window?.modelScope?.key ?? undefined,
+      });
+      void openAccountDetail(row, 'cycles');
+    },
+    [openAccountDetail, quotaHistoryScopeKey, requestHistoryAvailable]
   );
 
   useEffect(() => {
@@ -17119,6 +17148,16 @@ export function AccountsPage() {
         tabDomId: 'accounts-detail-tab-quota',
         panelId: 'accounts-detail-tab-panel',
       },
+      ...(requestHistoryAvailable
+        ? [
+            {
+              id: 'cycles' as const,
+              label: t('accounts.detail_tab_cycles'),
+              tabDomId: 'accounts-detail-tab-cycles',
+              panelId: 'accounts-detail-tab-panel',
+            },
+          ]
+        : []),
       {
         id: 'config',
         label: t('accounts.detail_tab_config'),
@@ -17198,6 +17237,11 @@ export function AccountsPage() {
             )}
             claudeResetStatus={selectedClaudeResetStatus}
             onRefreshHistory={() => void refreshAccountHistory(selectedRow)}
+            onOpenQuotaHistory={
+              requestHistoryAvailable
+                ? (win) => openQuotaHistoryForRow(selectedRow, win)
+                : undefined
+            }
             onResetQuota={(preferredCreditId) => resetCodexQuotaForRow(selectedRow, preferredCreditId)}
             resetQuotaDisabled={
               !canResetCodexQuota(selectedRow) ||
@@ -17219,6 +17263,70 @@ export function AccountsPage() {
             }
             clearProxyCooldown={selectedProxyCooldownClear}
           />
+        );
+      }
+      if (detailTab === 'cycles') {
+        if (!requestHistoryAvailable) {
+          return (
+            <DrawerTabPanel
+              id="accounts-detail-tab-panel"
+              labelledBy="accounts-detail-tab-cycles"
+              testId="accounts-detail-cycles-panel"
+            >
+              <EmptyState
+                variant="inline"
+                title={t('quota_history.monitoring_unavailable_title')}
+                description={t('quota_history.monitoring_unavailable_desc')}
+              />
+            </DrawerTabPanel>
+          );
+        }
+        const entry = buildAccountHistoryTargetEntries([selectedRow])[0];
+        const matchingHint =
+          cyclesWindowHintState &&
+          cyclesWindowHintState.scopeKey === quotaHistoryScopeKey &&
+          cyclesWindowHintState.selectionKey === selectedRow.selectionKey
+            ? cyclesWindowHintState
+            : null;
+        const target: QuotaHistoryTargetContext | null = entry
+          ? {
+              title:
+                entry.target.auth_label_snapshot ||
+                entry.target.account_snapshot ||
+                selectedRow.fileName,
+              subtitle:
+                [entry.target.auth_provider_snapshot, entry.target.auth_file_snapshot]
+                  .filter(Boolean)
+                  .join(' · ') || undefined,
+              provider: entry.target.auth_provider_snapshot,
+              account: {
+                account_snapshot: entry.target.account_snapshot,
+                auth_label_snapshot: entry.target.auth_label_snapshot,
+                auth_file_snapshot: entry.target.auth_file_snapshot,
+                auth_provider_snapshot: entry.target.auth_provider_snapshot,
+                auth_account_id_snapshot: entry.target.auth_account_id_snapshot,
+                auth_project_id_snapshot: entry.target.auth_project_id_snapshot,
+                auth_index: entry.target.auth_index,
+                source: entry.target.source,
+              },
+              initialLogicalWindowId: matchingHint?.logicalWindowId,
+              initialProviderWindowId: matchingHint?.providerWindowId,
+              initialModelScopeKey: matchingHint?.modelScopeKey,
+            }
+          : null;
+        return (
+          <DrawerTabPanel
+            id="accounts-detail-tab-panel"
+            labelledBy="accounts-detail-tab-cycles"
+            testId="accounts-detail-cycles-panel"
+          >
+            <QuotaHistoryPanel
+              target={target}
+              apiBaseOverride={featureAvailability.managerServiceBase ?? ''}
+              connectionReady={requestHistoryAvailable}
+              refreshRevision={accountQuotaRefreshRevision}
+            />
+          </DrawerTabPanel>
         );
       }
       if (detailTab === 'config') {
@@ -17560,7 +17668,12 @@ export function AccountsPage() {
             <DrawerTabBar<AccountDetailActiveTab>
               items={detailTabs}
               activeTab={detailTab}
-              onChange={(nextTab) => void openAccountDetail(selectedRow, nextTab)}
+              onChange={(nextTab) => {
+                if (nextTab === 'cycles') {
+                  setCyclesWindowHintState(null);
+                }
+                void openAccountDetail(selectedRow, nextTab);
+              }}
               ariaLabel={t('accounts.detail_tablist_label')}
               idBase="accounts-detail"
               scrollContainerRef={detailDrawerBodyRef}

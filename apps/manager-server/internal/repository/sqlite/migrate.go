@@ -1229,6 +1229,7 @@ func Migrate(db *sql.DB) error {
 			cache_creation_per_1m real not null default 0,
 			prompt_configured integer not null default 0,
 			completion_configured integer not null default 0,
+			cache_configured integer not null default 0,
 			cache_read_configured integer not null default 0,
 			cache_creation_configured integer not null default 0,
 			source text,
@@ -1894,6 +1895,9 @@ func Migrate(db *sql.DB) error {
 		return err
 	}
 	if err := ensureModelPriceColumns(db); err != nil {
+		return err
+	}
+	if err := ensureSessionConsistencyState(db); err != nil {
 		return err
 	}
 	return writeSchemaCompatibility(db, minimum)
@@ -4724,6 +4728,7 @@ func ensureModelPriceColumns(db *sql.DB) error {
 		{name: "cache_creation_per_1m", definition: "real not null default 0"},
 		{name: "prompt_configured", definition: "integer not null default 0"},
 		{name: "completion_configured", definition: "integer not null default 0"},
+		{name: "cache_configured", definition: "integer not null default 0"},
 		{name: "cache_read_configured", definition: "integer not null default 0"},
 		{name: "cache_creation_configured", definition: "integer not null default 0"},
 		{name: "association_mode", definition: "text not null default ''"},
@@ -4747,6 +4752,11 @@ func ensureModelPriceColumns(db *sql.DB) error {
 			return err
 		}
 	}
+	if added["cache_configured"] {
+		if _, err := tx.Exec(`update model_prices set cache_configured = 1 where cache_per_1m != 0`); err != nil {
+			return err
+		}
+	}
 	if added["cache_read_configured"] {
 		if _, err := tx.Exec(`update model_prices set cache_read_configured = 1 where cache_read_per_1m != 0`); err != nil {
 			return err
@@ -4758,4 +4768,77 @@ func ensureModelPriceColumns(db *sql.DB) error {
 		}
 	}
 	return tx.Commit()
+}
+
+func ensureSessionConsistencyState(db *sql.DB) error {
+	// Keep the table empty until the first mutation so freshstore.ValidatePristine
+	// continues to treat a freshly migrated database as pristine (0 rows).
+	// Each trigger upserts the single counter row (id = 1) atomically.
+	const bumpRetention = `insert into session_consistency_state (id, retention_gen, pricing_gen) values (1, 1, 0)
+			on conflict(id) do update set retention_gen = retention_gen + 1;`
+	const bumpPricing = `insert into session_consistency_state (id, retention_gen, pricing_gen) values (1, 0, 1)
+			on conflict(id) do update set pricing_gen = pricing_gen + 1;`
+	stmts := []string{
+		`create table if not exists session_consistency_state (
+			id integer primary key check (id = 1),
+			retention_gen integer not null default 0,
+			pricing_gen integer not null default 0
+		)`,
+		`create trigger if not exists trg_session_consistency_events_delete
+		after delete on usage_events
+		begin
+			` + bumpRetention + `
+		end`,
+		`create trigger if not exists trg_session_consistency_prices_insert
+		after insert on model_prices
+		begin
+			` + bumpPricing + `
+		end`,
+		`create trigger if not exists trg_session_consistency_prices_update
+		after update on model_prices
+		begin
+			` + bumpPricing + `
+		end`,
+		`create trigger if not exists trg_session_consistency_prices_delete
+		after delete on model_prices
+		begin
+			` + bumpPricing + `
+		end`,
+		`create trigger if not exists trg_session_consistency_ctx_tiers_insert
+		after insert on model_price_context_tiers
+		begin
+			` + bumpPricing + `
+		end`,
+		`create trigger if not exists trg_session_consistency_ctx_tiers_update
+		after update on model_price_context_tiers
+		begin
+			` + bumpPricing + `
+		end`,
+		`create trigger if not exists trg_session_consistency_ctx_tiers_delete
+		after delete on model_price_context_tiers
+		begin
+			` + bumpPricing + `
+		end`,
+		`create trigger if not exists trg_session_consistency_svc_tiers_insert
+		after insert on model_price_service_tiers
+		begin
+			` + bumpPricing + `
+		end`,
+		`create trigger if not exists trg_session_consistency_svc_tiers_update
+		after update on model_price_service_tiers
+		begin
+			` + bumpPricing + `
+		end`,
+		`create trigger if not exists trg_session_consistency_svc_tiers_delete
+		after delete on model_price_service_tiers
+		begin
+			` + bumpPricing + `
+		end`,
+	}
+	for _, stmt := range stmts {
+		if _, err := db.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	return nil
 }

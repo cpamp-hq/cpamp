@@ -73,6 +73,34 @@ Bind global destructive confirmations to the scope that opened them. Leaving
 that scope must invalidate their callbacks, including when the user returns
 to the same connection later.
 
+## In-page views, drawer sections, and scope switches
+
+Before implementing an asynchronous view switch, inner tab, drawer section, or
+scope toggle (such as a session detail window vs. full-retention switch, or an
+uncached drawer section), explicitly separate what stays mounted from what
+enters loading:
+
+- **Same-entity drawer view/scope switch** (for example switching tabs or
+  toggling window vs. full retention for the same open session): keep the
+  enclosing shell, sticky tab/scope bar, scrollbar gutter, and the previous
+  internally consistent snapshot (header, summary KPIs, and visible body)
+  mounted while the target request is in flight (`aria-busy` on the body shell),
+  then swap all coupled regions and scope notices atomically when the response
+  resolves. Discard the retained snapshot immediately on close, entity switch,
+  expiry, or request failure so stale metrics never mask an error or cross
+  entities.
+- **Cross-window or multi-source page switch** (where previous-scope numbers
+  would contradict the new active filter or account/provider scope): hide or
+  replace old-scope numbers while pending, gate each region only on the data
+  source it actually requires so a slow secondary query does not stall ready
+  regions, reserve layout height while pending (no false zeros, legacy empty
+  fallback blocks, or collapsed shells), and publish coupled regions cleanly.
+- **No visual masking**: do not rely on whole-viewport opacity dimming or
+  stretched transitions to hide cross-scope mismatches or unmounted regions.
+- **Loading vs. confirmed empty**: once a response confirms empty data, the
+  view may converge to its natural empty height; do not collapse during pending
+  load and bounce back when data resolves.
+
 ## Concurrency
 
 Reuse AbortController, request IDs, existing generations, and scope guards.
@@ -90,7 +118,12 @@ an older multi-stage operation or revive an old confirmation.
 Behavior tests must cover initial loading; visible stale content while a
 refresh is pending; replacement on success; stale content plus feedback on
 failure; successful empty snapshots; scope invalidation; and late replies.
-Each repaired entrance needs coverage. Assert visible content and operation
-behavior, not just CSS classes. Verify desktop/mobile layout and relevant
-theme/locale variants for visible changes. Quota and model caches must retain
-their existing credential and connection isolation rules.
+For asynchronous view, tab, drawer-section, or scope switches, verify the full
+transition (**pre-click -> in-flight pending -> resolved**), cached round-trips,
+same-scope refresh failures, and rapid out-of-order switching. Each repaired
+entrance needs coverage. Assert visible content and operation behavior, not
+just CSS classes. For visible async transitions, browser verification must
+inspect in-flight frames under a controlled delayed response (not only settled
+screenshots) across desktop/mobile layout and relevant theme/locale variants.
+Quota and model caches must retain their existing credential and connection
+isolation rules.

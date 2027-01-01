@@ -1,0 +1,33 @@
+.echartsTooltip {
+  display: grid;
+  gap: 8px;
+  min-width: 240px;
+  padding: 12px;
+
+  b {
+    color: var(--text-primary);
+    font-size: 12px;
+    font-weight: 700;
+  }
+}
+
+.echartsTooltipRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  color: var(--text-secondary);
+  font-size: 12px;
+
+  span {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  strong {
+    color: var(--text-primary);
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+}

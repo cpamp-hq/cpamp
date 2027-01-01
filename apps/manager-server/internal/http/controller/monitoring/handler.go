@@ -28,11 +28,14 @@ type Handler struct {
 }
 
 func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
+	path := strings.TrimRight(r.URL.Path, "/")
+	if path == analyticsSessionsPath || path == analyticsSessionDetailPath {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	if !middleware.AuthorizePanel(w, r, h.App.AdminAuthService) {
 		return
 	}
 
-	path := strings.TrimRight(r.URL.Path, "/")
 	if path == "/v0/management/monitoring/header-snapshots" {
 		h.handleHeaderSnapshots(w, r)
 		return
@@ -45,6 +48,10 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 		h.handleAccountWindowUsage(w, r)
 		return
 	}
+	if path == "/v0/management/monitoring/quota-history" {
+		h.handleQuotaHistory(w, r)
+		return
+	}
 	if path == "/v0/management/monitoring/analytics/cube" {
 		h.handleAnalyticsCube(w, r)
 		return
@@ -55,6 +62,18 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 	}
 	if path == "/v0/management/monitoring/analytics/telemetry" {
 		h.handleAnalyticsTelemetry(w, r)
+		return
+	}
+	if path == analyticsSessionsPath {
+		h.handleAnalyticsSessions(w, r)
+		return
+	}
+	if path == analyticsSessionDetailPath {
+		h.handleAnalyticsSessionDetail(w, r)
+		return
+	}
+	if path == analyticsRhythmPath {
+		h.handleAnalyticsRhythm(w, r)
 		return
 	}
 	if path == "/v0/management/monitoring/analytics/wrapped/summary" {
@@ -90,7 +109,7 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 
 	result, err := h.App.MonitoringService.Analytics(r.Context(), req)
 	if err != nil {
-		response.Error(w, http.StatusInternalServerError, err)
+		writeAnalyticsQueryError(w, err)
 		return
 	}
 	response.JSON(w, http.StatusOK, result)
@@ -233,6 +252,10 @@ func (h *Handler) handleAnalyticsTelemetry(w http.ResponseWriter, r *http.Reques
 		response.Error(w, http.StatusBadRequest, err)
 		return
 	}
+	if _, _, err := monitoringsvc.NormalizeTelemetrySeries(req.SeriesBy, req.SeriesKeys); err != nil {
+		response.Error(w, http.StatusBadRequest, err)
+		return
+	}
 	result, err := h.App.MonitoringService.AnalyticsTelemetry(r.Context(), req)
 	if err != nil {
 		writeAnalyticsQueryError(w, err)
@@ -346,6 +369,8 @@ func validateWrappedRequest(req monitoringsvc.WrappedRequest) error {
 
 func writeAnalyticsQueryError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, monitoringsvc.ErrInvalidQuotaHistoryInput):
+		response.Error(w, http.StatusBadRequest, err)
 	case errors.Is(err, monitoringsvc.ErrAnalyticsQueryLimitExceeded):
 		response.Error(w, http.StatusUnprocessableEntity, monitoringsvc.ErrAnalyticsQueryLimitExceeded)
 	case errors.Is(err, monitoringsvc.ErrCubeRowLimitExceeded):
@@ -430,6 +455,73 @@ func (h *Handler) handleAccountWindowUsage(w http.ResponseWriter, r *http.Reques
 	response.JSON(w, http.StatusOK, result)
 }
 
+func (h *Handler) handleQuotaHistory(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		response.MethodNotAllowed(w)
+		return
+	}
+	var req monitoringsvc.QuotaHistoryRequest
+	if !decodeStrictAnalyticsJSON(w, r, &req) {
+		return
+	}
+	if err := validateQuotaHistoryRequest(req); err != nil {
+		response.Error(w, http.StatusBadRequest, err)
+		return
+	}
+	result, err := h.App.MonitoringService.QuotaHistory(r.Context(), req)
+	if err != nil {
+		writeAnalyticsQueryError(w, err)
+		return
+	}
+	response.JSON(w, http.StatusOK, result)
+}
+
+func validateQuotaHistoryRequest(req monitoringsvc.QuotaHistoryRequest) error {
+	if req.Days < 0 || req.Days > 90 {
+		return errors.New("days must be between 1 and 90")
+	}
+	if req.FromMS < 0 || req.ToMS < 0 {
+		return errors.New("from_ms and to_ms must be non-negative")
+	}
+	if (req.FromMS > 0 || req.ToMS > 0) && (req.FromMS <= 0 || req.ToMS <= 0 || req.FromMS >= req.ToMS) {
+		return errors.New("from_ms and to_ms must be positive and from_ms must be less than to_ms")
+	}
+	if req.FromMS > 0 && req.ToMS > req.FromMS {
+		const maxSpanMS int64 = 90 * 24 * 60 * 60 * 1000
+		if req.ToMS-req.FromMS > maxSpanMS {
+			return errors.New("time range must not exceed 90 days")
+		}
+	}
+	if strings.TrimSpace(req.Cursor) != "" {
+		if err := monitoringsvc.ValidateQuotaHistoryCursor(req.Cursor); err != nil {
+			return err
+		}
+	}
+	if req.Limit < 0 || req.Limit > 30 {
+		return errors.New("limit must be between 1 and 30")
+	}
+	if req.LogicalWindowID < 0 || req.ActivationID < 0 || req.DetailCycleID < 0 {
+		return errors.New("window, activation, and cycle ids must be non-negative")
+	}
+	target := monitoringsvc.AccountWindowUsageTarget{
+		AccountSnapshot:       req.Account.AccountSnapshot,
+		AuthLabelSnapshot:     req.Account.AuthLabelSnapshot,
+		AuthFileSnapshot:      req.Account.AuthFileSnapshot,
+		AuthProviderSnapshot:  strings.TrimSpace(req.Account.AuthProviderSnapshot),
+		AuthAccountIDSnapshot: req.Account.AuthAccountIDSnapshot,
+		AuthProjectIDSnapshot: req.Account.AuthProjectIDSnapshot,
+		AuthIndex:             req.Account.AuthIndex,
+		Source:                req.Account.Source,
+	}
+	if target.AuthProviderSnapshot == "" {
+		target.AuthProviderSnapshot = strings.TrimSpace(req.Provider)
+	}
+	if !monitoringsvc.AccountWindowUsageTargetHasCredentialIdentity(target) {
+		return errors.New("account credential identity is required")
+	}
+	return nil
+}
+
 func (h *Handler) handleHeaderSnapshots(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		response.MethodNotAllowed(w)
@@ -459,6 +551,9 @@ func (h *Handler) handleHeaderSnapshots(w http.ResponseWriter, r *http.Request) 
 
 func validateRequest(req monitoringsvc.Request) error {
 	if err := validateAnalyticsWindow(req.FromMS, req.ToMS); err != nil {
+		return err
+	}
+	if err := validateAnalyticsFilters(req.Filters); err != nil {
 		return err
 	}
 	if req.Include.EventsPage != nil && req.Include.EventsPage.Limit > 50000 {

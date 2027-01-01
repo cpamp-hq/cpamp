@@ -50,7 +50,7 @@ export const lightDataPalette: DataPalette = {
   slate: '#64748b',
   slateMuted: '#94a3b8',
   healthWarn: '#a3e635',
-  heatmap: ['#eff6ff', '#93c5fd', '#3b82f6', '#0f766e'],
+  heatmap: ['#eff6ff', '#93c5fd', '#3b82f6', '#1d4ed8'],
   surface: {
     axisLabel: '#8b95a6',
     axisLine: '#e2e8f0',

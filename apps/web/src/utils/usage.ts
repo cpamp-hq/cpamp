@@ -45,6 +45,7 @@ export interface ModelPrice {
   cacheCreation?: number;
   promptConfigured?: boolean;
   completionConfigured?: boolean;
+  cacheConfigured?: boolean;
   cacheReadConfigured?: boolean;
   cacheCreationConfigured?: boolean;
   source?: string;
@@ -1812,9 +1813,11 @@ export function calculateCost(
   const configuredCacheReadPrice = Number(price.cacheRead) || 0;
   const cacheReadPrice = isConfiguredPriceValue(configuredCacheReadPrice, price.cacheReadConfigured)
     ? configuredCacheReadPrice
-    : isGpt56Model(behaviorModel)
-      ? promptPrice * 0.1
-      : Number(price.cache) || 0;
+    : price.cacheConfigured && (Number(price.cache) || 0) === 0
+      ? 0
+      : isGpt56Model(behaviorModel)
+        ? promptPrice * 0.1
+        : Number(price.cache) || 0;
   const configuredCacheCreationPrice = Number(price.cacheCreation) || 0;
   const cacheCreationPrice = isConfiguredPriceValue(
     configuredCacheCreationPrice,
@@ -1867,6 +1870,7 @@ function applyContextTierPrice(price: ModelPrice, tier: ModelPriceContextTier): 
     cacheCreation: tier.cacheCreationConfigured ? tier.cacheCreation : price.cacheCreation,
     promptConfigured: tier.promptConfigured ? true : price.promptConfigured,
     completionConfigured: tier.completionConfigured ? true : price.completionConfigured,
+    cacheConfigured: tier.cacheConfigured ? true : price.cacheConfigured,
     cacheReadConfigured: tier.cacheReadConfigured ? true : price.cacheReadConfigured,
     cacheCreationConfigured: tier.cacheCreationConfigured ? true : price.cacheCreationConfigured,
   };
@@ -1895,6 +1899,7 @@ function applyServiceTierPrice(price: ModelPrice, tier: ModelPriceServiceTier): 
     cacheCreation: tier.cacheCreationConfigured ? tier.cacheCreation : price.cacheCreation,
     promptConfigured: tier.promptConfigured ? true : price.promptConfigured,
     completionConfigured: tier.completionConfigured ? true : price.completionConfigured,
+    cacheConfigured: tier.cacheConfigured ? true : price.cacheConfigured,
     cacheReadConfigured: tier.cacheReadConfigured ? true : price.cacheReadConfigured,
     cacheCreationConfigured: tier.cacheCreationConfigured ? true : price.cacheCreationConfigured,
   };
@@ -2023,6 +2028,7 @@ function normalizeStoredModelPrices(parsed: unknown): Record<string, ModelPrice>
       cacheCreation,
       promptConfigured: price.promptConfigured === true,
       completionConfigured: price.completionConfigured === true,
+      cacheConfigured: price.cacheConfigured === true,
       cacheReadConfigured: price.cacheReadConfigured === true,
       cacheCreationConfigured: price.cacheCreationConfigured === true,
       source: readDetailString(price.source),
@@ -2259,4 +2265,30 @@ export function formatDurationMs(
       })
     )
     .join(' ');
+}
+
+export function formatUsageUsd(
+  value: number | null | undefined,
+  options?: { unitPrice?: boolean }
+): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
+    return UNAVAILABLE_COST_DISPLAY;
+  }
+  if (value === 0) {
+    return '$0.00';
+  }
+  const abs = Math.abs(value);
+  if (options?.unitPrice) {
+    if (abs < 0.0001) {
+      return value < 0 ? '-<$0.0001' : '<$0.0001';
+    }
+    if (abs < 0.01) {
+      return formatUsd(value, 4);
+    }
+    return formatUsd(value, 2);
+  }
+  if (abs < 0.01) {
+    return value < 0 ? '-<$0.01' : '<$0.01';
+  }
+  return formatUsd(value, 2);
 }

@@ -16,6 +16,8 @@ import type {
   AnalyticsCubeResponse,
   AnalyticsTelemetryDimension,
   AnalyticsTelemetryResponse,
+  AnalyticsTelemetrySeriesBy,
+  AnalyticsTelemetrySeriesKey,
   AnalyticsTpsMode,
   MonitoringAnalyticsCoverage,
   MonitoringAnalyticsFilterOptions,
@@ -53,6 +55,7 @@ import {
   buildUsageAnalyticsClientsServerFilters,
   buildUsageAnalyticsCubeServerFilters,
   buildUsageAnalyticsFilters,
+  buildUsageAnalyticsFilterSelectorsInclude,
   buildUsageAnalyticsInclude,
   buildUsageAnalyticsTelemetryFilters,
   getSelectableApiKeyHash,
@@ -62,6 +65,14 @@ import {
   normalizeLowerSelectValue,
   resolveUsageGranularity,
 } from '../model/filters';
+import {
+  computeRhythmCoaxialTimeline,
+  computeRhythmDateGridFromCoaxial,
+  computeRhythmWeekdayHourFromCoaxial,
+  type RhythmCoaxialBucket,
+  type RhythmDateGridResult,
+  type RhythmWeekdayHourCell,
+} from '../model/rhythmModel';
 import type {
   UsageAnalyticsFiltersState,
   UsageAnalyticsRangeBounds,
@@ -143,6 +154,8 @@ export interface UseUsageAnalyticsReturn {
   setCompare: (compare: boolean) => void;
   anatomyScope: UsageTokenAnatomyScope;
   setAnatomyScope: (scope: UsageTokenAnatomyScope) => void;
+  pinnedTrendSeriesIds?: string[];
+  setPinnedTrendSeriesIds?: (ids: string[]) => void;
   keyComparisonView: UsageKeyComparisonView;
   setKeyComparisonView: (view: UsageKeyComparisonView) => void;
   heatmapMetric: UsageHeatmapMetricKey;
@@ -157,6 +170,15 @@ export interface UseUsageAnalyticsReturn {
   setPerfDimension: (dimension: AnalyticsTelemetryDimension) => void;
   perfView: UsagePerformanceView;
   setPerfView: (view: UsagePerformanceView) => void;
+  perfCompareSeries?: {
+    by: AnalyticsTelemetrySeriesBy;
+    keys: AnalyticsTelemetrySeriesKey[];
+  } | null;
+  togglePerfCompareSeries?: (
+    by: AnalyticsTelemetrySeriesBy,
+    entry: AnalyticsTelemetrySeriesKey
+  ) => void;
+  clearPerfCompareSeries?: () => void;
   bounds: UsageAnalyticsRangeBounds | null;
   resolvedGranularity: UsageAnalyticsResolvedGranularity;
   browserTimeZone: string;
@@ -167,8 +189,10 @@ export interface UseUsageAnalyticsReturn {
   heatmapDataStale: boolean;
   activeDataStale: boolean;
   analyticsSecurityScopeKey: string;
+  cubeLoading: boolean;
   clientsLoading: boolean;
   telemetryLoading: boolean;
+  telemetryTransitioning?: boolean;
   apiKeyResolutionFailed: boolean;
   error: string;
   clientsError: string;
@@ -177,6 +201,9 @@ export interface UseUsageAnalyticsReturn {
   unavailableReason: RequestMonitoringUnavailableReason | '';
   lastRefreshedAt: Date | null;
   refresh: () => void;
+  sessionsRefreshNonce: number;
+  sessionsCanFetch: boolean;
+  debouncedSearchQuery: string;
   apiKeyDisplayMap: UsageApiKeyDisplayMap;
   credentialDisplayContext: UsageCredentialDisplayContext;
   authFiles: string[];
@@ -197,9 +224,9 @@ export interface UseUsageAnalyticsReturn {
   trendSeries: CubeTrendResult;
   latencyTrendSeries: CubeTrendResult;
   rankings: CubeEntityRankings;
+  workbenchRankings?: CubeEntityRankings;
   keyModelComposition: KeyModelCompositionResult;
   sankeyFlow: SankeyFlowResult;
-  facetOptions: CubeFacetOptions;
   clientsData: AnalyticsClientsResponse | null;
   telemetryData: AnalyticsTelemetryResponse | null;
   summary: UsageSummaryMetrics;
@@ -219,6 +246,13 @@ export interface UseUsageAnalyticsReturn {
   selectHeatmapCell: (cell: UsageHeatmapCellSelection | null) => void;
   heatmapDetail: UsageHeatmapCellDetail | null;
   heatmapHighlights: UsageHeatmapHighlights;
+  facetOptions: CubeFacetOptions;
+  rhythmCoaxialBuckets?: RhythmCoaxialBucket[];
+  rhythmDateGrid?: RhythmDateGridResult;
+  rhythmWeekdayExtended?: RhythmWeekdayHourCell[];
+  rhythmCubeLoading?: boolean;
+  rhythmCubeLoaded?: boolean;
+  rhythmCubeError?: string;
   filterOptions?: MonitoringAnalyticsFilterOptions;
 }
 
@@ -254,6 +288,18 @@ export function useUsageAnalytics(
   const [activeTabState, setActiveTabState] = useState<UsageAnalyticsTab>(
     () => initialUiState.activeTab
   );
+  const [rhythmActivated, setRhythmActivated] = useState(
+    () => initialUiState.activeTab === 'rhythm'
+  );
+  const [sessionsActivated, setSessionsActivated] = useState(
+    () => initialUiState.activeTab === 'sessions'
+  );
+  if (activeTabState === 'rhythm' && !rhythmActivated) {
+    setRhythmActivated(true);
+  }
+  if (activeTabState === 'sessions' && !sessionsActivated) {
+    setSessionsActivated(true);
+  }
   const [focusHint, setFocusHint] = useState<UsageInsightsFocusHint>(
     () => initialUiState.focusHint ?? null
   );
@@ -562,6 +608,24 @@ export function useUsageAnalytics(
     [updateDisplayState]
   );
 
+  const [pinnedTrendByGroup, setPinnedTrendByGroup] = useState<
+    Partial<Record<UsageCubeGroupBy, string[]>>
+  >({});
+  const pinnedTrendSeriesIds = useMemo(
+    () => (displayState.groupBy === 'total' ? [] : (pinnedTrendByGroup[displayState.groupBy] ?? [])),
+    [displayState.groupBy, pinnedTrendByGroup]
+  );
+  const setPinnedTrendSeriesIds = useCallback(
+    (ids: string[]) => {
+      const activeGroup = displayState.groupBy;
+      if (activeGroup === 'total') return;
+      setPinnedTrendByGroup((prev) => ({
+        ...prev,
+        [activeGroup]: ids.slice(0, 5),
+      }));
+    },
+    [displayState.groupBy]
+  );
   const setAdvancedOpen = useCallback(
     (advancedOpen: boolean) => {
       updateDisplayState({ advancedOpen });
@@ -669,7 +733,7 @@ export function useUsageAnalytics(
     filters: cubeServerFilters,
     dataScopeKey: cubeScopeKey,
     enabled: canFetchAnalytics,
-    paused: routePaused || activeTabState !== 'insights',
+    paused: routePaused || activeTabState === 'stability' || activeTabState === 'sessions',
     keepPreviousData: true,
     securityScopeKey: querySecurityScopeKey,
     allowWhenDisabled: true,
@@ -691,11 +755,95 @@ export function useUsageAnalytics(
     filters: clientsServerFilters,
     dataScopeKey: clientsScopeKey,
     enabled: canFetchAnalytics,
-    paused: routePaused || activeTabState !== 'insights',
+    paused: routePaused || (activeTabState !== 'insights' && activeTabState !== 'sessions'),
     keepPreviousData: true,
     securityScopeKey: querySecurityScopeKey,
     allowWhenDisabled: true,
   });
+
+  const [perfCompareSeriesState, setPerfCompareSeriesState] = useState<{
+    by: AnalyticsTelemetrySeriesBy;
+    keys: AnalyticsTelemetrySeriesKey[];
+  } | null>(null);
+
+  const togglePerfCompareSeries = useCallback(
+    (by: AnalyticsTelemetrySeriesBy, entry: AnalyticsTelemetrySeriesKey) => {
+      const normalizedKey = entry.key.trim();
+      const normalizedSecondary = entry.secondary_key?.trim() || undefined;
+      if (!normalizedKey) return;
+      if (by === 'model_provider' && !normalizedSecondary) return;
+      setPerfCompareSeriesState((prev) => {
+        const currentKeys = prev && prev.by === by ? prev.keys : [];
+        const matchIdx = currentKeys.findIndex(
+          (item) =>
+            item.key === normalizedKey &&
+            (item.secondary_key ?? undefined) === normalizedSecondary
+        );
+        if (matchIdx >= 0) {
+          const nextKeys = currentKeys.filter((_, idx) => idx !== matchIdx);
+          return nextKeys.length > 0 ? { by, keys: nextKeys } : null;
+        }
+        if (currentKeys.length >= 5) {
+          return prev;
+        }
+        const nextEntry: AnalyticsTelemetrySeriesKey = normalizedSecondary
+          ? { key: normalizedKey, secondary_key: normalizedSecondary }
+          : { key: normalizedKey };
+        return { by, keys: [...currentKeys, nextEntry] };
+      });
+    },
+    []
+  );
+
+  const clearPerfCompareSeries = useCallback(() => {
+    setPerfCompareSeriesState(null);
+  }, []);
+
+  const perfCompareFilterScopeKey = useMemo(
+    () =>
+      JSON.stringify({
+        model: filters.model,
+        provider: filters.provider,
+        credential: filters.credential,
+        apiKeyHash: filters.apiKeyHash,
+        apiKeyHashes: filters.apiKeyHashes ?? [],
+        status: filters.status,
+        searchQuery: filters.searchQuery,
+        clientCategory: filters.clientCategory,
+        authFile: filters.authFile,
+        minLatencyMs: filters.minLatencyMs,
+        cacheStatus: filters.cacheStatus,
+      }),
+    [
+      filters.apiKeyHash,
+      filters.apiKeyHashes,
+      filters.authFile,
+      filters.cacheStatus,
+      filters.clientCategory,
+      filters.credential,
+      filters.minLatencyMs,
+      filters.model,
+      filters.provider,
+      filters.searchQuery,
+      filters.status,
+    ]
+  );
+  const prevPerfCompareFilterScopeRef = useRef(perfCompareFilterScopeKey);
+  useEffect(() => {
+    if (prevPerfCompareFilterScopeRef.current !== perfCompareFilterScopeKey) {
+      prevPerfCompareFilterScopeRef.current = perfCompareFilterScopeKey;
+      setPerfCompareSeriesState(null);
+    }
+  }, [perfCompareFilterScopeKey]);
+
+  const activePerfSeriesBy =
+    activeTabState === 'performance' && perfCompareSeriesState && perfCompareSeriesState.keys.length > 0
+      ? perfCompareSeriesState.by
+      : undefined;
+  const activePerfSeriesKeys =
+    activeTabState === 'performance' && perfCompareSeriesState && perfCompareSeriesState.keys.length > 0
+      ? perfCompareSeriesState.keys
+      : undefined;
 
   const telemetryScopeKey = useMemo(
     () =>
@@ -706,10 +854,14 @@ export function useUsageAnalytics(
         timezone: browserTimeZone,
         tpsMode: displayState.tpsMode,
         dimension: displayState.perfDimension,
+        seriesBy: activePerfSeriesBy ?? '',
+        seriesKeys: activePerfSeriesKeys ?? [],
         searchQuery: debouncedSearchQuery,
         filters: telemetryServerFilters,
       }),
     [
+      activePerfSeriesBy,
+      activePerfSeriesKeys,
       browserTimeZone,
       debouncedSearchQuery,
       displayState.perfDimension,
@@ -727,11 +879,13 @@ export function useUsageAnalytics(
     granularity: filters.granularity,
     tpsMode: displayState.tpsMode,
     dimension: displayState.perfDimension,
+    seriesBy: activePerfSeriesBy,
+    seriesKeys: activePerfSeriesKeys,
     searchQuery: debouncedSearchQuery,
     filters: telemetryServerFilters,
     dataScopeKey: telemetryScopeKey,
     enabled: canFetchAnalytics,
-    paused: routePaused || activeTabState !== 'performance',
+    paused: routePaused || activeTabState === 'rhythm' || activeTabState === 'efficiency' || activeTabState === 'sessions',
     keepPreviousData: true,
     securityScopeKey: querySecurityScopeKey,
     allowWhenDisabled: true,
@@ -778,9 +932,22 @@ export function useUsageAnalytics(
       }),
     [debouncedSearchQuery, heatmapFilters, presentationRangeScopeKey, resolvedGranularity]
   );
+  const sessionSelectorsQuery = useMonitoringAnalytics({
+    fromMs: canFetchAnalytics && sessionsActivated ? bounds?.fromMs : undefined,
+    toMs: canFetchAnalytics && sessionsActivated ? bounds?.toMs : undefined,
+    nowMs: clockNowMs,
+    dataScopeKey: `sessions-selectors:${heatmapDataScopeKey}`,
+    filters: heatmapFilters,
+    include: buildUsageAnalyticsFilterSelectorsInclude(),
+    throttleMs: 0,
+    allowWhenDisabled: true,
+    paused: routePaused || activeTabState !== 'sessions',
+    keepPreviousData: true,
+    securityScopeKey: querySecurityScopeKey,
+  });
   const heatmapQuery = useMonitoringAnalytics({
-    fromMs: canFetchAnalytics && activeTabState === 'rhythm' ? bounds?.fromMs : undefined,
-    toMs: canFetchAnalytics && activeTabState === 'rhythm' ? bounds?.toMs : undefined,
+    fromMs: canFetchAnalytics && rhythmActivated ? bounds?.fromMs : undefined,
+    toMs: canFetchAnalytics && rhythmActivated ? bounds?.toMs : undefined,
     nowMs: clockNowMs,
     dataScopeKey: heatmapDataScopeKey,
     searchQuery: debouncedSearchQuery,
@@ -817,9 +984,9 @@ export function useUsageAnalytics(
   );
   const heatmapDateQuery = useMonitoringAnalytics({
     fromMs:
-      canFetchAnalytics && activeTabState === 'rhythm' ? selectedHeatmapDate?.fromMs : undefined,
+      canFetchAnalytics && rhythmActivated ? selectedHeatmapDate?.fromMs : undefined,
     toMs:
-      canFetchAnalytics && activeTabState === 'rhythm' ? selectedHeatmapDate?.toMs : undefined,
+      canFetchAnalytics && rhythmActivated ? selectedHeatmapDate?.toMs : undefined,
     nowMs: clockNowMs,
     dataScopeKey: heatmapDateDataScopeKey,
     searchQuery: debouncedSearchQuery,
@@ -828,6 +995,7 @@ export function useUsageAnalytics(
     throttleMs: 0,
     allowWhenDisabled: true,
     paused: routePaused || activeTabState !== 'rhythm',
+    keepPreviousData: true,
     securityScopeKey: querySecurityScopeKey,
   });
 
@@ -918,9 +1086,16 @@ export function useUsageAnalytics(
         filteredCubeRows,
         cubeData?.pricing,
         cubeData?.comparison,
-        isCubeDimensionFiltered
+        isCubeDimensionFiltered,
+        displayState.anatomyScope
       ),
-    [cubeData?.comparison, cubeData?.pricing, filteredCubeRows, isCubeDimensionFiltered]
+    [
+      cubeData?.comparison,
+      cubeData?.pricing,
+      displayState.anatomyScope,
+      filteredCubeRows,
+      isCubeDimensionFiltered,
+    ]
   );
 
   const cubeSettled = Boolean(cubeData && !cubeQuery.loading && !cubeQuery.dataStale);
@@ -941,6 +1116,9 @@ export function useUsageAnalytics(
           (cubeData.comparison.pricing?.priced_requests ?? 0) === 0))
   );
 
+  const trendComparisonDisabledForNetTokens =
+    effectiveMetric === 'tokens' && displayState.anatomyScope === 'net';
+
   const trendSeries = useMemo(
     () =>
       computeTrendSeries(
@@ -948,9 +1126,10 @@ export function useUsageAnalytics(
         cubeData?.dims ?? EMPTY_CUBE_DIMS,
         effectiveMetric,
         displayState.groupBy,
-        6,
+        5,
         displayState.compare &&
-          !(effectiveMetric === 'cost' && trendComparisonPricingUnavailable)
+          !(effectiveMetric === 'cost' && trendComparisonPricingUnavailable) &&
+          !trendComparisonDisabledForNetTokens
           ? cubeData?.comparison?.series
           : null,
         {
@@ -963,6 +1142,8 @@ export function useUsageAnalytics(
           credentialDisplayContext,
           totalLabel,
           otherLabel,
+          tokenScope: displayState.anatomyScope,
+          pinnedIds: pinnedTrendSeriesIds,
         }
       ),
     [
@@ -977,60 +1158,78 @@ export function useUsageAnalytics(
       cubeData?.window.granularity,
       cubeData?.window.to_ms,
       cubeData?.window.timezone,
+      displayState.anatomyScope,
       displayState.compare,
       displayState.groupBy,
       effectiveMetric,
       filteredCubeRows,
       isCubeDimensionFiltered,
       otherLabel,
+      pinnedTrendSeriesIds,
       resolvedGranularity,
       totalLabel,
+      trendComparisonDisabledForNetTokens,
       trendComparisonPricingUnavailable,
     ]
   );
 
-  const latencyTrendSeries = useMemo(
-    () =>
-      computeTrendSeries(
-        filteredCubeRows,
-        cubeData?.dims ?? EMPTY_CUBE_DIMS,
-        'latency',
-        displayState.groupBy,
-        6,
-        displayState.compare ? cubeData?.comparison?.series : null,
-        {
-          granularity: cubeData?.window.granularity ?? resolvedGranularity,
-          windowFromMs: cubeData?.window.from_ms ?? bounds?.fromMs,
-          windowToMs: cubeData?.window.to_ms ?? bounds?.toMs,
-          timezone: cubeData?.window.timezone || browserTimeZone || undefined,
-          isFiltered: isCubeDimensionFiltered,
-          apiKeyDisplayMap,
-          credentialDisplayContext,
-          totalLabel,
-          otherLabel,
-        }
-      ),
-    [
-      apiKeyDisplayMap,
-      bounds?.fromMs,
-      browserTimeZone,
-      bounds?.toMs,
-      credentialDisplayContext,
-      cubeData?.comparison?.series,
-      cubeData?.dims,
-      cubeData?.window.from_ms,
-      cubeData?.window.granularity,
-      cubeData?.window.to_ms,
-      cubeData?.window.timezone,
-      displayState.compare,
-      displayState.groupBy,
+  const isPerformanceTabActive = activeTabState === 'performance';
+  const isInsightsTabActive = activeTabState === 'insights';
+  const isRhythmTabActive = activeTabState === 'rhythm';
+
+  const latencyTrendSeries = useMemo(() => {
+    if (!isPerformanceTabActive) {
+      return {
+        buckets: [],
+        bucketLabels: [],
+        granularity: cubeData?.window.granularity ?? resolvedGranularity,
+        metric: 'latency' as const,
+        groupBy: displayState.groupBy,
+        series: [],
+        availableGroups: [],
+        comparisonValues: null,
+      };
+    }
+    return computeTrendSeries(
       filteredCubeRows,
-      isCubeDimensionFiltered,
-      otherLabel,
-      resolvedGranularity,
-      totalLabel,
-    ]
-  );
+      cubeData?.dims ?? EMPTY_CUBE_DIMS,
+      'latency',
+      displayState.groupBy,
+      6,
+      displayState.compare ? cubeData?.comparison?.series : null,
+      {
+        granularity: cubeData?.window.granularity ?? resolvedGranularity,
+        windowFromMs: cubeData?.window.from_ms ?? bounds?.fromMs,
+        windowToMs: cubeData?.window.to_ms ?? bounds?.toMs,
+        timezone: cubeData?.window.timezone || browserTimeZone || undefined,
+        isFiltered: isCubeDimensionFiltered,
+        apiKeyDisplayMap,
+        credentialDisplayContext,
+        totalLabel,
+        otherLabel,
+      }
+    );
+  }, [
+    apiKeyDisplayMap,
+    bounds?.fromMs,
+    browserTimeZone,
+    bounds?.toMs,
+    credentialDisplayContext,
+    cubeData?.comparison?.series,
+    cubeData?.dims,
+    cubeData?.window.from_ms,
+    cubeData?.window.granularity,
+    cubeData?.window.to_ms,
+    cubeData?.window.timezone,
+    displayState.compare,
+    displayState.groupBy,
+    filteredCubeRows,
+    isCubeDimensionFiltered,
+    isPerformanceTabActive,
+    otherLabel,
+    resolvedGranularity,
+    totalLabel,
+  ]);
 
   const rankings = useMemo(
     () =>
@@ -1038,51 +1237,209 @@ export function useUsageAnalytics(
         filteredCubeRows,
         cubeData?.dims ?? EMPTY_CUBE_DIMS,
         apiKeyDisplayMap,
-        credentialDisplayContext
-      ),
-    [apiKeyDisplayMap, credentialDisplayContext, cubeData?.dims, filteredCubeRows]
-  );
-
-  const keyModelComposition = useMemo(
-    () =>
-      computeKeyModelComposition(
-        filteredCubeRows,
-        cubeData?.dims ?? EMPTY_CUBE_DIMS,
-        8,
-        6,
-        apiKeyDisplayMap,
-        otherLabel,
-        headlineMetrics.pricingUnavailable
+        credentialDisplayContext,
+        displayState.anatomyScope,
+        cubeData?.pricing
       ),
     [
       apiKeyDisplayMap,
+      credentialDisplayContext,
       cubeData?.dims,
+      displayState.anatomyScope,
+      cubeData?.pricing,
       filteredCubeRows,
-      headlineMetrics.pricingUnavailable,
-      otherLabel,
     ]
   );
 
-  const sankeyFlow = useMemo(
+  // Non-collapsing dimension candidates for the workbench & Sankey:
+  // each cube dimension excludes ONLY its own filter so operators can compare
+  // and switch directly between siblings while Overview & Trend remain strictly narrowed.
+  const modelCandidateRows = useMemo(
     () =>
-      computeSankeyFlow(
-        filteredCubeRows,
-        cubeData?.dims ?? EMPTY_CUBE_DIMS,
-        effectiveMetric,
-        8,
-        apiKeyDisplayMap,
-        otherLabel
-      ),
-    [apiKeyDisplayMap, cubeData?.dims, effectiveMetric, filteredCubeRows, otherLabel]
+      !canFetchAnalytics
+        ? []
+        : activeCubeFilters.model === 'all'
+          ? filteredCubeRows
+          : filterCubeRows(
+              cubeData,
+              { ...activeCubeFilters, model: 'all' },
+              apiKeyDisplayMap,
+              credentialDisplayContext
+            ),
+    [activeCubeFilters, apiKeyDisplayMap, canFetchAnalytics, credentialDisplayContext, cubeData, filteredCubeRows]
   );
 
+  const providerCandidateRows = useMemo(
+    () =>
+      !canFetchAnalytics
+        ? []
+        : activeCubeFilters.provider === 'all'
+          ? filteredCubeRows
+          : filterCubeRows(
+              cubeData,
+              { ...activeCubeFilters, provider: 'all' },
+              apiKeyDisplayMap,
+              credentialDisplayContext
+            ),
+    [activeCubeFilters, apiKeyDisplayMap, canFetchAnalytics, credentialDisplayContext, cubeData, filteredCubeRows]
+  );
+
+  const credentialCandidateRows = useMemo(
+    () =>
+      !canFetchAnalytics
+        ? []
+        : activeCubeFilters.credential === 'all'
+          ? filteredCubeRows
+          : filterCubeRows(
+              cubeData,
+              { ...activeCubeFilters, credential: 'all' },
+              apiKeyDisplayMap,
+              credentialDisplayContext
+            ),
+    [activeCubeFilters, apiKeyDisplayMap, canFetchAnalytics, credentialDisplayContext, cubeData, filteredCubeRows]
+  );
+
+  const sankeyCandidateRows = useMemo(
+    () =>
+      !canFetchAnalytics
+        ? []
+        : activeCubeFilters.model === 'all' && activeCubeFilters.provider === 'all'
+          ? filteredCubeRows
+          : filterCubeRows(
+              cubeData,
+              { ...activeCubeFilters, model: 'all', provider: 'all' },
+              apiKeyDisplayMap,
+              credentialDisplayContext
+            ),
+    [activeCubeFilters, apiKeyDisplayMap, canFetchAnalytics, credentialDisplayContext, cubeData, filteredCubeRows]
+  );
+
+  const workbenchRankings = useMemo<CubeEntityRankings>(() => {
+    const dims = cubeData?.dims ?? EMPTY_CUBE_DIMS;
+    const models =
+      modelCandidateRows === filteredCubeRows
+        ? rankings.models
+        : computeEntityRankings(
+            modelCandidateRows,
+            dims,
+            apiKeyDisplayMap,
+            credentialDisplayContext,
+            displayState.anatomyScope,
+            cubeData?.pricing
+          ).models;
+    const providers =
+      providerCandidateRows === filteredCubeRows
+        ? rankings.providers
+        : computeEntityRankings(
+            providerCandidateRows,
+            dims,
+            apiKeyDisplayMap,
+            credentialDisplayContext,
+            displayState.anatomyScope,
+            cubeData?.pricing
+          ).providers;
+    const credentials =
+      credentialCandidateRows === filteredCubeRows
+        ? rankings.credentials
+        : computeEntityRankings(
+            credentialCandidateRows,
+            dims,
+            apiKeyDisplayMap,
+            credentialDisplayContext,
+            displayState.anatomyScope,
+            cubeData?.pricing
+          ).credentials;
+    return {
+      hasPricedCalls: rankings.hasPricedCalls,
+      models,
+      providers,
+      credentials,
+      apiKeys: rankings.apiKeys,
+    };
+  }, [
+    apiKeyDisplayMap,
+    credentialCandidateRows,
+    credentialDisplayContext,
+    cubeData?.pricing,
+    cubeData?.dims,
+    displayState.anatomyScope,
+    filteredCubeRows,
+    modelCandidateRows,
+    providerCandidateRows,
+    rankings,
+  ]);
+
+  const keyModelComposition = useMemo(() => {
+    if (!isInsightsTabActive) {
+      return {
+        matrixBasis: headlineMetrics.pricingUnavailable ? ('calls' as const) : ('cost' as const),
+        keys: [],
+        models: [],
+        cells: {},
+        series: [],
+      };
+    }
+    return computeKeyModelComposition(
+      modelCandidateRows,
+      cubeData?.dims ?? EMPTY_CUBE_DIMS,
+      8,
+      6,
+      apiKeyDisplayMap,
+      otherLabel,
+      headlineMetrics.pricingUnavailable,
+      displayState.anatomyScope
+    );
+  }, [
+    apiKeyDisplayMap,
+    cubeData?.dims,
+    displayState.anatomyScope,
+    headlineMetrics.pricingUnavailable,
+    isInsightsTabActive,
+    modelCandidateRows,
+    otherLabel,
+  ]);
+
+  const sankeyFlow = useMemo(() => {
+    if (!isInsightsTabActive) {
+      return {
+        flowMetric: (effectiveMetric === 'tokens'
+          ? 'tokens'
+          : effectiveMetric === 'calls'
+            ? 'calls'
+            : 'cost') as 'cost' | 'tokens' | 'calls',
+        totalValue: 0,
+        nodes: [],
+        links: [],
+      };
+    }
+    return computeSankeyFlow(
+      sankeyCandidateRows,
+      cubeData?.dims ?? EMPTY_CUBE_DIMS,
+      effectiveMetric,
+      8,
+      apiKeyDisplayMap,
+      otherLabel,
+      displayState.anatomyScope
+    );
+  }, [
+    apiKeyDisplayMap,
+    cubeData?.dims,
+    displayState.anatomyScope,
+    effectiveMetric,
+    isInsightsTabActive,
+    otherLabel,
+    sankeyCandidateRows,
+  ]);
   const facetOptions = useMemo(
     () => extractFacetOptions(cubeData, apiKeyDisplayMap, credentialDisplayContext),
     [apiKeyDisplayMap, credentialDisplayContext, cubeData]
   );
 
   // Rhythm / Heatmap adaption
-  const heatmapResponseData = !canFetchAnalytics ? null : heatmapQuery.data;
+  const heatmapResponseData =
+    !canFetchAnalytics || Boolean(heatmapQuery.error) ? null : heatmapQuery.data;
+  const heatmapFresh =
+    Boolean(heatmapResponseData) && !heatmapQuery.dataStale && !heatmapQuery.error;
   const summary = useMemo(
     () => buildUsageSummary(heatmapResponseData?.summary),
     [heatmapResponseData?.summary]
@@ -1193,11 +1550,26 @@ export function useUsageAnalytics(
             : { apiKeyHash: getSelectableApiKeyHash(patch.apiKeyHash) || 'all' }),
         };
       }
+      const scopingFilterChanged =
+        next.model !== current.model ||
+        next.provider !== current.provider ||
+        next.credential !== current.credential ||
+        next.apiKeyHash !== current.apiKeyHash ||
+        next.status !== current.status ||
+        next.searchQuery !== current.searchQuery ||
+        next.clientCategory !== current.clientCategory ||
+        next.authFile !== current.authFile ||
+        next.minLatencyMs !== current.minLatencyMs ||
+        next.cacheStatus !== current.cacheStatus ||
+        JSON.stringify(next.apiKeyHashes ?? []) !== JSON.stringify(current.apiKeyHashes ?? []);
       applyFiltersState(next);
       writeUsageAnalyticsUiState({ activeTab: activeTabState, filters: next });
       if (!isSentinelReselect) {
         setSelectedHeatmapDateKey(USAGE_HEATMAP_ALL_DATES_KEY);
         setSelectedHeatmapCell(null);
+      }
+      if (scopingFilterChanged) {
+        setPerfCompareSeriesState(null);
       }
     },
     [activeTabState, apiKeyIdParam, applyFiltersState]
@@ -1214,6 +1586,7 @@ export function useUsageAnalytics(
     });
     setSelectedHeatmapDateKey(USAGE_HEATMAP_ALL_DATES_KEY);
     setSelectedHeatmapCell(null);
+    setPerfCompareSeriesState(null);
   }, [activeTabState, apiKeyIdParam, applyFiltersState]);
 
   const clearFilter = useCallback(
@@ -1231,6 +1604,7 @@ export function useUsageAnalytics(
       writeUsageAnalyticsUiState({ activeTab: activeTabState, filters: next });
       setSelectedHeatmapDateKey(USAGE_HEATMAP_ALL_DATES_KEY);
       setSelectedHeatmapCell(null);
+      setPerfCompareSeriesState(null);
     },
     [activeTabState, apiKeyIdParam, applyFiltersState]
   );
@@ -1294,13 +1668,23 @@ export function useUsageAnalytics(
     if (activeTabState === 'insights') {
       void cubeQuery.refresh({ force: true });
       void clientsQuery.refresh({ force: true });
+      void telemetryQuery.refresh({ force: true });
+    } else if (activeTabState === 'efficiency') {
+      void cubeQuery.refresh({ force: true });
     } else if (activeTabState === 'performance') {
+      void telemetryQuery.refresh({ force: true });
+      void cubeQuery.refresh({ force: true });
+    } else if (activeTabState === 'stability') {
       void telemetryQuery.refresh({ force: true });
     } else if (activeTabState === 'rhythm') {
       void heatmapQuery.refresh({ force: true });
+      void cubeQuery.refresh({ force: true });
       if (selectedHeatmapDate) {
         void heatmapDateQuery.refresh({ force: true });
       }
+    } else if (activeTabState === 'sessions') {
+      void sessionSelectorsQuery.refresh({ force: true });
+      void clientsQuery.refresh({ force: true });
     }
   }, [
     activeTabState,
@@ -1312,6 +1696,7 @@ export function useUsageAnalytics(
     isRouteActive,
     refreshNonce,
     selectedHeatmapDate,
+    sessionSelectorsQuery,
     telemetryQuery,
   ]);
 
@@ -1325,48 +1710,124 @@ export function useUsageAnalytics(
     }
   }, [isRouteActive]);
 
+  const isCubeTab = activeTabState === 'insights' || activeTabState === 'efficiency';
+  const isTelemetryTab = activeTabState === 'performance' || activeTabState === 'stability';
   const activeQuery =
     activeTabState === 'rhythm'
       ? heatmapQuery
-      : activeTabState === 'performance'
+      : isTelemetryTab
         ? telemetryQuery
-        : cubeQuery;
+        : activeTabState === 'sessions' ? sessionSelectorsQuery : cubeQuery;
   const cubeDataStale = canFetchAnalytics ? cubeQuery.dataStale : false;
   const telemetryDataStale = canFetchAnalytics ? telemetryQuery.dataStale : false;
   const heatmapDataStale = canFetchAnalytics ? heatmapQuery.dataStale : false;
+  const sessionSelectorsDataStale = canFetchAnalytics ? sessionSelectorsQuery.dataStale : false;
   const activeDataStale =
-    activeTabState === 'insights'
+    isCubeTab
       ? cubeDataStale
-      : activeTabState === 'performance'
+      : isTelemetryTab
         ? telemetryDataStale
-        : heatmapDataStale;
+        : activeTabState === 'sessions'
+          ? sessionSelectorsDataStale
+          : heatmapDataStale;
   const isTransitioning =
-    activeTabState === 'insights'
+    isCubeTab
       ? cubeQuery.isTransitioning
-      : activeTabState === 'performance'
+      : isTelemetryTab
         ? telemetryQuery.isTransitioning
-        : heatmapQuery.isTransitioning;
+        : activeTabState === 'sessions'
+          ? sessionSelectorsQuery.isTransitioning
+          : heatmapQuery.isTransitioning;
   const cubeCompareMode: AnalyticsCubeCompareMode =
     cubeData?.comparison?.compare_mode ?? 'previous_span';
+  const rhythmCubeLoaded = Boolean(cubeData) && !cubeQuery.dataStale && !cubeQuery.error;
+  const rhythmCubeLoading = Boolean(cubeQuery.loading || cubeQuery.dataStale);
+  const rhythmCubeError = cubeQuery.error ? String(cubeQuery.error) : '';
+
   const activeCoverage =
     activeTabState === 'rhythm'
-      ? (heatmapResponseData?.coverage ?? null)
-      : activeTabState === 'performance'
+      ? rhythmCubeLoaded
+        ? (cubeData?.coverage ?? (heatmapFresh ? heatmapResponseData?.coverage : null) ?? null)
+        : (heatmapFresh ? (heatmapResponseData?.coverage ?? null) : null)
+      : isTelemetryTab
         ? (telemetryData?.coverage.analytics_coverage ??
           (!cubeQuery.dataStale ? cubeData?.coverage : null) ??
           null)
-        : (cubeData?.coverage ??
-            (!telemetryQuery.dataStale ? telemetryData?.coverage.analytics_coverage : null) ??
-            null);
+        : (cubeData?.coverage ?? null);
   const pricingUnavailable =
     activeTabState === 'rhythm'
-      ? heatmapPricingUnavailable
+      ? rhythmCubeLoaded
+        ? headlineMetrics.pricingUnavailable
+        : heatmapFresh
+          ? heatmapPricingUnavailable
+          : headlineMetrics.pricingUnavailable
       : headlineMetrics.pricingUnavailable;
   const comparisonPricingUnavailable =
     activeTabState === 'rhythm'
-      ? Boolean(heatmapResponseData?.coverage?.comparison_pricing_unavailable)
+      ? heatmapFresh
+        ? Boolean(heatmapResponseData?.coverage?.comparison_pricing_unavailable)
+        : trendComparisonPricingUnavailable
       : trendComparisonPricingUnavailable;
 
+  const rhythmBounds = useMemo<UsageAnalyticsRangeBounds | null>(() => {
+    if (!rhythmCubeLoaded || !cubeData) return null;
+    if (
+      Number.isFinite(cubeData.window.from_ms) &&
+      Number.isFinite(cubeData.window.to_ms) &&
+      cubeData.window.from_ms < cubeData.window.to_ms
+    ) {
+      return { fromMs: cubeData.window.from_ms, toMs: cubeData.window.to_ms };
+    }
+    return bounds;
+  }, [bounds, cubeData, rhythmCubeLoaded]);
+
+  const rhythmOptions = useMemo(
+    () => ({
+      bounds: rhythmBounds,
+      granularity: (cubeData?.window.granularity ?? resolvedGranularity) as
+        | 'hour'
+        | 'day'
+        | 'week',
+      timeZone: cubeData?.window.timezone || browserTimeZone || undefined,
+      firstStoredMs: heatmapFirstStoredMs,
+      pricingUnavailable,
+      tokenScope: displayState.anatomyScope,
+    }),
+    [
+      browserTimeZone,
+      cubeData?.window.granularity,
+      cubeData?.window.timezone,
+      displayState.anatomyScope,
+      heatmapFirstStoredMs,
+      pricingUnavailable,
+      resolvedGranularity,
+      rhythmBounds,
+    ]
+  );
+
+  const rhythmCoaxialBuckets = useMemo(
+    () =>
+      isRhythmTabActive && rhythmCubeLoaded
+        ? computeRhythmCoaxialTimeline(filteredCubeRows, rhythmOptions)
+        : [],
+    [filteredCubeRows, isRhythmTabActive, rhythmCubeLoaded, rhythmOptions]
+  );
+
+  const rhythmDateGrid = useMemo(
+    () =>
+      isRhythmTabActive && rhythmCubeLoaded
+        ? computeRhythmDateGridFromCoaxial(rhythmCoaxialBuckets, rhythmOptions)
+        : undefined,
+    [isRhythmTabActive, rhythmCoaxialBuckets, rhythmCubeLoaded, rhythmOptions]
+  );
+
+  const rhythmWeekdayExtended = useMemo(
+    () =>
+      isRhythmTabActive && rhythmCubeLoaded
+        ? computeRhythmWeekdayHourFromCoaxial(filteredCubeRows, rhythmCoaxialBuckets, rhythmOptions)
+        : [],
+    [filteredCubeRows, isRhythmTabActive, rhythmCoaxialBuckets, rhythmCubeLoaded, rhythmOptions]
+  );
   return {
     activeTab: activeTabState,
     setActiveTab,
@@ -1400,40 +1861,43 @@ export function useUsageAnalytics(
     setPerfDimension,
     perfView: displayState.perfView,
     setPerfView,
+    perfCompareSeries: perfCompareSeriesState,
+    togglePerfCompareSeries,
+    clearPerfCompareSeries,
     bounds,
     resolvedGranularity,
     browserTimeZone,
-    loading:
-      activeTabState === 'performance'
-        ? cubeQuery.loading || telemetryQuery.loading
-        : activeQuery.loading,
+    loading: isTelemetryTab ? telemetryQuery.loading : activeQuery.loading,
     isTransitioning,
     cubeDataStale,
     telemetryDataStale,
     heatmapDataStale,
     activeDataStale,
     analyticsSecurityScopeKey,
+    cubeLoading: cubeQuery.loading,
     clientsLoading: clientsQuery.loading,
     telemetryLoading: telemetryQuery.loading,
+    telemetryTransitioning: telemetryQuery.isTransitioning,
     apiKeyResolutionFailed,
     error:
       (activeTabState === 'rhythm'
         ? heatmapQuery.error
-        : activeTabState === 'insights'
+        : isCubeTab
           ? cubeQuery.error
           : '') || monitoringMetaError,
     clientsError: clientsQuery.error,
     telemetryError: telemetryQuery.error,
     enabled: activeQuery.enabled,
-    unavailableReason:
-      activeTabState === 'performance'
-        ? cubeQuery.unavailableReason || telemetryQuery.unavailableReason
-        : activeQuery.unavailableReason,
-    lastRefreshedAt:
-      activeTabState === 'performance'
-        ? (telemetryQuery.lastRefreshedAt ?? cubeQuery.lastRefreshedAt)
-        : activeQuery.lastRefreshedAt,
+    unavailableReason: isTelemetryTab
+      ? telemetryQuery.unavailableReason
+      : activeQuery.unavailableReason,
+    lastRefreshedAt: isTelemetryTab
+      ? telemetryQuery.lastRefreshedAt
+      : activeQuery.lastRefreshedAt,
     refresh,
+    sessionsRefreshNonce: refreshNonce,
+    sessionsCanFetch: canFetchAnalytics,
+    debouncedSearchQuery,
     apiKeyDisplayMap,
     credentialDisplayContext,
     authFiles,
@@ -1452,14 +1916,16 @@ export function useUsageAnalytics(
     headlineMetrics,
     tokenAnatomy,
     trendSeries,
+    pinnedTrendSeriesIds,
+    setPinnedTrendSeriesIds,
     latencyTrendSeries,
     rankings,
+    workbenchRankings,
     keyModelComposition,
     sankeyFlow,
-    facetOptions,
-    summary,
     clientsData,
     telemetryData,
+    summary,
     heatmap: heatmapPoints,
     heatmapLoaded: Boolean(heatmapResponseData),
     heatmapFirstStoredMs,
@@ -1476,6 +1942,15 @@ export function useUsageAnalytics(
     selectHeatmapCell,
     heatmapDetail,
     heatmapHighlights,
-    filterOptions: heatmapResponseData?.filter_options,
+    facetOptions,
+    rhythmCoaxialBuckets,
+    rhythmDateGrid,
+    rhythmWeekdayExtended,
+    rhythmCubeLoading,
+    rhythmCubeLoaded,
+    rhythmCubeError,
+    filterOptions: activeTabState === 'sessions'
+      ? (!sessionSelectorsQuery.dataStale ? sessionSelectorsQuery.data?.filter_options : undefined)
+      : heatmapResponseData?.filter_options,
   };
 }

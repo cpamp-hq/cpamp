@@ -24,6 +24,7 @@ import type {
 import type { UsageHeaderSnapshot } from '@/services/api/usageService';
 import type {
   MonitoringAccountRow,
+  MonitoringCustomTimeRange,
   MonitoringApiKeyRow,
   MonitoringEventRow,
   MonitoringSummary,
@@ -168,6 +169,22 @@ export const parseMonitoringDrilldownScope = (params: URLSearchParams) => {
   const isAnalyticsDrilldown =
     range !== null || params.get('source')?.trim().toLowerCase() === 'usage-analytics';
   return { range, isAnalyticsDrilldown };
+};
+
+/**
+ * Extracts exact millisecond custom range bounds from URL drilldown params
+ * (`from_ms` and `to_ms`) without losing sub-minute precision to datetime-local inputs.
+ */
+export const parseMonitoringExactTimeRangeFromQuery = (
+  search: string
+): MonitoringCustomTimeRange | null => {
+  const params = new URLSearchParams(search);
+  const fromMs = parseQueryTimestamp(params, 'from_ms');
+  const toMs = parseQueryTimestamp(params, 'to_ms');
+  if (fromMs === null || toMs === null || fromMs >= toMs) {
+    return null;
+  }
+  return { startMs: fromMs, endMs: toMs };
 };
 
 const MONITORING_DATA_TAB_SET = new Set<string>(MONITORING_DATA_TABS);

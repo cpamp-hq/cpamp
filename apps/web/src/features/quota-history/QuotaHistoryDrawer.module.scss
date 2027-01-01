@@ -1,0 +1,642 @@
+.headerBrandIcon {
+  width: 18px;
+  height: 18px;
+  object-fit: contain;
+  display: block;
+}
+
+.panelRoot {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.toolbarSelectors {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.noticeRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.loadingState {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 40px 16px;
+}
+
+.emptyState {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  text-align: center;
+  color: var(--text-secondary);
+  font-size: 13px;
+
+  strong {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+}
+
+.sectionMetaText {
+  font-size: 12px;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.cycleList {
+  display: flex;
+  flex-direction: column;
+  max-height: 212px;
+  overflow-y: auto;
+  margin: -4px -6px;
+  padding: 0 2px;
+}
+
+.cycleRow {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 10px;
+  border: none;
+  border-bottom: 1px solid var(--border-secondary);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 140ms ease;
+
+  &:last-child {
+    border-bottom: none;
+  }
+
+  &:hover {
+    background: var(--bg-hover);
+  }
+}
+
+.cycleRowActive {
+  background: color-mix(in srgb, var(--primary-color) 9%, transparent);
+  border-radius: var(--app-radius-md);
+  border-bottom-color: transparent;
+
+  &:hover {
+    background: color-mix(in srgb, var(--primary-color) 12%, transparent);
+  }
+}
+
+.cycleRowDot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--app-radius-pill);
+  background: transparent;
+  flex-shrink: 0;
+}
+
+.cycleRowDotActive {
+  background: var(--primary-color);
+}
+
+.cycleRowMain {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.cycleRange {
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cycleRowSub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.cycleStatusActive {
+  color: var(--success-color);
+  font-weight: 500;
+}
+
+.cycleStatusWarn {
+  color: var(--warning-color);
+  font-weight: 500;
+}
+
+.cycleStatusMuted {
+  color: var(--text-tertiary);
+}
+
+.cycleConsumeText {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.cycleRemainingText {
+  color: var(--text-tertiary);
+}
+
+.cycleRowMetrics {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.cycleMetricTokens {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.cycleMetricUnavailable {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-tertiary);
+}
+
+.cycleMetricSub {
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+}
+
+.loadMoreRow {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding-top: 10px;
+}
+
+.loadMoreErrorText {
+  font-size: 12px;
+  color: var(--danger-color);
+}
+
+.sectionHint {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--text-tertiary);
+  text-align: center;
+}
+
+.detailStack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.yieldStrip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  padding: 2px 0;
+
+  @media (max-width: 520px) {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+}
+
+.yieldMetric {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 2px 14px;
+  min-width: 0;
+  border-right: 1px solid var(--border-secondary);
+
+  &:first-child {
+    padding-left: 2px;
+  }
+
+  &:last-child {
+    padding-right: 2px;
+    border-right: none;
+  }
+
+  @media (max-width: 520px) {
+    padding: 0 0 10px;
+    border-right: none;
+    border-bottom: 1px solid var(--border-secondary);
+
+    &:last-child {
+      padding-bottom: 0;
+      border-bottom: none;
+    }
+  }
+}
+
+.yieldMetricLabelRow {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.yieldMetricLabel {
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.yieldMetricValue {
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.yieldMetricMeta {
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.yieldReconcileRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-secondary);
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.curvePanel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-secondary);
+}
+
+.subHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.subHeaderTitle {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.subHeaderMeta {
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.curveWrap {
+  width: 100%;
+  border-radius: var(--app-radius-md);
+  border: 1px solid var(--border-secondary);
+  background: var(--app-surface-strong);
+  padding: 4px 6px 2px;
+}
+
+.segmentsDisclosure {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-secondary);
+}
+
+.segmentsToggleRow {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 4px;
+  border: none;
+  border-radius: var(--app-radius-md);
+  background: transparent;
+  color: var(--text-primary);
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 140ms ease;
+
+  &:hover {
+    background: var(--bg-hover);
+  }
+}
+
+.segmentsToggleMain {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.segmentsToggleTitle {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.segmentsToggleHint {
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+
+.segmentsToggleAction {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--primary-color);
+  flex-shrink: 0;
+}
+
+.segmentsChevron {
+  transition: transform 160ms ease;
+}
+
+.segmentsChevronOpen {
+  transform: rotate(180deg);
+}
+
+.segmentsBody {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.segmentsControlsBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.segmentsFilterGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.segmentsFilterChip {
+  appearance: none;
+  padding: 3px 9px;
+  border-radius: var(--app-radius-pill);
+  border: 1px solid var(--border-secondary);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+
+  &:hover {
+    border-color: var(--border-primary);
+    color: var(--text-primary);
+  }
+}
+
+.segmentsFilterChipActive {
+  border-color: var(--primary-color);
+  background: color-mix(in srgb, var(--primary-color) 10%, transparent);
+  color: var(--primary-color);
+}
+
+.segmentsCountMeta {
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.segmentsInfoBar,
+.segmentsScopeHint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  border-radius: var(--app-radius-md);
+  background: var(--app-surface-muted);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.segmentTableWrap {
+  width: 100%;
+  overflow-x: auto;
+  border-radius: var(--app-radius-md);
+  border: 1px solid var(--border-secondary);
+  background: var(--app-surface-strong);
+}
+
+.segmentTable {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+
+  th,
+  td {
+    padding: 7px 8px;
+    border-bottom: 1px solid var(--border-secondary);
+    vertical-align: middle;
+    white-space: nowrap;
+  }
+
+  th {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    text-align: left;
+    background: var(--app-surface-muted);
+  }
+
+  th.numCol,
+  td.numCol {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+
+  th.actionCol,
+  td.actionCol {
+    width: 32px;
+    text-align: center;
+  }
+
+  tbody tr:last-child td {
+    border-bottom: none;
+  }
+}
+
+.numCol {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.actionCol {
+  width: 32px;
+  text-align: center;
+}
+
+.intervalCell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.boundaryDot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--app-radius-pill);
+  background: var(--warning-color);
+  flex-shrink: 0;
+}
+
+.dropCell {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-end;
+  line-height: 1.25;
+
+  small {
+    font-size: 10.5px;
+    color: var(--text-tertiary);
+  }
+}
+
+.segBadgeWarning {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--app-radius-pill);
+  font-size: 11px;
+  font-weight: 500;
+  background: color-mix(in srgb, var(--warning-color) 14%, transparent);
+  color: var(--warning-color);
+}
+
+.breakRow {
+  background: color-mix(in srgb, var(--warning-color) 5%, transparent);
+}
+
+.segmentsPagerRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.segmentsPagerActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.partitionFootnotes {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: var(--app-radius-md);
+  background: var(--app-surface-muted);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.partitionFootnoteRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.partitionFootnoteLabel {
+  color: var(--text-tertiary);
+}
+
+.partitionFootnoteValue {
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+
+.partitionScopeNote {
+  padding-top: 4px;
+  margin-top: 2px;
+  border-top: 1px solid var(--border-secondary);
+  color: var(--text-tertiary);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.drillLinkBtn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  width: 24px;
+  height: 24px;
+  border-radius: var(--app-radius-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+
+  &:hover {
+    color: var(--primary-color);
+    background: var(--bg-hover);
+    border-color: var(--border-secondary);
+  }
+}

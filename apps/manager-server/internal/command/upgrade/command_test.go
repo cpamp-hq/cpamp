@@ -981,11 +981,33 @@ func copyReadyRunSource(t *testing.T) string {
 }
 
 func stripV2SchemaForLegacyFixture(ctx context.Context, conn *sql.Conn) error {
-	// These v2 triggers belong to the shared usage_events table and outlive
-	// dropping the v2-only tables referenced by their bodies.
+	// These v2 triggers belong to shared 1.x tables (usage_events, model_prices,
+	// tier tables) and outlive dropping the v2-only tables referenced by their bodies.
 	for _, event := range []string{"insert", "update", "delete"} {
 		if _, err := conn.ExecContext(ctx, `drop trigger if exists cred_history_usage_`+event); err != nil {
 			return fmt.Errorf("drop history %s trigger: %w", event, err)
+		}
+	}
+	triggerRows, err := conn.QueryContext(ctx,
+		`select name from sqlite_master where type = 'trigger' and name like 'trg\_session\_consistency\_%' escape '\'`)
+	if err != nil {
+		return fmt.Errorf("list session consistency triggers: %w", err)
+	}
+	var triggerNames []string
+	for triggerRows.Next() {
+		var name string
+		if err := triggerRows.Scan(&name); err != nil {
+			_ = triggerRows.Close()
+			return fmt.Errorf("scan session consistency trigger: %w", err)
+		}
+		triggerNames = append(triggerNames, name)
+	}
+	if err := triggerRows.Close(); err != nil {
+		return fmt.Errorf("close session consistency trigger list: %w", err)
+	}
+	for _, name := range triggerNames {
+		if _, err := conn.ExecContext(ctx, `drop trigger if exists `+name); err != nil {
+			return fmt.Errorf("drop session consistency trigger %s: %w", name, err)
 		}
 	}
 	for _, pattern := range []string{
@@ -995,6 +1017,7 @@ func stripV2SchemaForLegacyFixture(ctx context.Context, conn *sql.Conn) error {
 		`usage\_coverage\_incomplete\_days`,
 		`usage\_analytics\_cube\_state`,
 		`usage\_analytics\_hourly\_cube\_v1`,
+		`session\_consistency\_state`,
 	} {
 		names, err := fixtureTableNames(conn, pattern)
 		if err != nil {

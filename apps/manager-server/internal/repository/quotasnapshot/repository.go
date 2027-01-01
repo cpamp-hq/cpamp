@@ -75,6 +75,10 @@ type Repository interface {
 	ProjectQuotaWindowsWithOptions(ctx context.Context, queries []QuotaProjectionQuery, opts QuotaProjectionOptions) (map[QuotaProjectionQuery]QuotaProjection, error)
 	LatestCompleteObservationAtByInventoryScope(ctx context.Context, accountKey, provider string) (map[string]int64, error)
 	LatestCompleteObservationAtByInventoryScopeBounded(ctx context.Context, accountKey, provider string, minObservedMS, maxObservedMS *int64) (map[string]int64, error)
+	ListHistoryWindows(ctx context.Context, accountScopes []HistoryAccountScope, provider string) ([]HistoryWindowRecord, error)
+	ListHistoryCycles(ctx context.Context, query HistoryCyclesQuery) (HistoryCyclesPage, error)
+	GetHistoryCycleByID(ctx context.Context, cycleID int64, accountScopes []HistoryAccountScope, provider string, windowID, activationID int64, nowMS int64) (*HistoryCycleRecord, error)
+	ListCycleSnapshots(ctx context.Context, cycleID int64, allowedRanges []ObservedTimeRange, limit int) ([]model.AccountQuotaSnapshot, bool, error)
 }
 
 type repository struct {

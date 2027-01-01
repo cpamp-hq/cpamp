@@ -112,7 +112,7 @@ export const createPriceDraft = (model: string, price?: ModelPrice): PriceDraft 
   model,
   prompt: price ? createConfiguredDraftValue(price.prompt, price.promptConfigured) : '',
   completion: price ? createConfiguredDraftValue(price.completion, price.completionConfigured) : '',
-  cache: price ? String(price.cache) : '',
+  cache: price ? createConfiguredDraftValue(price.cache, price.cacheConfigured) : '',
   cacheRead: price ? createConfiguredDraftValue(price.cacheRead, price.cacheReadConfigured) : '',
   cacheCreation: price
     ? createConfiguredDraftValue(price.cacheCreation, price.cacheCreationConfigured)
@@ -204,6 +204,7 @@ export const buildPriceFromDraft = (draft: PriceDraft): ModelPrice | null => {
     cacheCreation: parsePriceValue(draft.cacheCreation),
     promptConfigured: draft.prompt.trim() !== '',
     completionConfigured: draft.completion.trim() !== '',
+    cacheConfigured: draft.cache.trim() !== '',
     cacheReadConfigured: draft.cacheRead.trim() !== '',
     cacheCreationConfigured: draft.cacheCreation.trim() !== '',
     source: 'manual',

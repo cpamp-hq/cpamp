@@ -11,6 +11,7 @@ import type {
 import { EChartsView } from '@/components/charts/EChartsView';
 import { Button } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/EmptyState';
+import { IconChevronRight } from '@/components/ui/icons';
 import {
   ANALYTICS_TELEMETRY_FAILURE_LANES,
   type AnalyticsFailureGroup,
@@ -40,6 +41,7 @@ import type {
   UsageAnalyticsResolvedGranularity,
   UsageCredentialDisplayContext,
 } from '../model/types';
+import { AnalyticsEntityIcon } from './AnalyticsEntityIcon';
 import styles from '../UsageAnalyticsPage.module.scss';
 import panelStyles from './PerformancePanels.module.scss';
 
@@ -47,6 +49,50 @@ const STABILITY_FAILURE_LANES = ANALYTICS_TELEMETRY_FAILURE_LANES;
 type StabilityFailureLane = AnalyticsTelemetryFailureLane;
 
 const DEFAULT_FAILURE_LIMIT = 10;
+const MAX_VISIBLE_REASON_CHIPS = 3;
+
+type ReasonTone = 'danger' | 'warn' | 'canceled' | 'neutral';
+
+interface ReasonPillEntry {
+  key: string;
+  label: string;
+  count: number;
+  tone: ReasonTone;
+  tooltip: string;
+}
+
+const classifyStatusTone = (code: string): ReasonTone => {
+  const normalized = code.trim();
+  if (normalized === '429') return 'warn';
+  if (normalized === '499') return 'canceled';
+  if (/^5\d{2}$/.test(normalized)) return 'danger';
+  return 'neutral';
+};
+
+const classifyFailCodeTone = (code: string): ReasonTone => {
+  const normalized = code.trim().toLowerCase();
+  if (normalized.includes('429') || normalized.includes('rate_limit')) return 'warn';
+  if (normalized.includes('499') || normalized.includes('cancel') || normalized.includes('abort')) {
+    return 'canceled';
+  }
+  if (
+    normalized.includes('5xx') ||
+    normalized.includes('gateway') ||
+    normalized.includes('upstream') ||
+    normalized.includes('server') ||
+    normalized.includes('timeout')
+  ) {
+    return 'danger';
+  }
+  return 'neutral';
+};
+
+const REASON_TONE_CLASS: Record<ReasonTone, string> = {
+  danger: panelStyles.reasonChipDanger,
+  warn: panelStyles.reasonChipWarn,
+  canceled: panelStyles.reasonChipCanceled,
+  neutral: panelStyles.reasonChipNeutral,
+};
 
 const pad2 = (value: number): string => String(value).padStart(2, '0');
 
@@ -54,6 +100,7 @@ const formatCompactDateTime = (timestampMs: number): string => {
   const date = new Date(timestampMs);
   return `${pad2(date.getMonth() + 1)}/${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
 };
+
 type StabilityChartOption = ComposeOption<
   BarSeriesOption | GridComponentOption | TooltipComponentOption | LegendComponentOption
 >;
@@ -98,6 +145,7 @@ export function StabilityLanesPanel({
   const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
   const palette = getDataPalette(resolvedTheme);
   const [expanded, setExpanded] = useState(false);
+  const [expandedReasonRows, setExpandedReasonRows] = useState<Record<string, boolean>>({});
   const [enabledLanes, setEnabledLanes] = useState<Record<StabilityFailureLane, boolean>>({
     rate_limit_429: true,
     upstream_5xx: true,
@@ -183,14 +231,78 @@ export function StabilityLanesPanel({
     [enabledLanes, laneDefinitions]
   );
 
+  const { peakBucketIdx, peakBucketTotal, failureSummaryText } = useMemo(() => {
+    if (buckets.length === 0 || totalFailures === 0) {
+      return { peakBucketIdx: -1, peakBucketTotal: 0, failureSummaryText: null };
+    }
+    let bestIdx = -1;
+    let bestVal = 0;
+    for (let i = 0; i < buckets.length; i += 1) {
+      const b = buckets[i];
+      let sum = 0;
+      for (const lane of activeLanes) {
+        sum += lane.id === 'client_canceled_499' ? (b.client_canceled_499 ?? 0) : b[lane.id];
+      }
+      if (sum > bestVal) {
+        bestVal = sum;
+        bestIdx = i;
+      }
+    }
+    const topCauses = laneDefinitions
+      .map((lane) => ({ label: lane.label, count: laneTotals[lane.id] }))
+      .filter((item) => item.count > 0)
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 2)
+      .map((item) => `${item.label} (${Math.round((item.count / totalFailures) * 100)}%)`)
+      .join('、');
+    const baseText = t('usage_analytics.telemetry_stability_summary', {
+      total: formatCompactNumber(totalFailures),
+      causes: topCauses || UNAVAILABLE_COST_DISPLAY,
+    });
+    if (bestIdx >= 0 && bestVal > 0 && buckets.length >= 2) {
+      const peakBucket = buckets[bestIdx];
+      const peakTime =
+        granularity === 'day'
+          ? formatLocalBucketLabel(peakBucket.bucket_ms, 'day')
+          : `${pad2(new Date(peakBucket.bucket_ms).getHours())}:00`;
+      const peakText = t('usage_analytics.telemetry_stability_summary_peak', {
+        time: peakTime,
+        count: formatCompactNumber(bestVal),
+      });
+      return {
+        peakBucketIdx: bestIdx,
+        peakBucketTotal: bestVal,
+        failureSummaryText: `${baseText} · ${peakText}`,
+      };
+    }
+    return { peakBucketIdx: bestIdx, peakBucketTotal: bestVal, failureSummaryText: baseText };
+  }, [activeLanes, buckets, granularity, laneDefinitions, laneTotals, t, totalFailures]);
+
   const chartOption = useMemo<StabilityChartOption>(() => {
     const labels = buckets.map((bucket) =>
       formatLocalBucketLabel(bucket.bucket_ms, granularity === 'day' ? 'day' : 'hour')
     );
 
+    // Find the topmost active lane at peakBucketIdx so peak total label sits cleanly on the stacked top without extra series
+    let peakTopLaneIdx = -1;
+    if (peakBucketIdx >= 0 && peakBucketTotal > 0 && buckets.length >= 2) {
+      const peakBucket = buckets[peakBucketIdx];
+      for (let li = activeLanes.length - 1; li >= 0; li -= 1) {
+        const lane = activeLanes[li];
+        const val =
+          lane.id === 'client_canceled_499'
+            ? (peakBucket.client_canceled_499 ?? 0)
+            : peakBucket[lane.id];
+        if (val > 0) {
+          peakTopLaneIdx = li;
+          break;
+        }
+      }
+    }
+
     return {
       animationDuration: 220,
-      grid: { top: 24, right: 28, bottom: 20, left: 16, containLabel: true },
+      grid: { top: 28, right: 28, bottom: 20, left: 16, containLabel: true },
       tooltip: {
         ...getTooltipOption(chartTheme),
         trigger: 'axis',
@@ -239,19 +351,34 @@ export function StabilityLanesPanel({
           formatter: (val: number) => formatCompactNumber(val),
         },
       },
-      series: activeLanes.map((lane) => ({
+      series: activeLanes.map((lane, laneIdx) => ({
         name: lane.label,
         type: 'bar',
         stack: 'failures',
-        barMaxWidth: 24,
+        barMaxWidth: 30,
         itemStyle: { color: lane.color },
-        data: buckets.map((bucket) =>
-          lane.id === 'client_canceled_499' ? (bucket.client_canceled_499 ?? 0) : bucket[lane.id]
-        ),
+        data: buckets.map((bucket, bucketIdx) => {
+          const val =
+            lane.id === 'client_canceled_499' ? (bucket.client_canceled_499 ?? 0) : bucket[lane.id];
+          if (laneIdx === peakTopLaneIdx && bucketIdx === peakBucketIdx) {
+            return {
+              value: val,
+              label: {
+                show: true,
+                position: 'top' as const,
+                distance: 4,
+                formatter: formatCompactNumber(peakBucketTotal),
+                fontSize: 11,
+                fontWeight: 600,
+                color: chartTheme.surface.tooltipText,
+              },
+            };
+          }
+          return val;
+        }),
       })),
     };
-  }, [activeLanes, buckets, chartTheme, granularity, t]);
-
+  }, [activeLanes, buckets, chartTheme, granularity, peakBucketIdx, peakBucketTotal, t]);
   const toggleLane = (laneId: StabilityFailureLane) => {
     setEnabledLanes((prev) => ({ ...prev, [laneId]: !prev[laneId] }));
   };
@@ -302,21 +429,22 @@ export function StabilityLanesPanel({
       <div className={styles.panelHeader}>
         <div className={styles.panelTitleGroup}>
           <h3 className={styles.panelTitle}>{t('usage_analytics.telemetry_stability_title')}</h3>
-          <p className={styles.panelSubtitle}>{t('usage_analytics.telemetry_stability_subtitle')}</p>
         </div>
 
         <div className={styles.telemetryLaneChips} data-testid="stability-lane-chips">
           {laneDefinitions.map((lane) => {
             const active = enabledLanes[lane.id];
+            const count = laneTotals[lane.id];
+            const stateClass = !active
+              ? panelStyles.laneChipOff
+              : count === 0
+                ? `${panelStyles.laneChipActive} ${panelStyles.laneChipZero}`
+                : panelStyles.laneChipActive;
             return (
               <button
                 key={lane.id}
                 type="button"
-                className={[
-                  'toggle-chip',
-                  active ? panelStyles.laneChipActive : '',
-                  styles.telemetryLaneChip,
-                ]
+                className={['toggle-chip', stateClass, styles.telemetryLaneChip]
                   .filter(Boolean)
                   .join(' ')}
                 aria-pressed={active}
@@ -329,12 +457,22 @@ export function StabilityLanesPanel({
                   aria-hidden="true"
                 />
                 <span>{lane.label}</span>
-                <strong>{formatCompactNumber(laneTotals[lane.id])}</strong>
+                <strong>{formatCompactNumber(count)}</strong>
               </button>
             );
           })}
         </div>
       </div>
+
+      {failureSummaryText ? (
+        <div className={panelStyles.trendSummaryBar} data-testid="stability-summary-bar">
+          <span
+            className={`${panelStyles.trendSummaryDot} ${panelStyles.trendSummaryDotWarn}`}
+            aria-hidden="true"
+          />
+          <span className={panelStyles.trendSummaryText}>{failureSummaryText}</span>
+        </div>
+      ) : null}
 
       {buckets.length === 0 || totalFailures === 0 ? (
         <EmptyState
@@ -367,13 +505,9 @@ export function StabilityLanesPanel({
             >
               <thead>
                 <tr>
-                  <th>{t('usage_analytics.col_model')}</th>
-                  <th>{t('usage_analytics.dimension_provider')}</th>
-                  <th>{t('usage_analytics.dimension_credential')}</th>
-                  <th>{t('usage_analytics.col_requests')}</th>
-                  <th>{t('usage_analytics.col_share')}</th>
-                  <th>{t('usage_analytics.telemetry_col_status_codes')}</th>
-                  <th>{t('usage_analytics.telemetry_col_fail_codes')}</th>
+                  <th>{t('usage_analytics.telemetry_col_failure_target')}</th>
+                  <th>{t('usage_analytics.telemetry_col_failure_share')}</th>
+                  <th>{t('usage_analytics.telemetry_col_status_reason')}</th>
                   <th>{t('usage_analytics.telemetry_col_latest_time')}</th>
                   <th>{t('usage_analytics.telemetry_col_sample_summary')}</th>
                   <th className={panelStyles.colAction}>{t('usage_analytics.col_action')}</th>
@@ -388,64 +522,146 @@ export function StabilityLanesPanel({
                   const credentialLabel =
                     group.credential && group.credential !== '-'
                       ? resolveCredentialMetadata(group.credential, credentialDisplayContext).label
-                      : UNAVAILABLE_COST_DISPLAY;
-                  const statusEntries = Object.entries(group.status_code_counts ?? {}).sort(
-                    (a, b) => b[1] - a[1]
-                  );
-                  const failCodeEntries = Object.entries(group.fail_code_counts ?? {}).sort(
-                    (a, b) => b[1] - a[1]
-                  );
+                      : '';
+                  const statusEntries = Object.entries(group.status_code_counts ?? {})
+                    .filter(([code, count]) => code.trim() !== '' && count > 0)
+                    .sort((a, b) => b[1] - a[1]);
+                  const failCodeEntries = Object.entries(group.fail_code_counts ?? {})
+                    .filter(([code, count]) => code.trim() !== '' && code.trim() !== '-' && count > 0)
+                    .sort((a, b) => b[1] - a[1]);
+                  const reasonPills: ReasonPillEntry[] = [
+                    ...statusEntries.map(([code, count]) => {
+                      const trimmed = code.trim();
+                      const tone = classifyStatusTone(trimmed);
+                      const labelPrefix =
+                        trimmed === '429'
+                          ? `HTTP 429 (${t('usage_analytics.telemetry_lane_429')})`
+                          : trimmed === '499'
+                            ? `HTTP 499 (${t('usage_analytics.telemetry_lane_499')})`
+                            : /^\d{3}$/.test(trimmed)
+                              ? `HTTP ${trimmed}`
+                              : trimmed;
+                      return {
+                        key: `st-${trimmed}`,
+                        label: trimmed,
+                        count,
+                        tone,
+                        tooltip: `${labelPrefix} ×${formatCompactNumber(count)}`,
+                      };
+                    }),
+                    ...failCodeEntries.map(([code, count]) => {
+                      const trimmed = code.trim();
+                      return {
+                        key: `fc-${trimmed}`,
+                        label: trimmed,
+                        count,
+                        tone: classifyFailCodeTone(trimmed),
+                        tooltip: `${trimmed} ×${formatCompactNumber(count)}`,
+                      };
+                    }),
+                  ];
+                  const rowKey = `${group.model}-${group.provider}-${group.credential}-${idx}`;
+                  const reasonsExpanded = Boolean(expandedReasonRows[rowKey]);
+                  const hasOverflowReasons = reasonPills.length > MAX_VISIBLE_REASON_CHIPS;
+                  const visibleReasonPills = reasonsExpanded
+                    ? reasonPills
+                    : reasonPills.slice(0, MAX_VISIBLE_REASON_CHIPS);
+                  const hiddenReasonPills = hasOverflowReasons
+                    ? reasonPills.slice(MAX_VISIBLE_REASON_CHIPS)
+                    : [];
+                  const overflowTooltip = hiddenReasonPills.map((item) => item.tooltip).join(' · ');
                   const modelLabel = group.model || UNAVAILABLE_COST_DISPLAY;
-                  const providerLabel = group.provider || UNAVAILABLE_COST_DISPLAY;
+                  const providerLabel =
+                    group.provider && group.provider !== '-' ? group.provider : '';
+                  const targetSubline = [providerLabel, credentialLabel].filter(Boolean).join(' · ');
                   const fullTimeLabel =
                     group.latest_timestamp_ms > 0
                       ? formatLocalDateTime(group.latest_timestamp_ms, i18n.language || 'en-US')
                       : undefined;
+                  const clampedShare = Math.min(100, Math.max(0, group.share_pct));
 
                   return (
                     <tr
                       key={`${group.model}-${group.provider}-${group.credential}-${idx}`}
                       data-testid={`failure-group-row-${idx}`}
                     >
-                      <td className={panelStyles.colModel} title={modelLabel}>
-                        <strong>{modelLabel}</strong>
-                      </td>
-                      <td className={panelStyles.colProvider} title={providerLabel}>
-                        {providerLabel}
-                      </td>
-                      <td className={panelStyles.colCredential} title={credentialLabel}>
-                        {credentialLabel}
-                      </td>
-                      <td className={styles.numericCell}>{formatCompactNumber(group.calls)}</td>
-                      <td className={styles.numericCell}>
-                        {group.calls > 0 ? `${group.share_pct.toFixed(1)}%` : UNAVAILABLE_COST_DISPLAY}
-                      </td>
-                      <td className={panelStyles.colStatusChips}>
-                        <div className={styles.telemetryChipGroup}>
-                          {statusEntries.length > 0
-                            ? statusEntries.map(([code, count]) => {
-                                const label = `${code} ×${formatCompactNumber(count)}`;
-                                return (
-                                  <span key={code} className="status-pill is-danger" title={label}>
-                                    {label}
-                                  </span>
-                                );
-                              })
-                            : UNAVAILABLE_COST_DISPLAY}
+                      <td title={[modelLabel, targetSubline].filter(Boolean).join(' · ')}>
+                        <div className={panelStyles.failureTargetCell}>
+                          <span className={panelStyles.failureTargetModel}>
+                            <AnalyticsEntityIcon
+                              candidates={[modelLabel, providerLabel]}
+                              kind="model"
+                              size={14}
+                              className={panelStyles.entityBrandIcon}
+                            />
+                            <span className={panelStyles.entityNameEllipsis}>{modelLabel}</span>
+                          </span>
+                          {targetSubline ? (
+                            <span className={panelStyles.failureTargetMeta}>{targetSubline}</span>
+                          ) : null}
                         </div>
                       </td>
-                      <td className={panelStyles.colFailChips}>
-                        <div className={styles.telemetryChipGroup}>
-                          {failCodeEntries.length > 0
-                            ? failCodeEntries.map(([code, count]) => {
-                                const label = `${code} ×${formatCompactNumber(count)}`;
-                                return (
-                                  <span key={code} className="status-pill is-warning" title={label}>
-                                    {label}
-                                  </span>
-                                );
-                              })
-                            : UNAVAILABLE_COST_DISPLAY}
+                      <td className={styles.numericCell}>
+                        <div className={panelStyles.shareBarCell}>
+                          <div className={panelStyles.shareBarTop}>
+                            <span className={panelStyles.shareBarCount}>
+                              {formatCompactNumber(group.calls)}
+                            </span>
+                            <span className={panelStyles.shareBarPct}>
+                              {group.calls > 0
+                                ? `${group.share_pct.toFixed(1)}%`
+                                : UNAVAILABLE_COST_DISPLAY}
+                            </span>
+                          </div>
+                          <div className={panelStyles.shareBarTrack} aria-hidden="true">
+                            <span
+                              className={panelStyles.shareBarFillDanger}
+                              style={{ width: `${Math.max(4, clampedShare).toFixed(1)}%` }}
+                            />
+                          </div>
+                        </div>
+                      </td>
+                      <td>
+                        <div className={panelStyles.reasonTagList}>
+                          {visibleReasonPills.map((entry) => (
+                            <span
+                              key={entry.key}
+                              className={`${panelStyles.reasonChip} ${REASON_TONE_CLASS[entry.tone]}`}
+                              data-tone={entry.tone}
+                              title={entry.tooltip}
+                            >
+                              <span className={panelStyles.reasonChipDot} aria-hidden="true" />
+                              <span className={panelStyles.reasonChipCode}>{entry.label}</span>
+                              <span className={panelStyles.reasonChipCount}>
+                                ×{formatCompactNumber(entry.count)}
+                              </span>
+                            </span>
+                          ))}
+                          {hasOverflowReasons ? (
+                            <button
+                              type="button"
+                              className={`${panelStyles.reasonChip} ${panelStyles.reasonChipNeutral} ${panelStyles.reasonChipOverflow}`}
+                              title={reasonsExpanded ? undefined : overflowTooltip}
+                              aria-expanded={reasonsExpanded}
+                              aria-label={
+                                reasonsExpanded
+                                  ? t('usage_analytics.collapse_action')
+                                  : `${overflowTooltip}`
+                              }
+                              data-testid="failure-reason-overflow"
+                              onClick={() =>
+                                setExpandedReasonRows((prev) => ({
+                                  ...prev,
+                                  [rowKey]: !prev[rowKey],
+                                }))
+                              }
+                            >
+                              {reasonsExpanded
+                                ? t('usage_analytics.collapse_action')
+                                : `+${hiddenReasonPills.length}`}
+                            </button>
+                          ) : null}
+                          {reasonPills.length === 0 ? UNAVAILABLE_COST_DISPLAY : null}
                         </div>
                       </td>
                       <td
@@ -465,10 +681,9 @@ export function StabilityLanesPanel({
                         </span>
                       </td>
                       <td className={panelStyles.colAction}>
-                        <Button
+                        <button
                           type="button"
-                          variant="ghost"
-                          size="xs"
+                          className={panelStyles.matrixDrillTrigger}
                           disabled={!canDrill}
                           aria-label={t('usage_analytics.view_monitoring_details')}
                           title={t('usage_analytics.view_monitoring_details')}
@@ -484,8 +699,9 @@ export function StabilityLanesPanel({
                             }
                           }}
                         >
-                          {t('usage_analytics.telemetry_drill_short')}
-                        </Button>
+                          <span>{t('usage_analytics.telemetry_drill_short')}</span>
+                          <IconChevronRight size={13} />
+                        </button>
                       </td>
                     </tr>
                   );

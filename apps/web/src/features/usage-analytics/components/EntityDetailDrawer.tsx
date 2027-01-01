@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import {
@@ -16,11 +16,14 @@ import { Button } from '@/components/ui/Button';
 import { Drawer } from '@/components/ui/Drawer';
 import {
   IconBot,
+  IconChevronLeft,
   IconKey,
   IconModelCluster,
   IconSatellite,
   IconShieldCheck,
 } from '@/components/ui/icons';
+import { QuotaHistoryPanel } from '@/features/quota-history';
+import { resolveQuotaHistoryTargetForCubeRow } from '../model/quotaHistoryTarget';
 import type {
   AnalyticsClientCategoryRow,
   AnalyticsClientsResponse,
@@ -30,6 +33,8 @@ import {
   formatCompactNumber,
   formatDurationMs,
 } from '@/utils/usage';
+import { useThemeStore } from '@/stores';
+import { resolveAnalyticsEntityIcon } from '../model/entityIcons';
 import { formatUsageUsd, type CubeEntityRow } from '../model/cubePivot';
 import {
   applyCredentialDrillFilters,
@@ -47,7 +52,7 @@ import type {
 import { TokenAnatomyStrip } from './TokenAnatomyStrip';
 import styles from '../UsageAnalyticsPage.module.scss';
 export type EntityDrawerTarget =
-  | { kind: 'cube'; row: CubeEntityRow }
+  | { kind: 'cube'; row: CubeEntityRow; source?: 'rankings' | 'workbench' }
   | {
       kind: 'client';
       row: AnalyticsClientCategoryRow;
@@ -62,6 +67,9 @@ export interface EntityDetailDrawerProps {
   credentialDisplayContext?: UsageCredentialDisplayContext;
   pricingUnavailable: boolean;
   onNarrowFilter: (target: EntityDrawerTarget) => void;
+  onInspectQuotaHistory?: (row: CubeEntityRow) => void;
+  quotaHistoryApiBase?: string;
+  quotaHistoryReady?: boolean;
 }
 
 export function EntityDetailDrawer({
@@ -72,10 +80,84 @@ export function EntityDetailDrawer({
   credentialDisplayContext,
   pricingUnavailable,
   onNarrowFilter,
+  onInspectQuotaHistory,
+  quotaHistoryApiBase,
+  quotaHistoryReady = false,
 }: EntityDetailDrawerProps) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const [anatomyScope, setAnatomyScope] = useState<UsageTokenAnatomyScope>('all');
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const savedOverviewScrollTopRef = useRef(0);
+
+  const targetIdentityKey = useMemo(() => {
+    if (!target) return '';
+    return target.kind === 'client' ? `client:${target.row.category}` : `cube:${target.row.id}`;
+  }, [target]);
+
+  const [subViewState, setSubViewState] = useState<{
+    targetKey: string;
+    view: 'overview' | 'quota_history';
+  }>({ targetKey: '', view: 'overview' });
+
+  const quotaHistoryTarget = useMemo(
+    () =>
+      target?.kind === 'cube'
+        ? resolveQuotaHistoryTargetForCubeRow(target.row, credentialDisplayContext)
+        : null,
+    [credentialDisplayContext, target]
+  );
+
+  const canUseInlineQuotaHistory = Boolean(quotaHistoryTarget && quotaHistoryReady);
+  const canOpenQuotaHistory = Boolean(
+    quotaHistoryTarget && (quotaHistoryReady || onInspectQuotaHistory)
+  );
+  const inQuotaSubView =
+    canUseInlineQuotaHistory &&
+    subViewState.targetKey === targetIdentityKey &&
+    subViewState.view === 'quota_history';
+
+  const handleEnterQuotaSubView = useCallback(() => {
+    if (!target || target.kind !== 'cube' || !quotaHistoryTarget) return;
+    if (canUseInlineQuotaHistory) {
+      savedOverviewScrollTopRef.current = bodyRef.current?.scrollTop ?? 0;
+      setSubViewState({ targetKey: targetIdentityKey, view: 'quota_history' });
+      if (bodyRef.current) {
+        bodyRef.current.scrollTop = 0;
+      }
+      return;
+    }
+    onInspectQuotaHistory?.(target.row);
+  }, [
+    canUseInlineQuotaHistory,
+    onInspectQuotaHistory,
+    quotaHistoryTarget,
+    target,
+    targetIdentityKey,
+  ]);
+
+  const handleReturnToOverview = useCallback(() => {
+    setSubViewState({ targetKey: targetIdentityKey, view: 'overview' });
+    requestAnimationFrame(() => {
+      if (bodyRef.current) {
+        bodyRef.current.scrollTop = savedOverviewScrollTopRef.current;
+      }
+    });
+  }, [targetIdentityKey]);
+
+  useEffect(() => {
+    if (!inQuotaSubView) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      handleReturnToOverview();
+    };
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [handleReturnToOverview, inQuotaSubView]);
 
   const drillFilters = useMemo<MonitoringDetailUrlFilters>(() => {
     const base: MonitoringDetailUrlFilters = applyCredentialDrillFilters(
@@ -159,14 +241,43 @@ export function EntityDetailDrawer({
     return target.row.label;
   }, [t, target]);
 
+  const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
   const identityIcon = useMemo(() => {
     if (!target) return null;
+    const brandSrc =
+      target.kind === 'client'
+        ? resolveAnalyticsEntityIcon(
+            [target.row.category, identityTitle, ...(target.row.raw_prefixes ?? [])],
+            resolvedTheme,
+            'client'
+          )
+        : target.row.dimension === 'apiKey'
+          ? null
+          : resolveAnalyticsEntityIcon(
+              target.row.dimension === 'credential'
+                ? [target.row.provider, target.row.label, target.row.rawKey]
+                : [target.row.label, target.row.rawKey],
+              resolvedTheme,
+              target.row.dimension
+            );
+    if (brandSrc) {
+      return (
+        <img
+          src={brandSrc}
+          alt=""
+          aria-hidden="true"
+          width={18}
+          height={18}
+          style={{ width: '18px', height: '18px', objectFit: 'contain' }}
+        />
+      );
+    }
     if (target.kind === 'client') return <IconBot size={18} />;
     if (target.row.dimension === 'model') return <IconModelCluster size={18} />;
     if (target.row.dimension === 'provider') return <IconSatellite size={18} />;
     if (target.row.dimension === 'apiKey') return <IconKey size={18} />;
     return <IconShieldCheck size={18} />;
-  }, [target]);
+  }, [identityTitle, resolvedTheme, target]);
 
   const dimensionLabel = useMemo(() => {
     if (!target) return '';
@@ -184,6 +295,7 @@ export function EntityDetailDrawer({
     <Drawer
       open={Boolean(target)}
       onClose={onClose}
+      bodyRef={bodyRef}
       width={DRAWER_WIDTH.LG}
       title={
         target ? (
@@ -199,24 +311,39 @@ export function EntityDetailDrawer({
                 {(successRate * 100).toFixed(1)}% {t('usage_analytics.success_short')}
               </DrawerStatusPill>
             }
-            metaItems={[dimensionLabel]}
+            metaItems={[
+              inQuotaSubView ? t('quota_history.drawer_subtitle') : dimensionLabel,
+            ]}
             testId="entity-detail-drawer-header"
           />
         ) : undefined
       }
       footer={
-        target ? (
+        target && !inQuotaSubView ? (
           <DrawerActionFooter
             left={
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                data-testid="drawer-narrow-filter-btn"
-                onClick={() => onNarrowFilter(target)}
-              >
-                {t('usage_analytics.drawer_narrow_filter')}
-              </Button>
+              <>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  data-testid="drawer-narrow-filter-btn"
+                  onClick={() => onNarrowFilter(target)}
+                >
+                  {t('usage_analytics.drawer_narrow_filter')}
+                </Button>
+                {canOpenQuotaHistory ? (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    data-testid="drawer-quota-history-btn"
+                    onClick={handleEnterQuotaSubView}
+                  >
+                    {t('quota_history.open_button_detail')}
+                  </Button>
+                ) : null}
+              </>
             }
             right={
               <Button
@@ -237,6 +364,32 @@ export function EntityDetailDrawer({
       {target ? (
         <DrawerBodyShell testId="entity-detail-drawer">
           <DrawerViewport>
+            {inQuotaSubView ? (
+              <div
+                className={styles.drawerSubView}
+                data-testid="entity-detail-quota-history-subview"
+              >
+                <div className={styles.drawerSubViewBar}>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    onClick={handleReturnToOverview}
+                    data-testid="entity-detail-subview-back-btn"
+                  >
+                    <IconChevronLeft size={14} />
+                    {t('quota_history.back_to_entity_detail')}
+                  </Button>
+                </div>
+                <QuotaHistoryPanel
+                  target={quotaHistoryTarget}
+                  apiBaseOverride={quotaHistoryApiBase}
+                  connectionReady={quotaHistoryReady}
+                  onBeforeNavigate={onClose}
+                />
+              </div>
+            ) : (
+              <>
             <DrawerSectionCard title={t('usage_analytics.drawer_kpi_section')}>
               {target.kind === 'cube' ? (
                 <div className={styles.drawerKpiGrid} data-testid="drawer-kpi-grid">
@@ -328,6 +481,54 @@ export function EntityDetailDrawer({
             </DrawerSectionCard>
 
             {target.kind === 'cube' ? (
+              <DrawerSectionCard title={t('usage_analytics.efficiency_drawer_section')}>
+                <div className={styles.drawerKpiGrid} data-testid="drawer-efficiency-grid">
+                  {[
+                    {
+                      label: t('usage_analytics.efficiency_col_blended_cost'),
+                      value:
+                        pricingUnavailable || target.row.blendedCostPer1M === null
+                          ? UNAVAILABLE_COST_DISPLAY
+                          : formatUsageUsd(target.row.blendedCostPer1M),
+                    },
+                    {
+                      label: t('usage_analytics.efficiency_drawer_no_cache_cost'),
+                      value:
+                        pricingUnavailable || target.row.cacheEconomics.simCalls <= 0
+                          ? UNAVAILABLE_COST_DISPLAY
+                          : formatUsageUsd(target.row.cacheEconomics.noCacheCostUsd),
+                    },
+                    {
+                      label: t('usage_analytics.efficiency_drawer_cache_savings'),
+                      value:
+                        pricingUnavailable || target.row.cacheEconomics.savingsUsd === null
+                          ? UNAVAILABLE_COST_DISPLAY
+                          : `${target.row.cacheEconomics.savingsUsd >= 0 ? '+' : '-'}${formatUsageUsd(
+                              Math.abs(target.row.cacheEconomics.savingsUsd)
+                            )}${
+                              target.row.cacheEconomics.savingsRate !== null
+                                ? ` (${(target.row.cacheEconomics.savingsRate * 100).toFixed(1)}%)`
+                                : ''
+                            }`,
+                    },
+                    {
+                      label: t('usage_analytics.efficiency_drawer_sim_coverage'),
+                      value:
+                        pricingUnavailable || target.row.calls <= 0
+                          ? UNAVAILABLE_COST_DISPLAY
+                          : `${Math.round(target.row.cacheEconomics.coverageRatio * 100)}%`,
+                    },
+                  ].map((item) => (
+                    <div key={item.label} className={styles.drawerKpiCard}>
+                      <span className={styles.drawerKpiLabel}>{item.label}</span>
+                      <strong className={styles.drawerKpiValue}>{item.value}</strong>
+                    </div>
+                  ))}
+                </div>
+              </DrawerSectionCard>
+            ) : null}
+
+            {target.kind === 'cube' ? (
               <TokenAnatomyStrip
                 anatomy={target.row.anatomy}
                 scope={anatomyScope}
@@ -414,6 +615,8 @@ export function EntityDetailDrawer({
                 </DrawerDefinitionList>
               </DrawerSectionCard>
             ) : null}
+              </>
+            )}
           </DrawerViewport>
         </DrawerBodyShell>
       ) : null}

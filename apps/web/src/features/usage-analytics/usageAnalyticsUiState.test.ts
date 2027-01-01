@@ -29,7 +29,7 @@ const defaultDisplay: UsageAnalyticsDisplayState = {
   heatmapMetric: 'requestCount',
   heatmapScaleMode: 'absolute',
   advancedOpen: false,
-  tpsMode: 'exclude_ttft',
+  tpsMode: 'include_ttft',
   perfDimension: 'model',
   perfView: 'tps',
 };
@@ -69,7 +69,14 @@ describe('usageAnalyticsUiState', () => {
   });
 
   it('uses insights + today defaults when storage is empty', () => {
-    expect(CANONICAL_ANALYTICS_TABS).toEqual(['insights', 'performance', 'rhythm']);
+    expect(CANONICAL_ANALYTICS_TABS).toEqual([
+      'insights',
+      'efficiency',
+      'performance',
+      'stability',
+      'sessions',
+      'rhythm',
+    ]);
     expect(getDefaultUsageAnalyticsUiState()).toEqual({
       activeTab: 'insights',
       filters: USAGE_ANALYTICS_DEFAULT_FILTERS,
@@ -173,7 +180,7 @@ describe('usageAnalyticsUiState', () => {
         heatmapMetric: 'failureRate',
         heatmapScaleMode: 'byHour',
         advancedOpen: true,
-        tpsMode: 'exclude_ttft',
+        tpsMode: 'include_ttft',
         perfDimension: 'model',
         perfView: 'tps',
       },
@@ -585,6 +592,10 @@ describe('usageAnalyticsUiState', () => {
     expect(resolveCanonicalAnalyticsTab('apiKeys')).toBe('insights');
     expect(resolveCanonicalAnalyticsTab('credentials')).toBe('insights');
     expect(resolveCanonicalAnalyticsTab('insights')).toBe('insights');
+    expect(resolveCanonicalAnalyticsTab('efficiency')).toBe('efficiency');
+    expect(resolveCanonicalAnalyticsTab('cost')).toBe('efficiency');
+    expect(resolveCanonicalAnalyticsTab(' EFFICIENCY ')).toBe('efficiency');
+    expect(resolveCanonicalAnalyticsTab(' COST ')).toBe('efficiency');
     expect(resolveCanonicalAnalyticsTab('trends')).toBe('performance');
     expect(resolveCanonicalAnalyticsTab('performance')).toBe('performance');
     expect(resolveCanonicalAnalyticsTab('heatmap')).toBe('rhythm');
@@ -600,6 +611,8 @@ describe('usageAnalyticsUiState', () => {
     expect(resolveAnalyticsFocusHint('overview', true)).toBeNull();
     expect(resolveAnalyticsFocusHint('trends', false)).toBeNull();
     expect(resolveAnalyticsFocusHint('heatmap', false)).toBeNull();
+    expect(resolveAnalyticsFocusHint('efficiency', false)).toBeNull();
+    expect(resolveAnalyticsFocusHint('cost', false)).toBeNull();
   });
 
   it('round-trips phase-3 performance display parameters in URL search params', () => {
@@ -608,12 +621,12 @@ describe('usageAnalyticsUiState', () => {
       filters: USAGE_ANALYTICS_DEFAULT_FILTERS,
       display: {
         ...defaultDisplay,
-        tpsMode: 'include_ttft',
+        tpsMode: 'exclude_ttft',
         perfDimension: 'provider',
         perfView: 'scatter',
       },
     });
-    expect(params.get('tps_mode')).toBe('include_ttft');
+    expect(params.get('tps_mode')).toBe('exclude_ttft');
     expect(params.get('perf_dim')).toBe('provider');
     expect(params.get('perf_view')).toBe('scatter');
 
@@ -621,7 +634,7 @@ describe('usageAnalyticsUiState', () => {
     expect(parsed.activeTab).toBe('performance');
     expect(parsed.display).toEqual({
       ...defaultDisplay,
-      tpsMode: 'include_ttft',
+      tpsMode: 'exclude_ttft',
       perfDimension: 'provider',
       perfView: 'scatter',
     });
@@ -633,6 +646,17 @@ describe('usageAnalyticsUiState', () => {
     });
     expect(defaultsParams.has('perf_dim')).toBe(false);
     expect(defaultsParams.has('perf_view')).toBe(false);
+
+    const effParams = buildUsageAnalyticsSearchParams({
+      activeTab: 'efficiency',
+      filters: USAGE_ANALYTICS_DEFAULT_FILTERS,
+      display: defaultDisplay,
+    });
+    expect(effParams.get('tab')).toBe('efficiency');
+    expect(buildUsageAnalyticsUiStateFromSearchParams(effParams).activeTab).toBe('efficiency');
+    expect(
+      buildUsageAnalyticsUiStateFromSearchParams(new URLSearchParams('tab=cost')).activeTab
+    ).toBe('efficiency');
   });
 
   it('rejects out-of-range and oversized custom timestamps in URL and storage normalization', () => {
@@ -686,7 +710,7 @@ describe('usageAnalyticsUiState', () => {
         groupBy: 'provider' as const,
         compare: true,
         anatomyScope: 'net' as const,
-        tpsMode: 'include_ttft' as const,
+        tpsMode: 'exclude_ttft' as const,
         perfDimension: 'provider' as const,
         perfView: 'scatter' as const,
         advancedOpen: true,

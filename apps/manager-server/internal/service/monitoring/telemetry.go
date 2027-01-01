@@ -21,9 +21,16 @@ const (
 	TelemetryTPSModeExcludeTTFT = "exclude_ttft"
 	TelemetryTPSModeIncludeTTFT = "include_ttft"
 
-	TelemetryDimensionModel      = usageeventrepo.TelemetryDimModel
-	TelemetryDimensionProvider   = usageeventrepo.TelemetryDimProvider
-	TelemetryDimensionCredential = usageeventrepo.TelemetryDimCredential
+	TelemetryDimensionModel           = usageeventrepo.TelemetryDimModel
+	TelemetryDimensionProvider        = usageeventrepo.TelemetryDimProvider
+	TelemetryDimensionCredential      = usageeventrepo.TelemetryDimCredential
+	TelemetrySeriesByModel            = "model"
+	TelemetrySeriesByModelProvider    = "model_provider"
+	TelemetrySeriesByProvider         = "provider"
+	TelemetrySeriesByCredential       = "credential"
+	telemetryMaxSeriesKeys            = 5
+	telemetryMaxSeriesBucketCells     = 5 * 744
+	telemetrySeriesBucketReservoirCap = 256
 
 	telemetryMaxSummaryRunes         = 200
 	telemetryMoverMinZScore          = 2.0
@@ -48,15 +55,87 @@ var (
 )
 
 type AnalyticsTelemetryRequest struct {
-	FromMS           int64   `json:"from_ms"`
-	ToMS             int64   `json:"to_ms"`
-	Timezone         string  `json:"timezone,omitempty"`
-	Granularity      string  `json:"granularity,omitempty"`
-	TPSMode          string  `json:"tps_mode,omitempty"`
-	Dimension        string  `json:"dimension,omitempty"`
-	SearchQuery      string  `json:"search_query,omitempty"`
-	SearchAPIKeyHash string  `json:"search_api_key_hash,omitempty"`
-	Filters          Filters `json:"filters,omitempty"`
+	FromMS           int64                         `json:"from_ms"`
+	ToMS             int64                         `json:"to_ms"`
+	Timezone         string                        `json:"timezone,omitempty"`
+	Granularity string `json:"granularity,omitempty"`
+	// TPSMode selects throughput timing: "include_ttft" (default when omitted or blank)
+	// or "exclude_ttft" (decode-only streaming TPS). Unknown non-empty values return 400.
+	TPSMode   string `json:"tps_mode,omitempty"`
+	Dimension string `json:"dimension,omitempty"`
+	SeriesBy         string                        `json:"series_by,omitempty"`
+	SeriesKeys       []AnalyticsTelemetrySeriesKey `json:"series_keys,omitempty"`
+	SearchQuery      string                        `json:"search_query,omitempty"`
+	SearchAPIKeyHash string                        `json:"search_api_key_hash,omitempty"`
+	Filters          Filters                       `json:"filters,omitempty"`
+}
+
+type AnalyticsTelemetrySeriesKey struct {
+	Key          string `json:"key"`
+	SecondaryKey string `json:"secondary_key,omitempty"`
+}
+
+type AnalyticsTelemetrySeriesPoint struct {
+	BucketMS       int64    `json:"bucket_ms"`
+	Calls          int64    `json:"calls"`
+	FailedCalls    int64    `json:"failed_calls"`
+	LatencySamples int      `json:"latency_samples"`
+	LatencySampled bool     `json:"latency_sampled"`
+	LatencyAvgMS   *float64 `json:"latency_avg_ms"`
+	LatencyP50MS   *float64 `json:"latency_p50_ms"`
+	LatencyP95MS   *float64 `json:"latency_p95_ms"`
+	TTFTSamples    int      `json:"ttft_samples"`
+	TTFTSampled    bool     `json:"ttft_sampled"`
+	TTFTAvgMS      *float64 `json:"ttft_avg_ms"`
+	TTFTP50MS      *float64 `json:"ttft_p50_ms"`
+	TTFTP95MS      *float64 `json:"ttft_p95_ms"`
+	TPSSamples     int      `json:"tps_samples"`
+	TPSSampled     bool     `json:"tps_sampled"`
+	TPSAvg         *float64 `json:"tps_avg"`
+	TPSP50         *float64 `json:"tps_p50"`
+	TPSP95         *float64 `json:"tps_p95"`
+}
+
+type AnalyticsTelemetryGroupedSeries struct {
+	Key          string                          `json:"key"`
+	SecondaryKey string                          `json:"secondary_key,omitempty"`
+	Points       []AnalyticsTelemetrySeriesPoint `json:"points"`
+}
+
+// NormalizeTelemetrySeries validates and normalizes the optional series selection.
+func NormalizeTelemetrySeries(by string, keys []AnalyticsTelemetrySeriesKey) (string, []AnalyticsTelemetrySeriesKey, error) {
+	by = strings.ToLower(strings.TrimSpace(by))
+	switch by {
+	case "", TelemetrySeriesByModel, TelemetrySeriesByModelProvider, TelemetrySeriesByProvider, TelemetrySeriesByCredential:
+	default:
+		return "", nil, errors.New("series_by must be model, model_provider, provider, or credential")
+	}
+	if len(keys) > telemetryMaxSeriesKeys {
+		return "", nil, errors.New("series_keys must contain at most 5 entries")
+	}
+	if len(keys) > 0 && by == "" {
+		return "", nil, errors.New("series_by is required when series_keys are provided")
+	}
+	var normalized []AnalyticsTelemetrySeriesKey
+	seen := make(map[AnalyticsTelemetrySeriesKey]struct{}, len(keys))
+	for _, key := range keys {
+		key.Key = strings.TrimSpace(key.Key)
+		key.SecondaryKey = strings.TrimSpace(key.SecondaryKey)
+		if key.Key == "" || (by == TelemetrySeriesByModelProvider && key.SecondaryKey == "") {
+			return "", nil, errors.New("series keys must be non-empty")
+		}
+		if by != TelemetrySeriesByModelProvider && key.SecondaryKey != "" {
+			return "", nil, errors.New("secondary_key is only supported when series_by is model_provider")
+		}
+		if _, ok := seen[key]; !ok {
+			seen[key] = struct{}{}
+			normalized = append(normalized, key)
+		}
+	}
+	if len(normalized) == 0 {
+		by = ""
+	}
+	return by, normalized, nil
 }
 
 type AnalyticsTelemetryCoverage struct {
@@ -81,10 +160,19 @@ type AnalyticsTelemetryBucket struct {
 	BucketMS          int64    `json:"bucket_ms"`
 	Calls             int64    `json:"calls"`
 	FailedCalls       int64    `json:"failed_calls"`
+	LatencyMinMS      *float64 `json:"latency_min_ms"`
+	LatencyAvgMS      *float64 `json:"latency_avg_ms"`
+	LatencyMaxMS      *float64 `json:"latency_max_ms"`
 	LatencyP50MS      *float64 `json:"latency_p50_ms"`
 	LatencyP95MS      *float64 `json:"latency_p95_ms"`
+	TTFTMinMS         *float64 `json:"ttft_min_ms"`
+	TTFTAvgMS         *float64 `json:"ttft_avg_ms"`
+	TTFTMaxMS         *float64 `json:"ttft_max_ms"`
 	TTFTP50MS         *float64 `json:"ttft_p50_ms"`
 	TTFTP95MS         *float64 `json:"ttft_p95_ms"`
+	TPSMin            *float64 `json:"tps_min"`
+	TPSAvg            *float64 `json:"tps_avg"`
+	TPSMax            *float64 `json:"tps_max"`
 	TPSP50            *float64 `json:"tps_p50"`
 	TPSP95            *float64 `json:"tps_p95"`
 	RateLimit429      int64    `json:"rate_limit_429"`
@@ -158,19 +246,22 @@ type AnalyticsSubstitutionPair struct {
 }
 
 type AnalyticsTelemetryResponse struct {
-	GeneratedAtMS       int64                            `json:"generated_at_ms"`
-	TPSMode             string                           `json:"tps_mode"`
-	Dimension           string                           `json:"dimension"`
-	Window              AnalyticsCubeWindow              `json:"window"`
-	Coverage            AnalyticsTelemetryCoverage       `json:"coverage"`
-	Summary             AnalyticsTelemetrySummary        `json:"summary"`
-	Buckets             []AnalyticsTelemetryBucket       `json:"buckets"`
-	ByDimension         []AnalyticsTelemetryDimensionRow `json:"by_dimension"`
-	ModelProviderMatrix []AnalyticsTelemetryDimensionRow `json:"model_provider_matrix"`
-	Scatter             []AnalyticsTelemetryScatterPoint `json:"scatter"`
-	Movers              AnalyticsTelemetryMovers         `json:"movers"`
-	FailureGroups       []AnalyticsFailureGroup          `json:"failure_groups"`
-	SubstitutionPairs   []AnalyticsSubstitutionPair      `json:"substitution_pairs"`
+	GeneratedAtMS           int64                             `json:"generated_at_ms"`
+	TPSMode                 string                            `json:"tps_mode"`
+	Dimension               string                            `json:"dimension"`
+	Window                  AnalyticsCubeWindow               `json:"window"`
+	Coverage                AnalyticsTelemetryCoverage        `json:"coverage"`
+	Summary                 AnalyticsTelemetrySummary         `json:"summary"`
+	Buckets                 []AnalyticsTelemetryBucket        `json:"buckets"`
+	SeriesBy                string                            `json:"series_by,omitempty"`
+	Series                  []AnalyticsTelemetryGroupedSeries `json:"series,omitempty"`
+	SeriesUnavailableReason string                            `json:"series_unavailable_reason,omitempty"`
+	ByDimension             []AnalyticsTelemetryDimensionRow  `json:"by_dimension"`
+	ModelProviderMatrix     []AnalyticsTelemetryDimensionRow  `json:"model_provider_matrix"`
+	Scatter                 []AnalyticsTelemetryScatterPoint  `json:"scatter"`
+	Movers                  AnalyticsTelemetryMovers          `json:"movers"`
+	FailureGroups           []AnalyticsFailureGroup           `json:"failure_groups"`
+	SubstitutionPairs       []AnalyticsSubstitutionPair       `json:"substitution_pairs"`
 }
 
 type telemetryBucketAcc struct {
@@ -236,6 +327,10 @@ func (s *Service) AnalyticsTelemetry(ctx context.Context, req AnalyticsTelemetry
 	if req.FromMS <= 0 || req.ToMS <= 0 || req.FromMS >= req.ToMS {
 		return nil, errors.New("from_ms and to_ms are required and from_ms must be less than to_ms")
 	}
+	seriesBy, seriesKeys, err := NormalizeTelemetrySeries(req.SeriesBy, req.SeriesKeys)
+	if err != nil {
+		return nil, err
+	}
 
 	ctx, cancel := context.WithTimeout(ctx, defaultAnalyticsQueryTimeout)
 	defer cancel()
@@ -294,6 +389,11 @@ func (s *Service) AnalyticsTelemetry(ctx context.Context, req AnalyticsTelemetry
 	scatter := newBoundedReservoir[AnalyticsTelemetryScatterPoint](telemetryScatterCap, deriveTelemetrySeed(baseSeed, "scatter"))
 
 	bucketMap := make(map[int64]*telemetryBucketAcc)
+	seriesMaps := make([]map[int64]*telemetryDimAcc, len(seriesKeys))
+	for i := range seriesMaps {
+		seriesMaps[i] = make(map[int64]*telemetryDimAcc)
+	}
+	seriesUnavailableReason := ""
 	dimMap := make(map[string]*telemetryDimAcc)
 	currentDimCalls := make(map[string]int64)
 	matrixMap := make(map[telemetryMatrixKey]*telemetryDimAcc)
@@ -316,6 +416,10 @@ func (s *Service) AnalyticsTelemetry(ctx context.Context, req AnalyticsTelemetry
 		if bucket == nil {
 			if len(bucketMap) >= maxTelemetryBuckets {
 				return ErrAnalyticsQueryLimitExceeded
+			}
+			if len(seriesKeys) > 0 && seriesUnavailableReason == "" && len(seriesKeys)*(len(bucketMap)+1) > telemetryMaxSeriesBucketCells {
+				seriesUnavailableReason = "bucket_cap_exceeded"
+				seriesMaps = nil
 			}
 			bTag := strconv.FormatInt(bucketMS, 10)
 			bucket = &telemetryBucketAcc{
@@ -407,6 +511,40 @@ func (s *Service) AnalyticsTelemetry(ctx context.Context, req AnalyticsTelemetry
 			ev.ReasoningTokens,
 		)
 		tpsVal, hasTPS := computeTelemetryTPS(tpsMode, ev.Stream, ev.LatencyMS, ev.TTFTMS, effOut)
+		if seriesUnavailableReason == "" && len(seriesMaps) > 0 {
+			for i, key := range seriesKeys {
+				match := telemetryDimensionValue(ev, seriesBy) == key.Key
+				if seriesBy == TelemetrySeriesByModelProvider {
+					match = ev.AnalyticsModel == key.Key && ev.Provider == key.SecondaryKey
+				}
+				if !match {
+					continue
+				}
+				acc := seriesMaps[i][bucketMS]
+				if acc == nil {
+					tag := strconv.FormatInt(bucketMS, 10)
+					acc = &telemetryDimAcc{
+						latency: newBoundedFloatReservoir(telemetrySeriesBucketReservoirCap, deriveTelemetrySeed(baseSeed, "series", seriesBy, key.Key, key.SecondaryKey, tag, "latency")),
+						ttft:    newBoundedFloatReservoir(telemetrySeriesBucketReservoirCap, deriveTelemetrySeed(baseSeed, "series", seriesBy, key.Key, key.SecondaryKey, tag, "ttft")),
+						tps:     newBoundedFloatReservoir(telemetrySeriesBucketReservoirCap, deriveTelemetrySeed(baseSeed, "series", seriesBy, key.Key, key.SecondaryKey, tag, "tps")),
+					}
+					seriesMaps[i][bucketMS] = acc
+				}
+				acc.calls++
+				if ev.Failed {
+					acc.failedCalls++
+				}
+				if ev.LatencyMS > 0 {
+					acc.latency.Add(float64(ev.LatencyMS))
+				}
+				if ev.TTFTMS > 0 {
+					acc.ttft.Add(float64(ev.TTFTMS))
+				}
+				if hasTPS {
+					acc.tps.Add(tpsVal)
+				}
+			}
+		}
 		if hasTPS {
 			globalTPS.Add(tpsVal)
 			bucket.tps.Add(tpsVal)
@@ -637,14 +775,40 @@ func (s *Service) AnalyticsTelemetry(ctx context.Context, req AnalyticsTelemetry
 			TTFT:        globalTTFT.Stats(),
 			TPS:         globalTPS.Stats(),
 		},
-		Buckets:             buckets,
-		ByDimension:         byDimension,
-		ModelProviderMatrix: matrix,
-		Scatter:             scatter.Items(),
-		Movers:              movers,
-		FailureGroups:       failureGroups,
-		SubstitutionPairs:   subPairs,
+		Buckets:                 buckets,
+		SeriesBy:                seriesBy,
+		Series:                  materializeTelemetrySeries(seriesKeys, seriesMaps, buckets),
+		SeriesUnavailableReason: seriesUnavailableReason,
+		ByDimension:             byDimension,
+		ModelProviderMatrix:     matrix,
+		Scatter:                 scatter.Items(),
+		Movers:                  movers,
+		FailureGroups:           failureGroups,
+		SubstitutionPairs:       subPairs,
 	}, nil
+}
+
+func materializeTelemetrySeries(keys []AnalyticsTelemetrySeriesKey, maps []map[int64]*telemetryDimAcc, buckets []AnalyticsTelemetryBucket) []AnalyticsTelemetryGroupedSeries {
+	if len(keys) == 0 || len(maps) == 0 {
+		return nil
+	}
+	var out []AnalyticsTelemetryGroupedSeries
+	for i, key := range keys {
+		series := AnalyticsTelemetryGroupedSeries{Key: key.Key, SecondaryKey: key.SecondaryKey, Points: make([]AnalyticsTelemetrySeriesPoint, 0, len(buckets))}
+		for _, bucket := range buckets {
+			p := AnalyticsTelemetrySeriesPoint{BucketMS: bucket.BucketMS}
+			if acc := maps[i][bucket.BucketMS]; acc != nil {
+				p.Calls, p.FailedCalls = acc.calls, acc.failedCalls
+				lat, ttft, tps := acc.latency.Stats(), acc.ttft.Stats(), acc.tps.Stats()
+				p.LatencySamples, p.LatencySampled, p.LatencyAvgMS, p.LatencyP50MS, p.LatencyP95MS = lat.Samples, lat.Sampled, lat.Avg, lat.P50, lat.P95
+				p.TTFTSamples, p.TTFTSampled, p.TTFTAvgMS, p.TTFTP50MS, p.TTFTP95MS = ttft.Samples, ttft.Sampled, ttft.Avg, ttft.P50, ttft.P95
+				p.TPSSamples, p.TPSSampled, p.TPSAvg, p.TPSP50, p.TPSP95 = tps.Samples, tps.Sampled, tps.Avg, tps.P50, tps.P95
+			}
+			series.Points = append(series.Points, p)
+		}
+		out = append(out, series)
+	}
+	return out
 }
 
 func normalizeTelemetryGranularity(input string) string {
@@ -658,12 +822,14 @@ func normalizeTelemetryGranularity(input string) string {
 	}
 }
 
+// normalizeTelemetryTPSMode defaults omitted/blank TPSMode to "include_ttft".
+// Callers needing decode-only streaming TPS must pass "exclude_ttft" explicitly.
 func normalizeTelemetryTPSMode(input string) string {
 	switch strings.ToLower(strings.TrimSpace(input)) {
-	case TelemetryTPSModeIncludeTTFT:
-		return TelemetryTPSModeIncludeTTFT
-	default:
+	case TelemetryTPSModeExcludeTTFT:
 		return TelemetryTPSModeExcludeTTFT
+	default:
+		return TelemetryTPSModeIncludeTTFT
 	}
 }
 
@@ -848,10 +1014,19 @@ func materializeTelemetryBuckets(bucketMap map[int64]*telemetryBucketAcc) []Anal
 			BucketMS:          acc.bucketMS,
 			Calls:             acc.calls,
 			FailedCalls:       acc.failedCalls,
+			LatencyMinMS:      latStats.Min,
+			LatencyAvgMS:      latStats.Avg,
+			LatencyMaxMS:      latStats.Max,
 			LatencyP50MS:      latStats.P50,
 			LatencyP95MS:      latStats.P95,
+			TTFTMinMS:         ttftStats.Min,
+			TTFTAvgMS:         ttftStats.Avg,
+			TTFTMaxMS:         ttftStats.Max,
 			TTFTP50MS:         ttftStats.P50,
 			TTFTP95MS:         ttftStats.P95,
+			TPSMin:            tpsStats.Min,
+			TPSAvg:            tpsStats.Avg,
+			TPSMax:            tpsStats.Max,
 			TPSP50:            tpsStats.P50,
 			TPSP95:            tpsStats.P95,
 			RateLimit429:      acc.rateLimit429,

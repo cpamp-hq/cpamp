@@ -668,3 +668,187 @@ func TestGeminiReasoningTokensBilledAtOutputRate(t *testing.T) {
 		t.Fatalf("claude cost = %v, want 10.5", claudeCost)
 	}
 }
+
+func TestNoCacheCostPreservesPricingBehavior(t *testing.T) {
+	tests := []struct {
+		name, billing, tier string
+		price               model.ModelPrice
+		tokens              ModelTokens
+		actual, noCache     float64
+	}{
+		{"read discount", "claude", "", model.ModelPrice{Prompt: 2, CacheRead: 1}, ModelTokens{InputTokens: 1_000_000, CacheReadTokens: 400_000}, 1.6, 2},
+		{"creation surcharge", "claude", "", model.ModelPrice{Prompt: 2, CacheRead: 1, CacheCreation: 4}, ModelTokens{InputTokens: 1_000_000, CacheReadTokens: 100_000, CacheCreationTokens: 300_000}, 2.5, 2},
+		{"context tier", "tiered", "", model.ModelPrice{Prompt: 1, ContextTiers: []model.ModelPriceContextTier{{ThresholdTokens: 100, Prompt: 3, PromptConfigured: true}}}, ModelTokens{ContextThresholdTokens: 100, InputTokens: 1_000_000, CacheReadTokens: 500_000}, 1.65, 3},
+		{"legacy long context", "gpt-5.5", "", model.ModelPrice{Prompt: 5, CacheRead: 1}, ModelTokens{InputTokens: 400_000, LongInputTokens: 300_000, CacheReadTokens: 100_000, LongCacheReadTokens: 100_000}, 2.7, 3.5},
+		{"service multiplier", "gpt-5.5", "priority", model.ModelPrice{Prompt: 5, CacheRead: 1}, ModelTokens{InputTokens: 1_000_000, CacheReadTokens: 200_000}, 10.5, 12.5},
+		{"gemini reasoning", "gemini-2.5-pro", "", model.ModelPrice{Prompt: 2, Completion: 10, CacheRead: 1}, ModelTokens{InputTokens: 1_000_000, CacheReadTokens: 500_000, OutputTokens: 100_000, ReasoningTokens: 200_000}, 4.5, 5},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			models := []string{tt.billing}
+			prices := map[string]model.ModelPrice{tt.billing: tt.price}
+			actual, matched := CostForModelCandidatesWithServiceTierMatched(models, tt.tier, tt.tokens, prices)
+			noCache, ok := NoCacheCostForModelCandidatesWithServiceTierMatched(models, tt.tier, tt.tokens, prices)
+			if !matched || !ok || math.Abs(actual-tt.actual) > 1e-9 || math.Abs(noCache-tt.noCache) > 1e-9 {
+				t.Fatalf("actual=%v matched=%v no-cache=%v ok=%v; want %v and %v", actual, matched, noCache, ok, tt.actual, tt.noCache)
+			}
+		})
+	}
+}
+
+func TestNoCacheCostRejectsInvalidTokens(t *testing.T) {
+	prices := map[string]model.ModelPrice{"model": {Prompt: 1}}
+	tests := []ModelTokens{
+		{InputTokens: 5, CachedTokens: 3, CacheReadTokens: 2, CacheCreationTokens: 1},
+		{InputTokens: 10, LongInputTokens: 5, LongCachedTokens: 3, LongCacheReadTokens: 2, LongCacheCreationTokens: 1},
+		{InputTokens: 1, OutputTokens: -1},
+		{InputTokens: 1, ReasoningTokens: -1},
+		{InputTokens: 1, LongOutputTokens: -1},
+		{InputTokens: 1, CacheReadTokens: -1},
+		{InputTokens: 1, LongCacheCreationTokens: -1},
+		{InputTokens: 1<<63 - 1, CachedTokens: 1<<63 - 1, CacheReadTokens: 1},
+		// Short-context remainder invalid (shortInput=20k < shortCacheRead=25k) even though total 300k >= 25k.
+		{InputTokens: 300_000, LongInputTokens: 280_000, CacheReadTokens: 25_000, LongCacheReadTokens: 0},
+		// Long-context subset exceeds total bucket.
+		{InputTokens: 100, LongInputTokens: 120},
+		{InputTokens: 100, OutputTokens: 10, LongOutputTokens: 11},
+		{InputTokens: 100, LongInputTokens: 50, CacheReadTokens: 10, LongCacheReadTokens: 15},
+	}
+	for _, tokens := range tests {
+		if cost, ok := NoCacheCostForModelCandidatesWithServiceTierMatched([]string{"model"}, "", tokens, prices); ok || cost != 0 {
+			t.Errorf("tokens=%+v: got (%v, %v), want (0, false)", tokens, cost, ok)
+		}
+	}
+	if cost, ok := NoCacheCostForModelCandidatesWithServiceTierMatched([]string{"missing"}, "", ModelTokens{}, prices); ok || cost != 0 {
+		t.Errorf("unmatched got (%v, %v)", cost, ok)
+	}
+}
+
+func TestModelHasContextTierPricingUsesSelectedPrice(t *testing.T) {
+	prices := map[string]model.ModelPrice{
+		"tiered": {ContextTiers: []model.ModelPriceContextTier{{ThresholdTokens: 100}}},
+		"plain":  {},
+	}
+	tests := []struct {
+		models       []string
+		pricingModel string
+		want         bool
+	}{
+		{[]string{"unknown", "tiered"}, "", true},
+		{[]string{"tiered"}, "plain", false},
+		{[]string{"plain"}, "tiered", true},
+		{[]string{"gpt-5.5", "plain"}, "", true},
+		{[]string{"plain", "gpt-5.6"}, "", false},
+		{[]string{"gpt-5.6-sol"}, "", true},
+		{[]string{"unknown"}, "", false},
+	}
+	for _, tt := range tests {
+		if got := ModelHasContextTierPricing(tt.models, tt.pricingModel, prices); got != tt.want {
+			t.Errorf("models=%v pricing=%q got %v want %v", tt.models, tt.pricingModel, got, tt.want)
+		}
+	}
+}
+
+func TestLegacyCacheConfiguredFlagAndNoCacheComponentCoverage(t *testing.T) {
+	// 1. Explicit $0 CacheReadConfigured must NOT mark legacy Cache as configured.
+	cacheReadFreeOnly := map[string]model.ModelPrice{
+		"m-legacy": {
+			Prompt:               2.0,
+			PromptConfigured:     true,
+			Completion:           4.0,
+			CompletionConfigured: true,
+			CacheRead:            0,
+			CacheReadConfigured:  true,
+		},
+	}
+	_, complete, cardMatched := CostCoverageForModelCandidatesWithServiceTier(
+		[]string{"m-legacy"}, "",
+		ModelTokens{InputTokens: 1000, CachedTokens: 1000, OutputTokens: 500},
+		cacheReadFreeOnly,
+	)
+	if complete || !cardMatched {
+		t.Fatalf("CacheReadConfigured=true,CacheRead=0 with legacy CachedTokens: got (complete=%v, matched=%v), want (false, true)", complete, cardMatched)
+	}
+
+	// 2. Explicit $0 CacheConfigured marks legacy Cache as configured AND overrides prompt*0.1 fallback for CacheReadTokens.
+	legacyZero := map[string]model.ModelPrice{
+		"m-legacy-zero": {
+			Prompt:               2.0,
+			PromptConfigured:     true,
+			Completion:           4.0,
+			CompletionConfigured: true,
+			Cache:                0,
+			CacheConfigured:      true,
+		},
+	}
+	_, complete, cardMatched = CostCoverageForModelCandidatesWithServiceTier(
+		[]string{"m-legacy-zero"}, "",
+		ModelTokens{InputTokens: 1_000_000, CachedTokens: 1_000_000},
+		legacyZero,
+	)
+	if !complete || !cardMatched {
+		t.Fatalf("explicit CacheConfigured=true,Cache=0 should cover legacy CachedTokens")
+	}
+	readCost, matched := CostForModelCandidatesWithServiceTierMatched(
+		[]string{"m-legacy-zero"}, "",
+		ModelTokens{InputTokens: 1_000_000, CacheReadTokens: 1_000_000},
+		legacyZero,
+	)
+	if !matched || readCost != 0 {
+		t.Fatalf("explicit legacy Cache=0 should override prompt*0.1 fallback: got (%v, %v), want (0, true)", readCost, matched)
+	}
+
+	// 3. All-cache request with missing Prompt price: actual cost is covered, but NoCache counterfactual must fail closed.
+	cacheOnlyCard := map[string]model.ModelPrice{
+		"m-cache-only": {
+			CacheRead:           0.5,
+			CacheReadConfigured: true,
+		},
+	}
+	allCacheTokens := ModelTokens{InputTokens: 1_000_000, CacheReadTokens: 1_000_000}
+	_, complete, cardMatched = CostCoverageForModelCandidatesWithServiceTier([]string{"m-cache-only"}, "", allCacheTokens, cacheOnlyCard)
+	if !complete || !cardMatched {
+		t.Fatalf("all-cache request should be covered on actual side when CacheRead is configured")
+	}
+	if noCacheCost, ok := NoCacheCostForModelCandidatesWithServiceTierMatched([]string{"m-cache-only"}, "", allCacheTokens, cacheOnlyCard); ok || noCacheCost != 0 {
+		t.Fatalf("all-cache request missing Prompt rate must reject NoCache counterfactual, got (%v, %v)", noCacheCost, ok)
+	}
+
+	// 4. GPT-5.6-sol enrichment must NOT overwrite explicit legacy Cache=0 with Prompt*0.1,
+	//    while a migrated legacy positive Cache=Prompt row (CacheConfigured=true, Cache>0, CacheReadConfigured=false)
+	//    preserves GPT-5.6 prompt*0.1 ratio behavior.
+	gpt56Prices := map[string]model.ModelPrice{
+		"gpt-5.6-sol": {
+			Prompt:               2.5,
+			PromptConfigured:     true,
+			Completion:           10.0,
+			CompletionConfigured: true,
+			Cache:                0,
+			CacheConfigured:      true,
+		},
+		"gpt-5.6-terra": {
+			Prompt:               10,
+			Completion:           20,
+			Cache:                10,
+			PromptConfigured:     true,
+			CompletionConfigured: true,
+			CacheConfigured:      true,
+		},
+	}
+	got56Zero, ok56Zero := CostForModelCandidatesWithServiceTierMatched(
+		[]string{"gpt-5.6-sol"}, "",
+		ModelTokens{InputTokens: 1_000_000, CacheReadTokens: 1_000_000},
+		gpt56Prices,
+	)
+	if !ok56Zero || got56Zero != 0 {
+		t.Fatalf("GPT-5.6-sol explicit legacy Cache=0 must not be overridden by prompt*0.1, got (%v, %v)", got56Zero, ok56Zero)
+	}
+	got56Migrated := CostForModelWithServiceTier("gpt-5.6-terra", "priority", ModelTokens{
+		InputTokens:         1_000_000,
+		CacheReadTokens:     200_000,
+		CacheCreationTokens: 100_000,
+	}, gpt56Prices)
+	if math.Abs(got56Migrated-16.9) > 1e-6 {
+		t.Fatalf("migrated GPT-5.6-terra with backfilled positive CacheConfigured=true cost = %v, want 16.9", got56Migrated)
+	}
+}

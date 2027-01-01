@@ -96,13 +96,21 @@ func (r *repository) LoadAllTx(ctx context.Context, tx *sql.Tx) (map[string]mode
 	if err != nil {
 		return nil, err
 	}
+	hasCacheConfigured, err := hasModelPricesColumnTx(ctx, tx, "cache_configured")
+	if err != nil {
+		return nil, err
+	}
 	associationExpr := `'' as association_mode`
 	if hasAssociationMode {
 		associationExpr = `association_mode`
 	}
+	cacheConfiguredExpr := `case when cache_per_1m != 0 then 1 else 0 end as cache_configured`
+	if hasCacheConfigured {
+		cacheConfiguredExpr = `cache_configured`
+	}
 	rows, err := tx.QueryContext(ctx, `select
 		model, prompt_per_1m, completion_per_1m, cache_per_1m, cache_read_per_1m, cache_creation_per_1m,
-		prompt_configured, completion_configured, cache_read_configured, cache_creation_configured, source, source_model_id, `+associationExpr+`, raw_json,
+		prompt_configured, completion_configured, `+cacheConfiguredExpr+`, cache_read_configured, cache_creation_configured, source, source_model_id, `+associationExpr+`, raw_json,
 		updated_at_ms, synced_at_ms
 		from model_prices order by model`)
 	if err != nil {
@@ -115,7 +123,7 @@ func (r *repository) LoadAllTx(ctx context.Context, tx *sql.Tx) (map[string]mode
 		var price model.ModelPrice
 		var source, sourceModelID, associationMode, rawJSON sql.NullString
 		var syncedAt sql.NullInt64
-		var promptConfigured, completionConfigured, cacheReadConfigured, cacheCreationConfigured configuredFlag
+		var promptConfigured, completionConfigured, cacheConfigured, cacheReadConfigured, cacheCreationConfigured configuredFlag
 		if err := rows.Scan(
 			&modelID,
 			&price.Prompt,
@@ -125,6 +133,7 @@ func (r *repository) LoadAllTx(ctx context.Context, tx *sql.Tx) (map[string]mode
 			&price.CacheCreation,
 			&promptConfigured,
 			&completionConfigured,
+			&cacheConfigured,
 			&cacheReadConfigured,
 			&cacheCreationConfigured,
 			&source,
@@ -139,6 +148,7 @@ func (r *repository) LoadAllTx(ctx context.Context, tx *sql.Tx) (map[string]mode
 		price.Source = model.CanonicalizeModelPriceSource(source.String)
 		price.PromptConfigured = bool(promptConfigured)
 		price.CompletionConfigured = bool(completionConfigured)
+		price.CacheConfigured = bool(cacheConfigured)
 		price.CacheReadConfigured = bool(cacheReadConfigured)
 		price.CacheCreationConfigured = bool(cacheCreationConfigured)
 		price.SourceModelID = strings.TrimSpace(sourceModelID.String)
@@ -340,11 +350,23 @@ func (r *repository) ReplaceAllWithRevision(ctx context.Context, prices map[stri
 		return tx.Commit()
 	}
 
-	stmt, err := tx.PrepareContext(ctx, `insert into model_prices (
+	hasCacheConfigured, err := hasModelPricesColumnTx(ctx, tx, "cache_configured")
+	if err != nil {
+		return err
+	}
+	insertSQL := `insert into model_prices (
 		model, prompt_per_1m, completion_per_1m, cache_per_1m, cache_read_per_1m, cache_creation_per_1m,
 		prompt_configured, completion_configured, cache_read_configured, cache_creation_configured, source, source_model_id,
 		association_mode, raw_json, updated_at_ms, synced_at_ms
-	) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	if hasCacheConfigured {
+		insertSQL = `insert into model_prices (
+		model, prompt_per_1m, completion_per_1m, cache_per_1m, cache_read_per_1m, cache_creation_per_1m,
+		prompt_configured, completion_configured, cache_configured, cache_read_configured, cache_creation_configured, source, source_model_id,
+		association_mode, raw_json, updated_at_ms, synced_at_ms
+	) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	}
+	stmt, err := tx.PrepareContext(ctx, insertSQL)
 	if err != nil {
 		return err
 	}
@@ -370,8 +392,7 @@ func (r *repository) ReplaceAllWithRevision(ctx context.Context, prices map[stri
 			ts := rowUpdatedAt
 			syncedAt = &ts
 		}
-		if _, err := stmt.ExecContext(
-			ctx,
+		execArgs := []any{
 			modelID,
 			price.Prompt,
 			price.Completion,
@@ -380,6 +401,11 @@ func (r *repository) ReplaceAllWithRevision(ctx context.Context, prices map[stri
 			price.CacheCreation,
 			price.PromptConfigured,
 			price.CompletionConfigured,
+		}
+		if hasCacheConfigured {
+			execArgs = append(execArgs, price.CacheConfigured)
+		}
+		execArgs = append(execArgs,
 			price.CacheReadConfigured,
 			price.CacheCreationConfigured,
 			nullString(price.Source),
@@ -388,7 +414,8 @@ func (r *repository) ReplaceAllWithRevision(ctx context.Context, prices map[stri
 			nullString(price.RawJSON),
 			rowUpdatedAt,
 			nullInt(syncedAt),
-		); err != nil {
+		)
+		if _, err := stmt.ExecContext(ctx, execArgs...); err != nil {
 			return err
 		}
 		if err := insertContextTiers(ctx, tierStmt, modelID, price.ContextTiers); err != nil {
@@ -476,7 +503,11 @@ func (r *repository) UpdateAssociation(ctx context.Context, modelID string, pric
 		}
 	}
 
-	if _, err := tx.ExecContext(ctx, `update model_prices set
+	hasCacheConfigured, err := hasModelPricesColumnTx(ctx, tx, "cache_configured")
+	if err != nil {
+		return err
+	}
+	updateSQL := `update model_prices set
 		prompt_per_1m = ?,
 		completion_per_1m = ?,
 		cache_per_1m = ?,
@@ -492,7 +523,8 @@ func (r *repository) UpdateAssociation(ctx context.Context, modelID string, pric
 		raw_json = ?,
 		updated_at_ms = ?,
 		synced_at_ms = ?
-		where model = ?`,
+		where model = ?`
+	updateArgs := []any{
 		price.Prompt,
 		price.Completion,
 		price.Cache,
@@ -500,6 +532,29 @@ func (r *repository) UpdateAssociation(ctx context.Context, modelID string, pric
 		price.CacheCreation,
 		price.PromptConfigured,
 		price.CompletionConfigured,
+	}
+	if hasCacheConfigured {
+		updateSQL = `update model_prices set
+		prompt_per_1m = ?,
+		completion_per_1m = ?,
+		cache_per_1m = ?,
+		cache_read_per_1m = ?,
+		cache_creation_per_1m = ?,
+		prompt_configured = ?,
+		completion_configured = ?,
+		cache_configured = ?,
+		cache_read_configured = ?,
+		cache_creation_configured = ?,
+		source = ?,
+		source_model_id = ?,
+		association_mode = ?,
+		raw_json = ?,
+		updated_at_ms = ?,
+		synced_at_ms = ?
+		where model = ?`
+		updateArgs = append(updateArgs, price.CacheConfigured)
+	}
+	updateArgs = append(updateArgs,
 		price.CacheReadConfigured,
 		price.CacheCreationConfigured,
 		nullString(price.Source),
@@ -509,7 +564,8 @@ func (r *repository) UpdateAssociation(ctx context.Context, modelID string, pric
 		now,
 		nullInt(syncedAt),
 		modelID,
-	); err != nil {
+	)
+	if _, err := tx.ExecContext(ctx, updateSQL, updateArgs...); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `delete from model_price_context_tiers where model = ?`, modelID); err != nil {
@@ -561,8 +617,12 @@ func (r *repository) upsertSynced(ctx context.Context, prices map[string]model.M
 	if err != nil {
 		return model.ModelPriceSyncResult{}, err
 	}
+	hasCacheConfigured, err := hasModelPricesColumnTx(ctx, tx, "cache_configured")
+	if err != nil {
+		return model.ModelPriceSyncResult{}, err
+	}
 
-	stmt, err := tx.PrepareContext(ctx, `insert into model_prices (
+	upsertSQL := `insert into model_prices (
 		model, prompt_per_1m, completion_per_1m, cache_per_1m, cache_read_per_1m, cache_creation_per_1m,
 		prompt_configured, completion_configured, cache_read_configured, cache_creation_configured, source, source_model_id,
 		association_mode, raw_json, updated_at_ms, synced_at_ms
@@ -582,7 +642,32 @@ func (r *repository) upsertSynced(ctx context.Context, prices map[string]model.M
 		association_mode = excluded.association_mode,
 		raw_json = excluded.raw_json,
 		updated_at_ms = excluded.updated_at_ms,
-		synced_at_ms = excluded.synced_at_ms`)
+		synced_at_ms = excluded.synced_at_ms`
+	if hasCacheConfigured {
+		upsertSQL = `insert into model_prices (
+		model, prompt_per_1m, completion_per_1m, cache_per_1m, cache_read_per_1m, cache_creation_per_1m,
+		prompt_configured, completion_configured, cache_configured, cache_read_configured, cache_creation_configured, source, source_model_id,
+		association_mode, raw_json, updated_at_ms, synced_at_ms
+	) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	on conflict(model) do update set
+		prompt_per_1m = excluded.prompt_per_1m,
+		completion_per_1m = excluded.completion_per_1m,
+		cache_per_1m = excluded.cache_per_1m,
+		cache_read_per_1m = excluded.cache_read_per_1m,
+		cache_creation_per_1m = excluded.cache_creation_per_1m,
+		prompt_configured = excluded.prompt_configured,
+		completion_configured = excluded.completion_configured,
+		cache_configured = excluded.cache_configured,
+		cache_read_configured = excluded.cache_read_configured,
+		cache_creation_configured = excluded.cache_creation_configured,
+		source = excluded.source,
+		source_model_id = excluded.source_model_id,
+		association_mode = excluded.association_mode,
+		raw_json = excluded.raw_json,
+		updated_at_ms = excluded.updated_at_ms,
+		synced_at_ms = excluded.synced_at_ms`
+	}
+	stmt, err := tx.PrepareContext(ctx, upsertSQL)
 	if err != nil {
 		return model.ModelPriceSyncResult{}, err
 	}
@@ -655,25 +740,48 @@ func (r *repository) upsertSynced(ctx context.Context, prices map[string]model.M
 		}
 		price.UpdatedAtMS = rowUpdatedAt
 		price.SyncedAtMS = &rowUpdatedAt
-		_, err = stmt.ExecContext(
-			ctx,
-			modelID,
-			price.Prompt,
-			price.Completion,
-			price.Cache,
-			price.CacheRead,
-			price.CacheCreation,
-			price.PromptConfigured,
-			price.CompletionConfigured,
-			price.CacheReadConfigured,
-			price.CacheCreationConfigured,
-			nullString(price.Source),
-			nullString(price.SourceModelID),
-			price.AssociationMode,
-			nullString(price.RawJSON),
-			rowUpdatedAt,
-			rowUpdatedAt,
-		)
+		if hasCacheConfigured {
+			_, err = stmt.ExecContext(
+				ctx,
+				modelID,
+				price.Prompt,
+				price.Completion,
+				price.Cache,
+				price.CacheRead,
+				price.CacheCreation,
+				price.PromptConfigured,
+				price.CompletionConfigured,
+				price.CacheConfigured,
+				price.CacheReadConfigured,
+				price.CacheCreationConfigured,
+				nullString(price.Source),
+				nullString(price.SourceModelID),
+				price.AssociationMode,
+				nullString(price.RawJSON),
+				rowUpdatedAt,
+				rowUpdatedAt,
+			)
+		} else {
+			_, err = stmt.ExecContext(
+				ctx,
+				modelID,
+				price.Prompt,
+				price.Completion,
+				price.Cache,
+				price.CacheRead,
+				price.CacheCreation,
+				price.PromptConfigured,
+				price.CompletionConfigured,
+				price.CacheReadConfigured,
+				price.CacheCreationConfigured,
+				nullString(price.Source),
+				nullString(price.SourceModelID),
+				price.AssociationMode,
+				nullString(price.RawJSON),
+				rowUpdatedAt,
+				rowUpdatedAt,
+			)
+		}
 		if err != nil {
 			return model.ModelPriceSyncResult{}, err
 		}

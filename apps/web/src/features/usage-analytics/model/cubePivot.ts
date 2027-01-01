@@ -5,7 +5,7 @@ import type {
   AnalyticsCubePricing,
   AnalyticsCubeResponse,
 } from '@/services/api/usageService';
-import { UNAVAILABLE_COST_DISPLAY, formatUsd } from '@/utils/usage';
+import { formatUsageUsd } from '@/utils/usage';
 import {
   formatLocalBucketLabel,
   getLocalBucketStartMs,
@@ -24,8 +24,20 @@ import type {
   UsageCredentialDisplayContext,
   UsageCubeGroupBy,
   UsageCubeMetricKey,
+  UsageTokenAnatomyScope,
 } from './types';
 
+export function rowEffectiveTokens(
+  row: number[],
+  tokenScope: UsageTokenAnatomyScope = 'all'
+): number {
+  const total = Number(row[CUBE_COL.TOTAL_TOKENS] ?? 0);
+  const safeTotal = Number.isFinite(total) ? total : 0;
+  if (tokenScope !== 'net') return safeTotal;
+  const cacheRead = Number(row[CUBE_COL.CACHE_READ_TOKENS] ?? 0);
+  const safeCacheRead = Number.isFinite(cacheRead) ? cacheRead : 0;
+  return Math.max(0, safeTotal - safeCacheRead);
+}
 export const CUBE_COL = {
   BUCKET_MS: 0,
   MODEL_IDX: 1,
@@ -51,6 +63,10 @@ export const CUBE_COL = {
   STREAM_CALLS: 21,
   STREAM_OUTPUT_TOKENS: 22,
   STREAM_DECODE_MS_SUM: 23,
+  PRICED_TOTAL_TOKENS: 24,
+  CACHE_SIM_CALLS: 25,
+  CACHE_SIM_ACTUAL_COST_USD: 26,
+  CACHE_SIM_NO_CACHE_COST_USD: 27,
 } as const;
 
 export const INVALID_API_KEY_SENTINEL = '__no_matching_api_key_id__';
@@ -65,6 +81,19 @@ export interface CubeInteractiveFilters {
   searchQuery?: string;
 }
 
+export interface CubeCacheEconomics {
+  simCalls: number;
+  totalCalls: number;
+  coverageRatio: number;
+  actualCostUsd: number;
+  noCacheCostUsd: number;
+  savingsUsd: number | null;
+  savingsRate: number | null;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  isComplete: boolean;
+}
+
 export interface CubeHeadlineMetrics {
   calls: number;
   successCalls: number;
@@ -77,10 +106,14 @@ export interface CubeHeadlineMetrics {
   costUsd: number | null;
   costUsdRaw: number;
   pricedCalls: number;
+  pricedTotalTokens: number;
+  blendedCostPer1M: number | null;
   pricedRatio: number;
   pricingUnavailable: boolean;
   isPartialPricing: boolean;
+  isCompletePricing: boolean;
   historicalBandingPartial: boolean;
+  cacheEconomics: CubeCacheEconomics;
   avgLatencyMs: number | null;
   latencySamples: number;
   avgTtftMs: number | null;
@@ -134,6 +167,13 @@ export interface CubeTrendSeriesItem {
   tokensByBucket: number[];
   costByBucket: Array<number | null>;
   pricedCallsByBucket: number[];
+  latencySamplesByBucket?: number[];
+  totalValue: number;
+}
+export interface CubeTrendGroupOption {
+  id: string;
+  label: string;
+  filterValue: string;
   totalValue: number;
 }
 
@@ -144,6 +184,7 @@ export interface CubeTrendResult {
   metric: UsageCubeMetricKey;
   groupBy: UsageCubeGroupBy;
   series: CubeTrendSeriesItem[];
+  availableGroups?: CubeTrendGroupOption[];
   comparisonValues: Array<number | null> | null;
 }
 
@@ -190,6 +231,10 @@ export interface CubeEntityRow {
   costUsdRaw: number;
   pricedCalls: number;
   costPerCall: number | null;
+  pricedTotalTokens: number;
+  blendedCostPer1M: number | null;
+  isCompletePricing: boolean;
+  cacheEconomics: CubeCacheEconomics;
   avgLatencyMs: number | null;
   latencySamples: number;
   avgTtftMs: number | null;
@@ -200,11 +245,17 @@ export interface CubeEntityRow {
   requestShare: number;
   tokenShare: number;
   costShare: number;
+  hasInputTokens?: boolean;
+  lastActiveBucketMs?: number | null;
   sparkline: number[];
+  sparklineByMetric?: {
+    cost: number[];
+    tokens: number[];
+    calls: number[];
+  };
   anatomy: CubeTokenAnatomy;
   relatedBreakdown: CubeEntityRelatedRow[];
 }
-
 export interface CubeEntityRankings {
   models: CubeEntityRow[];
   providers: CubeEntityRow[];
@@ -213,23 +264,43 @@ export interface CubeEntityRankings {
   hasPricedCalls: boolean;
 }
 
+export type KeyModelMatrixMetric =
+  | 'cost'
+  | 'tokens'
+  | 'calls'
+  | 'cacheHitRate'
+  | 'costPerCall'
+  | 'costPerMillionTokens'
+  | 'avgTtftMs'
+  | 'avgTps';
+
 export interface KeyModelCompositionCell {
   calls: number;
   failedCalls: number;
   successRate: number;
   totalTokens: number;
+  inputTokens?: number;
+  cacheReadTokens?: number;
+  cacheHitRate?: number | null;
   costUsd: number | null;
   costUsdRaw: number;
   pricedCalls: number;
+  costPerCall?: number | null;
+  costPerMillionTokens?: number | null;
   avgLatencyMs: number | null;
+  avgTtftMs?: number | null;
+  ttftSamples?: number;
+  avgTps?: number | null;
+  streamCalls?: number;
   shareOfKey: number;
   costSharePct?: number;
   callsSharePct?: number;
-  displaySharePct?: number;
+  displaySharePct?: number | null;
   heatIntensity?: number;
 }
 
 export interface KeyModelCompositionResult {
+  matrixBasis?: 'cost' | 'calls';
   keys: Array<{
     keyId: string;
     label: string;
@@ -249,6 +320,9 @@ export interface KeyModelCompositionResult {
     isOther: boolean;
   }>;
   cells: Record<string, Record<string, KeyModelCompositionCell>>;
+  rowTotals?: Record<string, KeyModelCompositionCell>;
+  colTotals?: Record<string, KeyModelCompositionCell>;
+  grandTotal?: KeyModelCompositionCell;
   series: Array<{
     modelId: string;
     label: string;
@@ -312,6 +386,94 @@ const num = (row: number[], idx: number): number => {
   return typeof val === 'number' && Number.isFinite(val) ? val : 0;
 };
 
+const readRowPricedTotalTokens = (
+  row: number[],
+  rowCalls: number,
+  rowPricedCalls: number
+): { tokens: number; unknownPricedTokens: boolean } => {
+  if (row.length > CUBE_COL.PRICED_TOTAL_TOKENS) {
+    const raw = row[CUBE_COL.PRICED_TOTAL_TOKENS];
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      return { tokens: Math.max(0, raw), unknownPricedTokens: false };
+    }
+  }
+  if (rowPricedCalls > 0 && rowPricedCalls >= rowCalls) {
+    return { tokens: Math.max(0, num(row, CUBE_COL.TOTAL_TOKENS)), unknownPricedTokens: false };
+  }
+  return { tokens: 0, unknownPricedTokens: rowPricedCalls > 0 };
+};
+
+const readRowCacheSim = (
+  row: number[]
+): { calls: number; actualCostUsd: number; noCacheCostUsd: number } => {
+  if (row.length <= CUBE_COL.CACHE_SIM_NO_CACHE_COST_USD) {
+    return { calls: 0, actualCostUsd: 0, noCacheCostUsd: 0 };
+  }
+  return {
+    calls: Math.max(0, num(row, CUBE_COL.CACHE_SIM_CALLS)),
+    actualCostUsd: num(row, CUBE_COL.CACHE_SIM_ACTUAL_COST_USD),
+    noCacheCostUsd: num(row, CUBE_COL.CACHE_SIM_NO_CACHE_COST_USD),
+  };
+};
+
+const computeBlendedCostPer1M = (params: {
+  costUsdRaw: number;
+  pricedCalls: number;
+  pricedTotalTokens: number;
+  pricingUnavailable: boolean;
+  unknownPricedTokens: boolean;
+}): number | null => {
+  if (
+    params.pricingUnavailable ||
+    params.unknownPricedTokens ||
+    params.pricedCalls <= 0 ||
+    params.pricedTotalTokens <= 0
+  ) {
+    return null;
+  }
+  const value = (params.costUsdRaw * 1_000_000) / params.pricedTotalTokens;
+  if (!Number.isFinite(value)) return null;
+  return value === 0 ? 0 : value;
+};
+
+const buildCubeCacheEconomics = (params: {
+  simCalls: number;
+  totalCalls: number;
+  actualCostUsd: number;
+  noCacheCostUsd: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  pricingUnavailable?: boolean;
+}): CubeCacheEconomics => {
+  const {
+    totalCalls,
+    cacheReadTokens,
+    cacheCreationTokens,
+    pricingUnavailable = false,
+  } = params;
+  const simCalls = pricingUnavailable ? 0 : params.simCalls;
+  const actualCostUsd = pricingUnavailable ? 0 : params.actualCostUsd;
+  const noCacheCostUsd = pricingUnavailable ? 0 : params.noCacheCostUsd;
+  const savingsUsd = simCalls > 0 ? noCacheCostUsd - actualCostUsd : null;
+  const savingsRate =
+    savingsUsd !== null && noCacheCostUsd > 0 ? savingsUsd / noCacheCostUsd : null;
+  const coverageRatio = totalCalls > 0 ? Math.min(1, Math.max(0, simCalls / totalCalls)) : 0;
+  const isComplete = totalCalls > 0 && simCalls >= totalCalls;
+
+  return {
+    simCalls,
+    totalCalls,
+    coverageRatio,
+    actualCostUsd,
+    noCacheCostUsd,
+    savingsUsd: savingsUsd === 0 ? 0 : savingsUsd,
+    savingsRate: savingsRate === 0 ? 0 : savingsRate,
+    cacheReadTokens,
+    cacheCreationTokens,
+    isComplete,
+  };
+};
+
 const readDim = (arr: string[] | undefined, idx: number): string => {
   if (!arr || idx < 0 || idx >= arr.length) return '';
   return String(arr[idx] ?? '').trim();
@@ -345,31 +507,7 @@ export function formatPartialPricingPercent(
   return pct % 1 === 0 ? `${pct.toFixed(0)}%` : `${pct.toFixed(1)}%`;
 }
 
-export function formatUsageUsd(
-  value: number | null | undefined,
-  options?: { unitPrice?: boolean }
-): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) {
-    return UNAVAILABLE_COST_DISPLAY;
-  }
-  if (value === 0) {
-    return '$0.00';
-  }
-  const abs = Math.abs(value);
-  if (options?.unitPrice) {
-    if (abs < 0.0001) {
-      return value < 0 ? '-<$0.0001' : '<$0.0001';
-    }
-    if (abs < 0.01) {
-      return formatUsd(value, 4);
-    }
-    return formatUsd(value, 2);
-  }
-  if (abs < 0.01) {
-    return value < 0 ? '-<$0.01' : '<$0.01';
-  }
-  return formatUsd(value, 2);
-}
+export { formatUsageUsd };
 
 export const hasActiveCubeDimensionFilters = (filters: CubeInteractiveFilters): boolean =>
   Boolean(
@@ -534,16 +672,24 @@ export function computeHeadlineMetrics(
   rows: number[][],
   pricing: AnalyticsCubePricing | null | undefined,
   comparison: AnalyticsCubeComparison | null | undefined,
-  isFiltered: boolean
+  isFiltered: boolean,
+  tokenScope: UsageTokenAnatomyScope = 'all'
 ): CubeHeadlineMetrics {
   let calls = 0;
   let failedCalls = 0;
   let totalTokens = 0;
   let inputTokens = 0;
+  let cacheReadTokens = 0;
+  let cacheCreationTokens = 0;
   let outputTokens = 0;
   let reasoningTokens = 0;
   let costUsdRaw = 0;
   let pricedCalls = 0;
+  let pricedTotalTokens = 0;
+  let unknownPricedTokens = false;
+  let cacheSimCalls = 0;
+  let cacheSimActualCostUsd = 0;
+  let cacheSimNoCacheCostUsd = 0;
   let latencySumMs = 0;
   let latencySamples = 0;
   let ttftSumMs = 0;
@@ -559,11 +705,21 @@ export function computeHeadlineMetrics(
       failedCalls += rowCalls;
     }
     inputTokens += num(row, CUBE_COL.INPUT_TOKENS);
+    cacheReadTokens += num(row, CUBE_COL.CACHE_READ_TOKENS);
+    cacheCreationTokens += num(row, CUBE_COL.CACHE_CREATION_TOKENS);
     outputTokens += num(row, CUBE_COL.OUTPUT_TOKENS);
     reasoningTokens += num(row, CUBE_COL.REASONING_TOKENS);
-    totalTokens += num(row, CUBE_COL.TOTAL_TOKENS);
+    totalTokens += rowEffectiveTokens(row, tokenScope);
     costUsdRaw += num(row, CUBE_COL.COST_USD);
-    pricedCalls += num(row, CUBE_COL.PRICED_CALLS);
+    const rowPricedCalls = num(row, CUBE_COL.PRICED_CALLS);
+    pricedCalls += rowPricedCalls;
+    const rowPricedTokens = readRowPricedTotalTokens(row, rowCalls, rowPricedCalls);
+    pricedTotalTokens += rowPricedTokens.tokens;
+    unknownPricedTokens = unknownPricedTokens || rowPricedTokens.unknownPricedTokens;
+    const rowCacheSim = readRowCacheSim(row);
+    cacheSimCalls += rowCacheSim.calls;
+    cacheSimActualCostUsd += rowCacheSim.actualCostUsd;
+    cacheSimNoCacheCostUsd += rowCacheSim.noCacheCostUsd;
     latencySumMs += num(row, CUBE_COL.LATENCY_SUM_MS);
     latencySamples += num(row, CUBE_COL.LATENCY_SAMPLES);
     ttftSumMs += num(row, CUBE_COL.TTFT_SUM_MS);
@@ -573,6 +729,8 @@ export function computeHeadlineMetrics(
     streamDecodeMsSum += num(row, CUBE_COL.STREAM_DECODE_MS_SUM);
   }
 
+  const effectiveInputTokens =
+    tokenScope === 'net' ? Math.max(0, inputTokens - cacheReadTokens) : inputTokens;
   const successCalls = Math.max(0, calls - failedCalls);
   const successRate = calls > 0 ? successCalls / calls : 0;
   const pricingUnavailable = Boolean(pricing?.pricing_unavailable);
@@ -584,7 +742,26 @@ export function computeHeadlineMetrics(
       : calls > 0
         ? Math.min(1, Math.max(0, pricedCalls / calls))
         : 0;
+  const historicalBandingPartial = Boolean(pricing?.historical_banding_partial);
   const isPartialPricing = costUsd !== null && pricedRatio > 0 && pricedRatio < 1;
+  const isCompletePricing =
+    !pricingUnavailable && calls > 0 && pricedCalls >= calls && !historicalBandingPartial;
+  const blendedCostPer1M = computeBlendedCostPer1M({
+    costUsdRaw,
+    pricedCalls,
+    pricedTotalTokens,
+    pricingUnavailable,
+    unknownPricedTokens,
+  });
+  const cacheEconomics = buildCubeCacheEconomics({
+    simCalls: cacheSimCalls,
+    totalCalls: calls,
+    actualCostUsd: cacheSimActualCostUsd,
+    noCacheCostUsd: cacheSimNoCacheCostUsd,
+    cacheReadTokens,
+    cacheCreationTokens,
+    pricingUnavailable,
+  });
   const avgLatencyMs = latencySamples > 0 ? latencySumMs / latencySamples : null;
   const avgTtftMs = ttftSamples > 0 ? ttftSumMs / ttftSamples : null;
   const avgStreamTps = streamDecodeMsSum > 0 ? (streamOutputTokens * 1000) / streamDecodeMsSum : null;
@@ -602,7 +779,10 @@ export function computeHeadlineMetrics(
           pricedCalls === 0
             ? { ...comparison.metrics.cost_usd, kind: 'unavailable' as const }
             : comparison.metrics.cost_usd,
-        totalTokens: comparison.metrics.total_tokens,
+        totalTokens:
+          tokenScope === 'net'
+            ? { ...comparison.metrics.total_tokens, kind: 'unavailable' as const }
+            : comparison.metrics.total_tokens,
         calls: comparison.metrics.calls,
         avgLatencyMs: comparison.metrics.avg_latency_ms,
       }
@@ -612,10 +792,11 @@ export function computeHeadlineMetrics(
         calls: buildEmptyComparisonMetric(calls),
         avgLatencyMs: buildEmptyComparisonMetric(avgLatencyMs ?? 0),
       };
+  inputTokens = effectiveInputTokens;
 
   return {
     calls,
-    successCalls,
+    successCalls: Math.max(0, calls - failedCalls),
     failedCalls,
     successRate,
     totalTokens,
@@ -625,10 +806,14 @@ export function computeHeadlineMetrics(
     costUsd,
     costUsdRaw,
     pricedCalls,
+    pricedTotalTokens,
+    blendedCostPer1M,
     pricedRatio,
     pricingUnavailable,
     isPartialPricing,
-    historicalBandingPartial: Boolean(pricing?.historical_banding_partial),
+    isCompletePricing,
+    historicalBandingPartial,
+    cacheEconomics,
     avgLatencyMs,
     latencySamples,
     avgTtftMs,
@@ -721,8 +906,9 @@ export interface ComputeTrendSeriesOptions {
   credentialDisplayContext?: UsageCredentialDisplayContext;
   totalLabel?: string;
   otherLabel?: string;
+  tokenScope?: UsageTokenAnatomyScope;
+  pinnedIds?: readonly string[];
 }
-
 type TrendBucketAccumulator = {
   calls: number;
   tokens: number;
@@ -967,6 +1153,41 @@ export function computeTrendSeries(
     }
   >();
 
+  const buildApiKeyGroup = (raw: string) => {
+    const selectable = getSelectableApiKeyHash(raw);
+    const label = resolveUsageApiKeyLabel(raw, options.apiKeyDisplayMap);
+    return {
+      id: selectable ? `apiKey:${selectable}` : 'apiKey:unknown',
+      label: label === '-' ? 'Unknown' : label,
+      filterValue: selectable,
+    };
+  };
+  const emptyApiKeyGroup =
+    groupBy === 'apiKey'
+      ? buildApiKeyGroup('')
+      : { id: 'apiKey:unknown', label: 'Unknown', filterValue: '' };
+  const precomputedApiKeyGroups =
+    groupBy === 'apiKey'
+      ? dims.api_keys.map((raw) => buildApiKeyGroup(String(raw ?? '').trim()))
+      : [];
+
+  const buildCredentialGroup = (raw: string) => {
+    const resolved = resolveCredentialMetadata(raw, options.credentialDisplayContext);
+    return {
+      id: raw ? `credential:${raw}` : 'credential:unknown',
+      label: resolved.label,
+      filterValue: raw,
+    };
+  };
+  const emptyCredentialGroup =
+    groupBy === 'credential'
+      ? buildCredentialGroup('')
+      : { id: 'credential:unknown', label: 'Unknown', filterValue: '' };
+  const precomputedCredentialGroups =
+    groupBy === 'credential'
+      ? dims.credentials.map((raw) => buildCredentialGroup(String(raw ?? '').trim()))
+      : [];
+
   const resolveGroup = (
     row: number[]
   ): { id: string; label: string; filterValue: string } => {
@@ -988,22 +1209,9 @@ export function computeTrendSeries(
       };
     }
     if (groupBy === 'apiKey') {
-      const raw = readDim(dims.api_keys, num(row, CUBE_COL.API_KEY_IDX));
-      const selectable = getSelectableApiKeyHash(raw);
-      const label = resolveUsageApiKeyLabel(raw, options.apiKeyDisplayMap);
-      return {
-        id: selectable ? `apiKey:${selectable}` : 'apiKey:unknown',
-        label: label === '-' ? 'Unknown' : label,
-        filterValue: selectable,
-      };
+      return precomputedApiKeyGroups[num(row, CUBE_COL.API_KEY_IDX)] ?? emptyApiKeyGroup;
     }
-    const raw = readDim(dims.credentials, num(row, CUBE_COL.CREDENTIAL_IDX));
-    const resolved = resolveCredentialMetadata(raw, options.credentialDisplayContext);
-    return {
-      id: raw ? `credential:${raw}` : 'credential:unknown',
-      label: resolved.label,
-      filterValue: raw,
-    };
+    return precomputedCredentialGroups[num(row, CUBE_COL.CREDENTIAL_IDX)] ?? emptyCredentialGroup;
   };
 
   for (const row of rows) {
@@ -1024,12 +1232,11 @@ export function computeTrendSeries(
     }
 
     const calls = num(row, CUBE_COL.CALLS);
-    const tokens = num(row, CUBE_COL.TOTAL_TOKENS);
+    const tokens = rowEffectiveTokens(row, options.tokenScope ?? 'all');
     const costUsd = num(row, CUBE_COL.COST_USD);
     const pricedCalls = num(row, CUBE_COL.PRICED_CALLS);
     const latencySum = num(row, CUBE_COL.LATENCY_SUM_MS);
     const latencySamples = num(row, CUBE_COL.LATENCY_SAMPLES);
-
     entry.latencySumMs += latencySum;
     entry.latencySamples += latencySamples;
     if (metric === 'cost') {
@@ -1064,10 +1271,38 @@ export function computeTrendSeries(
     (left, right) => right.rankTotal - left.rankTotal || left.label.localeCompare(right.label)
   );
 
-  const effectiveTopN = groupBy === 'total' ? 1 : Math.max(1, topN);
-  const primaryGroups = sortedGroups.slice(0, effectiveTopN);
-  const tailGroups = sortedGroups.slice(effectiveTopN);
+  const availableGroups: CubeTrendGroupOption[] =
+    groupBy === 'total'
+      ? []
+      : sortedGroups.map((group) => ({
+          id: group.id,
+          label: group.label,
+          filterValue: group.filterValue,
+          totalValue:
+            metric === 'latency'
+              ? group.latencySamples > 0
+                ? group.latencySumMs / group.latencySamples
+                : 0
+              : group.rankTotal,
+        }));
 
+  const effectiveTopN = groupBy === 'total' ? 1 : Math.max(1, topN);
+  const pinnedSet = new Set<string>();
+  const pinnedGroups: typeof sortedGroups = [];
+  if (groupBy !== 'total' && Array.isArray(options.pinnedIds) && options.pinnedIds.length > 0) {
+    for (const rawId of options.pinnedIds) {
+      if (pinnedGroups.length >= effectiveTopN) break;
+      if (!rawId || pinnedSet.has(rawId)) continue;
+      const found = groupMeta.get(rawId);
+      if (!found) continue;
+      pinnedSet.add(rawId);
+      pinnedGroups.push(found);
+    }
+  }
+  const primaryGroups =
+    pinnedGroups.length > 0 ? pinnedGroups : sortedGroups.slice(0, effectiveTopN);
+  const primaryIdSet = new Set(primaryGroups.map((group) => group.id));
+  const tailGroups = sortedGroups.filter((group) => !primaryIdSet.has(group.id));
   const extractMetricValue = (acc: TrendBucketAccumulator | undefined): number | null => {
     if (!acc) {
       return metric === 'latency' ? null : 0;
@@ -1091,6 +1326,7 @@ export function computeTrendSeries(
     const tokensByBucket: number[] = [];
     const costByBucket: Array<number | null> = [];
     const pricedCallsByBucket: number[] = [];
+    const latencySamplesByBucket: number[] = [];
     for (const bucketMs of buckets) {
       const acc = group.byBucket.get(bucketMs);
       values.push(extractMetricValue(acc));
@@ -1098,6 +1334,7 @@ export function computeTrendSeries(
       tokensByBucket.push(acc?.tokens ?? 0);
       costByBucket.push(extractBucketCost(acc));
       pricedCallsByBucket.push(acc?.pricedCalls ?? 0);
+      latencySamplesByBucket.push(acc?.latencySamples ?? 0);
     }
     const totalValue =
       metric === 'latency'
@@ -1115,6 +1352,7 @@ export function computeTrendSeries(
       tokensByBucket,
       costByBucket,
       pricedCallsByBucket,
+      latencySamplesByBucket,
       totalValue,
     };
   });
@@ -1125,6 +1363,7 @@ export function computeTrendSeries(
     const tokensByBucket: number[] = [];
     const costByBucket: Array<number | null> = [];
     const pricedCallsByBucket: number[] = [];
+    const latencySamplesByBucket: number[] = [];
     let otherRankTotal = 0;
     let otherLatencySum = 0;
     let otherLatencySamples = 0;
@@ -1158,6 +1397,7 @@ export function computeTrendSeries(
       tokensByBucket.push(merged.tokens);
       costByBucket.push(extractBucketCost(merged));
       pricedCallsByBucket.push(merged.pricedCalls);
+      latencySamplesByBucket.push(merged.latencySamples);
     }
     series.push({
       id: `${groupBy}:__other__`,
@@ -1169,6 +1409,7 @@ export function computeTrendSeries(
       tokensByBucket,
       costByBucket,
       pricedCallsByBucket,
+      latencySamplesByBucket,
       totalValue:
         metric === 'latency'
           ? otherLatencySamples > 0
@@ -1209,6 +1450,7 @@ export function computeTrendSeries(
     metric,
     groupBy,
     series,
+    availableGroups,
     comparisonValues,
   };
 }
@@ -1238,6 +1480,11 @@ type EntityAccumulator = {
   regularOutputTokens: number;
   costUsdRaw: number;
   pricedCalls: number;
+  pricedTotalTokens: number;
+  unknownPricedTokens: boolean;
+  cacheSimCalls: number;
+  cacheSimActualCostUsd: number;
+  cacheSimNoCacheCostUsd: number;
   latencySumMs: number;
   latencySamples: number;
   ttftSumMs: number;
@@ -1245,7 +1492,10 @@ type EntityAccumulator = {
   streamCalls: number;
   streamOutputTokens: number;
   streamDecodeMsSum: number;
+  lastActiveBucketMs: number | null;
   bucketCalls: Map<number, number>;
+  bucketTokens: Map<number, number>;
+  bucketCost: Map<number, number>;
   related: Map<
     string,
     {
@@ -1266,7 +1516,9 @@ export function computeEntityRankings(
   rows: number[][],
   dims: AnalyticsCubeResponse['dims'],
   apiKeyDisplayMap?: UsageApiKeyDisplayMap,
-  credentialDisplayContext?: UsageCredentialDisplayContext
+  credentialDisplayContext?: UsageCredentialDisplayContext,
+  tokenScope: UsageTokenAnatomyScope = 'all',
+  pricing?: AnalyticsCubePricing | null
 ): CubeEntityRankings {
   const bucketSet = new Set<number>();
   let grandCalls = 0;
@@ -1277,11 +1529,10 @@ export function computeEntityRankings(
   for (const row of rows) {
     bucketSet.add(num(row, CUBE_COL.BUCKET_MS));
     grandCalls += num(row, CUBE_COL.CALLS);
-    grandTokens += num(row, CUBE_COL.TOTAL_TOKENS);
+    grandTokens += rowEffectiveTokens(row, tokenScope);
     grandCost += num(row, CUBE_COL.COST_USD);
     grandPricedCalls += num(row, CUBE_COL.PRICED_CALLS);
   }
-  const sortedBuckets = Array.from(bucketSet).sort((left, right) => left - right);
 
   const modelMap = new Map<string, EntityAccumulator>();
   const providerMap = new Map<string, EntityAccumulator>();
@@ -1324,6 +1575,11 @@ export function computeEntityRankings(
         regularOutputTokens: 0,
         costUsdRaw: 0,
         pricedCalls: 0,
+        pricedTotalTokens: 0,
+        unknownPricedTokens: false,
+        cacheSimCalls: 0,
+        cacheSimActualCostUsd: 0,
+        cacheSimNoCacheCostUsd: 0,
         latencySumMs: 0,
         latencySamples: 0,
         ttftSumMs: 0,
@@ -1331,7 +1587,10 @@ export function computeEntityRankings(
         streamCalls: 0,
         streamOutputTokens: 0,
         streamDecodeMsSum: 0,
+        lastActiveBucketMs: null,
         bucketCalls: new Map<number, number>(),
+        bucketTokens: new Map<number, number>(),
+        bucketCost: new Map<number, number>(),
         related: new Map(),
       };
       map.set(meta.id, entry);
@@ -1339,7 +1598,7 @@ export function computeEntityRankings(
 
     const rowCalls = num(row, CUBE_COL.CALLS);
     const isFailed = num(row, CUBE_COL.FAILED) !== 0;
-    const rowTokens = num(row, CUBE_COL.TOTAL_TOKENS);
+    const rowTokens = rowEffectiveTokens(row, tokenScope);
     const rowCost = num(row, CUBE_COL.COST_USD);
     const rowPriced = num(row, CUBE_COL.PRICED_CALLS);
     const rowLatSum = num(row, CUBE_COL.LATENCY_SUM_MS);
@@ -1358,6 +1617,14 @@ export function computeEntityRankings(
     entry.regularOutputTokens += num(row, CUBE_COL.REGULAR_OUTPUT_TOKENS);
     entry.costUsdRaw += rowCost;
     entry.pricedCalls += rowPriced;
+    const rowPricedTokens = readRowPricedTotalTokens(row, rowCalls, rowPriced);
+    entry.pricedTotalTokens += rowPricedTokens.tokens;
+    entry.unknownPricedTokens =
+      entry.unknownPricedTokens || rowPricedTokens.unknownPricedTokens;
+    const rowCacheSim = readRowCacheSim(row);
+    entry.cacheSimCalls += rowCacheSim.calls;
+    entry.cacheSimActualCostUsd += rowCacheSim.actualCostUsd;
+    entry.cacheSimNoCacheCostUsd += rowCacheSim.noCacheCostUsd;
     entry.latencySumMs += rowLatSum;
     entry.latencySamples += rowLatSamples;
     entry.ttftSumMs += num(row, CUBE_COL.TTFT_SUM_MS);
@@ -1365,7 +1632,12 @@ export function computeEntityRankings(
     entry.streamCalls += num(row, CUBE_COL.STREAM_CALLS);
     entry.streamOutputTokens += num(row, CUBE_COL.STREAM_OUTPUT_TOKENS);
     entry.streamDecodeMsSum += num(row, CUBE_COL.STREAM_DECODE_MS_SUM);
+    if (rowCalls > 0 && bucketMs > 0 && (entry.lastActiveBucketMs === null || bucketMs > entry.lastActiveBucketMs)) {
+      entry.lastActiveBucketMs = bucketMs;
+    }
     entry.bucketCalls.set(bucketMs, (entry.bucketCalls.get(bucketMs) ?? 0) + rowCalls);
+    entry.bucketTokens.set(bucketMs, (entry.bucketTokens.get(bucketMs) ?? 0) + rowTokens);
+    entry.bucketCost.set(bucketMs, (entry.bucketCost.get(bucketMs) ?? 0) + (rowPriced > 0 ? rowCost : 0));
 
     if (relatedKey) {
       let rel = entry.related.get(relatedKey);
@@ -1393,18 +1665,36 @@ export function computeEntityRankings(
     }
   };
 
+  const buildResolvedApiKey = (rawApiKey: string) => {
+    const selectableHash = getSelectableApiKeyHash(rawApiKey);
+    const apiKeyInfo = selectableHash ? apiKeyDisplayMap?.get(selectableHash) : undefined;
+    const apiKeyLabel = resolveUsageApiKeyLabel(rawApiKey, apiKeyDisplayMap);
+    return { rawApiKey, selectableHash, apiKeyInfo, apiKeyLabel };
+  };
+  const emptyResolvedApiKey = buildResolvedApiKey('');
+  const resolvedApiKeysByIdx = dims.api_keys.map((raw) =>
+    buildResolvedApiKey(String(raw ?? '').trim())
+  );
+
+  const buildResolvedCred = (rawCred: string) => ({
+    rawCred,
+    credMeta: resolveCredentialMetadata(rawCred, credentialDisplayContext),
+  });
+  const emptyResolvedCred = buildResolvedCred('');
+  const resolvedCredsByIdx = dims.credentials.map((raw) =>
+    buildResolvedCred(String(raw ?? '').trim())
+  );
+
   for (const row of rows) {
     const rawModel = readDim(dims.models, num(row, CUBE_COL.MODEL_IDX));
     const modelLabel = rawModel || 'Unknown';
     const rawProvider = readDim(dims.providers, num(row, CUBE_COL.PROVIDER_IDX));
     const providerCanonical = rawProvider ? rawProvider.toLowerCase() : '';
     const providerLabel = rawProvider || 'Unknown';
-    const rawApiKey = readDim(dims.api_keys, num(row, CUBE_COL.API_KEY_IDX));
-    const selectableHash = getSelectableApiKeyHash(rawApiKey);
-    const apiKeyInfo = selectableHash ? apiKeyDisplayMap?.get(selectableHash) : undefined;
-    const apiKeyLabel = resolveUsageApiKeyLabel(rawApiKey, apiKeyDisplayMap);
-    const rawCred = readDim(dims.credentials, num(row, CUBE_COL.CREDENTIAL_IDX));
-    const credMeta = resolveCredentialMetadata(rawCred, credentialDisplayContext);
+    const { rawApiKey, selectableHash, apiKeyInfo, apiKeyLabel } =
+      resolvedApiKeysByIdx[num(row, CUBE_COL.API_KEY_IDX)] ?? emptyResolvedApiKey;
+    const { rawCred, credMeta } =
+      resolvedCredsByIdx[num(row, CUBE_COL.CREDENTIAL_IDX)] ?? emptyResolvedCred;
 
     accumulate(
       modelMap,
@@ -1473,7 +1763,9 @@ export function computeEntityRankings(
       modelLabel
     );
   }
-
+  const sortedBuckets = Array.from(bucketSet).sort((a, b) => a - b);
+  const pricingUnavailable = Boolean(pricing?.pricing_unavailable);
+  const historicalBandingPartial = Boolean(pricing?.historical_banding_partial);
   const finalize = (map: Map<string, EntityAccumulator>): CubeEntityRow[] => {
     const items: CubeEntityRow[] = [];
     for (const entry of map.values()) {
@@ -1482,6 +1774,27 @@ export function computeEntityRankings(
       const costUsd = entry.pricedCalls > 0 ? entry.costUsdRaw : null;
       const costPerCall =
         entry.pricedCalls > 0 ? entry.costUsdRaw / entry.pricedCalls : null;
+      const blendedCostPer1M = computeBlendedCostPer1M({
+        costUsdRaw: entry.costUsdRaw,
+        pricedCalls: entry.pricedCalls,
+        pricedTotalTokens: entry.pricedTotalTokens,
+        pricingUnavailable,
+        unknownPricedTokens: entry.unknownPricedTokens,
+      });
+      const isCompletePricing =
+        !pricingUnavailable &&
+        entry.calls > 0 &&
+        entry.pricedCalls >= entry.calls &&
+        !historicalBandingPartial;
+      const cacheEconomics = buildCubeCacheEconomics({
+        simCalls: entry.cacheSimCalls,
+        totalCalls: entry.calls,
+        actualCostUsd: entry.cacheSimActualCostUsd,
+        noCacheCostUsd: entry.cacheSimNoCacheCostUsd,
+        cacheReadTokens: entry.cacheReadTokens,
+        cacheCreationTokens: entry.cacheCreationTokens,
+        pricingUnavailable,
+      });
       const avgLatencyMs =
         entry.latencySamples > 0 ? entry.latencySumMs / entry.latencySamples : null;
       const avgTtftMs = entry.ttftSamples > 0 ? entry.ttftSumMs / entry.ttftSamples : null;
@@ -1512,8 +1825,12 @@ export function computeEntityRankings(
           : grandTokens > 0
             ? tokenShare
             : requestShare;
-
       const sparkline = sortedBuckets.map((ms) => entry.bucketCalls.get(ms) ?? 0);
+      const sparklineByMetric = {
+        cost: sortedBuckets.map((ms) => entry.bucketCost.get(ms) ?? 0),
+        tokens: sortedBuckets.map((ms) => entry.bucketTokens.get(ms) ?? 0),
+        calls: sparkline,
+      };
 
       const anatomy: CubeTokenAnatomy = {
         cacheRead: entry.cacheReadTokens,
@@ -1610,6 +1927,10 @@ export function computeEntityRankings(
         costUsdRaw: entry.costUsdRaw,
         pricedCalls: entry.pricedCalls,
         costPerCall,
+        pricedTotalTokens: entry.pricedTotalTokens,
+        blendedCostPer1M,
+        isCompletePricing,
+        cacheEconomics,
         avgLatencyMs,
         latencySamples: entry.latencySamples,
         avgTtftMs,
@@ -1620,12 +1941,14 @@ export function computeEntityRankings(
         requestShare,
         tokenShare,
         costShare,
+        hasInputTokens: inputDenom > 0,
+        lastActiveBucketMs: entry.lastActiveBucketMs,
         sparkline,
+        sparklineByMetric,
         anatomy,
         relatedBreakdown,
       });
     }
-
     return items.sort((left, right) => {
       if (grandPricedCalls > 0) {
         return (
@@ -1659,7 +1982,8 @@ export function computeKeyModelComposition(
   topModels = 6,
   apiKeyDisplayMap?: UsageApiKeyDisplayMap,
   otherLabel = 'Other',
-  pricingUnavailable = false
+  pricingUnavailable = false,
+  tokenScope: UsageTokenAnatomyScope = 'all'
 ): KeyModelCompositionResult {
   const keyTotals = new Map<
     string,
@@ -1678,36 +2002,131 @@ export function computeKeyModelComposition(
     string,
     { modelId: string; label: string; filterValue: string; calls: number; tokens: number; costUsdRaw: number }
   >();
-  const pairAcc = new Map<
-    string,
-    {
-      calls: number;
-      failedCalls: number;
-      totalTokens: number;
-      costUsdRaw: number;
-      pricedCalls: number;
-      latencySumMs: number;
-      latencySamples: number;
-    }
-  >();
+  type MatrixMetricsAcc = {
+    calls: number;
+    failedCalls: number;
+    totalTokens: number;
+    inputTokens: number;
+    cacheReadTokens: number;
+    costUsdRaw: number;
+    pricedCalls: number;
+    pricedTotalTokens: number;
+    unknownPricedTokens: boolean;
+    latencySumMs: number;
+    latencySamples: number;
+    ttftSumMs: number;
+    ttftSamples: number;
+    streamCalls: number;
+    streamOutputTokens: number;
+    streamDecodeMsSum: number;
+  };
+  const createMatrixAcc = (): MatrixMetricsAcc => ({
+    calls: 0,
+    failedCalls: 0,
+    totalTokens: 0,
+    inputTokens: 0,
+    cacheReadTokens: 0,
+    costUsdRaw: 0,
+    pricedCalls: 0,
+    pricedTotalTokens: 0,
+    unknownPricedTokens: false,
+    latencySumMs: 0,
+    latencySamples: 0,
+    ttftSumMs: 0,
+    ttftSamples: 0,
+    streamCalls: 0,
+    streamOutputTokens: 0,
+    streamDecodeMsSum: 0,
+  });
+  const addToMatrixAcc = (target: MatrixMetricsAcc, source: MatrixMetricsAcc) => {
+    target.calls += source.calls;
+    target.failedCalls += source.failedCalls;
+    target.totalTokens += source.totalTokens;
+    target.inputTokens += source.inputTokens;
+    target.cacheReadTokens += source.cacheReadTokens;
+    target.costUsdRaw += source.costUsdRaw;
+    target.pricedCalls += source.pricedCalls;
+    target.pricedTotalTokens += source.pricedTotalTokens;
+    target.unknownPricedTokens = target.unknownPricedTokens || source.unknownPricedTokens;
+    target.latencySumMs += source.latencySumMs;
+    target.latencySamples += source.latencySamples;
+    target.ttftSumMs += source.ttftSumMs;
+    target.ttftSamples += source.ttftSamples;
+    target.streamCalls += source.streamCalls;
+    target.streamOutputTokens += source.streamOutputTokens;
+    target.streamDecodeMsSum += source.streamDecodeMsSum;
+  };
+  const finalizeMatrixCell = (acc: MatrixMetricsAcc): KeyModelCompositionCell => ({
+    calls: acc.calls,
+    failedCalls: acc.failedCalls,
+    successRate: acc.calls > 0 ? (acc.calls - acc.failedCalls) / acc.calls : 0,
+    totalTokens: acc.totalTokens,
+    inputTokens: acc.inputTokens,
+    cacheReadTokens: acc.cacheReadTokens,
+    cacheHitRate: acc.inputTokens > 0 ? acc.cacheReadTokens / acc.inputTokens : null,
+    costUsd: !pricingUnavailable && acc.pricedCalls > 0 ? acc.costUsdRaw : null,
+    costUsdRaw: acc.costUsdRaw,
+    pricedCalls: acc.pricedCalls,
+    costPerCall:
+      !pricingUnavailable && acc.pricedCalls > 0 ? acc.costUsdRaw / acc.pricedCalls : null,
+    costPerMillionTokens: computeBlendedCostPer1M({
+      costUsdRaw: acc.costUsdRaw,
+      pricedCalls: acc.pricedCalls,
+      pricedTotalTokens: acc.pricedTotalTokens,
+      pricingUnavailable,
+      unknownPricedTokens: acc.unknownPricedTokens,
+    }),
+    avgLatencyMs: acc.latencySamples > 0 ? acc.latencySumMs / acc.latencySamples : null,
+    avgTtftMs: acc.ttftSamples > 0 ? acc.ttftSumMs / acc.ttftSamples : null,
+    ttftSamples: acc.ttftSamples,
+    avgTps:
+      acc.streamDecodeMsSum > 0
+        ? acc.streamOutputTokens / (acc.streamDecodeMsSum / 1000)
+        : null,
+    streamCalls: acc.streamCalls,
+    shareOfKey: 0,
+    costSharePct: 0,
+    callsSharePct: 0,
+    displaySharePct: 0,
+    heatIntensity: 0,
+  });
+
+  const pairAcc = new Map<string, MatrixMetricsAcc>();
+
+  const buildCompKey = (rawKey: string) => {
+    const selectableHash = getSelectableApiKeyHash(rawKey);
+    return {
+      rawKey,
+      selectableHash,
+      keyId: selectableHash || 'unknown-client-api-key',
+      keyLabel: resolveUsageApiKeyLabel(rawKey, apiKeyDisplayMap),
+    };
+  };
+  const emptyCompKey = buildCompKey('');
+  const compKeysByIdx = dims.api_keys.map((raw) => buildCompKey(String(raw ?? '').trim()));
 
   let grandPricedCalls = 0;
   for (const row of rows) {
-    const rawKey = readDim(dims.api_keys, num(row, CUBE_COL.API_KEY_IDX));
-    const selectableHash = getSelectableApiKeyHash(rawKey);
-    const keyId = selectableHash || 'unknown-client-api-key';
-    const keyLabel = resolveUsageApiKeyLabel(rawKey, apiKeyDisplayMap);
+    const { rawKey, selectableHash, keyId, keyLabel } =
+      compKeysByIdx[num(row, CUBE_COL.API_KEY_IDX)] ?? emptyCompKey;
     const rawModel = readDim(dims.models, num(row, CUBE_COL.MODEL_IDX));
     const modelId = rawModel || 'unknown';
     const modelLabel = rawModel || 'Unknown';
 
     const calls = num(row, CUBE_COL.CALLS);
     const failedCalls = num(row, CUBE_COL.FAILED) !== 0 ? calls : 0;
-    const tokens = num(row, CUBE_COL.TOTAL_TOKENS);
+    const tokens = rowEffectiveTokens(row, tokenScope);
+    const inputTokens = num(row, CUBE_COL.INPUT_TOKENS);
+    const cacheReadTokens = num(row, CUBE_COL.CACHE_READ_TOKENS);
     const costUsdRaw = num(row, CUBE_COL.COST_USD);
     const pricedCalls = num(row, CUBE_COL.PRICED_CALLS);
     const latSum = num(row, CUBE_COL.LATENCY_SUM_MS);
     const latSamples = num(row, CUBE_COL.LATENCY_SAMPLES);
+    const ttftSum = num(row, CUBE_COL.TTFT_SUM_MS);
+    const ttftSamples = num(row, CUBE_COL.TTFT_SAMPLES);
+    const streamCalls = num(row, CUBE_COL.STREAM_CALLS);
+    const streamOut = num(row, CUBE_COL.STREAM_OUTPUT_TOKENS);
+    const streamDecode = num(row, CUBE_COL.STREAM_DECODE_MS_SUM);
     grandPricedCalls += pricedCalls;
 
     let kEntry = keyTotals.get(keyId);
@@ -1748,26 +2167,28 @@ export function computeKeyModelComposition(
     const pairKey = `${keyId}::${modelId}`;
     let pEntry = pairAcc.get(pairKey);
     if (!pEntry) {
-      pEntry = {
-        calls: 0,
-        failedCalls: 0,
-        totalTokens: 0,
-        costUsdRaw: 0,
-        pricedCalls: 0,
-        latencySumMs: 0,
-        latencySamples: 0,
-      };
+      pEntry = createMatrixAcc();
       pairAcc.set(pairKey, pEntry);
     }
     pEntry.calls += calls;
     pEntry.failedCalls += failedCalls;
     pEntry.totalTokens += tokens;
+    pEntry.inputTokens += inputTokens;
+    pEntry.cacheReadTokens += cacheReadTokens;
     pEntry.costUsdRaw += costUsdRaw;
     pEntry.pricedCalls += pricedCalls;
+    const rowPricedTokens = readRowPricedTotalTokens(row, calls, pricedCalls);
+    pEntry.pricedTotalTokens += rowPricedTokens.tokens;
+    pEntry.unknownPricedTokens =
+      pEntry.unknownPricedTokens || rowPricedTokens.unknownPricedTokens;
     pEntry.latencySumMs += latSum;
     pEntry.latencySamples += latSamples;
+    pEntry.ttftSumMs += ttftSum;
+    pEntry.ttftSamples += ttftSamples;
+    pEntry.streamCalls += streamCalls;
+    pEntry.streamOutputTokens += streamOut;
+    pEntry.streamDecodeMsSum += streamDecode;
   }
-
   const hasCost = !pricingUnavailable && grandPricedCalls > 0;
   const sortByScore = <T extends { totalCostUsdRaw?: number; costUsdRaw?: number; totalCalls?: number; calls?: number; label: string }>(
     list: T[]
@@ -1816,65 +2237,45 @@ export function computeKeyModelComposition(
   }
 
   const cells: Record<string, Record<string, KeyModelCompositionCell>> = {};
+  const rowTotals: Record<string, KeyModelCompositionCell> = {};
+  const colAccMap: Record<string, MatrixMetricsAcc> = {};
+  for (const modelCol of models) {
+    colAccMap[modelCol.modelId] = createMatrixAcc();
+  }
+  const grandAcc = createMatrixAcc();
+
   for (const keyRow of keys) {
-    const rowCells: Record<string, KeyModelCompositionCell> = {};
-    const latAcc: Record<string, { sum: number; samples: number }> = {};
+    const cellAccs: Record<string, MatrixMetricsAcc> = {};
+    const rowAcc = createMatrixAcc();
     for (const modelCol of models) {
-      rowCells[modelCol.modelId] = {
-        calls: 0,
-        failedCalls: 0,
-        successRate: 0,
-        totalTokens: 0,
-        costUsd: null,
-        costUsdRaw: 0,
-        pricedCalls: 0,
-        avgLatencyMs: null,
-        shareOfKey: 0,
-        costSharePct: 0,
-        callsSharePct: 0,
-        displaySharePct: 0,
-        heatIntensity: 0,
-      };
-      latAcc[modelCol.modelId] = { sum: 0, samples: 0 };
+      cellAccs[modelCol.modelId] = createMatrixAcc();
     }
 
     for (const mItem of sortedModelsAll) {
       const pEntry = pairAcc.get(`${keyRow.keyId}::${mItem.modelId}`);
       if (!pEntry) continue;
       const targetModelId = topModelSet.has(mItem.modelId) ? mItem.modelId : '__other__';
-      const cell = rowCells[targetModelId];
-      if (!cell) continue;
-      cell.calls += pEntry.calls;
-      cell.failedCalls += pEntry.failedCalls;
-      cell.totalTokens += pEntry.totalTokens;
-      cell.costUsdRaw += pEntry.costUsdRaw;
-      cell.pricedCalls += pEntry.pricedCalls;
-      latAcc[targetModelId].sum += pEntry.latencySumMs;
-      latAcc[targetModelId].samples += pEntry.latencySamples;
+      const targetCellAcc = cellAccs[targetModelId];
+      if (!targetCellAcc) continue;
+      addToMatrixAcc(targetCellAcc, pEntry);
+      addToMatrixAcc(rowAcc, pEntry);
+      addToMatrixAcc(colAccMap[targetModelId], pEntry);
+      addToMatrixAcc(grandAcc, pEntry);
     }
 
-    const keyHasPricedSpend = hasCost && keyRow.pricedCalls > 0 && keyRow.totalCostUsdRaw > 0;
+    const rowCells: Record<string, KeyModelCompositionCell> = {};
     for (const modelCol of models) {
-      const cell = rowCells[modelCol.modelId];
-      const lat = latAcc[modelCol.modelId];
-      cell.successRate = cell.calls > 0 ? (cell.calls - cell.failedCalls) / cell.calls : 0;
-      cell.costUsd = !pricingUnavailable && cell.pricedCalls > 0 ? cell.costUsdRaw : null;
-      cell.avgLatencyMs = lat && lat.samples > 0 ? lat.sum / lat.samples : null;
-      const costShare =
-        keyHasPricedSpend && cell.costUsd !== null
-          ? cell.costUsd / keyRow.totalCostUsdRaw
-          : 0;
-      const callsShare = keyRow.totalCalls > 0 ? cell.calls / keyRow.totalCalls : 0;
-      const displayShare = keyHasPricedSpend ? costShare : callsShare;
-      cell.shareOfKey = displayShare;
-      cell.costSharePct = costShare * 100;
-      cell.callsSharePct = callsShare * 100;
-      cell.displaySharePct = displayShare * 100;
+      rowCells[modelCol.modelId] = finalizeMatrixCell(cellAccs[modelCol.modelId]);
     }
-
     cells[keyRow.keyId] = rowCells;
+    rowTotals[keyRow.keyId] = finalizeMatrixCell(rowAcc);
   }
 
+  const colTotals: Record<string, KeyModelCompositionCell> = {};
+  for (const modelCol of models) {
+    colTotals[modelCol.modelId] = finalizeMatrixCell(colAccMap[modelCol.modelId]);
+  }
+  const grandTotal = finalizeMatrixCell(grandAcc);
   let maxCost = 0;
   let maxCalls = 0;
   for (const keyRow of keys) {
@@ -1892,12 +2293,30 @@ export function computeKeyModelComposition(
     }
   }
   const heatUsesCost = hasCost && maxCost > 0;
+  const matrixBasis: 'cost' | 'calls' = heatUsesCost ? 'cost' : 'calls';
   for (const keyRow of keys) {
     const rowCells = cells[keyRow.keyId];
     if (!rowCells) continue;
+    const keyHasPricedSpend = heatUsesCost && keyRow.pricedCalls > 0 && keyRow.totalCostUsdRaw > 0;
     for (const modelCol of models) {
       const cell = rowCells[modelCol.modelId];
       if (!cell) continue;
+      const costShare =
+        keyHasPricedSpend && cell.costUsd !== null
+          ? cell.costUsd / keyRow.totalCostUsdRaw
+          : 0;
+      const callsShare = keyRow.totalCalls > 0 ? cell.calls / keyRow.totalCalls : 0;
+      // Use one unified percentage basis across the entire matrix so '%' means the same
+      // thing in every row; unpriced cells in a cost-based matrix report null ('—').
+      const displaySharePct = heatUsesCost
+        ? keyHasPricedSpend && cell.costUsd !== null
+          ? costShare * 100
+          : null
+        : callsShare * 100;
+      cell.shareOfKey = heatUsesCost ? costShare : callsShare;
+      cell.costSharePct = costShare * 100;
+      cell.callsSharePct = callsShare * 100;
+      cell.displaySharePct = displaySharePct;
       const raw = heatUsesCost
         ? (cell.costUsd ?? 0) / maxCost
         : maxCalls > 0
@@ -1914,14 +2333,11 @@ export function computeKeyModelComposition(
     values: keys.map((keyRow) => {
       const cell = cells[keyRow.keyId]?.[modelCol.modelId];
       if (!cell) return 0;
-      // Every bar shares one physical unit. When pricing is available and any
-      // cell has priced calls we chart USD (0 for unpriced cells) instead of
-      // mixing tokens into the cost axis; tooltips distinguish pricedCalls === 0 as unavailable.
       return hasCost ? cell.costUsdRaw : cell.totalTokens;
     }),
   }));
 
-  return { keys, models, cells, series };
+  return { matrixBasis, keys, models, cells, rowTotals, colTotals, grandTotal, series };
 }
 
 export function computeSankeyFlow(
@@ -1930,7 +2346,8 @@ export function computeSankeyFlow(
   metric: UsageCubeMetricKey,
   maxPerColumn = 8,
   apiKeyDisplayMap?: UsageApiKeyDisplayMap,
-  otherLabel = 'Other'
+  otherLabel = 'Other',
+  tokenScope: UsageTokenAnatomyScope = 'all'
 ): SankeyFlowResult {
   let totalCostAll = 0;
   for (const row of rows) {
@@ -1945,19 +2362,28 @@ export function computeSankeyFlow(
 
   const weightOf = (row: number[]): number => {
     if (flowMetric === 'cost') return num(row, CUBE_COL.COST_USD);
-    if (flowMetric === 'tokens') return num(row, CUBE_COL.TOTAL_TOKENS);
+    if (flowMetric === 'tokens') return rowEffectiveTokens(row, tokenScope);
     return num(row, CUBE_COL.CALLS);
   };
-
   const keyWeights = new Map<string, { id: string; label: string; rawKey: string; filterValue: string; value: number }>();
   const modelWeights = new Map<string, { id: string; label: string; rawKey: string; filterValue: string; value: number }>();
   const providerWeights = new Map<string, { id: string; label: string; rawKey: string; filterValue: string; value: number }>();
 
-  const rowRefs = rows.map((row) => {
-    const rawKey = readDim(dims.api_keys, num(row, CUBE_COL.API_KEY_IDX));
+  const buildSankeyKey = (rawKey: string) => {
     const selectableHash = getSelectableApiKeyHash(rawKey);
-    const keyId = selectableHash || 'unknown-client-api-key';
-    const keyLabel = resolveUsageApiKeyLabel(rawKey, apiKeyDisplayMap);
+    return {
+      rawKey,
+      selectableHash,
+      keyId: selectableHash || 'unknown-client-api-key',
+      keyLabel: resolveUsageApiKeyLabel(rawKey, apiKeyDisplayMap),
+    };
+  };
+  const emptySankeyKey = buildSankeyKey('');
+  const sankeyKeysByIdx = dims.api_keys.map((raw) => buildSankeyKey(String(raw ?? '').trim()));
+
+  const rowRefs = rows.map((row) => {
+    const { rawKey, selectableHash, keyId, keyLabel } =
+      sankeyKeysByIdx[num(row, CUBE_COL.API_KEY_IDX)] ?? emptySankeyKey;
 
     const rawModel = readDim(dims.models, num(row, CUBE_COL.MODEL_IDX));
     const modelId = rawModel || 'unknown';

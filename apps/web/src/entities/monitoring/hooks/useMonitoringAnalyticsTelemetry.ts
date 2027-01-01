@@ -4,6 +4,8 @@ import {
   type AnalyticsTelemetryDimension,
   type AnalyticsTelemetryRequest,
   type AnalyticsTelemetryResponse,
+  type AnalyticsTelemetrySeriesBy,
+  type AnalyticsTelemetrySeriesKey,
   type AnalyticsTpsMode,
   type MonitoringAnalyticsFilters,
 } from '@/services/api/usageService';
@@ -19,6 +21,8 @@ export interface UseMonitoringAnalyticsTelemetryParams {
   granularity?: 'auto' | 'hour' | 'day';
   tpsMode?: AnalyticsTpsMode;
   dimension?: AnalyticsTelemetryDimension;
+  seriesBy?: AnalyticsTelemetrySeriesBy;
+  seriesKeys?: AnalyticsTelemetrySeriesKey[];
   searchQuery?: string;
   searchApiKeyHash?: string;
   filters?: MonitoringAnalyticsFilters;
@@ -43,6 +47,8 @@ export function useMonitoringAnalyticsTelemetry({
   granularity = 'auto',
   tpsMode = 'exclude_ttft',
   dimension = 'model',
+  seriesBy,
+  seriesKeys,
   searchQuery,
   searchApiKeyHash,
   filters,
@@ -54,7 +60,7 @@ export function useMonitoringAnalyticsTelemetry({
   securityScopeKey,
 }: UseMonitoringAnalyticsTelemetryParams): UseMonitoringAnalyticsTelemetryReturn {
   const filtersKey = useMemo(() => JSON.stringify(filters ?? {}), [filters]);
-
+  const seriesKeysJson = useMemo(() => JSON.stringify(seriesKeys ?? []), [seriesKeys]);
   const request = useMemo<AnalyticsTelemetryRequest | null>(() => {
     if (
       !enabled ||
@@ -73,6 +79,11 @@ export function useMonitoringAnalyticsTelemetry({
       tps_mode: tpsMode,
       dimension,
     };
+    const parsedSeriesKeys = JSON.parse(seriesKeysJson) as AnalyticsTelemetrySeriesKey[];
+    if (seriesBy && parsedSeriesKeys.length > 0) {
+      payload.series_by = seriesBy;
+      payload.series_keys = parsedSeriesKeys;
+    }
     if (timezone) {
       payload.timezone = timezone;
     }
@@ -96,11 +107,12 @@ export function useMonitoringAnalyticsTelemetry({
     granularity,
     searchApiKeyHash,
     searchQuery,
+    seriesBy,
+    seriesKeysJson,
     timezone,
     toMs,
     tpsMode,
   ]);
-
   const resolvedScopeKey = useMemo(
     () => dataScopeKey || (request ? JSON.stringify(request) : ''),
     [dataScopeKey, request]

@@ -552,9 +552,14 @@ describe('useUsageAnalytics phase-2 orchestration', () => {
       latestResult?.setActiveTab('performance');
     });
     expect(lastCubeCall()?.enabled).toBe(true);
-    expect(lastCubeCall()?.paused).toBe(true);
+    // Cube stays active on performance tab so Performance x Cost scatter gets same-scope cost data.
+    expect(lastCubeCall()?.paused).toBe(false);
     expect(lastClientsCall()?.enabled).toBe(true);
     expect(lastClientsCall()?.paused).toBe(true);
+    act(() => {
+      latestResult?.setActiveTab('stability');
+    });
+    expect(lastCubeCall()?.paused).toBe(true);
     act(() => {
       latestResult?.setActiveTab('rhythm');
     });
@@ -727,7 +732,8 @@ describe('useUsageAnalytics phase-2 orchestration', () => {
       latestResult?.refresh();
     });
     expect(heatmapRefresh).toHaveBeenCalledWith({ force: true });
-    expect(cubeRefresh).not.toHaveBeenCalled();
+    expect(cubeRefresh).toHaveBeenCalledWith({ force: true });
+    expect(clientsRefresh).not.toHaveBeenCalled();
 
     act(() => {
       latestResult?.setActiveTab('insights');
@@ -735,7 +741,7 @@ describe('useUsageAnalytics phase-2 orchestration', () => {
     act(() => {
       latestResult?.refresh();
     });
-    expect(cubeRefresh).toHaveBeenCalledWith({ force: true });
+    expect(cubeRefresh).toHaveBeenCalledTimes(2);
     expect(clientsRefresh).toHaveBeenCalledWith({ force: true });
   });
 
@@ -770,28 +776,50 @@ describe('useUsageAnalytics phase-2 orchestration', () => {
     expect(latestResult?.trendSeries.comparisonValues).not.toBeNull();
   });
 
-  it('lazy-fetches telemetry only on performance tab, syncs tps_mode/perf_dim/perf_view, and enforces fail-closed sentinel & resolved credential', async () => {
+  it('uses a slim selector query and pauses cube and telemetry on sessions', async () => {
+    await mount(['/usage-analytics?tab=sessions']);
+    expect(latestResult?.activeTab).toBe('sessions');
+    expect(useMonitoringAnalyticsCubeMock.mock.lastCall?.[0].paused).toBe(true);
+    expect(useMonitoringAnalyticsTelemetryMock.mock.lastCall?.[0].paused).toBe(true);
+    const selectors = [...useMonitoringAnalyticsMock.mock.calls].reverse().find(
+      ([params]) => params.dataScopeKey?.startsWith('sessions-selectors:')
+    )?.[0];
+    expect(selectors?.paused).toBe(false);
+    expect(selectors?.include?.filter_selectors).toBe(true);
+    expect(selectors?.include?.heatmap).not.toBe(true);
+  });
+
+  it('enables telemetry on insights/performance/stability, pauses on rhythm, syncs tps_mode/perf_dim/perf_view, and enforces fail-closed sentinel & resolved credential', async () => {
     const lastTelemetryCall = () => {
       const calls = useMonitoringAnalyticsTelemetryMock.mock.calls;
       return calls[calls.length - 1]?.[0];
     };
     await mount(['/usage-analytics?tab=insights']);
     expect(lastTelemetryCall()?.enabled).toBe(true);
-    expect(lastTelemetryCall()?.paused).toBe(true);
+    expect(lastTelemetryCall()?.paused).toBe(false);
     expect(lastTelemetryCall()?.keepPreviousData).toBe(true);
     expect(latestResult?.telemetryData?.summary.total_calls).toBe(8);
+
+    act(() => {
+      latestResult?.setActiveTab('rhythm');
+    });
+    expect(lastTelemetryCall()?.paused).toBe(true);
+
+    act(() => {
+      latestResult?.setActiveTab('stability');
+    });
+    expect(lastTelemetryCall()?.paused).toBe(false);
 
     act(() => {
       latestResult?.setActiveTab('performance');
     });
     expect(lastTelemetryCall()?.enabled).toBe(true);
     expect(lastTelemetryCall()?.paused).toBe(false);
-    expect(lastTelemetryCall()?.tpsMode).toBe('exclude_ttft');
+    expect(lastTelemetryCall()?.tpsMode).toBe('include_ttft');
     expect(lastTelemetryCall()?.dimension).toBe('model');
     expect(latestResult?.telemetryData?.summary.total_calls).toBe(8);
-
     act(() => {
-      latestResult?.setTpsMode('include_ttft');
+      latestResult?.setTpsMode('exclude_ttft');
       latestResult?.setPerfDimension('provider');
       latestResult?.setPerfView('scatter');
       latestResult?.setFilters({
@@ -805,11 +833,10 @@ describe('useUsageAnalytics phase-2 orchestration', () => {
       await Promise.resolve();
     });
 
-    expect(latestLocation.search).toContain('tps_mode=include_ttft');
+    expect(latestLocation.search).toContain('tps_mode=exclude_ttft');
     expect(latestLocation.search).toContain('perf_dim=provider');
     expect(latestLocation.search).toContain('perf_view=scatter');
-    expect(lastTelemetryCall()?.tpsMode).toBe('include_ttft');
-    expect(lastTelemetryCall()?.dimension).toBe('provider');
+    expect(lastTelemetryCall()?.tpsMode).toBe('exclude_ttft');
     expect(lastTelemetryCall()?.searchQuery).toBe('timeout');
     expect(lastTelemetryCall()?.filters?.auth_files).toEqual(['backup.json']);
     expect(lastTelemetryCall()?.filters?.failed_only).toBe(true);
@@ -944,6 +971,18 @@ describe('useUsageAnalytics phase-2 orchestration', () => {
       latestResult?.refresh();
     });
     expect(telemetryRefresh).toHaveBeenCalledWith({ force: true });
+    // Performance tab also refreshes Cube so Performance x Cost scatter stays fresh on manual refresh.
+    expect(cubeRefresh).toHaveBeenCalledWith({ force: true });
+
+    cubeRefresh.mockClear();
+    telemetryRefresh.mockClear();
+    act(() => {
+      latestResult?.setActiveTab('stability');
+    });
+    act(() => {
+      latestResult?.refresh();
+    });
+    expect(telemetryRefresh).toHaveBeenCalledWith({ force: true });
     expect(cubeRefresh).not.toHaveBeenCalled();
   });
 
@@ -1007,7 +1046,7 @@ describe('useUsageAnalytics phase-2 orchestration', () => {
     expect(initialToMs).toBeGreaterThan(0);
     expect(lastCubeCall()?.paused).toBe(false);
     expect(lastClientsCall()?.paused).toBe(false);
-    expect(lastTelemetryCall()?.paused).toBe(true);
+    expect(lastTelemetryCall()?.paused).toBe(false);
     expect(lastHeatmapCall()?.paused).toBe(true);
 
     // Park the route inside HotRouteHost: every query is paused and URL sync stops.
@@ -1042,7 +1081,7 @@ describe('useUsageAnalytics phase-2 orchestration', () => {
 
     expect(cubeRefresh).toHaveBeenCalledWith({ force: true });
     expect(clientsRefresh).toHaveBeenCalledWith({ force: true });
-    expect(telemetryRefresh).not.toHaveBeenCalled();
+    expect(telemetryRefresh).toHaveBeenCalledWith({ force: true });
     expect(heatmapRefresh).not.toHaveBeenCalled();
     expect(lastCubeCall()?.paused).toBe(false);
     expect(lastClientsCall()?.paused).toBe(false);
@@ -1124,6 +1163,17 @@ describe('useUsageAnalytics phase-2 orchestration', () => {
     expect(latestResult?.cubeDataStale).toBe(true);
     expect(latestResult?.activeDataStale).toBe(true);
     expect(latestResult?.analyticsSecurityScopeKey).toContain('hash_prod');
+    expect(cubeCall?.securityScopeKey).toBe(JSON.stringify(['', '']));
+
+    await act(async () => {
+      latestResult?.setFilters({ apiKeyHash: 'hash_staging', apiKeyHashes: ['hash_staging'] });
+      await Promise.resolve();
+    });
+    const cubeCallAfterSwitch =
+      useMonitoringAnalyticsCubeMock.mock.calls[useMonitoringAnalyticsCubeMock.mock.calls.length - 1]?.[0];
+    expect(latestResult?.analyticsSecurityScopeKey).toContain('hash_staging');
+    expect(cubeCallAfterSwitch?.filters).toEqual({ api_key_hashes: ['hash_staging'] });
+    expect(cubeCallAfterSwitch?.securityScopeKey).toBe(cubeCall?.securityScopeKey);
 
     await act(async () => {
       latestResult?.setActiveTab('rhythm');
@@ -1180,5 +1230,160 @@ describe('useUsageAnalytics phase-2 orchestration', () => {
         .securityScopeKey;
     expect(apiKeyIdSecurityKey).not.toBe(initialSecurityKey);
     expect(apiKeyIdSecurityKey).toContain('key-isolated-1');
+  });
+
+  it('manages perfCompareSeries (max 5, mode reset) and forwards seriesBy/seriesKeys only on performance tab', async () => {
+    await mount(['/usage-analytics?tab=performance']);
+    const lastTelemetryCall = () =>
+      useMonitoringAnalyticsTelemetryMock.mock.calls[
+        useMonitoringAnalyticsTelemetryMock.mock.calls.length - 1
+      ]?.[0];
+
+    expect(lastTelemetryCall()?.seriesBy).toBeUndefined();
+    expect(lastTelemetryCall()?.seriesKeys).toBeUndefined();
+
+    act(() => {
+      latestResult?.togglePerfCompareSeries?.('model_provider', {
+        key: 'claude-sonnet-4',
+        secondary_key: 'anthropic',
+      });
+      latestResult?.togglePerfCompareSeries?.('model_provider', {
+        key: 'claude-sonnet-4',
+        secondary_key: 'vertex',
+      });
+    });
+    expect(latestResult?.perfCompareSeries).toEqual({
+      by: 'model_provider',
+      keys: [
+        { key: 'claude-sonnet-4', secondary_key: 'anthropic' },
+        { key: 'claude-sonnet-4', secondary_key: 'vertex' },
+      ],
+    });
+    expect(lastTelemetryCall()?.seriesBy).toBe('model_provider');
+    expect(lastTelemetryCall()?.seriesKeys).toEqual([
+      { key: 'claude-sonnet-4', secondary_key: 'anthropic' },
+      { key: 'claude-sonnet-4', secondary_key: 'vertex' },
+    ]);
+
+    // Switching to stability tab keeps selection state but omits grouped series from stability telemetry queries.
+    act(() => {
+      latestResult?.setActiveTab('stability');
+    });
+    expect(lastTelemetryCall()?.seriesBy).toBeUndefined();
+    expect(lastTelemetryCall()?.seriesKeys).toBeUndefined();
+
+    // Switching back to performance re-forwards seriesBy/seriesKeys; switching seriesBy resets selection.
+    act(() => {
+      latestResult?.setActiveTab('performance');
+    });
+    expect(lastTelemetryCall()?.seriesBy).toBe('model_provider');
+    act(() => {
+      latestResult?.togglePerfCompareSeries?.('provider', { key: 'anthropic' });
+    });
+    expect(latestResult?.perfCompareSeries).toEqual({
+      by: 'provider',
+      keys: [{ key: 'anthropic' }],
+    });
+
+    act(() => {
+      latestResult?.clearPerfCompareSeries?.();
+    });
+    expect(latestResult?.perfCompareSeries).toBeNull();
+
+    // Scoping filter change clears perfCompareSeries so stale keys never persist across populations.
+    act(() => {
+      latestResult?.togglePerfCompareSeries?.('provider', { key: 'anthropic' });
+    });
+    expect(latestResult?.perfCompareSeries).toEqual({
+      by: 'provider',
+      keys: [{ key: 'anthropic' }],
+    });
+    act(() => {
+      latestResult?.setFilters({ model: 'gpt-5' });
+    });
+    expect(latestResult?.perfCompareSeries).toBeNull();
+    expect(lastTelemetryCall()?.seriesBy).toBeUndefined();
+  });
+
+  it('activates only cubeQuery on the efficiency tab and binds refresh, error, staleness, and pricing to cubeQuery', async () => {
+    useMonitoringAnalyticsCubeMock.mockImplementation(() => ({
+      enabled: true,
+      loading: true,
+      error: 'cube failed',
+      data: {
+        ...sampleCubeResponse(),
+        pricing: {
+          pricing_unavailable: false,
+          priced_requests: 8,
+          total_requests: 8,
+          priced_ratio: 1,
+          historical_banding_partial: true,
+        },
+      },
+      dataStale: true,
+      isTransitioning: true,
+      lastRefreshedAt: null,
+      serviceBase: 'http://manager.local',
+      unavailableReason: 'monitoring_disabled',
+      refresh: cubeRefresh,
+    }));
+    useMonitoringAnalyticsTelemetryMock.mockImplementation(() => ({
+      enabled: true,
+      loading: false,
+      error: 'telemetry failed',
+      data: sampleTelemetryResponse(),
+      dataStale: false,
+      isTransitioning: false,
+      lastRefreshedAt: null,
+      serviceBase: 'http://manager.local',
+      unavailableReason: '',
+      refresh: telemetryRefresh,
+    }));
+
+    await mount(['/usage-analytics?tab=efficiency']);
+
+    const lastCubeCall =
+      useMonitoringAnalyticsCubeMock.mock.calls[
+        useMonitoringAnalyticsCubeMock.mock.calls.length - 1
+      ]?.[0];
+    const lastClientsCall =
+      useMonitoringAnalyticsClientsMock.mock.calls[
+        useMonitoringAnalyticsClientsMock.mock.calls.length - 1
+      ]?.[0];
+    const lastTelemetryCall =
+      useMonitoringAnalyticsTelemetryMock.mock.calls[
+        useMonitoringAnalyticsTelemetryMock.mock.calls.length - 1
+      ]?.[0];
+    const lastHeatmapCall = [...useMonitoringAnalyticsMock.mock.calls]
+      .reverse()
+      .find((call) => call[0].include?.heatmap && call[0].include?.summary)?.[0];
+
+    expect(latestResult?.activeTab).toBe('efficiency');
+    expect(lastCubeCall?.paused).toBe(false);
+    expect(lastClientsCall?.paused).toBe(true);
+    expect(lastTelemetryCall?.paused).toBe(true);
+    expect(lastHeatmapCall?.paused).toBe(true);
+
+    expect(latestResult?.loading).toBe(true);
+    expect(latestResult?.error).toBe('cube failed');
+    expect(latestResult?.activeDataStale).toBe(true);
+    expect(latestResult?.isTransitioning).toBe(true);
+    expect(latestResult?.unavailableReason).toBe('monitoring_disabled');
+    expect(latestResult?.rankings.models[0]?.isCompletePricing).toBe(false);
+
+    cubeRefresh.mockClear();
+    clientsRefresh.mockClear();
+    telemetryRefresh.mockClear();
+    heatmapRefresh.mockClear();
+
+    await act(async () => {
+      latestResult?.refresh();
+      await Promise.resolve();
+    });
+
+    expect(cubeRefresh).toHaveBeenCalledWith({ force: true });
+    expect(clientsRefresh).not.toHaveBeenCalled();
+    expect(telemetryRefresh).not.toHaveBeenCalled();
+    expect(heatmapRefresh).not.toHaveBeenCalled();
   });
 });

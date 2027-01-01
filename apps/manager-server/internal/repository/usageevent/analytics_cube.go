@@ -54,7 +54,50 @@ type CubeRow struct {
 	StreamOutputTokens            int64
 	StreamReasoningTokens         int64
 	StreamDecodeMSSum             int64
+	HasInvalidCacheSimEvent       bool
 }
+
+// InvalidCacheSimKey identifies an hourly cube grouping tuple that contains at
+// least one raw event whose token counts violate per-event cache-simulation
+// invariants.
+type InvalidCacheSimKey struct {
+	BucketMS         int64
+	AnalyticsModel   string
+	BillingModel     string
+	ServiceTier      string
+	Provider         string
+	APIKeyHash       string
+	AuthFileSnapshot string
+	Failed           bool
+}
+
+const sqlInvalidCacheSimEventPredicate = `(
+	coalesce(input_tokens, 0) < 0 or
+	coalesce(output_tokens, 0) < 0 or
+	coalesce(reasoning_tokens, 0) < 0 or
+	coalesce(cached_tokens, 0) < 0 or
+	coalesce(cache_tokens, 0) < 0 or
+	coalesce(cache_read_tokens, 0) < 0 or
+	coalesce(cache_creation_tokens, 0) < 0 or
+	coalesce(normalized_uncached_input_tokens, input_tokens, 0) < 0 or
+	coalesce(normalized_total_input_tokens, input_tokens, 0) < 0 or
+	coalesce(normalized_cache_read_tokens, cache_read_tokens, 0) < 0 or
+	coalesce(normalized_cache_creation_tokens, cache_creation_tokens, 0) < 0 or
+	coalesce(normalized_cache_read_tokens, cache_read_tokens, 0) != (
+		max(
+			max(coalesce(cached_tokens, 0), coalesce(cache_tokens, 0)) -
+			max(coalesce(cache_read_tokens, 0), 0) -
+			max(coalesce(cache_creation_tokens, 0), 0),
+			0
+		) + coalesce(cache_read_tokens, 0)
+	) or
+	coalesce(normalized_cache_creation_tokens, cache_creation_tokens, 0) != coalesce(cache_creation_tokens, 0) or
+	(
+		coalesce(normalized_total_input_tokens, input_tokens, 0) -
+		coalesce(normalized_uncached_input_tokens, input_tokens, 0) -
+		coalesce(normalized_cache_read_tokens, cache_read_tokens, 0)
+	) != coalesce(normalized_cache_creation_tokens, cache_creation_tokens, 0)
+)`
 
 // ClientCategoryAggregate holds live usage_events totals grouped by client_category
 // alongside candidate raw User-Agent strings that callers must sanitize before output.
@@ -128,7 +171,8 @@ func queryCubeRowsOn(ctx context.Context, q cubeReadQueryer, filter AnalyticsFil
 				max(coalesce(cache_creation_tokens, 0), 0),
 				0
 			) as compatible_cached_tokens_value,
-			%s as reasoning_separate_value
+			%s as reasoning_separate_value,
+			case when %s then 1 else 0 end as invalid_cache_sim_event
 		from usage_events
 		%s
 	), priced_events as (
@@ -192,7 +236,8 @@ func queryCubeRowsOn(ctx context.Context, q cubeReadQueryer, filter AnalyticsFil
 		coalesce(sum(case when coalesce(stream, 0) = 1 then 1 else 0 end), 0),
 		coalesce(sum(case when coalesce(stream, 0) = 1 and ttft_ms is not null and ttft_ms > 0 and latency_ms is not null and latency_ms > ttft_ms and stream_eff_output_value > 0 then max(coalesce(output_tokens, 0), 0) else 0 end), 0),
 		coalesce(sum(case when coalesce(stream, 0) = 1 and ttft_ms is not null and ttft_ms > 0 and latency_ms is not null and latency_ms > ttft_ms and stream_eff_output_value > 0 and reasoning_separate_value = 1 then max(coalesce(reasoning_tokens, 0), 0) else 0 end), 0),
-		coalesce(sum(case when coalesce(stream, 0) = 1 and ttft_ms is not null and ttft_ms > 0 and latency_ms is not null and latency_ms > ttft_ms and stream_eff_output_value > 0 then latency_ms - ttft_ms else 0 end), 0)
+		coalesce(sum(case when coalesce(stream, 0) = 1 and ttft_ms is not null and ttft_ms > 0 and latency_ms is not null and latency_ms > ttft_ms and stream_eff_output_value > 0 then latency_ms - ttft_ms else 0 end), 0),
+		coalesce(max(invalid_cache_sim_event), 0)
 	from banded_events
 	group by 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
 	order by 1, 2, 3, 4, 5, 6, 7, 8, 9, 10`,
@@ -200,6 +245,7 @@ func queryCubeRowsOn(ctx context.Context, q cubeReadQueryer, filter AnalyticsFil
 		analyticsModelExpr,
 		analyticsModelExpr,
 		reasoningSeparateExpr,
+		sqlInvalidCacheSimEventPredicate,
 		where,
 		model.ModelPriceBaseContextThreshold,
 		bucketMS,
@@ -224,6 +270,7 @@ func queryCubeRowsOn(ctx context.Context, q cubeReadQueryer, filter AnalyticsFil
 	for rows.Next() {
 		var row CubeRow
 		var failed int
+		var hasInvalidCacheSim int
 		if err := rows.Scan(
 			&row.BucketMS,
 			&row.AnalyticsModel,
@@ -260,15 +307,100 @@ func queryCubeRowsOn(ctx context.Context, q cubeReadQueryer, filter AnalyticsFil
 			&row.StreamOutputTokens,
 			&row.StreamReasoningTokens,
 			&row.StreamDecodeMSSum,
+			&hasInvalidCacheSim,
 		); err != nil {
+			return nil, err
 		}
 		row.Failed = failed != 0
+		row.HasInvalidCacheSimEvent = hasInvalidCacheSim != 0
 		result = append(result, row)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	return result, nil
+}
+
+// QueryInvalidCacheSimKeysTx returns the distinct hourly cube grouping keys
+// matching filter that contain at least one raw usage_events row failing
+// per-event cache-simulation validation. When maxKeys > 0 and more than
+// maxKeys distinct keys match, it stops early and returns overflow=true.
+func QueryInvalidCacheSimKeysTx(ctx context.Context, tx *sql.Tx, filter AnalyticsFilter, maxKeys int) (map[InvalidCacheSimKey]struct{}, bool, error) {
+	where, whereArgs := analyticsWhere(filter)
+	if where == "" {
+		where = "where " + sqlInvalidCacheSimEventPredicate
+	} else {
+		where = where + " and " + sqlInvalidCacheSimEventPredicate
+	}
+	analyticsModelExpr := usageidentity.SQLRequestAnalyticsModelExpression("model", "requested_model")
+	query := fmt.Sprintf(`select distinct
+		timestamp_ms - (timestamp_ms %% %d) as bucket_ms,
+		%s as analytics_model_value,
+		coalesce(nullif(resolved_model, ''), %s) as billing_model_value,
+		coalesce(service_tier, ''),
+		lower(trim(coalesce(nullif(trim(auth_provider_snapshot), ''), provider, ''))),
+		coalesce(api_key_hash, ''),
+		coalesce(auth_file_snapshot, ''),
+		case when failed != 0 then 1 else 0 end as failed_flag
+	from usage_events
+	%s`,
+		analyticsCubeHourMS,
+		analyticsModelExpr,
+		analyticsModelExpr,
+		where,
+	)
+	if maxKeys > 0 {
+		query += " limit ?"
+		whereArgs = append(whereArgs, maxKeys+1)
+	}
+	rows, err := tx.QueryContext(ctx, query, whereArgs...)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+
+	tainted := make(map[InvalidCacheSimKey]struct{})
+	for rows.Next() {
+		var key InvalidCacheSimKey
+		var failed int
+		if err := rows.Scan(
+			&key.BucketMS,
+			&key.AnalyticsModel,
+			&key.BillingModel,
+			&key.ServiceTier,
+			&key.Provider,
+			&key.APIKeyHash,
+			&key.AuthFileSnapshot,
+			&failed,
+		); err != nil {
+			return nil, false, err
+		}
+		key.Failed = failed != 0
+		tainted[key] = struct{}{}
+		if maxKeys > 0 && len(tainted) > maxKeys {
+			return nil, true, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	return tainted, false, nil
+}
+
+// ExceedsRawEventBudgetTx reports whether usage_events contains more than
+// budget rows in [fromMS, toMS), stopping after budget+1 index entries.
+func ExceedsRawEventBudgetTx(ctx context.Context, tx *sql.Tx, fromMS, toMS, budget int64) (bool, error) {
+	if budget <= 0 {
+		return true, nil
+	}
+	var count int64
+	if err := tx.QueryRowContext(ctx,
+		`select count(*) from (select 1 from usage_events where timestamp_ms >= ? and timestamp_ms < ? limit ?)`,
+		fromMS, toMS, budget+1,
+	).Scan(&count); err != nil {
+		return false, err
+	}
+	return count > budget, nil
 }
 
 // cubeReadQueryer is satisfied by both *sql.DB and *sql.Tx so client-category

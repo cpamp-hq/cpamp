@@ -117,6 +117,7 @@ import {
   buildObservedCodexAccountQuotaEntry,
   buildChannelOptionsFromValues,
   buildMonitoringInitialStateFromQuery,
+  parseMonitoringExactTimeRangeFromQuery,
   buildModelOptionsFromValues,
   buildPaginationState,
   buildPrimarySummaryCards,
@@ -368,6 +369,10 @@ export function MonitoringCenterPage() {
   const [customEndInput, setCustomEndInput] = useState(
     () => initialMonitoringCenterUiState.current.customEndInput || formatDateTimeLocalInput(Date.now())
   );
+  const [exactUrlCustomTimeRange, setExactUrlCustomTimeRange] =
+    useState<MonitoringCustomTimeRange | null>(() =>
+      parseMonitoringExactTimeRangeFromQuery(location.search)
+    );
   const [searchInput, setSearchInput] = useState(
     () => initialMonitoringCenterUiState.current.searchInput
   );
@@ -524,19 +529,20 @@ export function MonitoringCenterPage() {
   );
   const customEndMs = useMemo(() => parseDateTimeLocalInput(customEndInput), [customEndInput]);
   const customTimeRange = useMemo<MonitoringCustomTimeRange | null>(() => {
-    if (
-      timeRange !== 'custom' ||
-      customStartMs === null ||
-      customEndMs === null ||
-      customStartMs >= customEndMs
-    ) {
+    if (timeRange !== 'custom') {
+      return null;
+    }
+    if (exactUrlCustomTimeRange) {
+      return exactUrlCustomTimeRange;
+    }
+    if (customStartMs === null || customEndMs === null || customStartMs >= customEndMs) {
       return null;
     }
     return {
       startMs: customStartMs,
       endMs: customEndMs,
     };
-  }, [customEndMs, customStartMs, timeRange]);
+  }, [customEndMs, customStartMs, exactUrlCustomTimeRange, timeRange]);
   const monitoringMaintenanceLongRange = useMemo(() => {
     if (timeRange === 'this_month') return true;
     if (timeRange !== 'this_week' && timeRange !== 'custom') return false;
@@ -631,6 +637,7 @@ export function MonitoringCenterPage() {
       nextUiState.customStartInput || formatDateTimeLocalInput(getLocalDayStartMs(Date.now()))
     );
     setCustomEndInput(nextUiState.customEndInput || formatDateTimeLocalInput(Date.now()));
+    setExactUrlCustomTimeRange(parseMonitoringExactTimeRangeFromQuery(search));
     setSearchInput(nextUiState.searchInput);
     setSelectedAccount(nextUiState.selectedAccount);
     setSelectedProvider(nextUiState.selectedProvider);
@@ -1838,6 +1845,7 @@ export function MonitoringCenterPage() {
   const handleTimeRangeChange = useCallback(
     (range: UsageVisibleTimeRange) => {
       markPersistedMonitoringFieldsMutated('timeRange');
+      setExactUrlCustomTimeRange(null);
       setTimeRange(range);
     },
     [markPersistedMonitoringFieldsMutated]
@@ -1846,6 +1854,7 @@ export function MonitoringCenterPage() {
   const handleCustomRangeApply = useCallback(
     (range: UsageTimeRangeBounds) => {
       markPersistedMonitoringFieldsMutated('timeRange', 'customStartInput', 'customEndInput');
+      setExactUrlCustomTimeRange(null);
       setCustomStartInput(formatDateTimeLocalInput(range.startMs));
       setCustomEndInput(formatDateTimeLocalInput(range.endMs));
       setTimeRange('custom');

@@ -39,6 +39,7 @@ type Repository interface {
 	State(ctx context.Context) (State, error)
 	QueryRange(ctx context.Context, filter Filter) (RangeResult, error)
 	QueryRangeTx(ctx context.Context, tx *sql.Tx, filter Filter) (RangeResult, error)
+	StreamSummaryTx(ctx context.Context, tx *sql.Tx, filter Filter, visit func(Row) error) (Coverage, error)
 	QueryWrappedHourlyTx(ctx context.Context, tx *sql.Tx, filter WrappedFilter, snapshot WrappedSnapshot) (WrappedRangeResult, error)
 }
 
@@ -123,6 +124,7 @@ type Row struct {
 	StreamOutputTokens            int64
 	StreamReasoningTokens         int64
 	StreamDecodeMSSum             int64
+	HasInvalidCacheSimEvent       bool
 }
 
 type Coverage struct {
@@ -767,6 +769,170 @@ func (r *repository) QueryRangeTx(ctx context.Context, tx *sql.Tx, filter Filter
 		return RangeResult{}, err
 	}
 	return result, nil
+}
+
+// StreamSummaryTx reads usage_analytics_hourly_cube_v1 pre-aggregated by
+// (bucket_ms, model/pricing dimensions, service_tier, failed) and invokes visit
+// per streamed row without holding the full year-long row slice in memory.
+func (r *repository) StreamSummaryTx(ctx context.Context, tx *sql.Tx, filter Filter, visit func(Row) error) (Coverage, error) {
+	state, err := stateQuery(ctx, tx)
+	if err != nil {
+		return Coverage{}, err
+	}
+	expectedRevision, err := StructureRevision(ctx, tx)
+	if err != nil {
+		return Coverage{}, err
+	}
+	latestLiveID, err := latestEventID(ctx, tx)
+	if err != nil {
+		return Coverage{}, err
+	}
+	targetEventID := max(state.TargetEventID, latestLiveID)
+	ready := state.SchemaVersion == SchemaVersion &&
+		state.StructureRevision == expectedRevision &&
+		state.Status == "ready" &&
+		state.LastError == "" &&
+		state.CoverageEventID >= targetEventID
+
+	cov := Coverage{
+		MinBucketMS:              state.MinBucketMS,
+		MaxBucketMS:              state.MaxBucketMS,
+		WatermarkEventID:         state.CoverageEventID,
+		TargetEventID:            targetEventID,
+		BaselineFloorEventID:     state.BaselineFloorEventID,
+		PreCubeDeletedHistory:    state.BaselineFloorEventID > 0,
+		HistoricalBandingPartial: state.HistoricalBandingPartial,
+		StructureRevision:        state.StructureRevision,
+		Status:                   state.Status,
+		Ready:                    ready,
+	}
+	if !ready ||
+		state.StructureRevision == "" ||
+		state.StructureRevision != expectedRevision ||
+		state.SchemaVersion != SchemaVersion {
+		return cov, nil
+	}
+	if filter.ToMS > 0 && filter.FromMS >= filter.ToMS {
+		return cov, nil
+	}
+
+	conditions := []string{"structure_revision = ?"}
+	args := []any{state.StructureRevision}
+	if filter.FromMS > 0 {
+		conditions = append(conditions, "bucket_ms >= ?")
+		args = append(args, filter.FromMS)
+	}
+	if filter.ToMS > 0 {
+		conditions = append(conditions, "bucket_ms < ?")
+		args = append(args, filter.ToMS)
+	}
+	conditions, args = appendInCondition(conditions, args, "analytics_model", normalizeValues(filter.AnalyticsModels))
+	conditions, args = appendInCondition(conditions, args, "billing_model", normalizeValues(filter.BillingModels))
+	conditions, args = appendInCondition(conditions, args, "pricing_model", normalizeValues(filter.PricingModels))
+	conditions, args = appendInCondition(conditions, args, usageevent.NormalizedProviderCaseSQL("provider"), usageevent.NormalizeProviderFilterValues(filter.Providers))
+	conditions, args = appendInCondition(conditions, args, "service_tier", normalizeValues(filter.ServiceTiers))
+	conditions, args = appendInCondition(conditions, args, "api_key_hash", normalizeValues(filter.APIKeyHashes))
+	conditions, args = appendInCondition(conditions, args, "auth_file_snapshot", normalizeValues(filter.AuthFileSnapshots))
+	if !filter.IncludeFailed {
+		conditions = append(conditions, "failed = 0")
+	}
+	if filter.FailedOnly {
+		conditions = append(conditions, "failed = 1")
+	}
+	// Stream original unmerged cube rows so callers evaluate per-row pricing clamps
+	// identically to ListByFilterTx without materializing a full-year row slice.
+	query := fmt.Sprintf(`select
+		bucket_ms,
+		analytics_model,
+		billing_model,
+		pricing_model,
+		context_threshold_tokens,
+		service_tier,
+		failed,
+		calls,
+		input_tokens,
+		output_tokens,
+		reasoning_tokens,
+		cached_tokens,
+		cache_read_tokens,
+		cache_creation_tokens,
+		normalized_uncached_input_tokens,
+		normalized_total_input_tokens,
+		normalized_cache_read_tokens,
+		normalized_cache_creation_tokens,
+		long_input_tokens,
+		long_output_tokens,
+		long_cached_tokens,
+		long_cache_read_tokens,
+		long_cache_creation_tokens,
+		total_tokens,
+		latency_sum_ms,
+		latency_samples,
+		ttft_sum_ms,
+		ttft_samples,
+		stream_calls,
+		stream_output_tokens,
+		stream_reasoning_tokens,
+		stream_decode_ms_sum
+	from %s
+	where %s
+	order by bucket_ms`,
+		TableName, strings.Join(conditions, " and "))
+
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return Coverage{}, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var row Row
+		var failed int
+		if err := rows.Scan(
+			&row.BucketMS,
+			&row.AnalyticsModel,
+			&row.BillingModel,
+			&row.PricingModel,
+			&row.ContextThresholdTokens,
+			&row.ServiceTier,
+			&failed,
+			&row.Calls,
+			&row.InputTokens,
+			&row.OutputTokens,
+			&row.ReasoningTokens,
+			&row.CachedTokens,
+			&row.CacheReadTokens,
+			&row.CacheCreationTokens,
+			&row.NormalizedUncachedInputTokens,
+			&row.NormalizedTotalInputTokens,
+			&row.NormalizedCacheReadTokens,
+			&row.NormalizedCacheCreationTokens,
+			&row.LongInputTokens,
+			&row.LongOutputTokens,
+			&row.LongCachedTokens,
+			&row.LongCacheReadTokens,
+			&row.LongCacheCreationTokens,
+			&row.TotalTokens,
+			&row.LatencySumMS,
+			&row.LatencySamples,
+			&row.TTFTSumMS,
+			&row.TTFTSamples,
+			&row.StreamCalls,
+			&row.StreamOutputTokens,
+			&row.StreamReasoningTokens,
+			&row.StreamDecodeMSSum,
+		); err != nil {
+			return Coverage{}, err
+		}
+		row.Failed = failed != 0
+		if err := visit(row); err != nil {
+			return Coverage{}, err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return Coverage{}, err
+	}
+	return cov, nil
 }
 
 func (r *repository) catchUpReadOnlyPrecheck(ctx context.Context) (CatchUpResult, bool, error) {

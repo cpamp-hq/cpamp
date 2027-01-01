@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { hasUsageAnalyticsCsvExportData } from './model/csvExport';
 import type {
   MonitoringAnalyticsApiKeyStatRow,
   MonitoringAnalyticsResponse,
@@ -3738,6 +3739,230 @@ describe('usage analytics CSV export', () => {
     expect(secondRow).not.toContain('0.000000');
   });
 
+  it('exports efficiency tab CSV with cost economics, negative savings, explicit $0, formula escaping, and pricingUnavailable masking', () => {
+    expect(buildCsvExportFilename('efficiency', 'this_month')).toBe(
+      'usage-analytics-efficiency-this_month.csv'
+    );
+    expect(buildCsvExportFilename('cost' as unknown as 'efficiency', '7d')).toBe(
+      'usage-analytics-efficiency-7d.csv'
+    );
+
+    const baseAnatomy = {
+      cacheRead: 0,
+      cacheWrite: 0,
+      uncachedInput: 0,
+      regularOutput: 0,
+      reasoningOutput: 0,
+      totalWithCache: 0,
+      netTokens: 0,
+      cacheHitRate: 0,
+      reasoningShare: 0,
+      segments: [],
+    };
+    const makeEntity = (overrides: Record<string, unknown> = {}) =>
+      ({
+        id: 'm1',
+        dimension: 'model',
+        rawKey: 'm1',
+        label: '=model-alpha',
+        filterValue: 'm1',
+        canDrill: true,
+        calls: 10,
+        successCalls: 10,
+        failedCalls: 0,
+        successRate: 1,
+        totalTokens: 2_000_000,
+        inputTokens: 1_500_000,
+        outputTokens: 500_000,
+        reasoningTokens: 0,
+        uncachedInputTokens: 900_000,
+        cacheReadTokens: 500_000,
+        cacheCreationTokens: 100_000,
+        regularOutputTokens: 500_000,
+        cacheHitRate: 500_000 / 1_500_000,
+        reasoningShare: 0,
+        costUsd: 1.2,
+        costUsdRaw: 1.2,
+        pricedCalls: 10,
+        costPerCall: 0.12,
+        pricedTotalTokens: 2_000_000,
+        blendedCostPer1M: 0.6,
+        isCompletePricing: true,
+        cacheEconomics: {
+          simCalls: 10,
+          totalCalls: 10,
+          coverageRatio: 1,
+          actualCostUsd: 1.2,
+          noCacheCostUsd: 1.0,
+          savingsUsd: -0.2,
+          savingsRate: -0.2,
+          cacheReadTokens: 500_000,
+          cacheCreationTokens: 100_000,
+          isComplete: true,
+        },
+        avgLatencyMs: 200,
+        latencySamples: 10,
+        avgTtftMs: 100,
+        ttftSamples: 10,
+        avgStreamTps: 50,
+        streamCalls: 10,
+        share: 1,
+        requestShare: 1,
+        tokenShare: 1,
+        costShare: 1,
+        sparkline: [],
+        anatomy: baseAnatomy,
+        relatedBreakdown: [],
+        ...overrides,
+      }) as Parameters<typeof buildUsageAnalyticsCsvExport>[0]['cubeModelRows'] extends (infer R)[] | undefined
+        ? R
+        : never;
+
+    const zeroModel = makeEntity({
+      id: 'm-free',
+      rawKey: 'm-free',
+      label: 'free-model',
+      costUsd: 0,
+      costUsdRaw: 0,
+      costPerCall: 0,
+      blendedCostPer1M: 0,
+      cacheEconomics: {
+        simCalls: 0,
+        totalCalls: 10,
+        coverageRatio: 0,
+        actualCostUsd: 0,
+        noCacheCostUsd: 0,
+        savingsUsd: null,
+        savingsRate: null,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
+        isComplete: false,
+      },
+    });
+
+    const result = buildUsageAnalyticsCsvExport({
+      activeTab: 'efficiency',
+      timeline: [],
+      modelRows: [],
+      apiKeyRows: [],
+      credentialRows: [],
+      providerRows: [],
+      heatmap: [],
+      cubeModelRows: [makeEntity(), zeroModel],
+      pricingUnavailable: false,
+      timeRange: 'today',
+    });
+    expect(result).not.toBeNull();
+    expect(result?.filename).toBe('usage-analytics-efficiency-today.csv');
+    const lines = result!.content.replace(/^\uFEFF/, '').split('\r\n');
+    expect(lines[0]).toBe(
+      'entity,calls,priced_calls,priced_total_tokens,cost_usd,blended_cost_per_1m,cost_per_call,cache_sim_calls,cache_actual_cost_usd,cache_no_cache_cost_usd,cache_savings_usd,cache_savings_rate,cache_hit_rate'
+    );
+    expect(lines[1]).toBe(
+      "'=model-alpha,10,10,2000000,1.200000,0.600000,0.120000,10,1.200000,1.000000,-0.2,-0.2,33.33%"
+    );
+    expect(lines[2]).toBe(
+      'free-model,10,10,2000000,0.000000,0.000000,0.000000,0,—,—,—,—,33.33%'
+    );
+
+    const unavailable = buildUsageAnalyticsCsvExport({
+      activeTab: 'efficiency',
+      timeline: [],
+      modelRows: [],
+      apiKeyRows: [],
+      credentialRows: [],
+      providerRows: [],
+      heatmap: [],
+      cubeModelRows: [makeEntity()],
+      pricingUnavailable: true,
+      timeRange: 'today',
+    });
+    const unavailRow = unavailable!.content.replace(/^\uFEFF/, '').split('\r\n')[1];
+    expect(unavailRow).toBe("'=model-alpha,10,10,2000000,—,—,—,0,—,—,—,—,33.33%");
+
+    const providerResult = buildUsageAnalyticsCsvExport({
+      activeTab: 'efficiency',
+      efficiencyDimension: 'providers',
+      timeline: [],
+      modelRows: [],
+      apiKeyRows: [],
+      credentialRows: [],
+      providerRows: [],
+      heatmap: [],
+      cubeModelRows: [makeEntity({ label: 'wrong-model' })],
+      cubeProviderRows: [makeEntity({ dimension: 'provider', label: 'openai' })],
+      timeRange: 'today',
+    });
+    expect(providerResult!.content.replace(/^\uFEFF/, '').split('\r\n')[1]).toContain('openai');
+
+    // Excludes partial-coverage rows by default and includes them only when efficiencyIncludePartial is true.
+    const partialModel = makeEntity({
+      id: 'm-partial',
+      label: 'partial-model',
+      isCompletePricing: false,
+      pricedCalls: 5,
+    });
+    const excludedPartial = buildUsageAnalyticsCsvExport({
+      activeTab: 'efficiency',
+      timeline: [],
+      modelRows: [],
+      apiKeyRows: [],
+      credentialRows: [],
+      providerRows: [],
+      heatmap: [],
+      cubeModelRows: [makeEntity(), partialModel],
+      efficiencyIncludePartial: false,
+      timeRange: 'today',
+    });
+    expect(excludedPartial!.rowCount).toBe(1);
+    expect(excludedPartial!.content).not.toContain('partial-model');
+
+    const includedPartial = buildUsageAnalyticsCsvExport({
+      activeTab: 'efficiency',
+      timeline: [],
+      modelRows: [],
+      apiKeyRows: [],
+      credentialRows: [],
+      providerRows: [],
+      heatmap: [],
+      cubeModelRows: [makeEntity(), partialModel],
+      efficiencyIncludePartial: true,
+      timeRange: 'today',
+    });
+    expect(includedPartial!.rowCount).toBe(2);
+    expect(includedPartial!.content).toContain('partial-model');
+
+    // Does not silently substitute another dimension when the selected dimension is empty.
+    expect(
+      buildUsageAnalyticsCsvExport({
+        activeTab: 'efficiency',
+        efficiencyDimension: 'providers',
+        timeline: [],
+        modelRows: [],
+        apiKeyRows: [],
+        credentialRows: [],
+        providerRows: [],
+        heatmap: [],
+        cubeModelRows: [makeEntity({ label: 'should-not-leak' })],
+        cubeProviderRows: [],
+        timeRange: 'today',
+      })
+    ).toBeNull();
+
+    expect(
+      buildUsageAnalyticsCsvExport({
+        activeTab: 'efficiency',
+        timeline: [],
+        modelRows: [],
+        apiKeyRows: [],
+        credentialRows: [],
+        providerRows: [],
+        heatmap: [],
+        timeRange: 'today',
+      })
+    ).toBeNull();
+  });
+
   it('always merges baseSearch and resolvedSearch in applyCredentialDrillFilters when resolvedSearch contains baseSearch', () => {
     const merged = applyCredentialDrillFilters(
       { searchQuery: 'prod' },
@@ -3882,9 +4107,9 @@ describe('usage analytics CSV export', () => {
           total_calls: 10,
           failed_calls: 1,
           success_rate: 90,
-          latency: { samples: 10, sampled: false, avg: 200, p50: 180, p95: 400 },
-          ttft: { samples: 0, sampled: false, avg: null, p50: null, p95: null },
-          tps: { samples: 8, sampled: false, avg: 44, p50: 42.5, p95: 65.25 },
+          latency: { samples: 10, sampled: false, min: 120, avg: 200, max: 450, p50: 180, p95: 400 },
+          ttft: { samples: 0, sampled: false, min: null, avg: null, max: null, p50: null, p95: null },
+          tps: { samples: 8, sampled: false, min: 30.0, avg: 44.25, max: 70.5, p50: 42.5, p95: 65.25 },
         },
         buckets: [],
         by_dimension: [],
@@ -3895,9 +4120,9 @@ describe('usage analytics CSV export', () => {
             calls: 10,
             failed_calls: 1,
             success_rate: 90,
-            latency: { samples: 10, sampled: false, avg: 200, p50: 180, p95: 400 },
-            ttft: { samples: 0, sampled: false, avg: null, p50: null, p95: null },
-            tps: { samples: 8, sampled: false, avg: 44, p50: 42.5, p95: 65.25 },
+            latency: { samples: 10, sampled: false, min: 120, avg: 200, max: 450, p50: 180, p95: 400 },
+            ttft: { samples: 0, sampled: false, min: null, avg: null, max: null, p50: null, p95: null },
+            tps: { samples: 8, sampled: false, min: 30.0, avg: 44.25, max: 70.5, p50: 42.5, p95: 65.25 },
           },
         ],
         scatter: [],
@@ -3911,12 +4136,91 @@ describe('usage analytics CSV export', () => {
     expect(csv).not.toBeNull();
     expect(csv?.content.startsWith('\uFEFF')).toBe(true);
     expect(csv?.content).toContain('\r\n');
+    expect(csv?.content).toContain('ttft_min_ms,ttft_avg_ms,ttft_max_ms');
+    expect(csv?.content).toContain('latency_min_ms,latency_avg_ms,latency_max_ms');
+    expect(csv?.content).toContain('tps_min,tps_avg,tps_max');
     expect(csv?.content).toContain("'=CMD()");
     expect(csv?.content).toContain('90.00%');
-    expect(csv?.content).toContain('42.50');
-    expect(csv?.content).toContain('—');
+    expect(csv?.content).toContain('120,200,450');
+    expect(csv?.content).toContain('30.00,44.25,70.50');
+    expect(csv?.content).toContain('—,—,—');
+    expect(csv?.content).not.toContain('42.50');
     expect(csv?.content).not.toContain('fail_body');
     expect(csv?.content).not.toContain('user_agent');
+  });
+
+  it('exports telemetry by_dimension rows when performance view is in dimension mode', () => {
+    const csv = buildUsageAnalyticsCsvExport({
+      activeTab: 'performance',
+      timeline: [],
+      modelRows: [],
+      apiKeyRows: [],
+      credentialRows: [],
+      providerRows: [],
+      heatmap: [],
+      telemetryTableView: 'dimension',
+      telemetry: {
+        generated_at_ms: 1,
+        tps_mode: 'exclude_ttft',
+        dimension: 'provider',
+        window: {
+          from_ms: 1,
+          to_ms: 2,
+          timezone: 'UTC',
+          requested_granularity: 'hour',
+          granularity: 'hour',
+          coarsened: false,
+        },
+        coverage: {
+          fact_requests: 10,
+          retained_requests: 10,
+          retention_start_ms: null,
+          is_truncated_by_retention: false,
+          missing_response_model_calls: 0,
+        },
+        summary: {
+          total_calls: 10,
+          failed_calls: 0,
+          success_rate: 100,
+          latency: { samples: 10, sampled: false, min: 100, avg: 200, max: 400, p50: 190, p95: 350 },
+          ttft: { samples: 10, sampled: false, min: 50, avg: 80, max: 140, p50: 75, p95: 130 },
+          tps: { samples: 10, sampled: false, min: 30, avg: 55, max: 80, p50: 54, p95: 76 },
+        },
+        buckets: [],
+        by_dimension: [
+          {
+            key: 'anthropic',
+            calls: 10,
+            failed_calls: 0,
+            success_rate: 100,
+            latency: { samples: 10, sampled: false, min: 100, avg: 200, max: 400, p50: 190, p95: 350 },
+            ttft: { samples: 10, sampled: false, min: 50, avg: 80, max: 140, p50: 75, p95: 130 },
+            tps: { samples: 10, sampled: false, min: 30, avg: 55, max: 80, p50: 54, p95: 76 },
+          },
+        ],
+        model_provider_matrix: [
+          {
+            key: 'claude-sonnet-4',
+            secondary_key: 'anthropic',
+            calls: 10,
+            failed_calls: 0,
+            success_rate: 100,
+            latency: { samples: 10, sampled: false, min: 100, avg: 200, max: 400, p50: 190, p95: 350 },
+            ttft: { samples: 10, sampled: false, min: 50, avg: 80, max: 140, p50: 75, p95: 130 },
+            tps: { samples: 10, sampled: false, min: 30, avg: 55, max: 80, p50: 54, p95: 76 },
+          },
+        ],
+        scatter: [],
+        movers: { risers: [], fallers: [], baseline_mode: 'unavailable' },
+        failure_groups: [],
+        substitution_pairs: [],
+      },
+      timeRange: 'today',
+    });
+
+    expect(csv).not.toBeNull();
+    expect(csv?.content).toContain('provider,anthropic,—');
+    expect(csv?.content).not.toContain('model_provider,claude-sonnet-4');
   });
 });
 
@@ -4093,5 +4397,111 @@ describe('usage analytics bounds, cube server key filters, and rhythm cell parit
       value: 10,
       point: { weekday: 1, hour: 2, requestCount: 10 },
     });
+  });
+
+  it('keeps hasUsageAnalyticsCsvExportData strictly aligned with buildUsageAnalyticsCsvExport edge cases', () => {
+    const baseInput = {
+      timeline: [],
+      modelRows: [],
+      apiKeyRows: [],
+      credentialRows: [],
+      providerRows: [],
+      heatmap: [],
+    };
+    const zeroTokenPricedRow = {
+      id: 'm:zero',
+      dimension: 'model' as const,
+      rawKey: 'zero-tok',
+      label: 'zero-tok',
+      filterValue: 'zero-tok',
+      calls: 3,
+      failedCalls: 0,
+      successRate: 100,
+      totalTokens: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      reasoningTokens: 0,
+      cacheReadTokens: 0,
+      cacheCreationTokens: 0,
+      cacheHitRate: 0,
+      costUsd: 0.01,
+      costUsdRaw: 0.01,
+      pricedCalls: 3,
+      pricedTotalTokens: 0,
+      isCompletePricing: true,
+      avgLatencyMs: 100,
+      avgTtftMs: null,
+      avgTps: null,
+      blendedCostPer1M: null,
+      sparkline: [],
+      sparklineByMetric: { cost: [], tokens: [], requests: [] },
+      share: 100,
+      related: [],
+      cacheSavingsUsd: 0,
+      cacheSavingsRate: 0,
+    };
+
+    const cases = [
+      {
+        name: 'efficiency row with pricedCalls>0 but pricedTotalTokens=0',
+        input: {
+          ...baseInput,
+          activeTab: 'efficiency' as const,
+          cubeModelRows: [zeroTokenPricedRow],
+          efficiencyDimension: 'models' as const,
+          efficiencyIncludePartial: false,
+        },
+        want: false,
+      },
+      {
+        name: 'stability with bucket failures only (no failure_groups or substitution_pairs)',
+        input: {
+          ...baseInput,
+          activeTab: 'stability' as const,
+          telemetry: {
+            dimension: 'model' as const,
+            granularity: 'hour' as const,
+            buckets: [{ bucket_ms: 1, calls: 5, failed_calls: 2, ttft: { samples: 0, min: null, avg: null, p50: null, p95: null, p99: null, max: null }, latency: { samples: 0, min: null, avg: null, p50: null, p95: null, p99: null, max: null }, tps: { samples: 0, min: null, avg: null, p50: null, p95: null, p99: null, max: null } }],
+            by_dimension: [],
+            model_provider_matrix: [],
+            failure_groups: [],
+            substitution_pairs: [],
+            overall: { calls: 5, failed_calls: 2, ttft: { samples: 0, min: null, avg: null, p50: null, p95: null, p99: null, max: null }, latency: { samples: 0, min: null, avg: null, p50: null, p95: null, p99: null, max: null }, tps: { samples: 0, min: null, avg: null, p50: null, p95: null, p99: null, max: null } },
+            coverage: { total_requests: 5, ttft_samples: 0, latency_samples: 0, tps_samples: 0 },
+          },
+        },
+        want: false,
+      },
+      {
+        name: 'rhythm with only zero-request heatmap cells',
+        input: {
+          ...baseInput,
+          activeTab: 'rhythm' as const,
+          heatmap: [
+            {
+              weekday: 1,
+              hour: 0,
+              requestCount: 0,
+              successCount: 0,
+              failureCount: 0,
+              failureRate: 0,
+              totalTokens: 0,
+              estimatedCost: 0,
+              inRange: true,
+              beforeStorage: false,
+              pricedCalls: 0,
+            },
+          ],
+        },
+        want: false,
+      },
+    ];
+
+    for (const tc of cases) {
+      const preflight = hasUsageAnalyticsCsvExportData(tc.input as never);
+      const built = Boolean(buildUsageAnalyticsCsvExport(tc.input as never));
+      expect(preflight, tc.name).toBe(tc.want);
+      expect(built, tc.name).toBe(preflight);
+    }
   });
 });

@@ -209,9 +209,36 @@ describe('modelPricesPageModel', () => {
       cacheCreation: 0,
       promptConfigured: true,
       completionConfigured: true,
+      cacheConfigured: false,
       cacheReadConfigured: true,
       cacheCreationConfigured: true,
     });
+
+    const explicitZeroCache = buildPriceFromDraft({
+      model: 'gpt-5.6-sol',
+      prompt: '2',
+      completion: '4',
+      cache: '0',
+      cacheRead: '',
+      cacheCreation: '',
+      contextTiers: [],
+      serviceTiers: [],
+    });
+    expect(explicitZeroCache).toMatchObject({
+      cache: 0,
+      cacheConfigured: true,
+    });
+    expect(createPriceDraft('gpt-5.6-sol', explicitZeroCache!).cache).toBe('0');
+    expect(
+      createPriceDraft('gpt-5.6-sol', {
+        prompt: 2,
+        completion: 4,
+        cache: 0,
+        promptConfigured: true,
+        completionConfigured: true,
+        cacheConfigured: false,
+      }).cache
+    ).toBe('');
   });
 
   it('round-trips context and service-tier rules through the manual editor', () => {

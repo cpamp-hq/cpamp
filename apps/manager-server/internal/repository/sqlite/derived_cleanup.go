@@ -150,6 +150,16 @@ var derivedIndexStatements = []struct {
 	{"idx_usage_events_ts_client_cat", "usage_events", `create index if not exists idx_usage_events_ts_client_cat on usage_events(timestamp_ms, client_category)`},
 	{"idx_usage_events_api_key_ts", "usage_events", `create index if not exists idx_usage_events_api_key_ts on usage_events(api_key_hash, timestamp_ms)`},
 	{"idx_usage_events_request_id", "usage_events", `create index if not exists idx_usage_events_request_id on usage_events(request_id)`},
+	// Match the tuple expressions and partial predicate in usageevent's ancestor query.
+	{"idx_usage_events_session_ancestry", "usage_events", `create index if not exists idx_usage_events_session_ancestry on usage_events(
+		lower(trim(api_key_hash, char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))),
+		cast(session_id as text) collate binary, id)
+		where length(cast(api_key_hash as blob)) <= 128 and length(cast(session_id as blob)) between 1 and 512`},
+	// Match the tuple expressions and partial predicate in usageevent's descendant query.
+	{"idx_usage_events_session_parent", "usage_events", `create index if not exists idx_usage_events_session_parent on usage_events(
+		lower(trim(api_key_hash, char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))),
+		cast(parent_session_id as text) collate binary, id)
+		where length(cast(api_key_hash as blob)) <= 128 and length(cast(session_id as blob)) between 1 and 512 and length(cast(parent_session_id as blob)) between 1 and 512`},
 	{"idx_usage_events_model", "usage_events", `create index if not exists idx_usage_events_model on usage_events(model)`},
 	{"idx_usage_events_auth_index", "usage_events", `create index if not exists idx_usage_events_auth_index on usage_events(auth_index)`},
 	{"idx_usage_events_endpoint", "usage_events", `create index if not exists idx_usage_events_endpoint on usage_events(endpoint)`},
@@ -158,6 +168,8 @@ var derivedIndexStatements = []struct {
 	{"idx_usage_events_header_trace_id", "usage_events", `create index if not exists idx_usage_events_header_trace_id on usage_events(header_trace_id)`},
 	{"idx_usage_events_latest_request_auth_file", "usage_events", `create index if not exists idx_usage_events_latest_request_auth_file on usage_events(auth_file_snapshot collate nocase, auth_index collate nocase, timestamp_ms desc, id desc)`},
 	{"idx_usage_events_latest_request_source", "usage_events", `create index if not exists idx_usage_events_latest_request_source on usage_events(source collate nocase, auth_index collate nocase, timestamp_ms desc, id desc)`},
+	{"idx_usage_events_legacy_source_trimmed", "usage_events", `create index if not exists idx_usage_events_legacy_source_trimmed on usage_events(trim(source) collate nocase, auth_index collate nocase) where coalesce(trim(auth_file_snapshot), '') = '' and coalesce(trim(source), '') <> ''`},
+	{"idx_usage_events_auth_account_id", "usage_events", `create index if not exists idx_usage_events_auth_account_id on usage_events(auth_account_id_snapshot collate nocase) where coalesce(trim(auth_account_id_snapshot), '') <> ''`},
 	{"idx_account_action_candidates_pending_identity_action", "account_action_candidates", `create unique index if not exists idx_account_action_candidates_pending_identity_action
 		on account_action_candidates(
 			auth_file_name,
@@ -209,12 +221,14 @@ var derivedIndexStatements = []struct {
 	{"idx_quota_windows_account_state", "account_quota_windows", `create index if not exists idx_quota_windows_account_state on account_quota_windows(account_key, provider, availability, updated_at_ms desc)`},
 	{"idx_quota_windows_inventory", "account_quota_windows", `create index if not exists idx_quota_windows_inventory on account_quota_windows(account_key, provider, inventory_scope_key, availability)`},
 	{"idx_quota_activations_active", "account_quota_window_activations", `create unique index if not exists idx_quota_activations_active on account_quota_window_activations(window_id) where deactivated_at_ms is null`},
+	{"idx_quota_activations_window_gen", "account_quota_window_activations", `create index if not exists idx_quota_activations_window_gen on account_quota_window_activations(window_id, generation desc, id desc)`},
 	{"idx_quota_cycles_active", "account_quota_cycles", `create unique index if not exists idx_quota_cycles_active on account_quota_cycles(activation_id) where actual_end_ms is null`},
 	{"idx_quota_cycles_history", "account_quota_cycles", `create index if not exists idx_quota_cycles_history on account_quota_cycles(activation_id, actual_start_ms desc)`},
 	{"idx_quota_snapshots_latest", "account_quota_snapshots", `create index if not exists idx_quota_snapshots_latest on account_quota_snapshots(account_key, provider, provider_window_id, model_scope_kind, model_scope_key, observed_at_ms desc)`},
 	{quotasnapshotrepo.CandidateIndexName, "account_quota_snapshots", quotasnapshotrepo.CandidateIndexSQL},
 	{"idx_quota_snapshots_observation", "account_quota_snapshots", `create index if not exists idx_quota_snapshots_observation on account_quota_snapshots(observation_id)`},
 	{"idx_quota_snapshots_window_cycle", "account_quota_snapshots", `create index if not exists idx_quota_snapshots_window_cycle on account_quota_snapshots(logical_window_id, cycle_id, observed_at_ms desc)`},
+	{"idx_quota_snapshots_window_label", "account_quota_snapshots", `create index if not exists idx_quota_snapshots_window_label on account_quota_snapshots(logical_window_id, observed_at_ms desc, id desc) where coalesce(trim(window_label), '') <> ''`},
 	{"idx_quota_snapshots_cycle_evidence", "account_quota_snapshots", `create index if not exists idx_quota_snapshots_cycle_evidence on account_quota_snapshots(cycle_id, observed_at_ms, id)`},
 	{"idx_quota_snapshots_unassigned_window_observed", "account_quota_snapshots", `create index if not exists idx_quota_snapshots_unassigned_window_observed on account_quota_snapshots(cycle_id, account_key, provider, provider_window_id, scope_fingerprint, observed_at_ms desc, id desc) where cycle_id is null`},
 	{"idx_quota_snapshots_legacy_migration", "account_quota_snapshots", `create index if not exists idx_quota_snapshots_legacy_migration on account_quota_snapshots(

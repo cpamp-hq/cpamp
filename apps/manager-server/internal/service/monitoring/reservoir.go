@@ -18,11 +18,13 @@ const (
 )
 
 // AnalyticsDistributionStats summarizes a metric sample stream. When samples is
-// zero, avg/p50/p95 are nil rather than 0.
+// zero, min/avg/max/p50/p95 are nil rather than 0.
 type AnalyticsDistributionStats struct {
 	Samples int      `json:"samples"`
 	Sampled bool     `json:"sampled"`
+	Min     *float64 `json:"min"`
 	Avg     *float64 `json:"avg"`
+	Max     *float64 `json:"max"`
 	P50     *float64 `json:"p50"`
 	P95     *float64 `json:"p95"`
 }
@@ -66,12 +68,14 @@ func deriveTelemetrySeed(baseSeed uint64, parts ...string) uint64 {
 	return h.Sum64()
 }
 
-// boundedFloatReservoir maintains exact count/sum and a deterministic Algorithm R
-// bounded sample for percentile estimates.
+// boundedFloatReservoir maintains exact count/sum/min/max and a deterministic
+// Algorithm R bounded sample for percentile estimates.
 type boundedFloatReservoir struct {
 	maxCap int
 	count  int
 	sum    float64
+	min    float64
+	max    float64
 	values []float64
 	rng    splitMix64
 }
@@ -89,6 +93,16 @@ func newBoundedFloatReservoir(maxCap int, seed uint64) *boundedFloatReservoir {
 func (r *boundedFloatReservoir) Add(v float64) {
 	if r == nil || math.IsNaN(v) || math.IsInf(v, 0) {
 		return
+	}
+	if r.count == 0 {
+		r.min, r.max = v, v
+	} else {
+		if v < r.min {
+			r.min = v
+		}
+		if v > r.max {
+			r.max = v
+		}
 	}
 	r.count++
 	r.sum += v
@@ -110,16 +124,21 @@ func (r *boundedFloatReservoir) Stats() AnalyticsDistributionStats {
 		return AnalyticsDistributionStats{
 			Samples: 0,
 			Sampled: false,
+			Min:     nil,
 			Avg:     nil,
+			Max:     nil,
 			P50:     nil,
 			P95:     nil,
 		}
 	}
 	avg := r.sum / float64(r.count)
+	minVal, maxVal := r.min, r.max
 	stats := AnalyticsDistributionStats{
 		Samples: r.count,
 		Sampled: r.count > r.maxCap,
+		Min:     &minVal,
 		Avg:     &avg,
+		Max:     &maxVal,
 	}
 	if len(r.values) > 0 {
 		sorted := slices.Clone(r.values)

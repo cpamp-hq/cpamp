@@ -1390,3 +1390,62 @@ func TestModelPriceStateABudgetFallbackSavesAndRebuilds(t *testing.T) {
 		})
 	}
 }
+
+func TestUpsertSyncedWithWitnessRoundTripsCacheConfiguredZeroToAbsent(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "sync-cache-configured.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	// Step 1: synced card with explicit $0 legacy CacheConfigured=true.
+	if _, err := st.UpsertSyncedModelPrices(ctx, map[string]store.ModelPrice{
+		"sync-zero-cache": {
+			Prompt:               2.0,
+			Completion:           6.0,
+			Cache:                0,
+			CacheRead:            0,
+			PromptConfigured:     true,
+			CompletionConfigured: true,
+			CacheConfigured:      true,
+			CacheReadConfigured:  true,
+			Source:               "models.dev",
+			SourceModelID:        "openai/sync-zero-cache",
+		},
+	}); err != nil {
+		t.Fatalf("UpsertSyncedModelPrices (explicit 0): %v", err)
+	}
+	loaded, err := st.LoadModelPrices(ctx)
+	if err != nil {
+		t.Fatalf("LoadModelPrices #1: %v", err)
+	}
+	if !loaded["sync-zero-cache"].CacheConfigured || loaded["sync-zero-cache"].Cache != 0 {
+		t.Fatalf("expected CacheConfigured=true, Cache=0 after sync #1, got %+v", loaded["sync-zero-cache"])
+	}
+
+	// Step 2: subsequent sync drops cache pricing (absent -> false).
+	if _, err := st.UpsertSyncedModelPrices(ctx, map[string]store.ModelPrice{
+		"sync-zero-cache": {
+			Prompt:               2.0,
+			Completion:           6.0,
+			Cache:                0,
+			CacheRead:            0,
+			PromptConfigured:     true,
+			CompletionConfigured: true,
+			CacheConfigured:      false,
+			CacheReadConfigured:  false,
+			Source:               "models.dev",
+			SourceModelID:        "openai/sync-zero-cache",
+		},
+	}); err != nil {
+		t.Fatalf("UpsertSyncedModelPrices (absent): %v", err)
+	}
+	loaded, err = st.LoadModelPrices(ctx)
+	if err != nil {
+		t.Fatalf("LoadModelPrices #2: %v", err)
+	}
+	if loaded["sync-zero-cache"].CacheConfigured || loaded["sync-zero-cache"].CacheReadConfigured {
+		t.Fatalf("expected CacheConfigured=false after sync #2 drops cache quote, got %+v", loaded["sync-zero-cache"])
+	}
+}

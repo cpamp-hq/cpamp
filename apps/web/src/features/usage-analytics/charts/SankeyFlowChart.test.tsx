@@ -645,4 +645,51 @@ describe('SankeyFlowChart', () => {
     expect(tooltipText).toContain('70.0%');
     expect(tooltipText).toContain('$7.00');
   });
+
+  it('attaches ResizeObserver when transitioning from empty state to populated flow', () => {
+    const observeMock = vi.fn();
+    const disconnectMock = vi.fn();
+    const originalRO = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class MockResizeObserver {
+      observe = observeMock;
+      unobserve = vi.fn();
+      disconnect = disconnectMock;
+    } as unknown as typeof ResizeObserver;
+
+    try {
+      let renderer!: ReactTestRenderer;
+      act(() => {
+        renderer = create(
+          <SankeyFlowChart
+            flow={{ flowMetric: 'cost', totalValue: 0, nodes: [], links: [] }}
+            activeFilters={{ apiKeyHash: 'all', model: 'all', provider: 'all' }}
+            onNodeClick={vi.fn()}
+          />,
+          {
+            createNodeMock: () => ({
+              getBoundingClientRect: () => ({ width: 920, height: 320, left: 0, top: 0 }),
+            }),
+          }
+        );
+      });
+      expect(observeMock).not.toHaveBeenCalled();
+
+      act(() => {
+        renderer.update(
+          <SankeyFlowChart
+            flow={sampleFlow()}
+            activeFilters={{ apiKeyHash: 'all', model: 'all', provider: 'all' }}
+            onNodeClick={vi.fn()}
+          />
+        );
+      });
+      expect(observeMock).toHaveBeenCalledTimes(1);
+      act(() => {
+        renderer.unmount();
+      });
+      expect(disconnectMock).toHaveBeenCalledTimes(1);
+    } finally {
+      globalThis.ResizeObserver = originalRO;
+    }
+  });
 });

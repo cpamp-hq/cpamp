@@ -371,7 +371,7 @@ describe('AccountPluginTab', () => {
       tab: AccountDetailPluginTab;
       row: AccountRow;
       onRefreshAccount: (selectionKey: string) => Promise<void> | void;
-      onOpenNativeTab: (tab: 'overview' | 'quota' | 'models' | 'config' | 'diagnostics') => void;
+      onOpenNativeTab: (tab: 'overview' | 'quota' | 'cycles' | 'models' | 'config' | 'diagnostics') => void;
       onStartReauth: (row: AccountRow) => void;
       onNotify: (tone: 'info' | 'success' | 'warning' | 'error', message: string) => void;
     }> = {}

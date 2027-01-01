@@ -44,30 +44,34 @@ var ErrCubeRowLimitExceeded = errors.New("analytics cube row limit exceeded")
 var ErrAnalyticsQueryLimitExceeded = errors.New("analytics query exceeds work limits; narrow the time range or filters")
 
 var AnalyticsCubeColumns = []string{
-	"bucket_ms",             // 0
-	"model_idx",             // 1
-	"provider_idx",          // 2
-	"api_key_idx",           // 3
-	"credential_idx",        // 4
-	"failed",                // 5
-	"calls",                 // 6
-	"input_tokens",          // 7
-	"output_tokens",         // 8
-	"reasoning_tokens",      // 9
-	"uncached_input_tokens", // 10
-	"cache_read_tokens",     // 11
-	"cache_creation_tokens", // 12
-	"regular_output_tokens", // 13
-	"total_tokens",          // 14
-	"cost_usd",              // 15
-	"priced_calls",          // 16
-	"latency_sum_ms",        // 17
-	"latency_samples",       // 18
-	"ttft_sum_ms",           // 19
-	"ttft_samples",          // 20
-	"stream_calls",          // 21
-	"stream_output_tokens",  // 22
-	"stream_decode_ms_sum",  // 23
+	"bucket_ms",                   // 0
+	"model_idx",                   // 1
+	"provider_idx",                // 2
+	"api_key_idx",                 // 3
+	"credential_idx",              // 4
+	"failed",                      // 5
+	"calls",                       // 6
+	"input_tokens",                // 7
+	"output_tokens",               // 8
+	"reasoning_tokens",            // 9
+	"uncached_input_tokens",       // 10
+	"cache_read_tokens",           // 11
+	"cache_creation_tokens",       // 12
+	"regular_output_tokens",       // 13
+	"total_tokens",                // 14
+	"cost_usd",                    // 15
+	"priced_calls",                // 16
+	"latency_sum_ms",              // 17
+	"latency_samples",             // 18
+	"ttft_sum_ms",                 // 19
+	"ttft_samples",                // 20
+	"stream_calls",                // 21
+	"stream_output_tokens",        // 22
+	"stream_decode_ms_sum",        // 23
+	"priced_total_tokens",         // 24
+	"cache_sim_calls",             // 25
+	"cache_sim_actual_cost_usd",   // 26
+	"cache_sim_no_cache_cost_usd", // 27
 }
 
 type AnalyticsCubeRequest struct {
@@ -93,12 +97,13 @@ type AnalyticsCubeWindow struct {
 }
 
 type AnalyticsCubePricing struct {
-	PricingUnavailable       bool    `json:"pricing_unavailable"`
-	PricedRequests           int64   `json:"priced_requests"`
-	TotalRequests            int64   `json:"total_requests"`
-	PricedRatio              float64 `json:"priced_ratio"`
-	HistoricalBandingPartial bool    `json:"historical_banding_partial"`
-	DegradedReason           string  `json:"degraded_reason,omitempty"`
+	PricingUnavailable        bool    `json:"pricing_unavailable"`
+	PricedRequests            int64   `json:"priced_requests"`
+	TotalRequests             int64   `json:"total_requests"`
+	PricedRatio               float64 `json:"priced_ratio"`
+	HistoricalBandingPartial  bool    `json:"historical_banding_partial"`
+	DegradedReason            string  `json:"degraded_reason,omitempty"`
+	CacheSimUnavailableReason string  `json:"cache_sim_unavailable_reason,omitempty"`
 }
 
 type AnalyticsCubeDims struct {
@@ -125,6 +130,30 @@ type AnalyticsCubeComparisonMetrics struct {
 	AvgLatencyMS AnalyticsComparisonMetric `json:"avg_latency_ms"`
 }
 
+type AnalyticsCubeComparisonEntityTotals struct {
+	Calls       int64   `json:"calls"`
+	PricedCalls int64   `json:"priced_calls"`
+	TotalTokens int64   `json:"total_tokens"`
+	CostUSD     float64 `json:"cost_usd"`
+}
+
+type AnalyticsCubeComparisonEntityRow struct {
+	Key string `json:"key"`
+	AnalyticsCubeComparisonEntityTotals
+}
+
+type AnalyticsCubeComparisonEntityGroup struct {
+	Items    []AnalyticsCubeComparisonEntityRow   `json:"items"`
+	Overflow *AnalyticsCubeComparisonEntityTotals `json:"overflow,omitempty"`
+}
+
+type AnalyticsCubeComparisonEntities struct {
+	Models      AnalyticsCubeComparisonEntityGroup `json:"models"`
+	Providers   AnalyticsCubeComparisonEntityGroup `json:"providers"`
+	APIKeys     AnalyticsCubeComparisonEntityGroup `json:"api_keys"`
+	Credentials AnalyticsCubeComparisonEntityGroup `json:"credentials"`
+}
+
 type AnalyticsCubeComparison struct {
 	CompareMode   string                               `json:"compare_mode,omitempty"`
 	Window        AnalyticsCubeWindow                  `json:"window"`
@@ -133,6 +162,7 @@ type AnalyticsCubeComparison struct {
 	BaselineMode  string                               `json:"baseline_mode"`
 	ActiveBuckets int                                  `json:"active_buckets"`
 	Metrics       AnalyticsCubeComparisonMetrics       `json:"metrics"`
+	Entities      *AnalyticsCubeComparisonEntities     `json:"entities,omitempty"`
 	Series        []AnalyticsCubeComparisonSeriesPoint `json:"series"`
 }
 
@@ -156,6 +186,7 @@ type cubeWindowResult struct {
 	dims           AnalyticsCubeDims
 	rows           [][]any
 	bucketSummary  map[int64]*cubeBucketTotals
+	entities       *AnalyticsCubeComparisonEntities
 	totals         cubeBucketTotals
 	effectiveRange cubeTimeRange
 }
@@ -179,25 +210,29 @@ type cubeAggKey struct {
 }
 
 type cubeAggRow struct {
-	key                 cubeAggKey
-	calls               int64
-	inputTokens         int64
-	outputTokens        int64
-	reasoningTokens     int64
-	uncachedInputTokens int64
-	cacheReadTokens     int64
-	cacheCreationTokens int64
-	regularOutputTokens int64
-	totalTokens         int64
-	costUSD             float64
-	pricedCalls         int64
-	latencySumMS        int64
-	latencySamples      int64
-	ttftSumMS           int64
-	ttftSamples         int64
-	streamCalls         int64
-	streamOutputTokens  int64
-	streamDecodeMSSum   int64
+	key                    cubeAggKey
+	calls                  int64
+	inputTokens            int64
+	outputTokens           int64
+	reasoningTokens        int64
+	uncachedInputTokens    int64
+	cacheReadTokens        int64
+	cacheCreationTokens    int64
+	regularOutputTokens    int64
+	totalTokens            int64
+	costUSD                float64
+	pricedCalls            int64
+	pricedTotalTokens      int64
+	cacheSimCalls          int64
+	cacheSimActualCostUSD  float64
+	cacheSimNoCacheCostUSD float64
+	latencySumMS           int64
+	latencySamples         int64
+	ttftSumMS              int64
+	ttftSamples            int64
+	streamCalls            int64
+	streamOutputTokens     int64
+	streamDecodeMSSum      int64
 }
 
 func (s *Service) AnalyticsCube(ctx context.Context, req AnalyticsCubeRequest) (*AnalyticsCubeResponse, error) {
@@ -369,6 +404,13 @@ func (s *Service) resolveCubePartialEdgesTx(
 	return cubeFromMS, cubeToMS, rawEdgeRanges, partialEdgeAggregated, nil
 }
 
+// Work-budget caps for optional per-event cache-simulation provenance checks
+// when serving from the materialized hourly cube without DB schema changes.
+var (
+	cubeCacheSimProvenanceRawEventBudget int64 = 50_000
+	cubeCacheSimProvenanceKeyLimit             = 2048
+)
+
 func (s *Service) loadCubeWindow(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -408,11 +450,12 @@ func (s *Service) loadCubeWindow(
 	}
 
 	var (
-		source                   string
-		sourceRows               []usagecube.Row
-		cubeCoverage             usagecube.Coverage
-		historicalBandingPartial bool
-		partialEdgeAggregated    bool
+		source                    string
+		sourceRows                []usagecube.Row
+		cubeCoverage              usagecube.Coverage
+		historicalBandingPartial  bool
+		partialEdgeAggregated     bool
+		cacheSimUnavailableReason string
 	)
 	effectiveRange := cubeTimeRange{fromMS: fromMS, toMS: toMS}
 
@@ -450,6 +493,103 @@ func (s *Service) loadCubeWindow(
 					}
 				}
 				historicalBandingPartial = cubeRes.Coverage.HistoricalBandingPartial
+				if !summaryOnly && !pricingUnavailableBySnapshot && len(sourceRows) > 0 {
+					hasUnverifiedCubeRows := false
+					if rawCoverage.Incomplete || (rawCoverage.RawDeletedEventCount > 0 && (rawCoverage.MinDeletedTimestampMS <= 0 || rawCoverage.MaxDeletedTimestampMS <= 0)) {
+						cacheSimUnavailableReason = "archive_coverage"
+						for i := range sourceRows {
+							sourceRows[i].HasInvalidCacheSimEvent = true
+						}
+					} else if rawCoverage.RawDeletedEventCount > 0 {
+						for i := range sourceRows {
+							bucketStart := sourceRows[i].BucketMS
+							bucketEnd := bucketStart + cubeHourMS
+							if bucketStart <= rawCoverage.MaxDeletedTimestampMS && bucketEnd > rawCoverage.MinDeletedTimestampMS {
+								sourceRows[i].HasInvalidCacheSimEvent = true
+								if cacheSimUnavailableReason == "" {
+									cacheSimUnavailableReason = "archive_coverage"
+								}
+							} else {
+								hasUnverifiedCubeRows = true
+							}
+						}
+					} else {
+						hasUnverifiedCubeRows = true
+					}
+					if hasUnverifiedCubeRows {
+						scanFromMS := floorCubeHourMS(cubeFromMS)
+						scanToMS := ceilCubeHourMS(cubeToMS)
+						budgetExceeded := cubeCacheSimProvenanceRawEventBudget <= 0
+						budgetConfirmed := budgetExceeded
+						if !budgetExceeded {
+							if scanFromMS == fromMS && scanToMS == toMS {
+								// RawCoverageTx (deleted > 0) and line 429 (deleted == 0) already populated RawEventCount.
+								budgetExceeded = rawCoverage.RawEventCount > cubeCacheSimProvenanceRawEventBudget
+								budgetConfirmed = budgetExceeded
+							} else {
+								exceeded, probeErr := usageeventrepo.ExceedsRawEventBudgetTx(ctx, tx, scanFromMS, scanToMS, cubeCacheSimProvenanceRawEventBudget)
+								if probeErr != nil {
+									if ctx.Err() != nil {
+										return cubeWindowResult{}, probeErr
+									}
+									budgetExceeded = true
+								} else {
+									budgetExceeded = exceeded
+									budgetConfirmed = exceeded
+								}
+							}
+						}
+						if budgetExceeded {
+							if budgetConfirmed {
+								cacheSimUnavailableReason = "budget_exceeded"
+							}
+							for i := range sourceRows {
+								sourceRows[i].HasInvalidCacheSimEvent = true
+							}
+						} else {
+							provenanceFilter := filter
+							provenanceFilter.FromMS = scanFromMS
+							provenanceFilter.ToMS = scanToMS
+							provenanceFilter.AggregateRowLimit = 0
+							taintedKeys, overflow, taintErr := usageeventrepo.QueryInvalidCacheSimKeysTx(ctx, tx, provenanceFilter, cubeCacheSimProvenanceKeyLimit)
+							overflowConfirmed := overflow
+							if taintErr != nil {
+								if ctx.Err() != nil {
+									return cubeWindowResult{}, taintErr
+								}
+								overflow = true
+								overflowConfirmed = false
+							}
+							if overflow {
+								if overflowConfirmed {
+									cacheSimUnavailableReason = "key_limit"
+								}
+								for i := range sourceRows {
+									sourceRows[i].HasInvalidCacheSimEvent = true
+								}
+							} else if len(taintedKeys) > 0 {
+								for i := range sourceRows {
+									if sourceRows[i].HasInvalidCacheSimEvent {
+										continue
+									}
+									key := usageeventrepo.InvalidCacheSimKey{
+										BucketMS:         sourceRows[i].BucketMS,
+										AnalyticsModel:   sourceRows[i].AnalyticsModel,
+										BillingModel:     sourceRows[i].BillingModel,
+										ServiceTier:      sourceRows[i].ServiceTier,
+										Provider:         sourceRows[i].Provider,
+										APIKeyHash:       sourceRows[i].APIKeyHash,
+										AuthFileSnapshot: sourceRows[i].AuthFileSnapshot,
+										Failed:           sourceRows[i].Failed,
+									}
+									if _, bad := taintedKeys[key]; bad {
+										sourceRows[i].HasInvalidCacheSimEvent = true
+									}
+								}
+							}
+						}
+					}
+				}
 				for _, edgeRange := range rawEdgeRanges {
 					rawFilter := filter
 					rawFilter.FromMS, rawFilter.ToMS = edgeRange.fromMS, edgeRange.toMS
@@ -473,6 +613,7 @@ func (s *Service) loadCubeWindow(
 
 	if source == "" {
 		source = cubeSourceRaw
+		cacheSimUnavailableReason = ""
 		partialEdgeAggregated = false
 		rawFilter := filter
 		rawFilter.FromMS, rawFilter.ToMS = fromMS, toMS
@@ -504,7 +645,9 @@ func (s *Service) loadCubeWindow(
 	if err != nil {
 		return cubeWindowResult{}, err
 	}
-
+	if source == cubeSourceCube && !encoded.pricing.PricingUnavailable && cacheSimUnavailableReason != "" {
+		encoded.pricing.CacheSimUnavailableReason = cacheSimUnavailableReason
+	}
 	window := AnalyticsCubeWindow{
 		FromMS:               fromMS,
 		ToMS:                 toMS,
@@ -525,6 +668,7 @@ func (s *Service) loadCubeWindow(
 		dims:           encoded.dims,
 		rows:           encoded.rows,
 		bucketSummary:  encoded.bucketSummary,
+		entities:       encoded.entities,
 		totals:         encoded.totals,
 		effectiveRange: effectiveRange,
 	}, nil
@@ -537,6 +681,7 @@ type encodedCubePayload struct {
 	rows          [][]any
 	pricing       AnalyticsCubePricing
 	bucketSummary map[int64]*cubeBucketTotals
+	entities      *AnalyticsCubeComparisonEntities
 	totals        cubeBucketTotals
 }
 
@@ -565,48 +710,59 @@ func encodeCubeRows(
 		if err := ctx.Err(); err != nil {
 			return encodedCubePayload{}, err
 		}
-		costUSD := 0.0
-		var pricedCalls int64
+		var costUSD, cacheSimActualCostUSD, cacheSimNoCacheCostUSD float64
+		var pricedCalls, pricedTotalTokens, cacheSimCalls int64
 		if !pricingUnavailableBySnapshot {
-			cost, matched := pricing.CostForModelCandidatesWithServiceTierMatched(
-				[]string{row.BillingModel, row.AnalyticsModel},
-				row.ServiceTier,
-				pricing.ModelTokens{
-					PricingModel:            row.PricingModel,
-					ContextThresholdTokens:  row.ContextThresholdTokens,
-					InputTokens:             row.NormalizedTotalInputTokens,
-					OutputTokens:            row.OutputTokens,
-					ReasoningTokens:         row.ReasoningTokens,
-					CachedTokens:            row.CachedTokens,
-					CacheReadTokens:         row.CacheReadTokens,
-					CacheCreationTokens:     row.CacheCreationTokens,
-					LongInputTokens:         row.LongInputTokens,
-					LongOutputTokens:        row.LongOutputTokens,
-					LongCachedTokens:        row.LongCachedTokens,
-					LongCacheReadTokens:     row.LongCacheReadTokens,
-					LongCacheCreationTokens: row.LongCacheCreationTokens,
-				},
-				prices,
-			)
-			if matched {
+			models := []string{row.BillingModel, row.AnalyticsModel}
+			tokens := pricing.ModelTokens{
+				PricingModel:            row.PricingModel,
+				ContextThresholdTokens:  row.ContextThresholdTokens,
+				InputTokens:             row.NormalizedTotalInputTokens,
+				OutputTokens:            row.OutputTokens,
+				ReasoningTokens:         row.ReasoningTokens,
+				CachedTokens:            row.CachedTokens,
+				CacheReadTokens:         row.CacheReadTokens,
+				CacheCreationTokens:     row.CacheCreationTokens,
+				LongInputTokens:         row.LongInputTokens,
+				LongOutputTokens:        row.LongOutputTokens,
+				LongCachedTokens:        row.LongCachedTokens,
+				LongCacheReadTokens:     row.LongCacheReadTokens,
+				LongCacheCreationTokens: row.LongCacheCreationTokens,
+			}
+			cost, allCovered, matched := pricing.CostCoverageForModelCandidatesWithServiceTier(models, row.ServiceTier, tokens, prices)
+			if matched && allCovered {
 				costUSD = cost
 				pricedCalls = row.Calls
+				pricedTotalTokens = row.TotalTokens
+				if !row.HasInvalidCacheSimEvent &&
+					cubeRowHasConsistentNormalizedInput(row) &&
+					(!historicalBandingPartial || !pricing.ModelHasContextTierPricing(models, row.PricingModel, prices)) {
+					if noCacheCost, ok := pricing.NoCacheCostForModelCandidatesWithServiceTierMatched(models, row.ServiceTier, tokens, prices); ok {
+						cacheSimCalls = row.Calls
+						cacheSimActualCostUSD = cost
+						cacheSimNoCacheCostUSD = noCacheCost
+					}
+				}
 			}
 		}
 		totalRequests += row.Calls
 		pricedRequests += pricedCalls
 		pricedRows[i] = cubeSourceEvaluatedRow{
-			row:                 row,
-			costUSD:             costUSD,
-			pricedCalls:         pricedCalls,
-			regularOutputTokens: cubeRegularOutputTokens(row.BillingModel, row.AnalyticsModel, row.Provider, row.OutputTokens, row.ReasoningTokens),
+			row:                    row,
+			costUSD:                costUSD,
+			pricedCalls:            pricedCalls,
+			pricedTotalTokens:      pricedTotalTokens,
+			cacheSimCalls:          cacheSimCalls,
+			cacheSimActualCostUSD:  cacheSimActualCostUSD,
+			cacheSimNoCacheCostUSD: cacheSimNoCacheCostUSD,
+			regularOutputTokens:    cubeRegularOutputTokens(row.BillingModel, row.AnalyticsModel, row.Provider, row.OutputTokens, row.ReasoningTokens),
 		}
 	}
 
 	pricingInfo := buildCubePricingInfo(totalRequests, pricedRequests, historicalBandingPartial, pricingUnavailableBySnapshot)
 
 	if summaryOnly {
-		bucketSummary, totals, err := summarizeCubeForGranularity(ctx, pricedRows, granularity, loc, maxRows)
+		bucketSummary, totals, entities, err := summarizeCubeForGranularity(ctx, pricedRows, granularity, loc, maxRows)
 		if err != nil {
 			return encodedCubePayload{}, err
 		}
@@ -615,6 +771,7 @@ func encodeCubeRows(
 			coarsened:     false,
 			pricing:       pricingInfo,
 			bucketSummary: bucketSummary,
+			entities:      entities,
 			totals:        totals,
 		}, nil
 	}
@@ -661,11 +818,49 @@ func encodeCubeRows(
 	}, nil
 }
 
+// cubeRowHasConsistentNormalizedInput verifies that every event folded into the
+// cube row preserved exact normalized input conservation:
+//
+//	NormalizedUncachedInputTokens + NormalizedCacheReadTokens + NormalizedCacheCreationTokens == NormalizedTotalInputTokens
+//
+// Because NormalizeCacheAccounting produces non-negative deficits
+// (uncached + cache_read + cache_creation - total >= 0, strictly > 0 whenever
+// cache_read + cache_creation exceeds included input_tokens), a malformed
+// included-cache event cannot be masked by valid uncached events in the same
+// aggregate bucket.
+func cubeRowHasConsistentNormalizedInput(row usagecube.Row) bool {
+	if row.NormalizedUncachedInputTokens < 0 ||
+		row.NormalizedTotalInputTokens < 0 ||
+		row.NormalizedCacheReadTokens < 0 ||
+		row.NormalizedCacheCreationTokens < 0 ||
+		row.CachedTokens < 0 ||
+		row.CacheReadTokens < 0 ||
+		row.CacheCreationTokens < 0 {
+		return false
+	}
+	if row.NormalizedCacheReadTokens != row.CachedTokens+row.CacheReadTokens ||
+		row.NormalizedCacheCreationTokens != row.CacheCreationTokens {
+		return false
+	}
+	if row.NormalizedUncachedInputTokens > row.NormalizedTotalInputTokens {
+		return false
+	}
+	rem := row.NormalizedTotalInputTokens - row.NormalizedUncachedInputTokens
+	if row.NormalizedCacheReadTokens > rem {
+		return false
+	}
+	return rem-row.NormalizedCacheReadTokens == row.NormalizedCacheCreationTokens
+}
+
 type cubeSourceEvaluatedRow struct {
-	row                 usagecube.Row
-	costUSD             float64
-	pricedCalls         int64
-	regularOutputTokens int64
+	row                    usagecube.Row
+	costUSD                float64
+	pricedCalls            int64
+	pricedTotalTokens      int64
+	cacheSimCalls          int64
+	cacheSimActualCostUSD  float64
+	cacheSimNoCacheCostUSD float64
+	regularOutputTokens    int64
 }
 
 func summarizeCubeForGranularity(
@@ -674,19 +869,23 @@ func summarizeCubeForGranularity(
 	granularity string,
 	loc *time.Location,
 	maxRows int,
-) (map[int64]*cubeBucketTotals, cubeBucketTotals, error) {
+) (map[int64]*cubeBucketTotals, cubeBucketTotals, *AnalyticsCubeComparisonEntities, error) {
 	bucketSummary := make(map[int64]*cubeBucketTotals)
 	var totals cubeBucketTotals
+	groups := [4]map[string]*AnalyticsCubeComparisonEntityTotals{}
+	for i := range groups {
+		groups[i] = make(map[string]*AnalyticsCubeComparisonEntityTotals)
+	}
 	for _, ev := range sourceRows {
 		if err := ctx.Err(); err != nil {
-			return nil, cubeBucketTotals{}, err
+			return nil, cubeBucketTotals{}, nil, err
 		}
 		r := ev.row
 		bucketMS := cubeBucketMS(r.BucketMS, granularity, loc)
 		bs := bucketSummary[bucketMS]
 		if bs == nil {
 			if len(bucketSummary) >= maxRows {
-				return nil, cubeBucketTotals{}, ErrAnalyticsQueryLimitExceeded
+				return nil, cubeBucketTotals{}, nil, ErrAnalyticsQueryLimitExceeded
 			}
 			bs = &cubeBucketTotals{}
 			bucketSummary[bucketMS] = bs
@@ -698,13 +897,77 @@ func summarizeCubeForGranularity(
 		bs.latencySumMS += r.LatencySumMS
 		bs.latencySamples += r.LatencySamples
 
+		for i, key := range [4]string{r.AnalyticsModel, r.Provider, r.APIKeyHash, r.AuthFileSnapshot} {
+			v := groups[i][key]
+			if v == nil {
+				v = &AnalyticsCubeComparisonEntityTotals{}
+				groups[i][key] = v
+			}
+			v.Calls += r.Calls
+			v.PricedCalls += ev.pricedCalls
+			v.TotalTokens += r.TotalTokens
+			v.CostUSD += ev.costUSD
+		}
+		totals.pricedCalls += ev.pricedCalls
 		totals.calls += r.Calls
 		totals.totalTokens += r.TotalTokens
 		totals.costUSD += ev.costUSD
 		totals.latencySumMS += r.LatencySumMS
 		totals.latencySamples += r.LatencySamples
 	}
-	return bucketSummary, totals, nil
+	return bucketSummary, totals, &AnalyticsCubeComparisonEntities{
+		Models: materializeCubeComparisonEntities(groups[0]), Providers: materializeCubeComparisonEntities(groups[1]),
+		APIKeys: materializeCubeComparisonEntities(groups[2]), Credentials: materializeCubeComparisonEntities(groups[3]),
+	}, nil
+}
+
+func materializeCubeComparisonEntities(values map[string]*AnalyticsCubeComparisonEntityTotals) AnalyticsCubeComparisonEntityGroup {
+	rows := make([]AnalyticsCubeComparisonEntityRow, 0, len(values))
+	for key, totals := range values {
+		rows = append(rows, AnalyticsCubeComparisonEntityRow{Key: key, AnalyticsCubeComparisonEntityTotals: *totals})
+	}
+	return AnalyticsCubeComparisonEntityGroup{Items: rows}
+}
+
+func finalizeCubeComparisonEntities(entities *AnalyticsCubeComparisonEntities, costUnavailable bool) {
+	if entities == nil {
+		return
+	}
+	for _, group := range []*AnalyticsCubeComparisonEntityGroup{&entities.Models, &entities.Providers, &entities.APIKeys, &entities.Credentials} {
+		if costUnavailable {
+			for i := range group.Items {
+				group.Items[i].CostUSD = 0
+			}
+		}
+		slices.SortFunc(group.Items, func(a, b AnalyticsCubeComparisonEntityRow) int {
+			if a.CostUSD > b.CostUSD {
+				return -1
+			}
+			if a.CostUSD < b.CostUSD {
+				return 1
+			}
+			if a.Calls > b.Calls {
+				return -1
+			}
+			if a.Calls < b.Calls {
+				return 1
+			}
+			return strings.Compare(a.Key, b.Key)
+		})
+		if len(group.Items) > 200 {
+			var overflow AnalyticsCubeComparisonEntityTotals
+			for _, row := range group.Items[200:] {
+				overflow.Calls += row.Calls
+				overflow.PricedCalls += row.PricedCalls
+				overflow.TotalTokens += row.TotalTokens
+				overflow.CostUSD += row.CostUSD
+			}
+			group.Items = group.Items[:200]
+			if overflow != (AnalyticsCubeComparisonEntityTotals{}) {
+				group.Overflow = &overflow
+			}
+		}
+	}
 }
 
 func groupCubeForGranularity(
@@ -783,6 +1046,10 @@ func groupCubeForGranularity(
 		agg.totalTokens += r.TotalTokens
 		agg.costUSD += ev.costUSD
 		agg.pricedCalls += ev.pricedCalls
+		agg.pricedTotalTokens += ev.pricedTotalTokens
+		agg.cacheSimCalls += ev.cacheSimCalls
+		agg.cacheSimActualCostUSD += ev.cacheSimActualCostUSD
+		agg.cacheSimNoCacheCostUSD += ev.cacheSimNoCacheCostUSD
 		agg.latencySumMS += r.LatencySumMS
 		agg.latencySamples += r.LatencySamples
 		agg.ttftSumMS += r.TTFTSumMS
@@ -857,6 +1124,14 @@ func materializeCubeRows(
 	rows := make([][]any, 0, len(aggList))
 	for _, agg := range aggList {
 		costUSD := agg.costUSD
+		pricedTotalTokens := agg.pricedTotalTokens
+		cacheSimActualCostUSD, cacheSimNoCacheCostUSD := agg.cacheSimActualCostUSD, agg.cacheSimNoCacheCostUSD
+		if agg.pricedCalls == 0 {
+			pricedTotalTokens = 0
+		}
+		if agg.cacheSimCalls == 0 {
+			cacheSimActualCostUSD, cacheSimNoCacheCostUSD = 0, 0
+		}
 		if agg.pricedCalls == 0 {
 			costUSD = 0
 		}
@@ -885,6 +1160,10 @@ func materializeCubeRows(
 			agg.streamCalls,
 			agg.streamOutputTokens,
 			agg.streamDecodeMSSum,
+			pricedTotalTokens,
+			agg.cacheSimCalls,
+			cacheSimActualCostUSD,
+			cacheSimNoCacheCostUSD,
 		})
 	}
 
@@ -1020,6 +1299,7 @@ func (s *Service) buildCubeComparison(
 		currCost = 0
 		prevCost = 0
 	}
+	finalizeCubeComparisonEntities(prev.entities, costUnavailable)
 
 	currAvgLatency := 0.0
 	if current.totals.latencySamples > 0 {
@@ -1055,7 +1335,8 @@ func (s *Service) buildCubeComparison(
 			Calls:        callsMetric,
 			AvgLatencyMS: latencyMetric,
 		},
-		Series: series,
+		Entities: prev.entities,
+		Series:   series,
 	}, nil
 }
 
@@ -1346,17 +1627,43 @@ func locationHasSubHourOffset(loc *time.Location, fromMS, toMS int64) bool {
 	if loc == nil || loc == time.UTC {
 		return false
 	}
-	_, offStart := time.UnixMilli(fromMS).In(loc).Zone()
-	if offStart%3600 != 0 {
+	// Expand to the UTC-hour buckets that pre-aggregated hourly cube rows span
+	// so half-hour DST boundaries inside an edge UTC hour (e.g. Australia/Lord_Howe
+	// 2025-10-04 [15:30Z, 16:00Z) inside UTC hour [15:00Z, 16:00Z)) cannot be
+	// silently misbucketed through UTC-hour pre-aggregation.
+	utcFloor := (fromMS / cubeHourMS) * cubeHourMS
+	if fromMS < 0 && fromMS%cubeHourMS != 0 {
+		utcFloor -= cubeHourMS
+	}
+	utcCeil := utcFloor + cubeHourMS
+	if toMS > fromMS {
+		lastMS := toMS - 1
+		lastFloor := (lastMS / cubeHourMS) * cubeHourMS
+		if lastMS < 0 && lastMS%cubeHourMS != 0 {
+			lastFloor -= cubeHourMS
+		}
+		utcCeil = lastFloor + cubeHourMS
+	}
+	checkPoint := func(ms int64) bool {
+		tm := time.UnixMilli(ms).In(loc)
+		_, off := tm.Zone()
+		if off%3600 != 0 {
+			return true
+		}
+		zoneStart, zoneEnd := tm.ZoneBounds()
+		if !zoneStart.IsZero() && zoneStart.UnixMilli() > utcFloor && zoneStart.UnixMilli() < utcCeil && zoneStart.UnixMilli()%cubeHourMS != 0 {
+			return true
+		}
+		if !zoneEnd.IsZero() && zoneEnd.UnixMilli() > utcFloor && zoneEnd.UnixMilli() < utcCeil && zoneEnd.UnixMilli()%cubeHourMS != 0 {
+			return true
+		}
+		return false
+	}
+	if checkPoint(utcFloor) || checkPoint(fromMS) {
 		return true
 	}
 	if toMS > fromMS {
-		_, offEnd := time.UnixMilli(toMS - 1).In(loc).Zone()
-		if offEnd%3600 != 0 {
-			return true
-		}
-		_, offMid := time.UnixMilli(fromMS + (toMS-fromMS)/2).In(loc).Zone()
-		if offMid%3600 != 0 {
+		if checkPoint(toMS-1) || checkPoint(utcCeil-1) || checkPoint(fromMS+(toMS-fromMS)/2) {
 			return true
 		}
 	}
@@ -1370,18 +1677,23 @@ func cubeBucketMS(timestampMS int64, granularity string, loc *time.Location) int
 	switch granularity {
 	case cubeGranularityDay:
 		tm := time.UnixMilli(timestampMS).In(loc)
-		return time.Date(tm.Year(), tm.Month(), tm.Day(), 0, 0, 0, 0, loc).UnixMilli()
+		return rhythmCivilDayStartMS(tm.Year(), tm.Month(), tm.Day(), loc)
 	case cubeGranularityWeek:
 		tm := time.UnixMilli(timestampMS).In(loc)
 		offset := (int(tm.Weekday()) + 6) % 7 // ISO Monday = 0 .. Sunday = 6
-		dayStart := time.Date(tm.Year(), tm.Month(), tm.Day(), 0, 0, 0, 0, loc)
-		return dayStart.AddDate(0, 0, -offset).UnixMilli()
+		monNoon := time.Date(tm.Year(), tm.Month(), tm.Day()-offset, 12, 0, 0, 0, loc)
+		return rhythmCivilDayStartMS(monNoon.Year(), monNoon.Month(), monNoon.Day(), loc)
 	default:
 		if loc != time.UTC {
 			tm := time.UnixMilli(timestampMS).In(loc)
-			if _, offset := tm.Zone(); offset%3600 != 0 {
-				return time.Date(tm.Year(), tm.Month(), tm.Day(), tm.Hour(), 0, 0, 0, loc).UnixMilli()
+			_, offset := tm.Zone()
+			localMS := timestampMS + int64(offset)*1000
+			rem := ((localMS % cubeHourMS) + cubeHourMS) % cubeHourMS
+			from := timestampMS - rem
+			if zoneFrom, _ := tm.ZoneBounds(); !zoneFrom.IsZero() && zoneFrom.UnixMilli() > from {
+				from = zoneFrom.UnixMilli()
 			}
+			return from
 		}
 		rem := timestampMS % cubeHourMS
 		if rem < 0 {

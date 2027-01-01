@@ -45,7 +45,10 @@ const isValidCustomRangeBounds = (startMs: unknown, endMs: unknown): boolean =>
 
 export const CANONICAL_ANALYTICS_TABS: readonly CanonicalAnalyticsTab[] = [
   'insights',
+  'efficiency',
   'performance',
+  'stability',
+  'sessions',
   'rhythm',
 ];
 
@@ -72,8 +75,12 @@ const CANONICAL_TAB_BY_RAW_KEY: Record<string, CanonicalAnalyticsTab> = {
   apikeys: 'insights',
   credentials: 'insights',
   insights: 'insights',
+  efficiency: 'efficiency',
+  cost: 'efficiency',
   trends: 'performance',
   performance: 'performance',
+  stability: 'stability',
+  sessions: 'sessions',
   heatmap: 'rhythm',
   rhythm: 'rhythm',
 };
@@ -155,7 +162,10 @@ const CACHE_STATUS_VALID: Record<UsageAnalyticsCacheStatus, true> = {
 };
 const TAB_VALID: Record<UsageAnalyticsTab, true> = {
   insights: true,
+  efficiency: true,
   performance: true,
+  stability: true,
+  sessions: true,
   rhythm: true,
 };
 const CUBE_METRIC_VALID: Record<UsageCubeMetricKey, true> = {
@@ -220,7 +230,7 @@ export const USAGE_ANALYTICS_DEFAULT_DISPLAY_STATE: UsageAnalyticsDisplayState =
   heatmapMetric: 'requestCount',
   heatmapScaleMode: 'absolute',
   advancedOpen: false,
-  tpsMode: 'exclude_ttft',
+  tpsMode: 'include_ttft',
   perfDimension: 'model',
   perfView: 'tps',
 };

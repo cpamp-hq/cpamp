@@ -63,6 +63,7 @@ const ALLOWED_NOTIFY_TONES: Record<'info' | 'success' | 'warning' | 'error', tru
 const ALLOWED_NATIVE_TABS: Record<DetailTab, true> = {
   overview: true,
   quota: true,
+  cycles: true,
   models: true,
   config: true,
   diagnostics: true,

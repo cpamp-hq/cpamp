@@ -11,7 +11,14 @@ export const DEFAULT_SWR_GC_TIME_MS = 10 * 60_000;
 const DEFAULT_PREFETCH_COOLDOWN_MS = 2_500;
 const MAX_CACHE_ENTRIES = 120;
 const MAX_COOLDOWN_ENTRIES = 200;
+const MAX_EVICTED_WRITE_BARRIERS = 2048;
 const SCOPE_KEY_SEPARATOR = '\u001f';
+const OPPORTUNISTIC_GC_INTERVAL_MS = 30_000;
+const HEAVY_PREFIX_MAX_ENTRIES: ReadonlyArray<readonly [string, number]> = [
+  ['monitoring-analytics:cube', 4],
+  ['monitoring-analytics:telemetry', 8],
+  ['monitoring-analytics:clients', 8],
+];
 
 export type SwrEntryStatus = 'idle' | 'pending' | 'success' | 'error';
 
@@ -103,11 +110,13 @@ const activeFetches = new Map<number, string>();
 const prefetchCooldowns = new Map<string, PrefetchCooldownRecord>();
 const scopeEpochs = new Map<string, number>();
 const invalidationRules = new Map<string, SwrInvalidationRule>();
+const evictedWriteBarriers = new Map<string, { scopeKey: string; seq: number }>();
 
 let resetEpoch = 0;
 let globalClearEpoch = 0;
 let requestSeq = 0;
 let invalidationSeq = 0;
+let lastOpportunisticPruneAt = 0;
 function toError(raw: unknown): Error {
   if (raw instanceof Error) {
     return raw;
@@ -365,6 +374,10 @@ export function isSwrWriteTokenValid(token: SwrWriteToken): boolean {
   ) {
     return false;
   }
+  const evictedBarrier = evictedWriteBarriers.get(mapKey);
+  if (evictedBarrier && evictedBarrier.seq > token.invalidationSeq) {
+    return false;
+  }
   for (const rule of invalidationRules.values()) {
     if (rule.seq <= token.invalidationSeq) {
       continue;
@@ -410,13 +423,12 @@ export function writeSwrSnapshot<T>(
   entry.updatedAt = now;
   entry.invalidatedAt = -1;
   entry.lastWriteSeq = ++invalidationSeq;
+  evictedWriteBarriers.delete(mapKey);
   entry.epoch = resetEpoch;
   entry.lastTouchedAt = now;
 
   refreshEntrySnapshot(entry as SwrCacheEntry);
-  if (entries.size > MAX_CACHE_ENTRIES) {
-    pruneSwrCache();
-  }
+  enforceSwrCacheBounds(entry.keyPrefix, now);
 
   if (activityChanged) {
     notifyActivity();
@@ -521,9 +533,7 @@ export function fetchSwr<T>(
         entry.epoch = resetEpoch;
         entry.lastTouchedAt = now;
         refreshEntrySnapshot(entry as SwrCacheEntry);
-        if (entries.size > MAX_CACHE_ENTRIES) {
-          pruneSwrCache();
-        }
+        enforceSwrCacheBounds(entry.keyPrefix, now);
         notifyEntry(mapKey);
       }
       return data;
@@ -661,6 +671,7 @@ export function clearSwrCache(scopeKey?: string): void {
     entries.clear();
     prefetchCooldowns.clear();
     invalidationRules.clear();
+    evictedWriteBarriers.clear();
     activeFetches.clear();
   } else {
     scopeEpochs.set(scopeKey, getScopeEpoch(scopeKey) + 1);
@@ -681,6 +692,11 @@ export function clearSwrCache(scopeKey?: string): void {
         prefetchCooldowns.delete(mapKey);
       }
     }
+    for (const [mapKey, barrier] of evictedWriteBarriers) {
+      if (barrier.scopeKey === scopeKey) {
+        evictedWriteBarriers.delete(mapKey);
+      }
+    }
   }
 
   if (activeFetches.size !== prevActiveCount) {
@@ -691,8 +707,74 @@ export function clearSwrCache(scopeKey?: string): void {
   }
 }
 
+function resolveHeavyPrefixLimit(keyPrefix: string): readonly [string, number] | null {
+  for (const rule of HEAVY_PREFIX_MAX_ENTRIES) {
+    if (matchesKeyPrefix(keyPrefix, rule[0])) {
+      return rule;
+    }
+  }
+  return null;
+}
+
+function deleteEvictableEntry(mapKey: string, entry: SwrCacheEntry): void {
+  const barrierSeq = Math.max(entry.lastWriteSeq, entry.invalidationVersion);
+  if (barrierSeq > 0) {
+    const prev = evictedWriteBarriers.get(mapKey);
+    if (!prev || barrierSeq > prev.seq) {
+      evictedWriteBarriers.delete(mapKey);
+      evictedWriteBarriers.set(mapKey, { scopeKey: entry.scopeKey, seq: barrierSeq });
+      if (evictedWriteBarriers.size > MAX_EVICTED_WRITE_BARRIERS) {
+        const oldestKey = evictedWriteBarriers.keys().next().value;
+        if (oldestKey !== undefined) {
+          evictedWriteBarriers.delete(oldestKey);
+        }
+      }
+    }
+  }
+  entries.delete(mapKey);
+}
+
+function enforcePrefixCap(prefix: string, limit: number): void {
+  let count = 0;
+  const evictable: Array<[string, number, SwrCacheEntry]> = [];
+  for (const [mapKey, entry] of entries) {
+    if (!matchesKeyPrefix(entry.keyPrefix, prefix)) {
+      continue;
+    }
+    count += 1;
+    if (entry.inFlightPromise !== null) {
+      continue;
+    }
+    const listeners = entryListeners.get(mapKey);
+    if (listeners && listeners.size > 0) {
+      continue;
+    }
+    evictable.push([mapKey, entry.lastTouchedAt, entry]);
+  }
+  if (count <= limit || evictable.length === 0) {
+    return;
+  }
+  evictable.sort((a, b) => a[1] - b[1]);
+  const overflow = count - limit;
+  for (let i = 0; i < overflow && i < evictable.length; i += 1) {
+    deleteEvictableEntry(evictable[i][0], evictable[i][2]);
+  }
+}
+
+function enforceSwrCacheBounds(keyPrefix: string, now: number): void {
+  const heavyRule = resolveHeavyPrefixLimit(keyPrefix);
+  if (heavyRule) {
+    enforcePrefixCap(heavyRule[0], heavyRule[1]);
+  }
+  if (entries.size > MAX_CACHE_ENTRIES || now - lastOpportunisticPruneAt >= OPPORTUNISTIC_GC_INTERVAL_MS) {
+    lastOpportunisticPruneAt = now;
+    pruneSwrCache();
+  }
+}
+
 export function pruneSwrCache(gcTimeMs: number = DEFAULT_SWR_GC_TIME_MS): void {
   const now = Date.now();
+  lastOpportunisticPruneAt = now;
 
   for (const [mapKey, entry] of entries) {
     if (entry.inFlightPromise !== null) {
@@ -704,12 +786,12 @@ export function pruneSwrCache(gcTimeMs: number = DEFAULT_SWR_GC_TIME_MS): void {
     }
     const ageBase = entry.hasData ? entry.updatedAt : entry.lastTouchedAt;
     if (now - ageBase >= gcTimeMs) {
-      entries.delete(mapKey);
+      deleteEvictableEntry(mapKey, entry);
     }
   }
 
   if (entries.size > MAX_CACHE_ENTRIES) {
-    const evictable: Array<[string, number]> = [];
+    const evictable: Array<[string, number, SwrCacheEntry]> = [];
     for (const [mapKey, entry] of entries) {
       if (entry.inFlightPromise !== null) {
         continue;
@@ -718,12 +800,12 @@ export function pruneSwrCache(gcTimeMs: number = DEFAULT_SWR_GC_TIME_MS): void {
       if (listeners && listeners.size > 0) {
         continue;
       }
-      evictable.push([mapKey, entry.lastTouchedAt]);
+      evictable.push([mapKey, entry.lastTouchedAt, entry]);
     }
     evictable.sort((a, b) => a[1] - b[1]);
     const overflow = entries.size - MAX_CACHE_ENTRIES;
     for (let i = 0; i < overflow && i < evictable.length; i += 1) {
-      entries.delete(evictable[i][0]);
+      deleteEvictableEntry(evictable[i][0], evictable[i][2]);
     }
   }
 

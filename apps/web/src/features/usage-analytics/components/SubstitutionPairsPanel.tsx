@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/EmptyState';
+import { IconChevronRight } from '@/components/ui/icons';
 import type { AnalyticsSubstitutionPair } from '@/services/api/usageService';
 import { formatCompactNumber, UNAVAILABLE_COST_DISPLAY } from '@/utils/usage';
 import {
@@ -16,6 +17,7 @@ import type {
   UsageAnalyticsRangeBounds,
   UsageCredentialDisplayContext,
 } from '../model/types';
+import { AnalyticsEntityIcon } from './AnalyticsEntityIcon';
 import styles from '../UsageAnalyticsPage.module.scss';
 import panelStyles from './PerformancePanels.module.scss';
 export interface SubstitutionPairsPanelProps {
@@ -102,14 +104,33 @@ export function SubstitutionPairsPanel({
     return next;
   };
 
+  if (pairs.length === 0 && missingResponseModelCalls === 0) {
+    return (
+      <section
+        className={`${styles.panelCard} ${panelStyles.calmStripPanel}`}
+        data-testid="substitution-pairs-panel"
+      >
+        <div className={panelStyles.calmStripLead}>
+          <span
+            className={`${panelStyles.trendSummaryDot} ${panelStyles.trendSummaryDotSteady}`}
+            aria-hidden="true"
+          />
+          <h3 className={panelStyles.calmStripTitle}>
+            {t('usage_analytics.telemetry_substitution_title')}
+          </h3>
+          <span className={panelStyles.calmStripText} data-testid="substitution-calm-summary">
+            {t('usage_analytics.telemetry_substitution_calm_ok')}
+          </span>
+        </div>
+      </section>
+    );
+  }
+
   return (
     <section className={styles.panelCard} data-testid="substitution-pairs-panel">
       <div className={styles.panelHeader}>
         <div className={styles.panelTitleGroup}>
           <h3 className={styles.panelTitle}>{t('usage_analytics.telemetry_substitution_title')}</h3>
-          <p className={styles.panelSubtitle}>
-            {t('usage_analytics.telemetry_substitution_subtitle')}
-          </p>
         </div>
         <div className={panelStyles.subControlsRow}>
           {pairs.length > 0 ? (
@@ -144,11 +165,11 @@ export function SubstitutionPairsPanel({
       </div>
 
       {pairs.length === 0 ? (
-        <EmptyState
-          variant="canvas"
-          title={t('usage_analytics.telemetry_substitution_empty_title')}
-          description={t('usage_analytics.telemetry_substitution_empty_description')}
-        />
+        <div className={panelStyles.calmStripPanel}>
+          <span className={panelStyles.calmStripText}>
+            {t('usage_analytics.telemetry_substitution_calm_ok')}
+          </span>
+        </div>
       ) : filteredPairs.length === 0 ? (
         <div data-testid="substitution-no-anomalies">
           <EmptyState
@@ -164,11 +185,9 @@ export function SubstitutionPairsPanel({
               <thead>
                 <tr>
                   <th>{t('usage_analytics.telemetry_col_requested_response')}</th>
-                  <th>{t('usage_analytics.telemetry_col_resolved_model')}</th>
                   <th>{t('usage_analytics.telemetry_col_match_status')}</th>
-                  <th>{t('usage_analytics.col_requests')}</th>
-                  <th>{t('usage_analytics.col_share')}</th>
-                  <th>{t('usage_analytics.col_action')}</th>
+                  <th>{t('usage_analytics.telemetry_col_requests_share')}</th>
+                  <th className={panelStyles.colAction}>{t('usage_analytics.col_action')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -177,16 +196,22 @@ export function SubstitutionPairsPanel({
                   const canDrill = Boolean(
                     !drilldownsDisabled && bounds && canDrillToMonitoring(drillFilters)
                   );
-                  const matchBadgeClass = pair.matches_resolved
-                    ? 'status-pill is-success'
+                  const isUnexpected = !pair.matches_resolved && !pair.is_variant_suffix;
+                  const matchStatusClass = pair.matches_resolved
+                    ? panelStyles.subStatusExpected
                     : pair.is_variant_suffix
-                      ? 'status-pill is-info'
-                      : 'status-pill is-warning';
+                      ? panelStyles.subStatusVariant
+                      : panelStyles.subStatusUnexpected;
                   const matchBadgeLabel = pair.matches_resolved
                     ? t('usage_analytics.telemetry_substitution_expected_alias')
                     : pair.is_variant_suffix
                       ? t('usage_analytics.telemetry_sub_variant_suffix')
                       : t('usage_analytics.telemetry_substitution_mismatch');
+                  const showExpectedSubline =
+                    Boolean(pair.resolved_model) &&
+                    pair.resolved_model !== pair.response_model &&
+                    pair.resolved_model !== '-';
+                  const clampedShare = Math.min(100, Math.max(0, pair.share_pct));
 
                   return (
                     <tr
@@ -194,30 +219,73 @@ export function SubstitutionPairsPanel({
                       data-testid={`substitution-pair-row-${idx}`}
                     >
                       <td>
-                        <span className={styles.telemetrySubstitutionPair}>
-                          <strong>{pair.requested_model || UNAVAILABLE_COST_DISPLAY}</strong>
-                          <span className={styles.telemetryPairArrow} aria-hidden="true">
-                            →
+                        <div className={panelStyles.subPairCell}>
+                          <span className={panelStyles.subPairMain}>
+                            <span className={panelStyles.subPairModelChip}>
+                              <AnalyticsEntityIcon
+                                candidates={[pair.requested_model]}
+                                kind="model"
+                                size={14}
+                                className={panelStyles.entityBrandIcon}
+                              />
+                              <span>{pair.requested_model || UNAVAILABLE_COST_DISPLAY}</span>
+                            </span>
+                            <span className={panelStyles.subPairArrow} aria-hidden="true">
+                              →
+                            </span>
+                            <span className={panelStyles.subPairModelChip}>
+                              <AnalyticsEntityIcon
+                                candidates={[pair.response_model]}
+                                kind="model"
+                                size={14}
+                                className={panelStyles.entityBrandIcon}
+                              />
+                              <span>{pair.response_model || UNAVAILABLE_COST_DISPLAY}</span>
+                            </span>
                           </span>
-                          <strong>{pair.response_model || UNAVAILABLE_COST_DISPLAY}</strong>
-                        </span>
+                          {showExpectedSubline ? (
+                            <span className={panelStyles.subPairExpected}>
+                              {t('usage_analytics.telemetry_sub_expected_target', {
+                                model: pair.resolved_model,
+                              })}
+                            </span>
+                          ) : null}
+                        </div>
                       </td>
-                      <td>{pair.resolved_model || UNAVAILABLE_COST_DISPLAY}</td>
                       <td>
                         <span
-                          className={matchBadgeClass}
+                          className={matchStatusClass}
                           data-testid={`substitution-match-badge-${idx}`}
                         >
                           {matchBadgeLabel}
                         </span>
                       </td>
-                      <td className={styles.numericCell}>{formatCompactNumber(pair.calls)}</td>
-                      <td className={styles.numericCell}>{pair.share_pct.toFixed(1)}%</td>
+                      <td className={styles.numericCell}>
+                        <div className={panelStyles.shareBarCell}>
+                          <div className={panelStyles.shareBarTop}>
+                            <span className={panelStyles.shareBarCount}>
+                              {formatCompactNumber(pair.calls)}
+                            </span>
+                            <span className={panelStyles.shareBarPct}>
+                              {pair.share_pct.toFixed(1)}%
+                            </span>
+                          </div>
+                          <div className={panelStyles.shareBarTrack} aria-hidden="true">
+                            <span
+                              className={
+                                isUnexpected
+                                  ? panelStyles.shareBarFillWarn
+                                  : panelStyles.shareBarFillNeutral
+                              }
+                              style={{ width: `${Math.max(4, clampedShare).toFixed(1)}%` }}
+                            />
+                          </div>
+                        </div>
+                      </td>
                       <td className={panelStyles.colAction}>
-                        <Button
+                        <button
                           type="button"
-                          variant="ghost"
-                          size="xs"
+                          className={panelStyles.matrixDrillTrigger}
                           disabled={!canDrill}
                           aria-label={t('usage_analytics.view_monitoring_details')}
                           title={t('usage_analytics.view_monitoring_details')}
@@ -233,8 +301,9 @@ export function SubstitutionPairsPanel({
                             }
                           }}
                         >
-                          {t('usage_analytics.telemetry_drill_short')}
-                        </Button>
+                          <span>{t('usage_analytics.telemetry_drill_short')}</span>
+                          <IconChevronRight size={13} />
+                        </button>
                       </td>
                     </tr>
                   );

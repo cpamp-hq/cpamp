@@ -22,6 +22,7 @@ type ModelPrice struct {
 	CacheCreation           float64                 `json:"cacheCreation,omitempty"`
 	PromptConfigured        bool                    `json:"promptConfigured,omitempty"`
 	CompletionConfigured    bool                    `json:"completionConfigured,omitempty"`
+	CacheConfigured         bool                    `json:"cacheConfigured,omitempty"`
 	CacheReadConfigured     bool                    `json:"cacheReadConfigured,omitempty"`
 	CacheCreationConfigured bool                    `json:"cacheCreationConfigured,omitempty"`
 	Source                  string                  `json:"source,omitempty"`
@@ -80,6 +81,7 @@ type modelPriceRowWitnessPayload struct {
 	CacheCreation           float64                 `json:"cacheCreation"`
 	PromptConfigured        bool                    `json:"promptConfigured"`
 	CompletionConfigured    bool                    `json:"completionConfigured"`
+	CacheConfigured         bool                    `json:"cacheConfigured"`
 	CacheReadConfigured     bool                    `json:"cacheReadConfigured"`
 	CacheCreationConfigured bool                    `json:"cacheCreationConfigured"`
 	Source                  string                  `json:"source"`
@@ -104,6 +106,7 @@ func ModelPriceRowWitness(price ModelPrice) string {
 		CacheCreation:           price.CacheCreation,
 		PromptConfigured:        price.PromptConfigured,
 		CompletionConfigured:    price.CompletionConfigured,
+		CacheConfigured:         price.CacheConfigured,
 		CacheReadConfigured:     price.CacheReadConfigured,
 		CacheCreationConfigured: price.CacheCreationConfigured,
 		Source:                  source,
@@ -126,6 +129,7 @@ type modelPriceCatalogSnapshotPayload struct {
 	CacheCreation           float64                 `json:"cacheCreation"`
 	PromptConfigured        bool                    `json:"promptConfigured"`
 	CompletionConfigured    bool                    `json:"completionConfigured"`
+	CacheConfigured         bool                    `json:"cacheConfigured"`
 	CacheReadConfigured     bool                    `json:"cacheReadConfigured"`
 	CacheCreationConfigured bool                    `json:"cacheCreationConfigured"`
 	Source                  string                  `json:"source"`
@@ -147,6 +151,7 @@ func ModelPriceCatalogSnapshotDigest(price ModelPrice) string {
 		CacheCreation:           price.CacheCreation,
 		PromptConfigured:        price.PromptConfigured,
 		CompletionConfigured:    price.CompletionConfigured,
+		CacheConfigured:         price.CacheConfigured,
 		CacheReadConfigured:     price.CacheReadConfigured,
 		CacheCreationConfigured: price.CacheCreationConfigured,
 		Source:                  source,

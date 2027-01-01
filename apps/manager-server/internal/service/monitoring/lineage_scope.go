@@ -364,7 +364,15 @@ func (s *Service) buildAnalyticsFilter(ctx context.Context, filter store.Analyti
 		// Let the graph infer a provider only when the file/index is unambiguous.
 		providers = []string{""}
 	}
-	var targets []credentiallineage.ScopeTarget
+	const maxAnalyticsLineageTargets = 2048
+	if len(files) > maxAnalyticsLineageTargets || len(indices) > maxAnalyticsLineageTargets || len(providers) > maxAnalyticsLineageTargets {
+		return filter, nil, ErrAnalyticsQueryLimitExceeded
+	}
+	targetCount := int64(len(files)) * int64(len(indices)) * int64(len(providers))
+	if targetCount > maxAnalyticsLineageTargets {
+		return filter, nil, ErrAnalyticsQueryLimitExceeded
+	}
+	targets := make([]credentiallineage.ScopeTarget, 0, int(targetCount))
 	for _, file := range files {
 		for _, index := range indices {
 			for _, provider := range providers {
@@ -432,6 +440,9 @@ func (s *Service) buildAnalyticsFilter(ctx context.Context, filter store.Analyti
 	// Analytics unions observations, rather than assigning totals to separate owners.
 	scopes := make([]credentiallineage.CredentialHistoryScope, 0, len(targets))
 	for _, target := range targets {
+		if err := ctx.Err(); err != nil {
+			return filter, nil, err
+		}
 		scopes = append(scopes, graph.ResolveScope(target))
 	}
 	hasAuthoritative := false

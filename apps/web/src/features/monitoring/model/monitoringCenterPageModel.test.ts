@@ -36,6 +36,7 @@ import type {
   MonitoringEventRow,
 } from '@/features/monitoring/hooks/useMonitoringData';
 import {
+  parseMonitoringExactTimeRangeFromQuery,
   buildAccountOptions,
   buildAccountOverviewColumns,
   buildPrimarySummaryCards,
@@ -2675,5 +2676,15 @@ describe('monitoringCenterPageModel analytics drilldown isolation', () => {
     expect(fromSourceMarkerDrilldown.selectedStatus).toBe('all');
     expect(fromSourceMarkerDrilldown.selectedAccount).toBe('all');
     expect(fromSourceMarkerDrilldown.searchInput).toBe('');
+
+    // Preserves sub-minute millisecond boundaries for exact segment drilldown
+    const exactSubMinute = parseMonitoringExactTimeRangeFromQuery(
+      '?from_ms=1797755586001&to_ms=1797755611001&source=usage-analytics'
+    );
+    expect(exactSubMinute).toEqual({
+      startMs: 1797755586001,
+      endMs: 1797755611001,
+    });
+    expect(parseMonitoringExactTimeRangeFromQuery('?from_ms=1797755611001&to_ms=1797755586001')).toBeNull();
   });
 });

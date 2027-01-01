@@ -33,6 +33,7 @@ interface DrawerProps {
   /** 桌面端面板宽度，移动端自动转为底部全宽弹层 */
   width?: number | string;
   className?: string;
+  bodyClassName?: string;
   /** 可选的正文滚动容器引用，供需要在内容切换时归零滚动位置的调用方使用。 */
   bodyRef?: Ref<HTMLDivElement>;
   closeLabel?: string;
@@ -52,6 +53,7 @@ export function Drawer({
   footer,
   width = 420,
   className,
+  bodyClassName,
   bodyRef,
   closeLabel,
   closeDisabled = false,
@@ -448,7 +450,7 @@ export function Drawer({
             <IconX size={18} />
           </button>
         </div>
-        <div ref={bodyRef} className={styles.body}>
+        <div ref={bodyRef} className={bodyClassName ? `${styles.body} ${bodyClassName}` : styles.body}>
           {children}
         </div>
         {footer && <div className={styles.footer}>{footer}</div>}

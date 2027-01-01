@@ -770,6 +770,14 @@ export function useMonitoringAnalytics({
       mountedRef.current = false;
       abortControllerRef.current?.abort();
       abortControllerRef.current = null;
+      if (inFlightRequestIdRef.current !== 0) {
+        requestIdRef.current += 1;
+        inFlightRequestIdentityKeyRef.current = '';
+        inFlightRequestIdRef.current = 0;
+        inFlightWriteTokenRef.current = undefined;
+        lastRequestKeyRef.current = '';
+        lastStartedAtRef.current = 0;
+      }
     };
   }, []);
 

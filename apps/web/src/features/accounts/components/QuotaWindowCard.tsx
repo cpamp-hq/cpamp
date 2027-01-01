@@ -54,8 +54,8 @@ interface QuotaWindowCardProps {
   variant?: 'drawer' | 'compact';
   locale?: string;
   nowMs?: number;
+  onOpenHistory?: (window: AccountDetailQuotaWindow) => void;
 }
-
 type MetricTone = 'blue' | 'green' | 'teal' | 'amber';
 
 type WindowWarningReason =
@@ -537,6 +537,7 @@ export const QuotaWindowCard = ({
   variant = 'drawer',
   locale,
   nowMs,
+  onOpenHistory,
 }: QuotaWindowCardProps): JSX.Element => {
   const { t, i18n } = useTranslation();
   const resolvedLocale = locale ?? i18n.language;
@@ -933,6 +934,16 @@ export const QuotaWindowCard = ({
         </div>
       </div>
       <div className={styles.headerAside}>
+        {variant === 'drawer' && onOpenHistory && resolvedMode !== 'other' ? (
+          <button
+            type="button"
+            className={styles.historyActionBtn}
+            onClick={() => onOpenHistory(q)}
+            data-quota-window-history-btn={q.providerWindowId ?? q.key}
+          >
+            {t('quota_history.open_button')}
+          </button>
+        ) : null}
         {isMetricOnly ? (
           <div className={styles.remaining} data-quota-metric-value="true">
             <strong>{q.amountLabel}</strong>

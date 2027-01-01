@@ -9,6 +9,7 @@ import type {
   ClaudeQuotaState,
   CodexQuotaState,
   CredentialScopedQuotaState,
+  GlmQuotaState,
   GenericQuotaState,
   KimiQuotaState,
   XaiQuotaState,
@@ -25,12 +26,14 @@ interface QuotaStoreState {
   antigravityQuota: Record<string, AntigravityQuotaState>;
   claudeQuota: Record<string, ClaudeQuotaState>;
   codexQuota: Record<string, CodexQuotaState>;
+  glmQuota: Record<string, GlmQuotaState>;
   kimiQuota: Record<string, KimiQuotaState>;
   xaiQuota: Record<string, XaiQuotaState>;
   genericQuota: Record<string, GenericQuotaState>;
   setAntigravityQuota: (updater: QuotaUpdater<Record<string, AntigravityQuotaState>>) => void;
   setClaudeQuota: (updater: QuotaUpdater<Record<string, ClaudeQuotaState>>) => void;
   setCodexQuota: (updater: QuotaUpdater<Record<string, CodexQuotaState>>) => void;
+  setGlmQuota: (updater: QuotaUpdater<Record<string, GlmQuotaState>>) => void;
   setKimiQuota: (updater: QuotaUpdater<Record<string, KimiQuotaState>>) => void;
   setXaiQuota: (updater: QuotaUpdater<Record<string, XaiQuotaState>>) => void;
   setGenericQuota: (updater: QuotaUpdater<Record<string, GenericQuotaState>>) => void;
@@ -49,6 +52,7 @@ const emptyQuotaState = {
   antigravityQuota: {},
   claudeQuota: {},
   codexQuota: {},
+  glmQuota: {},
   kimiQuota: {},
   xaiQuota: {},
   genericQuota: {},
@@ -184,6 +188,10 @@ export const useQuotaStore = create<QuotaStoreState>()(
         set((state) => ({
           codexQuota: resolveUpdater(updater, state.codexQuota),
         })),
+      setGlmQuota: (updater) =>
+        set((state) => ({
+          glmQuota: resolveUpdater(updater, state.glmQuota),
+        })),
       setKimiQuota: (updater) =>
         set((state) => ({
           kimiQuota: resolveUpdater(updater, state.kimiQuota),
@@ -226,6 +234,7 @@ export const useQuotaStore = create<QuotaStoreState>()(
         antigravityQuota: filterPersistableAntigravityQuota(state.antigravityQuota),
         claudeQuota: filterPersistableQuotaStates(state.claudeQuota),
         codexQuota: filterPersistableCodexQuota(state.codexQuota),
+        glmQuota: filterPersistableQuotaStates(state.glmQuota),
         kimiQuota: filterPersistableQuotaStates(state.kimiQuota),
         xaiQuota: filterPersistableQuotaStates(state.xaiQuota),
         genericQuota: filterPersistableQuotaStates(state.genericQuota),
@@ -238,6 +247,7 @@ export const useQuotaStore = create<QuotaStoreState>()(
           antigravityQuota: filterPersistableAntigravityQuota(persisted?.antigravityQuota),
           claudeQuota: filterPersistableQuotaStates(persisted?.claudeQuota),
           codexQuota: filterPersistableCodexQuota(persisted?.codexQuota),
+          glmQuota: filterPersistableQuotaStates(persisted?.glmQuota),
           kimiQuota: filterPersistableQuotaStates(persisted?.kimiQuota),
           xaiQuota: filterPersistableQuotaStates(persisted?.xaiQuota),
           genericQuota: filterPersistableQuotaStates(persisted?.genericQuota),

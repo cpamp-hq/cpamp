@@ -956,6 +956,14 @@ export const mergeAccountQuotaSnapshotWindows = (
       !scopedProviderWindowIds.has(definition.providerWindowId)
   );
   const compatibleSnapshots = canonicalSnapshots.filter((snapshot) => {
+    if (
+      options.provider === 'glm' &&
+      isIncompleteModelScopeSnapshot(snapshot) &&
+      canonicalDefinitions.some((definition) =>
+        definition.providerWindowId === snapshot.provider_window_id &&
+        definition.modelScope.kind === 'all' && definition.modelScope.complete === true
+      )
+    ) return false;
     if (snapshot.model_scope_kind.trim().toLowerCase() !== 'all') return true;
     if (options.provider !== 'codex') return true;
     const isKnownScopedLegacy = isCodexKnownScopedProviderWindowId(snapshot.provider_window_id);

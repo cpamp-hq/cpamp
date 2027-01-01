@@ -8,6 +8,7 @@ import type {
   CodexQuotaWindow,
   CodexRateLimitResetCredit,
   CredentialScopedQuotaState,
+  GlmQuotaState,
   KimiQuotaState,
   XaiBillingSummary,
   XaiQuotaState,
@@ -20,6 +21,7 @@ import type {
   AntigravityQuotaData,
   ClaudeQuotaData,
   CodexQuotaData,
+  GlmQuotaData,
   KimiQuotaData,
 } from '@/utils/quota';
 import {
@@ -29,6 +31,7 @@ import {
   fetchClaudeQuota,
   fetchCodexQuota,
   fetchCodexQuotaSummary,
+  fetchGlmQuota,
   fetchKimiQuota,
   fetchXaiQuota,
   filterFreshCodexQuotaWindows,
@@ -59,7 +62,7 @@ import {
   scopeQuotaStateToCredential,
 } from '@/utils/quota/credentialScope';
 
-type QuotaType = 'antigravity' | 'claude' | 'codex' | 'kimi' | 'xai';
+type QuotaType = 'antigravity' | 'claude' | 'codex' | 'kimi' | 'xai' | 'glm';
 
 export interface QuotaFetchContext {
   isCurrent: () => boolean;
@@ -702,6 +705,35 @@ export const CLAUDE_CONFIG: QuotaConfig<ClaudeQuotaState, ClaudeQuotaData> = {
   buildErrorState: (message, status, file) => ({
     status: 'error',
     windows: [],
+    error: message,
+    errorStatus: status,
+    ...buildQuotaCredentialIdentity(file),
+    failedAtMs: Date.now(),
+  }),
+  scopeState: scopeCredentialQuotaState,
+};
+
+export const GLM_CONFIG: QuotaConfig<GlmQuotaState, GlmQuotaData> = {
+  type: 'glm',
+  i18nPrefix: 'glm_quota',
+  fetchQuota: fetchGlmQuota,
+  getStoreKey: getQuotaCredentialStoreKey,
+  buildLoadingState: (file) => ({
+    status: 'loading',
+    rows: [],
+    ...buildQuotaCredentialIdentity(file),
+  }),
+  buildSuccessState: (data, file) => ({
+    status: 'success',
+    plan: data.plan,
+    rows: data.rows,
+    quotaInventoryObserved: data.quotaInventoryObserved,
+    ...buildQuotaCredentialIdentity(file),
+    fetchedAtMs: Date.now(),
+  }),
+  buildErrorState: (message, status, file) => ({
+    status: 'error',
+    rows: [],
     error: message,
     errorStatus: status,
     ...buildQuotaCredentialIdentity(file),

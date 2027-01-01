@@ -13,6 +13,7 @@ import {
   DrawerTabPanel,
 } from '@/components/common/WorkspaceDrawer';
 import { DrawerRecentStatusCard } from '@/components/common/WorkspaceDrawer/DrawerRecentStatusCard';
+import { GlmQuotaPanel } from './GlmQuotaPanel';
 import { Button } from '@/components/ui/Button';
 import {
   IconChartLine,
@@ -823,6 +824,9 @@ export function ProviderOverviewTab({
           </div>
         )}
       </DrawerSectionCard>
+      {row.kind === 'openai' ? (
+        <GlmQuotaPanel provider={row.raw} disabled={actionsDisabled} />
+      ) : null}
     </DrawerTabPanel>
   );
 }

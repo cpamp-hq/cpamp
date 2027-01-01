@@ -15,6 +15,8 @@ import type {
   ClaudeQuotaWindow,
   CodexQuotaState,
   CodexQuotaWindow,
+  GlmQuotaRow,
+  GlmQuotaState,
   GenericQuotaState,
   KimiQuotaState,
   KimiQuotaRow,
@@ -1326,6 +1328,28 @@ const buildAntigravityAccountQuotaWindows = (
     })
   );
 
+const buildGlmAccountQuotaWindows = (rows: GlmQuotaRow[], t: TFunction): AccountQuotaWindow[] =>
+  rows.map((row) => {
+    const limit = row.limit;
+    const remainingPercent =
+      row.remaining != null && limit > 0
+        ? clampRemainingPercent(Math.round((row.remaining / limit) * 100))
+        : null;
+    const rowLabel = row.labelKey
+      ? t(row.labelKey)
+      : (row.label ?? '');
+
+    return {
+      id: row.id,
+      label: rowLabel,
+      remainingPercent,
+      resetLabel: '-',
+      resetAtMs: row.resetAtMs ?? null,
+      resetAccuracy: row.resetAccuracy ?? 'unknown',
+      usageLabel: row.usedPercent != null ? `${row.usedPercent}% used` : null,
+    };
+  });
+
 const buildKimiAccountQuotaWindows = (rows: KimiQuotaRow[], t: TFunction): AccountQuotaWindow[] =>
   rows.map((row) => {
     const limit = row.limit;
@@ -1598,6 +1622,8 @@ const getAccountQuotaEmptyMessage = (provider: MonitoringAccountQuotaProvider, t
       return t('claude_quota.empty_windows');
     case 'kimi':
       return t('kimi_quota.empty_data');
+    case 'glm':
+      return t('glm_quota.empty_windows');
     case 'xai':
       return t('xai_quota.empty_data');
     case 'generic':
@@ -1639,6 +1665,7 @@ export type MonitoringQuotaStores = {
   antigravityQuota: Record<string, AntigravityQuotaState>;
   claudeQuota: Record<string, ClaudeQuotaState>;
   codexQuota: Record<string, CodexQuotaState>;
+  glmQuota: Record<string, GlmQuotaState>;
   kimiQuota: Record<string, KimiQuotaState>;
   xaiQuota: Record<string, XaiQuotaState>;
   genericQuota?: Record<string, GenericQuotaState>;
@@ -1648,6 +1675,7 @@ export type MonitoringProviderQuotaState =
   | AntigravityQuotaState
   | ClaudeQuotaState
   | CodexQuotaState
+  | GlmQuotaState
   | KimiQuotaState
   | XaiQuotaState
   | GenericQuotaState;
@@ -1716,6 +1744,21 @@ export const buildAccountQuotaEntryFromProviderState = (
           ...buildBaseAccountQuotaEntry({ ...target, planType }, t, metaLabels),
           planType,
           windows: buildClaudeAccountQuotaWindows(quota.windows, t),
+        },
+        quota
+      );
+    }
+    case 'glm': {
+      const quota = state as GlmQuotaState;
+      const metaLabels: string[] = [];
+      if (quota.plan) {
+        metaLabels.push(`${t('plans.label')}: ${quota.plan}`);
+      }
+      return applyProviderQuotaStateMetadata(
+        {
+          ...buildBaseAccountQuotaEntry(target, t, metaLabels),
+          planType: quota.plan ?? target.planType,
+          windows: buildGlmAccountQuotaWindows(quota.rows, t),
         },
         quota
       );
@@ -1822,6 +1865,12 @@ export const buildCachedAccountQuotaEntry = (
       return buildAccountQuotaEntryFromProviderState(
         target,
         getCredentialScopedQuotaState(stores.codexQuota, target.file),
+        t
+      );
+    case 'glm':
+      return buildAccountQuotaEntryFromProviderState(
+        target,
+        getCredentialScopedQuotaState(stores.glmQuota, target.file),
         t
       );
     case 'kimi':

@@ -13,6 +13,7 @@ export const NATIVE_QUOTA_PROVIDERS = [
   'antigravity',
   'kimi',
   'xai',
+  'glm',
 ] as const;
 
 export type NativeQuotaProvider = (typeof NATIVE_QUOTA_PROVIDERS)[number];
@@ -23,6 +24,7 @@ const NATIVE_QUOTA_PROVIDER_MAP: Record<string, true> = {
   antigravity: true,
   kimi: true,
   xai: true,
+  glm: true,
 };
 
 export const QUOTA_SNAPSHOT_PROVIDER_PATTERN = /^[a-z0-9][a-z0-9.-]{0,63}$/;

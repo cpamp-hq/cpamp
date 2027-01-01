@@ -1,0 +1,65 @@
+.panel {
+  display: grid;
+  gap: 12px;
+}
+
+.keyBlock {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--app-radius-sm);
+}
+
+.keyHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.keyName {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+
+.plan {
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: var(--app-radius-pill);
+  opacity: 0.85;
+}
+
+.window {
+  display: grid;
+  gap: 4px;
+}
+
+.windowHeader,
+.windowFooter {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.windowFooter {
+  font-size: 11px;
+  opacity: 0.8;
+}
+
+.amount {
+  font-variant-numeric: tabular-nums;
+}
+
+.error {
+  margin: 0;
+  font-size: 12px;
+  color: var(--danger-color);
+}
+
+.muted {
+  margin: 0;
+  font-size: 12px;
+  opacity: 0.7;
+}

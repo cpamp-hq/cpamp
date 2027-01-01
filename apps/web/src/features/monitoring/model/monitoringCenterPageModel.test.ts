@@ -4,6 +4,7 @@ import {
   ANTIGRAVITY_CONFIG,
   CLAUDE_CONFIG,
   CODEX_CONFIG,
+  GLM_CONFIG,
   KIMI_CONFIG,
   XAI_CONFIG,
 } from '@/components/quota';
@@ -11,6 +12,7 @@ import {
   fetchAntigravityQuota,
   fetchClaudeQuota,
   fetchCodexQuota,
+  fetchGlmQuota,
   fetchKimiQuota,
   fetchXaiQuota,
   parseGenericQuotaResponse,
@@ -65,6 +67,7 @@ vi.mock('@/utils/quota', async (importOriginal) => {
     fetchAntigravityQuota: vi.fn(),
     fetchClaudeQuota: vi.fn(),
     fetchCodexQuota: vi.fn(),
+    fetchGlmQuota: vi.fn(),
     fetchKimiQuota: vi.fn(),
     fetchXaiQuota: vi.fn(),
   };
@@ -198,6 +201,15 @@ const buildEntryFromMockedProviderFetch = async (
       );
       break;
     }
+    case 'glm': {
+      const data = await fetchGlmQuota(target.file, translate);
+      entry = buildAccountQuotaEntryFromProviderState(
+        target,
+        GLM_CONFIG.buildSuccessState(data, target.file),
+        translate
+      );
+      break;
+    }
   }
   if (!entry) throw new Error(`No quota entry for ${target.provider}`);
   return entry;
@@ -207,6 +219,7 @@ const emptyQuotaStores = (): MonitoringQuotaStores => ({
   antigravityQuota: {},
   claudeQuota: {},
   codexQuota: {},
+  glmQuota: {},
   kimiQuota: {},
   xaiQuota: {},
 });
@@ -2325,6 +2338,7 @@ describe('monitoringCenterPageModel account quota', () => {
         codexQuota: {},
         kimiQuota: {},
         xaiQuota: {},
+        glmQuota: {},
         genericQuota: {
           [getQuotaCredentialStoreKey(pluginFile)]: {
             authFileKey: getQuotaCredentialStoreKey(pluginFile),
@@ -2416,6 +2430,7 @@ describe('monitoringCenterPageModel account quota', () => {
           codexQuota: {},
           kimiQuota: {},
           xaiQuota: {},
+          glmQuota: {},
           genericQuota: {
             [storeKey]: {
               status: 'success',
@@ -2501,6 +2516,7 @@ describe('monitoringCenterPageModel account quota', () => {
         codexQuota: {},
         kimiQuota: {},
         xaiQuota: {},
+        glmQuota: {},
         genericQuota: {
           [storeKey]: {
             status: 'success',

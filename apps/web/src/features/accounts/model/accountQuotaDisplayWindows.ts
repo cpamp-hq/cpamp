@@ -57,6 +57,7 @@ export type AccountQuotaWindowSource =
   | 'kimi'
   | 'xai'
   | 'generic'
+  | 'glm'
   | 'summary';
 
 export interface AccountQuotaDisplayWindow {

@@ -71,6 +71,13 @@ const USAGE_SERVICE_ERROR_CODES = new Set([
   'usage_archive_delete_unavailable',
   'usage_archive_not_found',
   'usage_archive_unavailable',
+  'usage_storage_diagnostics_invalid_request',
+  'usage_storage_diagnostics_request_too_large',
+  'usage_storage_diagnostics_scan_in_progress',
+  'usage_storage_diagnostics_maintenance_active',
+  'usage_storage_diagnostics_unavailable',
+  'usage_storage_diagnostics_failed',
+  'upgrade_trial_verifying',
   'database_maintenance_active',
   'self_update_active',
   'archive_active',
@@ -563,6 +570,205 @@ export interface UsageMaintenanceStatus {
   hourly_aggregate_coverage?: UsageMaintenanceCoverage;
   storage?: UsageMaintenanceStorage;
   compact_requires_stopped_server: boolean;
+}
+
+export type UsageStorageDiagnosticsStatus =
+  | 'complete'
+  | 'partial'
+  | 'unavailable'
+  | 'timeout'
+  | 'cancelled'
+  | 'failed';
+
+export type UsageStorageFileMetricStatus = 'ok' | 'missing' | 'unavailable' | 'in_memory';
+
+export interface UsageStorageFileSizeMetric {
+  present: boolean;
+  logical_bytes: number | null;
+  allocated_bytes?: number | null;
+  status: UsageStorageFileMetricStatus | string;
+}
+
+export interface UsageStorageSQLiteFiles {
+  status: UsageStorageDiagnosticsStatus | string;
+  allocation_supported: boolean;
+  main_db: UsageStorageFileSizeMetric;
+  wal: UsageStorageFileSizeMetric;
+  shm: UsageStorageFileSizeMetric;
+  total_logical_bytes: number | null;
+  total_allocated_bytes?: number | null;
+  reason_code?: string;
+}
+
+export interface UsageStorageSQLitePages {
+  status: UsageStorageDiagnosticsStatus | string;
+  page_size: number | null;
+  page_count: number | null;
+  freelist_count: number | null;
+  logical_page_bytes: number | null;
+  used_pages: number | null;
+  used_page_bytes: number | null;
+  reusable_free_bytes: number | null;
+  unattributed_page_bytes?: number | null;
+  reason_code?: string;
+}
+
+export type UsageStorageObjectKind =
+  | 'table'
+  | 'index'
+  | 'auto_index'
+  | 'fts_shadow'
+  | 'system_table';
+
+export interface UsageStorageDBStatObject {
+  name: string;
+  kind: UsageStorageObjectKind | string;
+  owner_table: string;
+  category: string;
+  data_role: 'raw' | 'derived' | 'operational' | string;
+  page_count: number;
+  total_bytes: number;
+  payload_bytes?: number | null;
+  unused_bytes?: number | null;
+  max_payload_bytes?: number | null;
+}
+
+export interface UsageStorageDBStatKindSummary {
+  kind: UsageStorageObjectKind | string;
+  object_count: number;
+  page_count: number;
+  total_bytes: number;
+  payload_bytes: number;
+  unused_bytes: number;
+}
+
+export interface UsageStorageDBStatCategorySummary {
+  category: string;
+  data_role: 'raw' | 'derived' | 'operational' | string;
+  object_count: number;
+  page_count: number;
+  total_bytes: number;
+  table_bytes: number;
+  index_bytes: number;
+  auto_index_bytes: number;
+  fts_bytes: number;
+  payload_bytes: number;
+  unused_bytes: number;
+  share_of_attributed_percent?: number | null;
+}
+
+export interface UsageStorageDBStatDataSplit {
+  raw_events_bytes: number;
+  derived_data_bytes: number;
+  other_operational_bytes: number;
+  attributed_total_bytes: number;
+}
+
+export interface UsageStorageDBStatBreakdown {
+  status: UsageStorageDiagnosticsStatus | string;
+  available: boolean;
+  snapshot_consistent?: boolean;
+  reason_code?: string;
+  total_object_count?: number | null;
+  scanned_object_count?: number | null;
+  skipped_object_count: number;
+  truncated: boolean;
+  attributed_pages: number;
+  attributed_bytes: number;
+  payload_bytes: number;
+  unused_bytes: number;
+  data_split?: UsageStorageDBStatDataSplit | null;
+  by_kind: UsageStorageDBStatKindSummary[];
+  categories: UsageStorageDBStatCategorySummary[];
+  objects: UsageStorageDBStatObject[];
+}
+
+export interface UsageStorageArchiveStatusBucket {
+  status: string;
+  run_count: number;
+  file_count: number;
+  logical_bytes: number;
+  allocated_bytes?: number | null;
+}
+
+export interface UsageStorageArchiveFilesBreakdown {
+  status: UsageStorageDiagnosticsStatus | string;
+  reason_code?: string;
+  configured: boolean;
+  directory_exists: boolean;
+  allocation_supported: boolean;
+  managed_file_count: number | null;
+  manifest_file_count: number | null;
+  segment_file_count: number | null;
+  temp_file_count: number | null;
+  other_file_count: number | null;
+  skipped_entry_count: number;
+  truncated: boolean;
+  total_logical_bytes: number | null;
+  total_allocated_bytes?: number | null;
+  temp_logical_bytes: number | null;
+  recorded_run_count: number | null;
+  recorded_deleted_event_count: number | null;
+  recorded_compressed_bytes: number | null;
+  recorded_uncompressed_bytes: number | null;
+  by_status: UsageStorageArchiveStatusBucket[];
+}
+
+export interface UsageStorageTotalsSummary {
+  sqlite_files_logical_bytes: number | null;
+  sqlite_files_allocated_bytes?: number | null;
+  archive_files_logical_bytes: number | null;
+  archive_files_allocated_bytes?: number | null;
+  combined_logical_bytes: number | null;
+  combined_allocated_bytes?: number | null;
+  coverage_scope: 'sqlite_and_archives' | 'sqlite_only' | 'partial' | string;
+  combined_scope_complete: boolean;
+}
+
+export interface UsageStorageDiagnosticNotice {
+  code: string;
+  section: string;
+}
+
+export interface UsageStorageScanScope {
+  sqlite_files_inspected: boolean;
+  sqlite_pages_inspected: boolean;
+  dbstat_inspected: boolean;
+  archives_inspected: boolean;
+  scanned_objects?: number | null;
+  total_objects?: number | null;
+  scanned_archive_files?: number | null;
+}
+
+export interface UsageStorageDiagnosticsReport {
+  scan_id: string;
+  status: UsageStorageDiagnosticsStatus | string;
+  source: 'live' | 'cached' | string;
+  reason_code?: string;
+  started_at_ms: number;
+  completed_at_ms: number;
+  duration_ms: number;
+  scope: UsageStorageScanScope;
+  warnings?: UsageStorageDiagnosticNotice[];
+  sqlite_files: UsageStorageSQLiteFiles;
+  sqlite_pages: UsageStorageSQLitePages;
+  dbstat: UsageStorageDBStatBreakdown;
+  archives: UsageStorageArchiveFilesBreakdown;
+  totals: UsageStorageTotalsSummary;
+}
+
+export interface UsageStorageDiagnosticsEnvelope {
+  supported: boolean;
+  in_progress: boolean;
+  running_scan_id?: string;
+  running_started_at_ms?: number;
+  last_report?: UsageStorageDiagnosticsReport | null;
+}
+
+export interface UsageStorageDiagnosticsCancelResult {
+  cancelled: boolean;
+  in_progress: boolean;
+  scan_id?: string;
 }
 
 export interface CodexInspectionRun {
@@ -1149,6 +1355,7 @@ export interface MonitoringAccountLatestRequest {
   header_error_kind?: string;
   header_error_code?: string;
   header_trace_id?: string;
+  quota_pool?: string;
 }
 
 export interface MonitoringAccountRecentBucket {
@@ -1850,6 +2057,7 @@ export interface ResponseHeaderQuotaWindow {
 export interface ResponseHeaderQuotaMetadata {
   plan_type?: string;
   active_limit?: string;
+  active_limit_conflict?: boolean;
   rate_limit_reached_type?: string;
   summary_window_kind?: string;
   summary_window_source?: string;
@@ -2908,6 +3116,62 @@ export const usageServiceApi = {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
           headers: authHeaders(managementKey),
           signal,
+        }
+      );
+      return response.data;
+    });
+  },
+
+  getStorageDiagnostics: async (
+    base: string,
+    managementKey?: string,
+    signal?: AbortSignal
+  ): Promise<UsageStorageDiagnosticsEnvelope> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.get<UsageStorageDiagnosticsEnvelope>(
+        buildUrl(base, '/v0/management/usage/maintenance/storage-diagnostics'),
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+          signal,
+        }
+      );
+      return response.data;
+    });
+  },
+
+  runStorageDiagnosticsScan: async (
+    base: string,
+    managementKey?: string,
+    signal?: AbortSignal
+  ): Promise<UsageStorageDiagnosticsReport> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.post<UsageStorageDiagnosticsReport>(
+        buildUrl(base, '/v0/management/usage/maintenance/storage-diagnostics/scan'),
+        {},
+        {
+          timeout: 45_000,
+          headers: authHeaders(managementKey),
+          signal,
+        }
+      );
+      return response.data;
+    });
+  },
+
+  cancelStorageDiagnosticsScan: async (
+    base: string,
+    managementKey?: string,
+    scanId?: string
+  ): Promise<UsageStorageDiagnosticsCancelResult> => {
+    const payload = scanId && scanId.trim() ? { scan_id: scanId.trim() } : {};
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.post<UsageStorageDiagnosticsCancelResult>(
+        buildUrl(base, '/v0/management/usage/maintenance/storage-diagnostics/cancel'),
+        payload,
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
         }
       );
       return response.data;

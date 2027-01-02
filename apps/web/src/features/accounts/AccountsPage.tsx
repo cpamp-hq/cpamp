@@ -522,13 +522,22 @@ import { normalizeAuthIndex } from '@/utils/authIndex';
 import { isReservedBuiltInProvider } from '@/utils/providerKeys';
 import { copyToClipboard } from '@/utils/clipboard';
 import {
+  buildObservedCodexQuotaFromHeaderSnapshot,
   buildUsageHeaderSnapshotLookup,
   getHeaderSnapshotErrorCode,
   getHeaderSnapshotErrorKind,
+  getHighConfidenceCodexImageHeaderSnapshotForAuthFile,
   getHighConfidenceUsageHeaderSnapshotForAuthFile,
   hasUsageHeaderQuotaSignal,
   isUsageHeaderQuotaSnapshotExpired,
 } from '@/utils/usageHeaderSnapshots';
+import {
+  CODEX_IMAGE_INVENTORY_SCOPE_KEY,
+  CODEX_MAIN_INVENTORY_SCOPE_KEY,
+  isCodexImageModel,
+  isCodexImageQuotaModelScope,
+  isCodexImageQuotaWindow,
+} from '@/utils/quota/codexQuota';
 import {
   areGenericQuotaBindingsEqual,
   buildQuotaCredentialIdentity,
@@ -651,7 +660,8 @@ const getQuotaWindowScopeIdentity = (
 
 const getMainListQuotaWindowLimit = (
   layoutMode: AccountsLayoutMode,
-  row: AccountRow
+  row: AccountRow,
+  windows?: ReadonlyArray<Parameters<typeof isCodexImageQuotaWindow>[0]>
 ): number => {
   if (row.provider === ANTIGRAVITY_CONFIG.type) {
     if (layoutMode === 'table') return ANTIGRAVITY_MAIN_LIST_QUOTA_WINDOW_LIMIT;
@@ -659,17 +669,23 @@ const getMainListQuotaWindowLimit = (
       ? ANTIGRAVITY_MAIN_LIST_QUOTA_WINDOW_LIMIT
       : 2;
   }
-  if (row.provider === CODEX_CONFIG.type && hasDisplayableCodexCredits(row.quota)) {
-    const scope = resolveCodexCreditsDisplayScope({
-      creditsBalanceScope: row.quota.creditsBalanceScope,
-      creditsBalanceSource: row.quota.creditsBalanceSource,
-      planType: row.quota.planType ?? row.planType,
-    });
-    if (isCodexCreditsAccountConsistent(row.raw, row.quota.creditsBalanceAccountId, scope)) {
-      return layoutMode === 'table' ? 5 : 3;
+  let limit = layoutMode === 'table' ? 4 : 2;
+  if (row.provider === CODEX_CONFIG.type) {
+    if (layoutMode !== 'table' && windows?.some(isCodexImageQuotaWindow)) {
+      limit += 1;
+    }
+    if (hasDisplayableCodexCredits(row.quota)) {
+      const scope = resolveCodexCreditsDisplayScope({
+        creditsBalanceScope: row.quota.creditsBalanceScope,
+        creditsBalanceSource: row.quota.creditsBalanceSource,
+        planType: row.quota.planType ?? row.planType,
+      });
+      if (isCodexCreditsAccountConsistent(row.raw, row.quota.creditsBalanceAccountId, scope)) {
+        limit += 1;
+      }
     }
   }
-  return layoutMode === 'table' ? 4 : 2;
+  return limit;
 };
 
 const getCardQuotaWindowGroups = (
@@ -4520,12 +4536,11 @@ export function AccountsPage() {
       ),
     [credentialEvidenceBoundaries, credentialFileNameCounts]
   );
-  const getFreshCodexHeaderSnapshot = useCallback(
-    (file: AuthFileItem): UsageHeaderSnapshot | undefined => {
-      const headerSnapshot = getHighConfidenceUsageHeaderSnapshotForAuthFile(
-        headerSnapshotLookup,
-        file
-      );
+  const applyCodexHeaderCredentialFences = useCallback(
+    (
+      file: AuthFileItem,
+      headerSnapshot: UsageHeaderSnapshot | undefined
+    ): UsageHeaderSnapshot | undefined => {
       if (isUsageHeaderQuotaSnapshotExpired(headerSnapshot, headerSnapshotGeneratedAtMs)) {
         return undefined;
       }
@@ -4558,7 +4573,15 @@ export function AccountsPage() {
       }
       return headerSnapshot;
     },
-    [getCredentialEvidenceBoundary, headerSnapshotGeneratedAtMs, headerSnapshotLookup]
+    [getCredentialEvidenceBoundary, headerSnapshotGeneratedAtMs]
+  );
+  const getFreshCodexHeaderSnapshot = useCallback(
+    (file: AuthFileItem): UsageHeaderSnapshot | undefined =>
+      applyCodexHeaderCredentialFences(
+        file,
+        getHighConfidenceUsageHeaderSnapshotForAuthFile(headerSnapshotLookup, file)
+      ),
+    [applyCodexHeaderCredentialFences, headerSnapshotLookup]
   );
   const getLatestPositiveRequestAtMs = useCallback(
     (file: AuthFileItem): number | null => {
@@ -4711,6 +4734,29 @@ export function AccountsPage() {
       headerSnapshotGeneratedAtMs,
     ]
   );
+  const getDisplayCodexImageHeaderSnapshot = useCallback(
+    (file: AuthFileItem): UsageHeaderSnapshot | undefined => {
+      const fenced = applyCodexHeaderCredentialFences(
+        file,
+        getHighConfidenceCodexImageHeaderSnapshotForAuthFile(headerSnapshotLookup, file)
+      );
+      if (!fenced) return undefined;
+      const selectionKey = getAuthFileSelectionKey(file);
+      const statusBoundaryAtMs = credentialStatusBoundaries.get(selectionKey)?.headerAtMs ?? 0;
+      if (statusBoundaryAtMs > 0 && fenced.timestamp_ms <= statusBoundaryAtMs) return undefined;
+      const authBoundaryAtMs = Math.max(
+        getCredentialEvidenceBoundary(file).authenticationAtMs,
+        credentialStatusBoundaries.get(selectionKey)?.authenticationAtMs ?? 0
+      );
+      return sanitizeSupersededAuthHeaderSnapshot(fenced, authBoundaryAtMs);
+    },
+    [
+      applyCodexHeaderCredentialFences,
+      credentialStatusBoundaries,
+      getCredentialEvidenceBoundary,
+      headerSnapshotLookup,
+    ]
+  );
   const getFreshCodexHeaderQuota = useCallback(
     (file: AuthFileItem): CodexQuotaState | undefined =>
       buildObservedCodexQuotaState(
@@ -4725,7 +4771,18 @@ export function AccountsPage() {
     (file: AuthFileItem): CodexQuotaState | undefined => {
       if (normalizeAccountProvider(file) !== CODEX_CONFIG.type) return undefined;
       const selectionKey = getAuthFileSelectionKey(file);
+      const primaryHeaderSnapshot = getDisplayCodexHeaderSnapshot(file);
+      const imageHeaderSnapshot = getDisplayCodexImageHeaderSnapshot(file);
       const headerQuota = getFreshCodexHeaderQuota(file);
+      const imageHeaderQuota =
+        imageHeaderSnapshot && imageHeaderSnapshot !== primaryHeaderSnapshot
+          ? buildObservedCodexQuotaState(
+              file,
+              imageHeaderSnapshot,
+              t,
+              headerSnapshotGeneratedAtMs
+            )
+          : undefined;
       const inspection = accountInspectionBySelectionKey.get(selectionKey);
       const inspectionQuota = buildInspectionCodexQuotaState(
         file,
@@ -4744,7 +4801,7 @@ export function AccountsPage() {
       const providerQuota = getActiveCodexQuota(file);
       const credentialRefreshAtMs = readAuthFileCredentialRefreshAtMs(file) ?? 0;
       const datedAuthProofAtMs = getDatedAuthProofAtMs(file);
-      const reconciled = reconcileCodexQuotaEvidence({
+      const baseReconciled = reconcileCodexQuotaEvidence({
         providerQuota,
         headerQuota,
         inspectionQuota,
@@ -4752,6 +4809,15 @@ export function AccountsPage() {
         credentialRefreshAtMs,
         datedAuthProofAtMs,
       });
+      const reconciled = imageHeaderQuota
+        ? reconcileCodexQuotaEvidence({
+            providerQuota: baseReconciled,
+            headerQuota: imageHeaderQuota,
+            authenticationBoundaryAtMs,
+            credentialRefreshAtMs,
+            datedAuthProofAtMs,
+          })
+        : baseReconciled;
       return (
         reconciled ??
         (boundary.localAtMs > 0 ||
@@ -4769,8 +4835,12 @@ export function AccountsPage() {
       credentialStatusBoundaries,
       getActiveCodexQuota,
       getCredentialEvidenceBoundary,
+      getDisplayCodexHeaderSnapshot,
+      getDisplayCodexImageHeaderSnapshot,
       getFreshCodexHeaderQuota,
       getDatedAuthProofAtMs,
+      headerSnapshotGeneratedAtMs,
+      t,
     ]
   );
   const getDisplayCodexResetEvidenceQuota = useCallback(
@@ -4865,7 +4935,10 @@ export function AccountsPage() {
     [baseQuotaStores, getActiveCodexQuota, getCredentialEvidenceBoundary]
   );
   const getCodexHeaderQuotaSnapshotObservation = useCallback(
-    (row: AccountRow): AccountQuotaSnapshotObservationInput | undefined => {
+    (
+      row: AccountRow,
+      overrideSnapshot?: UsageHeaderSnapshot
+    ): AccountQuotaSnapshotObservationInput | undefined => {
       if (row.provider !== CODEX_CONFIG.type) return undefined;
       const activeQuota = getActiveCodexQuota(row.raw);
       if (
@@ -4876,7 +4949,7 @@ export function AccountsPage() {
       ) {
         return undefined;
       }
-      const headerSnapshot = getDisplayCodexHeaderSnapshot(row.raw);
+      const headerSnapshot = overrideSnapshot ?? getDisplayCodexHeaderSnapshot(row.raw);
       if (
         !headerSnapshot ||
         !hasUsageHeaderQuotaSignal(headerSnapshot) ||
@@ -4885,7 +4958,21 @@ export function AccountsPage() {
       ) {
         return undefined;
       }
+      const observedQuota = buildObservedCodexQuotaFromHeaderSnapshot(headerSnapshot);
+      const hasUnprovenImageModel =
+        !observedQuota?.activeLimit &&
+        [
+          headerSnapshot.model,
+          headerSnapshot.analytics_model,
+          headerSnapshot.requested_model,
+          headerSnapshot.resolved_model,
+        ].some((candidate) => isCodexImageModel(candidate));
+      if (observedQuota?.activeLimitConflict || hasUnprovenImageModel) {
+        return undefined;
+      }
+      const imageQuota = isCodexImageQuotaModelScope(observedQuota?.quotaScope.modelScope);
       if (
+        !imageQuota &&
         activeQuota?.status === 'success' &&
         activeQuota.quotaInventoryObserved === true &&
         typeof activeQuota.fetchedAtMs === 'number' &&
@@ -4898,7 +4985,9 @@ export function AccountsPage() {
         source: 'response_header',
         source_observation_id: headerSnapshot.event_hash,
         observed_at_ms: Math.trunc(headerSnapshot.timestamp_ms),
-        inventory_scope_key: 'codex:rate-limits',
+        inventory_scope_key: imageQuota
+          ? CODEX_IMAGE_INVENTORY_SCOPE_KEY
+          : CODEX_MAIN_INVENTORY_SCOPE_KEY,
         inventory_mode: 'partial',
       };
     },
@@ -6124,7 +6213,21 @@ export function AccountsPage() {
             return t('accounts.detail_snapshot_window_rolling_24h');
           }
           if (kind === 'five_hour') return t('accounts.detail_snapshot_window_five_hour');
-          if (kind === 'daily') return t('accounts.detail_snapshot_window_daily');
+          if (kind === 'daily') {
+            if (
+              provider === 'codex' &&
+              isCodexImageQuotaModelScope({
+                kind: snapshot.model_scope_kind,
+                key: snapshot.model_scope_key,
+              })
+            ) {
+              if (snapshot.duration_seconds === 86_400) {
+                return t('codex_quota.image_daily_window');
+              }
+              return snapshot.provider_window_id;
+            }
+            return t('accounts.detail_snapshot_window_daily');
+          }
           if (kind === 'weekly') return t('accounts.detail_snapshot_window_weekly');
           if (kind === 'monthly') return t('accounts.detail_snapshot_window_monthly');
           return snapshot.provider_window_id;
@@ -6266,7 +6369,7 @@ export function AccountsPage() {
       const mainListWindows = selectAccountQuotaMainListWindows(
         row,
         orderedWindows,
-        getMainListQuotaWindowLimit(effectiveLayoutMode, row)
+        getMainListQuotaWindowLimit(effectiveLayoutMode, row, orderedWindows)
       );
       const matched: AccountQuotaWindowDefinition[] = [];
       const seenDefinitions = new Set<AccountQuotaWindowDefinition>();
@@ -6310,7 +6413,7 @@ export function AccountsPage() {
       const mainListWindows = selectAccountQuotaMainListWindows(
         row,
         quotaWindows,
-        getMainListQuotaWindowLimit(effectiveLayoutMode, row)
+        getMainListQuotaWindowLimit(effectiveLayoutMode, row, quotaWindows)
       );
       const existingDefinitions = quotaWindowDefinitionsByRowKey.get(row.selectionKey);
       let definitions: AccountQuotaWindowDefinition[];
@@ -6448,7 +6551,13 @@ export function AccountsPage() {
           return {
             rowKey: row.selectionKey,
             ...(tracksListSnapshots
-              ? { layoutLimit: getMainListQuotaWindowLimit(effectiveLayoutMode, row) }
+              ? {
+                  layoutLimit: getMainListQuotaWindowLimit(
+                    effectiveLayoutMode,
+                    row,
+                    fullDefinitions ?? definitions
+                  ),
+                }
               : {}),
             definitions: definitions.map((def) => ({
               key: def.key,
@@ -7574,22 +7683,44 @@ export function AccountsPage() {
           const apiObservation = getQuotaSnapshotObservation(row);
           if (apiObservation) {
             const apiDefinitions = buildCodexSnapshotDefinitions(row, activeQuota);
-            entries.push(
-              ...buildAccountQuotaSnapshotWriteEntries(
-                [row],
-                new Map([[row.selectionKey, apiDefinitions]]),
-                {
-                  getCodexQuota: () => activeQuota,
-                  getObservation: () => apiObservation,
-                }
-              )
-            );
+            const mainApiDefinitions = apiDefinitions.filter((def) => !isCodexImageQuotaWindow(def));
+            const imageApiDefinitions = apiDefinitions.filter(isCodexImageQuotaWindow);
+            if (mainApiDefinitions.length > 0 || apiObservation.inventory_mode === 'complete') {
+              entries.push(
+                ...buildAccountQuotaSnapshotWriteEntries(
+                  [row],
+                  new Map([[row.selectionKey, mainApiDefinitions]]),
+                  {
+                    getCodexQuota: () => activeQuota,
+                    getObservation: () => apiObservation,
+                  }
+                )
+              );
+            }
+            if (imageApiDefinitions.length > 0) {
+              const imageApiObservation: AccountQuotaSnapshotObservationInput = {
+                ...apiObservation,
+                inventory_scope_key: CODEX_IMAGE_INVENTORY_SCOPE_KEY,
+                inventory_mode: 'partial',
+              };
+              entries.push(
+                ...buildAccountQuotaSnapshotWriteEntries(
+                  [row],
+                  new Map([[row.selectionKey, imageApiDefinitions]]),
+                  {
+                    getCodexQuota: () => activeQuota,
+                    getObservation: () => imageApiObservation,
+                  }
+                )
+              );
+            }
           }
+          const primaryHeaderSnapshot = getDisplayCodexHeaderSnapshot(row.raw);
           const headerObservation = getCodexHeaderQuotaSnapshotObservation(row);
-          if (headerObservation) {
+          if (headerObservation && primaryHeaderSnapshot) {
             const headerQuota = buildObservedCodexQuotaState(
               row.raw,
-              getEffectiveCodexHeaderSnapshot(row.raw),
+              primaryHeaderSnapshot,
               t,
               headerSnapshotGeneratedAtMs
             );
@@ -7604,6 +7735,32 @@ export function AccountsPage() {
                 }
               )
             );
+          }
+          const imageHeaderSnapshot = getDisplayCodexImageHeaderSnapshot(row.raw);
+          const imageHeaderObservation =
+            imageHeaderSnapshot && imageHeaderSnapshot !== primaryHeaderSnapshot
+              ? getCodexHeaderQuotaSnapshotObservation(row, imageHeaderSnapshot)
+              : undefined;
+          if (imageHeaderObservation && imageHeaderSnapshot) {
+            const imageHeaderQuota = buildObservedCodexQuotaState(
+              row.raw,
+              imageHeaderSnapshot,
+              t,
+              headerSnapshotGeneratedAtMs
+            );
+            const imageHeaderDefinitions = buildCodexSnapshotDefinitions(row, imageHeaderQuota);
+            if (imageHeaderDefinitions.length > 0) {
+              entries.push(
+                ...buildAccountQuotaSnapshotWriteEntries(
+                  [row],
+                  new Map([[row.selectionKey, imageHeaderDefinitions]]),
+                  {
+                    getCodexQuota: () => imageHeaderQuota,
+                    getObservation: () => imageHeaderObservation,
+                  }
+                )
+              );
+            }
           }
           rowWriteEntriesByKey.set(row.selectionKey, entries);
         } else {
@@ -8056,7 +8213,8 @@ export function AccountsPage() {
       featureAvailability.managerServiceBase,
       getActiveCodexQuota,
       getCodexHeaderQuotaSnapshotObservation,
-      getEffectiveCodexHeaderSnapshot,
+      getDisplayCodexHeaderSnapshot,
+      getDisplayCodexImageHeaderSnapshot,
       getQuotaSnapshotObservation,
       headerSnapshotGeneratedAtMs,
       managementKey,
@@ -15629,7 +15787,7 @@ export function AccountsPage() {
     const mainListWindows = selectAccountQuotaMainListWindows(
       row,
       quotaWindows,
-      getMainListQuotaWindowLimit(effectiveLayoutMode, row)
+      getMainListQuotaWindowLimit(effectiveLayoutMode, row, quotaWindows)
     );
     const cachedListDefinitions = listQuotaWindowsByRowKey.get(row.selectionKey);
     const listDefinitions =

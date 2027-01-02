@@ -12,11 +12,20 @@ func attachDerivedMaintenance(ctx context.Context, appCtx *app.Context, dbPath s
 	awaitRecovery := middleware.IsProcessSelfUpdateHoldActive()
 	service := derivedmaintenance.New(ctx, derivedmaintenance.Options{
 		DB: appCtx.Store.SQLDB(), DBPath: dbPath, Collector: appCtx.Collector,
-		ArchiveActive: appCtx.UsageService.ArchiveConflictsWithDatabaseMaintenance,
-		AwaitRecovery: awaitRecovery, StartupDelay: derivedmaintenance.DefaultStartupDelay,
+		ArchiveActive:       appCtx.UsageService.ArchiveConflictsWithDatabaseMaintenance,
+		OnStart:             appCtx.UsageService.PreemptStorageDiagnosticsForMaintenance,
+		AwaitRecovery:       awaitRecovery, StartupDelay: derivedmaintenance.DefaultStartupDelay,
 		RequireStartupReady: true,
 	})
 	appCtx.DerivedMaintenance = service
+	if appCtx.UsageService != nil {
+		appCtx.UsageService.SetStorageDiagnosticsMaintenanceCheck(func(_ context.Context) (bool, string, error) {
+			if service.Active() {
+				return true, "derived_maintenance_active", nil
+			}
+			return false, "", nil
+		})
+	}
 	if awaitRecovery && appCtx.UpdateCheckService != nil {
 		appCtx.UpdateCheckService.WithActivationSettledHook(service.RecoverySettled)
 	}

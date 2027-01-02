@@ -57,7 +57,9 @@ func newArchiveJobRunner(service *Service) *archiveJobRunner {
 // durable stage and lock state, including stages left by an earlier process.
 func (s *Service) ArchiveConflictsWithDatabaseMaintenance(ctx context.Context) (bool, error) {
 	if s.archiveJobs != nil {
-		s.archiveJobs.mu.Lock()
+		if !s.archiveJobs.mu.TryLock() {
+			return true, nil
+		}
 		active := len(s.archiveJobs.inFlight) != 0
 		s.archiveJobs.mu.Unlock()
 		if active {
@@ -403,6 +405,9 @@ func (r *archiveJobRunner) runAvailable(ctx context.Context) {
 			if !found {
 				return false
 			}
+			// Preempt any in-flight read-only diagnostics AFTER claimNext has
+			// published r.inFlight[key], eliminating any admission overlap gap.
+			r.service.PreemptStorageDiagnosticsForMaintenance()
 			status, runErr := r.service.executeArchiveStage(ctx, run.ID, key.stage)
 			retry := runErr != nil && ctx.Err() == nil && r.shouldRetry(key, runErr)
 			clearRequest := !retry && (runErr == nil || ctx.Err() == nil)

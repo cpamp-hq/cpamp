@@ -43,6 +43,8 @@ type Service struct {
 	archive                *archiveManager
 	archiveJobs            *archiveJobRunner
 	repairMu               sync.Mutex
+	storageDiagInitMu      sync.Mutex
+	storageDiagnostics     *storageDiagnosticsManager
 }
 
 const importBatchSize = 256
@@ -56,7 +58,10 @@ func WithImportSessions(config ImportSessionConfig) Option {
 }
 
 func New(store *store.Store, options ...Option) *Service {
-	service := &Service{store: store}
+	service := &Service{
+		store:              store,
+		storageDiagnostics: newStorageDiagnosticsManager(StorageDiagnosticsConfig{}),
+	}
 	for _, option := range options {
 		option(service)
 	}

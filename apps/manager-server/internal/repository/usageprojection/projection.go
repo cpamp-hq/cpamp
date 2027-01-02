@@ -10,6 +10,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/codexquota"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usageidentity"
 )
 
@@ -144,6 +145,10 @@ func SearchIndexLikePattern(query string) (string, bool) {
 }
 
 func SnapshotKeyExpression(prefix string) string {
+	return BaseSnapshotKeyExpression(prefix) + codexHeaderPoolKeySuffixSQL(prefix)
+}
+
+func BaseSnapshotKeyExpression(prefix string) string {
 	column := func(name string) string { return prefix + name }
 	return fmt.Sprintf(`case
 	when coalesce(%[1]s, '') <> '' and coalesce(%[2]s, '') <> '' then coalesce(%[1]s, '') || '::' || coalesce(%[2]s, '')
@@ -159,6 +164,11 @@ end`,
 		column("source_hash"),
 		column("event_hash"),
 	)
+}
+
+func codexHeaderPoolKeySuffixSQL(prefix string) string {
+	provider := "lower(trim(coalesce(nullif(" + prefix + "auth_provider_snapshot, ''), " + prefix + "provider, '')))"
+	return " || case when " + provider + " = 'codex' and " + codexquota.QuotaPoolAttributionSQLExpr(strings.TrimSuffix(prefix, ".")) + " = 'imagegen_premium' then '|pool:imagegen' else '' end"
 }
 
 func UpsertEventRange(ctx context.Context, tx *sql.Tx, afterID, throughID, nowMS int64) error {
@@ -289,6 +299,7 @@ func UpsertHeaderRange(ctx context.Context, tx *sql.Tx, afterID, throughID, nowM
 	}
 	return upsertHeaders(ctx, tx, "id > ? and id <= ?", []any{afterID, throughID}, nowMS)
 }
+
 
 func UpsertHeaderIDs(ctx context.Context, tx *sql.Tx, eventIDs []int64, nowMS int64) error {
 	if len(eventIDs) == 0 {

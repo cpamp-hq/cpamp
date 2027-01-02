@@ -5,6 +5,7 @@ import type {
   UsageImportSession,
   UsageImportSessionStatus,
   UsageMaintenanceCoverage,
+  UsageStorageDBStatObject,
 } from '@/services/api/usageService';
 
 export const retentionPresetDays = [7, 30, 90] as const;
@@ -462,4 +463,79 @@ export const actionRequiresMigrationReady = (
 export const parseUsageMaintenanceTab = (raw: string | null): UsageMaintenanceTab => {
   if (raw === 'transfer' || raw === 'account-links' || raw === 'diagnostics') return raw;
   return 'archives';
+};
+
+export const resolveKnownNonNegativeNumber = (
+  ...candidates: Array<number | null | undefined>
+): number | null => {
+  for (const candidate of candidates) {
+    if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate >= 0) {
+      return candidate;
+    }
+  }
+  return null;
+};
+
+export const formatKnownBytes = (
+  bytes: number | null | undefined,
+  formatSize: (value: number) => string,
+  unknownLabel = '—'
+): string => {
+  const known = resolveKnownNonNegativeNumber(bytes);
+  return known === null ? unknownLabel : formatSize(known);
+};
+
+export type StorageObjectSortField =
+  | 'total_bytes'
+  | 'page_count'
+  | 'payload_bytes'
+  | 'unused_bytes'
+  | 'name';
+
+export type StorageObjectSortDirection = 'asc' | 'desc';
+
+export type StorageObjectKindFilter =
+  | 'all'
+  | 'table'
+  | 'index'
+  | 'auto_index'
+  | 'fts_shadow'
+  | 'system_table';
+
+export const sortAndFilterStorageObjects = (
+  objects: UsageStorageDBStatObject[],
+  kindFilter: StorageObjectKindFilter,
+  categoryFilter: string | null,
+  sortField: StorageObjectSortField,
+  sortDir: StorageObjectSortDirection
+): UsageStorageDBStatObject[] => {
+  const filtered = objects.filter((item) => {
+    if (kindFilter !== 'all' && item.kind !== kindFilter) return false;
+    if (categoryFilter && item.category !== categoryFilter) return false;
+    return true;
+  });
+  const direction = sortDir === 'asc' ? 1 : -1;
+  return [...filtered].sort((left, right) => {
+    if (sortField === 'name') {
+      return left.name.localeCompare(right.name) * direction;
+    }
+    const leftVal =
+      sortField === 'total_bytes'
+        ? left.total_bytes
+        : sortField === 'page_count'
+          ? left.page_count
+          : sortField === 'payload_bytes'
+            ? (left.payload_bytes ?? -1)
+            : (left.unused_bytes ?? -1);
+    const rightVal =
+      sortField === 'total_bytes'
+        ? right.total_bytes
+        : sortField === 'page_count'
+          ? right.page_count
+          : sortField === 'payload_bytes'
+            ? (right.payload_bytes ?? -1)
+            : (right.unused_bytes ?? -1);
+    if (leftVal !== rightVal) return (leftVal - rightVal) * direction;
+    return left.name.localeCompare(right.name);
+  });
 };

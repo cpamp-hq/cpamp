@@ -133,9 +133,19 @@ type ResponseHeaderDerived struct {
 const (
 	maxResponseHeaderMetadataValueBytes = 1024
 	codexActiveLimitHeaderKey           = "x-codex-active-limit"
+	CodexMainActiveLimit                = "premium"
 	CodexImageGenActiveLimit            = "imagegen_premium"
 	maxCodexActiveLimitRawJSONDepth     = 4
 )
+
+// IsCodexMainActiveLimit reports whether value explicitly identifies
+// Codex's main text quota pool (X-Codex-Active-Limit: premium).
+func IsCodexMainActiveLimit(value string) bool {
+	if strings.ContainsFunc(value, unicode.IsControl) {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(value), CodexMainActiveLimit)
+}
 
 // IsCodexImageGenActiveLimit reports whether value explicitly identifies
 // Codex's image generation quota pool (X-Codex-Active-Limit: imagegen_premium).
@@ -144,6 +154,58 @@ func IsCodexImageGenActiveLimit(value string) bool {
 		return false
 	}
 	return strings.EqualFold(strings.TrimSpace(value), CodexImageGenActiveLimit)
+}
+
+// ResolveCodexEventActiveLimit reconciles X-Codex-Active-Limit across structured
+// metadata, persisted response_metadata_json, and raw_json using the same
+// fail-closed conflict semantics established in #1666.
+func ResolveCodexEventActiveLimit(event Event) (string, bool) {
+	resolved := ""
+	conflict := false
+	observe := func(limit string, sourceConflict bool) {
+		if conflict {
+			return
+		}
+		if sourceConflict {
+			resolved = ""
+			conflict = true
+			return
+		}
+		if strings.ContainsFunc(limit, unicode.IsControl) {
+			resolved = ""
+			conflict = true
+			return
+		}
+		trimmed := strings.TrimSpace(limit)
+		if trimmed == "" {
+			return
+		}
+		if resolved != "" && !strings.EqualFold(resolved, trimmed) {
+			resolved = ""
+			conflict = true
+			return
+		}
+		resolved = trimmed
+	}
+
+	if event.ResponseMetadata != nil && event.ResponseMetadata.Quota != nil {
+		observe(event.ResponseMetadata.Quota.ActiveLimit, event.ResponseMetadata.Quota.ActiveLimitConflict)
+	}
+	if trimmedMeta := strings.TrimSpace(event.ResponseMetadataJSON); trimmedMeta != "" {
+		if !json.Valid([]byte(trimmedMeta)) {
+			return "", true
+		}
+		limit, sourceConflict := CodexActiveLimitFromMetadataJSON(trimmedMeta)
+		observe(limit, sourceConflict)
+	}
+	if trimmedRaw := strings.TrimSpace(event.RawJSON); trimmedRaw != "" {
+		if !json.Valid([]byte(trimmedRaw)) {
+			return "", true
+		}
+		limit, sourceConflict := CodexActiveLimitFromRawJSON(trimmedRaw)
+		observe(limit, sourceConflict)
+	}
+	return resolved, conflict
 }
 
 var traceparentPattern = regexp.MustCompile(`^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$`)
@@ -1469,12 +1531,12 @@ func resolveActiveLimitSources(sources ...activeLimitSource) (string, bool) {
 		if src.conflict {
 			return "", true
 		}
+		if strings.ContainsFunc(src.value, unicode.IsControl) {
+			return "", true
+		}
 		trimmed := strings.TrimSpace(src.value)
 		if trimmed == "" {
 			continue
-		}
-		if strings.ContainsFunc(src.value, unicode.IsControl) {
-			return "", true
 		}
 		normalized := normalizeHeaderValue(trimmed)
 		if normalized == "" || normalized != trimmed {

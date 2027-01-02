@@ -25,6 +25,7 @@ import { formatUsd } from '@/utils/usage';
 import { getEffectiveAccountInspectionAction } from './accountCredentialEvidence';
 import type { PluginProviderBrand } from '@/stores/usePluginCatalogStore';
 import { isReservedBuiltInProvider } from '@/utils/providerKeys';
+import { isCodexImageQuotaWindow } from '@/utils/quota/codexQuota';
 
 export type AccountsView = 'accounts' | 'health' | 'oauth';
 export type DetailTab = 'overview' | 'quota' | 'config' | 'models' | 'diagnostics';
@@ -579,7 +580,7 @@ const selectXaiQuotaListFallbackWindows = (
   return [billing, payg].filter((window): window is AccountQuotaDisplayWindow => Boolean(window));
 };
 
-const isCodexQuotaListCandidate = (window: AccountQuotaDisplayWindow): boolean =>
+const isCodexMainQuotaListCandidate = (window: AccountQuotaDisplayWindow): boolean =>
   !isModelScopedAccountQuotaWindow(window) &&
   (window.kind === 'five_hour' ||
     window.kind === 'weekly' ||
@@ -592,7 +593,14 @@ const isCodexQuotaListCandidate = (window: AccountQuotaDisplayWindow): boolean =
 const selectCodexQuotaListWindows = (
   quotaWindows: AccountQuotaDisplayWindow[]
 ): AccountQuotaDisplayWindow[] => {
-  return quotaWindows.filter(isCodexQuotaListCandidate);
+  const mainWindows = quotaWindows.filter(isCodexMainQuotaListCandidate);
+  const imageWindows = quotaWindows.filter(
+    (window) =>
+      !isCodexMainQuotaListCandidate(window) &&
+      window.source === 'codex' &&
+      isCodexImageQuotaWindow(window)
+  );
+  return imageWindows.length > 0 ? [...mainWindows, ...imageWindows] : mainWindows;
 };
 
 const selectKimiQuotaListWindows = (
@@ -698,6 +706,47 @@ export const getQuotaWindowReadableLabel = (
   window: AccountQuotaDisplayWindow,
   t?: TFunction
 ): string => {
+  if (window.source === 'codex' && isCodexImageQuotaWindow(window)) {
+    const isExactDaily = window.kind === 'daily' && window.limitWindowSeconds === 86_400;
+    if (isExactDaily) {
+      return t ? t('codex_quota.image_daily_window') : 'Image generation quota (24h)';
+    }
+    const explicitLabel = window.label.trim();
+    if (explicitLabel) {
+      return explicitLabel;
+    }
+    if (typeof window.limitWindowSeconds === 'number' && window.limitWindowSeconds > 0) {
+      const totalSeconds = Math.trunc(window.limitWindowSeconds);
+      if (totalSeconds % 86_400 === 0) {
+        return `${totalSeconds / 86_400}d`;
+      }
+      if (totalSeconds % 3600 === 0) {
+        return `${totalSeconds / 3600}h`;
+      }
+      if (totalSeconds >= 3600) {
+        const wholeHours = Math.floor(totalSeconds / 3600);
+        const remMinutes = Math.floor((totalSeconds % 3600) / 60);
+        const remSeconds = totalSeconds % 60;
+        if (remMinutes > 0 && remSeconds > 0) {
+          return `${wholeHours}h ${remMinutes}m ${remSeconds}s`;
+        }
+        if (remMinutes > 0) {
+          return `${wholeHours}h ${remMinutes}m`;
+        }
+        if (remSeconds > 0) {
+          return `${wholeHours}h ${remSeconds}s`;
+        }
+        return `${wholeHours}h`;
+      }
+      const wholeMinutes = Math.floor(totalSeconds / 60);
+      const remSeconds = totalSeconds % 60;
+      if (wholeMinutes > 0) {
+        return remSeconds > 0 ? `${wholeMinutes}m ${remSeconds}s` : `${wholeMinutes}m`;
+      }
+      return `${totalSeconds}s`;
+    }
+    return window.key;
+  }
   let baseLabel: string;
   switch (window.kind) {
     case 'five_hour':
@@ -853,10 +902,21 @@ export const selectAccountQuotaMainListWindows = (
   const indexed = candidates.map((w, index) => ({
     w,
     index,
+    tier:
+      row.provider === 'codex' && w.source === 'codex'
+        ? w.kind === 'billing' && isCodexLiveOnlyQuotaWindowId(w.key)
+          ? 2
+          : isCodexImageQuotaWindow(w)
+            ? 1
+            : 0
+        : 0,
     duration: resolveWindowDurationSeconds(w),
   }));
 
   indexed.sort((a, b) => {
+    if (a.tier !== b.tier) {
+      return a.tier - b.tier;
+    }
     if (a.duration !== b.duration) {
       return a.duration - b.duration;
     }

@@ -19,6 +19,15 @@ import {
 import type { AccountQuotaSnapshotWindow } from '@/services/api/usageService';
 import type { UsageHeaderSnapshot } from '@/services/api/usageService';
 import { getAuthFileSelectionKey } from '@/features/authFiles/model/credentialStatus';
+import { isAccountQuotaLimitErrorText } from '@/features/accounts/model/accountHealthEvidence';
+
+const isScopedQuotaLimitError = (
+  errorKind: string | undefined,
+  errorCode: string | undefined
+): boolean => {
+  const combined = [errorKind, errorCode].filter(Boolean).join(' ');
+  return combined.length > 0 && isAccountQuotaLimitErrorText(combined);
+};
 import {
   buildObservedCodexQuotaFromHeaderSnapshot,
   getHeaderSnapshotErrorCode,
@@ -32,6 +41,8 @@ import {
   getScopedGenericQuotaState,
 } from '@/utils/quota/credentialScope';
 import {
+  isCodexImageQuotaLimit,
+  isCodexImageQuotaModelScope,
   isCodexMainQuotaModelScope,
   isCodexMainQuotaWindow,
 } from '@/utils/quota/codexQuota';
@@ -930,12 +941,19 @@ const quotaFromXaiBilling = (
 };
 
 const quotaObservationFields = (quota: CodexQuotaState): AccountQuotaObservationFields => {
+  const isScopedImagePoolObservation =
+    isCodexImageQuotaModelScope(quota.observedModelScope) ||
+    isCodexImageQuotaLimit(quota.activeLimit);
   const scopedHeaderObservation =
     quota.observedFromUsageHeaders === true &&
     (quota.observedModelScope === undefined ||
       !isCodexMainQuotaModelScope(quota.observedModelScope));
   const hasProviderSnapshot = quota.fetchedAtMs !== undefined;
-  const suppressAccountFields = scopedHeaderObservation && !hasProviderSnapshot;
+  const suppressAccountFields =
+    (scopedHeaderObservation && !hasProviderSnapshot) || isScopedImagePoolObservation;
+  const suppressScopedQuotaError =
+    (scopedHeaderObservation || isScopedImagePoolObservation) &&
+    isScopedQuotaLimitError(quota.observedErrorKind, quota.observedErrorCode);
   return {
     source: scopedHeaderObservation
       ? hasProviderSnapshot
@@ -949,8 +967,8 @@ const quotaObservationFields = (quota: CodexQuotaState): AccountQuotaObservation
     observedQuotaAtMs:
       quota.observedFromUsageHeaders && !scopedHeaderObservation ? quota.observedAtMs : undefined,
     observedTraceId: quota.observedTraceId,
-    observedErrorKind: quota.observedErrorKind,
-    observedErrorCode: quota.observedErrorCode,
+    observedErrorKind: suppressScopedQuotaError ? undefined : quota.observedErrorKind,
+    observedErrorCode: suppressScopedQuotaError ? undefined : quota.observedErrorCode,
     activeLimit: suppressAccountFields ? undefined : quota.activeLimit,
     creditsBalance: suppressAccountFields ? undefined : quota.creditsBalance,
     creditsBalanceScope: suppressAccountFields ? undefined : quota.creditsBalanceScope,
@@ -989,13 +1007,19 @@ const quotaObservationFieldsFromSnapshot = (
   const observedQuota = buildObservedCodexQuotaFromHeaderSnapshot(snapshot);
   const accountQuotaObservation =
     observedQuota !== null && isCodexMainQuotaModelScope(observedQuota.quotaScope.modelScope);
+  const observedErrorKind = getHeaderSnapshotErrorKind(snapshot) || undefined;
+  const observedErrorCode = getHeaderSnapshotErrorCode(snapshot) || undefined;
+  const suppressScopedQuotaError =
+    observedQuota !== null &&
+    !accountQuotaObservation &&
+    isScopedQuotaLimitError(observedErrorKind, observedErrorCode);
   return {
     source: observedQuota === null || accountQuotaObservation ? 'observed-header' : undefined,
     observedAtMs: snapshot?.timestamp_ms,
     observedQuotaAtMs: accountQuotaObservation ? snapshot?.timestamp_ms : undefined,
     observedTraceId: getHeaderSnapshotTraceId(snapshot) || undefined,
-    observedErrorKind: getHeaderSnapshotErrorKind(snapshot) || undefined,
-    observedErrorCode: getHeaderSnapshotErrorCode(snapshot) || undefined,
+    observedErrorKind: suppressScopedQuotaError ? undefined : observedErrorKind,
+    observedErrorCode: suppressScopedQuotaError ? undefined : observedErrorCode,
     activeLimit: accountQuotaObservation ? (observedQuota?.activeLimit ?? undefined) : undefined,
     ...(() => {
       if (!accountQuotaObservation) {
@@ -1435,13 +1459,11 @@ export const resolveAccountQuota = (
       );
     }
     if (quota.status === 'error') {
-      if (quota.windows.length > 0) {
+      const mainWindows = codexMainQuotaWindows(quota);
+      if (mainWindows.length > 0) {
         return mergeQuotaObservationFields(
           {
-            ...quotaFromUsedWindows(
-              codexMainQuotaWindows(quota),
-              quota.planType ?? observedPlanType
-            ),
+            ...quotaFromUsedWindows(mainWindows, quota.planType ?? observedPlanType),
             error: quota.error,
             errorStatus: quota.errorStatus,
             fetchedAtMs: quota.fetchedAtMs,

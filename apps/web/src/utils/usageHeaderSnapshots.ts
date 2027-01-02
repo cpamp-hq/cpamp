@@ -9,6 +9,8 @@ import type {
 import type { AuthFileItem, CodexUsagePayload, CodexUsageWindow } from '@/types';
 import { normalizeAuthIndex } from '@/utils/authIndex';
 import {
+  classifyCodexActiveLimit,
+  isCodexImageQuotaModelScope,
   resolveCodexUsageQuotaScope,
   type CodexQuotaScopeResolution,
 } from '@/utils/quota/codexQuota';
@@ -19,6 +21,7 @@ export type UsageHeaderSnapshotLookup = {
   byAuthIndex: Map<string, UsageHeaderSnapshot>;
   byAccount: Map<string, UsageHeaderSnapshot>;
   bySource: Map<string, UsageHeaderSnapshot>;
+  imagePool?: UsageHeaderSnapshotLookup;
 };
 
 export type UsageHeaderSnapshotMatchConfidence = 'none' | 'low' | 'high';
@@ -135,30 +138,58 @@ const matchOf = (
   confidence: UsageHeaderSnapshotMatchConfidence
 ): UsageHeaderSnapshotMatch => (snapshot ? { snapshot, confidence } : { confidence: 'none' });
 
+const createEmptyHeaderSnapshotLookup = (): UsageHeaderSnapshotLookup => ({
+  byFileName: new Map(),
+  byFileAuthIndex: new Map(),
+  byAuthIndex: new Map(),
+  byAccount: new Map(),
+  bySource: new Map(),
+});
+
+const indexHeaderSnapshot = (lookup: UsageHeaderSnapshotLookup, snapshot: UsageHeaderSnapshot) => {
+  const fileName = readString(snapshot.auth_file_snapshot);
+  const authIndex = normalizeAuthIndex(snapshot.auth_index);
+  const account = readString(snapshot.account_snapshot);
+  const source = readString(snapshot.source);
+
+  setNewest(lookup.byFileName, normalizeKey(fileName), snapshot);
+  setNewest(lookup.byFileAuthIndex, fileAuthKey(fileName, authIndex ?? ''), snapshot);
+  setNewest(lookup.byAuthIndex, normalizeKey(authIndex), snapshot);
+  setNewest(lookup.byAccount, normalizeKey(account), snapshot);
+  setNewest(lookup.bySource, normalizeKey(source), snapshot);
+};
+
+export const isCodexImageQuotaHeaderSnapshot = (
+  snapshot: UsageHeaderSnapshot | null | undefined
+): boolean => {
+  if (!snapshot) return false;
+  const observed = buildObservedCodexQuotaFromHeaderSnapshot(snapshot);
+  return (
+    observed !== null &&
+    !observed.activeLimitConflict &&
+    isCodexImageQuotaModelScope(observed.quotaScope.modelScope)
+  );
+};
+
 export const buildUsageHeaderSnapshotLookup = (
   snapshots: UsageHeaderSnapshot[] = []
 ): UsageHeaderSnapshotLookup => {
-  const lookup: UsageHeaderSnapshotLookup = {
-    byFileName: new Map(),
-    byFileAuthIndex: new Map(),
-    byAuthIndex: new Map(),
-    byAccount: new Map(),
-    bySource: new Map(),
-  };
+  const lookup = createEmptyHeaderSnapshotLookup();
+  const imagePool = createEmptyHeaderSnapshotLookup();
+  let hasImagePool = false;
 
   snapshots.forEach((snapshot) => {
-    const fileName = readString(snapshot.auth_file_snapshot);
-    const authIndex = normalizeAuthIndex(snapshot.auth_index);
-    const account = readString(snapshot.account_snapshot);
-    const source = readString(snapshot.source);
-
-    setNewest(lookup.byFileName, normalizeKey(fileName), snapshot);
-    setNewest(lookup.byFileAuthIndex, fileAuthKey(fileName, authIndex ?? ''), snapshot);
-    setNewest(lookup.byAuthIndex, normalizeKey(authIndex), snapshot);
-    setNewest(lookup.byAccount, normalizeKey(account), snapshot);
-    setNewest(lookup.bySource, normalizeKey(source), snapshot);
+    if (isCodexImageQuotaHeaderSnapshot(snapshot)) {
+      hasImagePool = true;
+      indexHeaderSnapshot(imagePool, snapshot);
+      return;
+    }
+    indexHeaderSnapshot(lookup, snapshot);
   });
 
+  if (hasImagePool) {
+    lookup.imagePool = imagePool;
+  }
   return lookup;
 };
 
@@ -212,6 +243,19 @@ export const getUsageHeaderSnapshotForAuthFile = (
     account: file.account ?? file.email ?? file.label,
   });
 
+export const getHighConfidenceCodexImageHeaderSnapshotForAuthFile = (
+  lookup: UsageHeaderSnapshotLookup | undefined,
+  file: AuthFileItem
+): UsageHeaderSnapshot | undefined => {
+  if (!lookup?.imagePool) return undefined;
+  const match = getUsageHeaderSnapshotMatchForIdentity(lookup.imagePool, {
+    fileName: file.name,
+    authIndex: file['auth_index'] ?? file.authIndex,
+    account: file.account ?? file.email ?? file.label,
+  });
+  return match.confidence === 'high' ? match.snapshot : undefined;
+};
+
 export const getHighConfidenceUsageHeaderSnapshotForAuthFile = (
   lookup: UsageHeaderSnapshotLookup | undefined,
   file: AuthFileItem
@@ -221,7 +265,10 @@ export const getHighConfidenceUsageHeaderSnapshotForAuthFile = (
     authIndex: file['auth_index'] ?? file.authIndex,
     account: file.account ?? file.email ?? file.label,
   });
-  return match.confidence === 'high' ? match.snapshot : undefined;
+  if (match.confidence === 'high' && match.snapshot) {
+    return match.snapshot;
+  }
+  return getHighConfidenceCodexImageHeaderSnapshotForAuthFile(lookup, file);
 };
 
 export const getHeaderSnapshotPlanType = (
@@ -483,6 +530,7 @@ export type ObservedCodexHeaderQuota = {
   payload: CodexUsagePayload | null;
   planType: string | null;
   activeLimit: string | null;
+  activeLimitConflict: boolean;
   creditsHasCredits: boolean | null;
   creditsUnlimited: boolean | null;
   creditsBalance: string | null;
@@ -525,15 +573,34 @@ export const buildObservedCodexQuotaFromHeaderSnapshot = (
 ): ObservedCodexHeaderQuota | null => {
   const quota = getHeaderSnapshotQuotaMetadata(snapshot);
   if (!quota) return null;
+  const rawConflictField = (quota as Record<string, unknown>).active_limit_conflict;
+  const malformedConflictFlag =
+    rawConflictField !== undefined && typeof rawConflictField !== 'boolean';
+  const hasActiveLimitField = Object.prototype.hasOwnProperty.call(quota, 'active_limit');
+  const rawActiveLimitField = (quota as Record<string, unknown>).active_limit;
+  const malformedActiveLimitType =
+    hasActiveLimitField &&
+    rawActiveLimitField !== undefined &&
+    typeof rawActiveLimitField !== 'string';
+  const rawActiveLimit = typeof rawActiveLimitField === 'string' ? rawActiveLimitField : null;
+  const malformedActiveLimitValue =
+    rawActiveLimit !== null && classifyCodexActiveLimit(rawActiveLimit, false) === 'malformed';
+  const activeLimitConflict =
+    rawConflictField === true ||
+    malformedConflictFlag ||
+    malformedActiveLimitType ||
+    malformedActiveLimitValue;
   const quotaScope = resolveCodexUsageQuotaScope({
     model: snapshot?.model,
     analyticsModel: snapshot?.analytics_model,
     requestedModel: snapshot?.requested_model,
     resolvedModel: snapshot?.resolved_model,
+    activeLimit: rawActiveLimit,
+    activeLimitConflict,
   });
 
   const planType = readString(quota.plan_type) || null;
-  const activeLimit = readString(quota.active_limit) || null;
+  const activeLimit = activeLimitConflict ? null : readString(quota.active_limit) || null;
   const creditsBalance = readString(quota.credits_balance) || null;
   const creditsHasCredits = readBoolean(quota.credits_has_credits);
   const creditsUnlimited = readBoolean(quota.credits_unlimited);
@@ -578,6 +645,7 @@ export const buildObservedCodexQuotaFromHeaderSnapshot = (
   if (
     !payload &&
     !activeLimit &&
+    !activeLimitConflict &&
     primaryOverSecondaryLimitPercent === null &&
     !rateLimitReachedType &&
     !summaryWindowKind &&
@@ -592,6 +660,7 @@ export const buildObservedCodexQuotaFromHeaderSnapshot = (
     payload,
     planType,
     activeLimit,
+    activeLimitConflict,
     creditsHasCredits,
     creditsUnlimited,
     creditsBalance,

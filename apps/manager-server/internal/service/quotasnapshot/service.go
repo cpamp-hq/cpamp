@@ -306,6 +306,38 @@ func (s *Service) Write(ctx context.Context, req WriteRequest) (WriteResponse, e
 			write.Observation.InventoryMode = "partial"
 			write.LegacyObservationHash = "pending-legacy-complete"
 		}
+		if provider == "codex" &&
+			strings.EqualFold(strings.TrimSpace(write.Observation.InventoryScopeKey), codexquota.MainInventoryScopeKey) {
+			mainSnaps := make([]model.AccountQuotaSnapshot, 0, len(write.Snapshots))
+			imageSnaps := make([]model.AccountQuotaSnapshot, 0, 1)
+			for _, snap := range write.Snapshots {
+				if codexquota.IsImageScope(snap.ModelScopeKind, snap.ModelScopeKey) {
+					snap.InventoryScopeKey = codexquota.ImageInventoryScopeKey
+					imageSnaps = append(imageSnaps, snap)
+					continue
+				}
+				mainSnaps = append(mainSnaps, snap)
+			}
+			if len(imageSnaps) > 0 {
+				if len(mainSnaps) > 0 || write.Observation.InventoryMode == "complete" || len(write.Removed) > 0 {
+					mainWrite := write
+					mainWrite.Snapshots = mainSnaps
+					mainWrite.Observation.WindowCount = len(mainSnaps)
+					writes = append(writes, mainWrite)
+				}
+				imageObs := write.Observation
+				imageObs.InventoryScopeKey = codexquota.ImageInventoryScopeKey
+				imageObs.InventoryMode = "partial"
+				imageObs.WindowCount = len(imageSnaps)
+				writes = append(writes, model.AccountQuotaObservationWrite{
+					Observation:   imageObs,
+					Snapshots:     imageSnaps,
+					ResponseIndex: responseIndex,
+				})
+				totalMutations += len(write.Snapshots) + len(write.Removed)
+				continue
+			}
+		}
 		write.Observation.WindowCount = len(write.Snapshots)
 		writes = append(writes, write)
 		totalMutations += len(write.Snapshots) + len(write.Removed)
@@ -336,7 +368,7 @@ func (s *Service) Write(ctx context.Context, req WriteRequest) (WriteResponse, e
 	}
 	for _, write := range writes {
 		if write.ResponseIndex >= 0 && write.ResponseIndex < len(items) {
-			items[write.ResponseIndex].InsertedCount = write.InsertedSnapshotCount
+			items[write.ResponseIndex].InsertedCount += write.InsertedSnapshotCount
 		}
 	}
 	return WriteResponse{ObservedAtMS: nowMS, Items: items}, nil
@@ -390,6 +422,10 @@ func normalizeObservationInput(accountKey, provider string, entry WriteEntry, no
 	scopeKey := strings.TrimSpace(input.InventoryScopeKey)
 	if scopeKey == "" {
 		return model.AccountQuotaObservation{}, errors.New("inventory_scope_key is required")
+	}
+	// Header-only image pool observations never represent a complete inventory.
+	if provider == "codex" && source == "response_header" && strings.EqualFold(scopeKey, codexquota.ImageInventoryScopeKey) && mode == "complete" {
+		mode = "partial"
 	}
 	observedAtMS := input.ObservedAtMS
 	if observedAtMS <= 0 {
@@ -948,6 +984,26 @@ func legacyCodexQuotaBridgeHasPersonalPlan(
 		planType = candidate
 	}
 	return planType != ""
+}
+
+// recoverLegacyCodexImageSnapshot reclassifies only candidates linked back to
+// explicit same-account imagegen_premium evidence. The old lifecycle could
+// have been modified by text inventory, so it is not reused as image evidence.
+func recoverLegacyCodexImageSnapshot(snapshot *model.AccountQuotaSnapshot) {
+	if snapshot == nil || !snapshot.LegacyImageEvidence {
+		return
+	}
+	scope := codexquota.ImageScope()
+	duration := rollingDaySeconds
+	if snapshot.DurationSeconds != nil && *snapshot.DurationSeconds > 0 {
+		duration = *snapshot.DurationSeconds
+	}
+	snapshot.ProviderWindowID = codexHeaderWindowID(&duration, 0, snapshot.PlanType, codexquota.ImageProviderWindowPrefix)
+	snapshot.ModelScopeKind, snapshot.ModelScopeKey, snapshot.ModelIDsJSON = scope.Kind, scope.Key, ""
+	snapshot.ScopeFingerprint = quotasnapshotrepo.ScopeFingerprint(scope.Kind, scope.Key, scope.Models)
+	snapshot.ObservationID, snapshot.LogicalWindowID, snapshot.ActivationID, snapshot.CycleID = 0, 0, 0, 0
+	snapshot.InventoryScopeKey = codexquota.ImageInventoryScopeKey
+	snapshot.ContainerWindowID, snapshot.RelationshipKind = "", ""
 }
 
 // normalizeCodexSnapshotForQuery is the read-side compatibility shield for

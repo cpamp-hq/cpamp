@@ -15,6 +15,7 @@ import {
   buildAccountQuotaSnapshotQueryAccounts,
   buildAccountQuotaSnapshotWriteEntries,
   extractPlanTypeFromQuotaSnapshots,
+  filterPersistedAccountQuotaSnapshotsForRow,
   getConfirmedApiQueryQuotaSnapshotAtMs,
   mergeCodexResetCreditsFromQuotaSnapshots,
   mergeAccountQuotaSnapshotWindows,
@@ -4679,5 +4680,189 @@ describe('getConfirmedApiQueryQuotaSnapshotAtMs', () => {
     expect(merged[0].observedAtMs).toBe(metadataAtMs);
     expect(merged[0].quotaProgressObservedAtMs).toBeNull();
     expect(merged[0].display.quotaObservedAtMs).toBe(quotaAtMs);
+  });
+
+  it('excludes Codex credit balance items from snapshot writes without degrading inventory_mode and drops Codex residue on read while preserving same-named windows for other providers', () => {
+    const nowMs = Date.UTC(2027, 0, 1, 9, 0, 0);
+    const codexRow = makeSnapshotRow('codex');
+    const genericRow = {
+      ...makeSnapshotRow('codex'),
+      selectionKey: 'plugin-acct.json\u0000auth-2',
+      fileName: 'plugin-acct.json',
+      provider: 'claude',
+      authIndex: 'auth-2',
+      raw: {
+        name: 'plugin-acct.json',
+        provider: 'claude',
+        type: 'claude',
+        auth_index: 'auth-2',
+        account: 'plugin@example.com',
+      },
+    } as unknown as AccountRow;
+
+    const codexDefs = [
+      makeDefinition({
+        key: 'five-hour',
+        providerWindowId: 'five-hour',
+        provider: 'codex',
+        kind: 'five_hour',
+        remainingPercent: 80,
+        usedPercent: 20,
+      }),
+      makeDefinition({
+        key: 'codex-workspace-credits',
+        providerWindowId: 'codex-workspace-credits',
+        provider: 'codex',
+        kind: 'billing',
+        windowMode: 'non_window',
+        remainingPercent: null,
+        usedPercent: null,
+        display: {
+          ...makeDefinition().display,
+          key: 'codex-workspace-credits',
+          label: 'Workspace credits',
+          kind: 'billing',
+          windowMode: 'non_window',
+          remainingPercent: null,
+          usedPercent: null,
+          amountLabel: '2,347.2',
+        },
+      }),
+      makeDefinition({
+        key: 'codex-personal-credits',
+        providerWindowId: 'codex-personal-credits',
+        provider: 'codex',
+        kind: 'billing',
+        windowMode: 'non_window',
+        remainingPercent: null,
+        usedPercent: null,
+        display: {
+          ...makeDefinition().display,
+          key: 'codex-personal-credits',
+          label: 'Personal credits',
+          kind: 'billing',
+          windowMode: 'non_window',
+          remainingPercent: null,
+          usedPercent: null,
+          amountLabel: '12.5',
+        },
+      }),
+    ];
+
+    const otherProviderDefs = [
+      makeDefinition({
+        key: 'workspace-credits',
+        providerWindowId: 'workspace-credits',
+        provider: 'claude',
+        kind: 'billing',
+        windowMode: 'non_window',
+        remainingPercent: 60,
+        usedPercent: 40,
+      }),
+    ];
+
+    const entries = buildAccountQuotaSnapshotWriteEntries(
+      [codexRow, genericRow],
+      new Map([
+        [codexRow.selectionKey, codexDefs],
+        [genericRow.selectionKey, otherProviderDefs],
+      ]),
+      {
+        nowMs,
+        getObservation: (row) => ({
+          source: 'api_query',
+          inventory_scope_key: `${row.provider}_all`,
+          inventory_mode: 'complete',
+          observed_at_ms: nowMs,
+        }),
+      }
+    );
+
+    const codexEntry = entries.find((entry) => entry.provider === 'codex');
+    const claudeEntry = entries.find((entry) => entry.provider === 'claude');
+    expect(codexEntry?.observation?.inventory_mode).toBe('complete');
+    expect(codexEntry?.windows.map((w) => w.provider_window_id)).toEqual(['five-hour']);
+    expect(claudeEntry?.windows.map((w) => w.provider_window_id)).toEqual(['workspace-credits']);
+
+    // Read path for Codex drops legacy 'workspace-credits' and new 'codex-workspace-credits'
+    // residue so reloading the page never resurrects blank balance cards or suppresses live items.
+    const residueSnapshots = [
+      makeSnapshot({
+        provider_window_id: 'workspace-credits',
+        window_kind: 'billing',
+        window_mode: 'non_window',
+        remaining_percent: undefined,
+      }),
+      makeSnapshot({
+        provider_window_id: 'codex-workspace-credits',
+        window_kind: 'billing',
+        window_mode: 'non_window',
+        remaining_percent: undefined,
+      }),
+      makeSnapshot({
+        provider_window_id: 'five-hour',
+        window_kind: 'five_hour',
+        remaining_percent: 75,
+        used_percent: 25,
+      }),
+    ];
+
+    const mergedAfterReload = mergeAccountQuotaSnapshotWindows([], residueSnapshots, {
+      provider: 'codex',
+    });
+    expect(mergedAfterReload.map((w) => w.providerWindowId)).toEqual(['five-hour']);
+
+    // Live workspace credits card survives alongside filtered snapshots
+    const mergedWithLive = mergeAccountQuotaSnapshotWindows(codexDefs.slice(0, 2), residueSnapshots, {
+      provider: 'codex',
+    });
+    expect(mergedWithLive.map((w) => w.providerWindowId)).toEqual([
+      'five-hour',
+      'codex-workspace-credits',
+    ]);
+    expect(mergedWithLive[1].display.amountLabel).toBe('2,347.2');
+
+    // Other providers using 'workspace-credits' are completely unaffected on read
+    const mergedOther = mergeAccountQuotaSnapshotWindows(
+      [],
+      [
+        makeSnapshot({
+          provider_window_id: 'workspace-credits',
+          window_kind: 'billing',
+          window_mode: 'non_window',
+          remaining_percent: 60,
+          used_percent: 40,
+        }),
+      ],
+      { provider: 'claude' }
+    );
+    expect(mergedOther.map((w) => w.providerWindowId)).toEqual(['workspace-credits']);
+
+    // Row-level persisted snapshot filtering drops Codex credit residue BEFORE
+    // getConfirmedApiQueryQuotaSnapshotAtMs auth-freshness calculation, while preserving
+    // same-named windows on other providers.
+    const codexFiltered = filterPersistedAccountQuotaSnapshotsForRow(codexRow, [
+      makeSnapshot({
+        provider_window_id: 'workspace-credits',
+        source: 'api_query',
+        observed_at_ms: 999_000,
+      }),
+      makeSnapshot({
+        provider_window_id: 'five-hour',
+        source: 'api_query',
+        observed_at_ms: 500_000,
+      }),
+    ]);
+    expect(codexFiltered.map((w) => w.provider_window_id)).toEqual(['five-hour']);
+    expect(getConfirmedApiQueryQuotaSnapshotAtMs(codexFiltered)).toBe(500_000);
+
+    const claudeFiltered = filterPersistedAccountQuotaSnapshotsForRow(genericRow, [
+      makeSnapshot({
+        provider_window_id: 'workspace-credits',
+        source: 'api_query',
+        observed_at_ms: 999_000,
+      }),
+    ]);
+    expect(claudeFiltered.map((w) => w.provider_window_id)).toEqual(['workspace-credits']);
   });
 });

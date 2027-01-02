@@ -4976,4 +4976,41 @@ describe('fetchCodexQuotaSummary main rate-limit state', () => {
     expect(result.mainRateLimitHealthy).toBe(false);
     expect(result.mainRateLimitExhausted).toBe(true);
   });
+
+  it('requires explicit boolean credits flags and ignores non-boolean numeric values like -1', async () => {
+    mocks.request.mockResolvedValueOnce({
+      statusCode: 200,
+      hasStatusCode: true,
+      header: {},
+      bodyText: '',
+      body: {
+        plan_type: 'team',
+        credits: {
+          has_credits: -1,
+          unlimited: 2,
+          balance: null,
+        },
+        rate_limit: {
+          primary_window: {
+            used_percent: 20,
+            reset_after_seconds: 1800,
+          },
+        },
+      },
+    });
+
+    const result = await fetchCodexQuotaSummary(
+      {
+        name: 'codex-nonbool-credits.json',
+        type: 'codex',
+        authIndex: 'codex-auth-3',
+        account_id: 'workspace-3',
+      },
+      t
+    );
+
+    expect(result.creditsHasCredits).toBeNull();
+    expect(result.creditsUnlimited).toBeNull();
+    expect(result.creditsBalance).toBeNull();
+  });
 });

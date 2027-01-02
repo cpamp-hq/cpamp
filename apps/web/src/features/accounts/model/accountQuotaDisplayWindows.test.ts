@@ -9,9 +9,13 @@ import type {
 import type { MonitoringAccountWindowUsageItem } from '@/services/api';
 import type { AccountQuotaSnapshotWindow } from '@/services/api/usageService';
 import { buildAccountRows, type AccountQuotaStores } from './accountRows';
+import { reconcileCodexQuotaEvidence } from './accountCredentialEvidence';
 import {
   buildAccountQuotaDisplayWindow,
   buildAccountQuotaDisplayWindows,
+  CODEX_CREDITS_WINDOW_KEY,
+  CODEX_PERSONAL_CREDITS_WINDOW_KEY,
+  CODEX_WORKSPACE_CREDITS_WINDOW_KEY,
   buildGenericQuotaDisplayWindows,
   getAccountQuotaSemanticGroup,
   getQuotaWindowShortLabel,
@@ -1971,5 +1975,498 @@ describe('accountQuotaDisplayWindows', () => {
       t,
     });
     expect(windows).toEqual([]);
+  });
+
+  it('distinguishes Codex workspace shared credits, personal credits, unknown-plan credits, zero/unlimited/invalid values, and account consistency', () => {
+    const observedAtMs = Date.UTC(2027, 0, 1, 8, 30, 0);
+    const makeCodexRowWithQuota = (
+      fileOverrides: Partial<AuthFileItem>,
+      quotaOverrides: Partial<CodexQuotaState>
+    ) => {
+      const file: AuthFileItem = {
+        name: 'codex.json',
+        type: 'codex',
+        provider: 'codex',
+        auth_index: 'auth-1',
+        account_id: 'ws-1',
+        ...fileOverrides,
+      };
+      const storeKey = getQuotaCredentialStoreKey(file);
+      const stores: AccountQuotaStores = {
+        ...emptyStores(),
+        codexQuota: {
+          [storeKey]: {
+            status: 'success',
+            ...buildQuotaCredentialIdentity(file),
+            planType: 'team',
+            windows: [
+              {
+                id: 'five-hour',
+                label: '5-hour limit',
+                usedPercent: 20,
+                resetLabel: '2h',
+                limitWindowSeconds: 18_000,
+              },
+              {
+                id: 'weekly',
+                label: 'Weekly limit',
+                usedPercent: 40,
+                resetLabel: '4d',
+                limitWindowSeconds: 604_800,
+              },
+            ],
+            fetchedAtMs: observedAtMs,
+            ...quotaOverrides,
+          },
+        },
+      };
+      const row = buildAccountRows([file], stores)[0];
+      return {
+        row,
+        windows: buildAccountQuotaDisplayWindows(row, {
+          stores,
+          translateQuotaWindowLabel: (label, key) => (key ? t(key) : (label ?? '')),
+          t,
+          locale: 'en-US',
+        }),
+      };
+    };
+
+    // 1. Team workspace shared balance from workspace_balance_api
+    const teamResult = makeCodexRowWithQuota(
+      { account_id: 'ws-1' },
+      {
+        planType: 'team',
+        creditsHasCredits: true,
+        creditsBalance: '2347.1998200000',
+        creditsBalanceScope: 'workspace',
+        creditsBalanceSource: 'workspace_balance_api',
+        creditsBalanceObservedAtMs: observedAtMs,
+        creditsBalanceAccountId: 'ws-1',
+      }
+    );
+    const wsCard = teamResult.windows.find((w) => w.key === CODEX_WORKSPACE_CREDITS_WINDOW_KEY);
+    expect(wsCard).toMatchObject({
+      key: CODEX_WORKSPACE_CREDITS_WINDOW_KEY,
+      kind: 'billing',
+      windowMode: 'non_window',
+      remainingPercent: null,
+      usedPercent: null,
+      resetLabel: '-',
+      amountLabel: '2,347.2',
+      observationSource: 'api_query',
+      observedAtMs,
+    });
+    expect(getAccountQuotaSemanticGroup(wsCard!)).toBe('other');
+    // Main list selection keeps 5h, weekly, then workspace credits in order
+    const listWindows = selectAccountQuotaMainListWindows(teamResult.row, teamResult.windows, 3);
+    expect(listWindows.map((w) => w.key)).toEqual([
+      'five-hour',
+      'weekly',
+      CODEX_WORKSPACE_CREDITS_WINDOW_KEY,
+    ]);
+
+    // 2. Plus personal credits -> independent key & personal label
+    const plusResult = makeCodexRowWithQuota(
+      { account_id: 'personal-1' },
+      {
+        planType: 'plus',
+        creditsHasCredits: true,
+        creditsBalance: '12.50',
+        creditsBalanceScope: 'personal',
+        creditsBalanceSource: 'usage_api',
+        creditsBalanceObservedAtMs: observedAtMs,
+        creditsBalanceAccountId: 'personal-1',
+      }
+    );
+    const personalCard = plusResult.windows.find((w) => w.key === CODEX_PERSONAL_CREDITS_WINDOW_KEY);
+    expect(personalCard).toMatchObject({
+      key: CODEX_PERSONAL_CREDITS_WINDOW_KEY,
+      amountLabel: '12.5',
+      kind: 'billing',
+      windowMode: 'non_window',
+      remainingPercent: null,
+    });
+
+    // 3. Unknown plan with direct balance -> neutral credits key (never mislabeled as workspace)
+    const unknownResult = makeCodexRowWithQuota(
+      { account_id: 'acct-u' },
+      {
+        planType: 'custom_tier',
+        creditsHasCredits: true,
+        creditsBalance: '88',
+        creditsBalanceScope: 'unknown',
+        creditsBalanceSource: 'usage_api',
+        creditsBalanceObservedAtMs: observedAtMs,
+        creditsBalanceAccountId: 'acct-u',
+      }
+    );
+    expect(unknownResult.windows.find((w) => w.key === CODEX_CREDITS_WINDOW_KEY)?.amountLabel).toBe(
+      '88'
+    );
+
+    // 4. Explicit zero balance with has_credits=true displays 0; Free with has_credits=false & balance='0' is omitted
+    const zeroResult = makeCodexRowWithQuota(
+      { account_id: 'ws-zero' },
+      {
+        planType: 'business',
+        creditsHasCredits: true,
+        creditsBalance: '0',
+        creditsBalanceScope: 'workspace',
+        creditsBalanceSource: 'workspace_balance_api',
+        creditsBalanceObservedAtMs: observedAtMs,
+        creditsBalanceAccountId: 'ws-zero',
+      }
+    );
+    expect(
+      zeroResult.windows.find((w) => w.key === CODEX_WORKSPACE_CREDITS_WINDOW_KEY)?.amountLabel
+    ).toBe('0');
+
+    const freeZeroResult = makeCodexRowWithQuota(
+      { account_id: 'free-1' },
+      {
+        planType: 'free',
+        creditsHasCredits: false,
+        creditsBalance: '0',
+      }
+    );
+    expect(freeZeroResult.windows.filter((w) => w.kind === 'billing')).toHaveLength(0);
+
+    // 5. Unlimited balance renders localized Unlimited without fabricated percentage
+    const unlimitedResult = makeCodexRowWithQuota(
+      { account_id: 'ws-unlim' },
+      {
+        planType: 'enterprise',
+        creditsHasCredits: true,
+        creditsUnlimited: true,
+        creditsBalance: null,
+        creditsBalanceScope: 'workspace',
+        creditsBalanceSource: 'usage_api',
+        creditsBalanceObservedAtMs: observedAtMs,
+        creditsBalanceAccountId: 'ws-unlim',
+      }
+    );
+    expect(
+      unlimitedResult.windows.find((w) => w.key === CODEX_WORKSPACE_CREDITS_WINDOW_KEY)
+    ).toMatchObject({
+      amountLabel: t('codex_quota.credits_unlimited_value'),
+      remainingPercent: null,
+    });
+
+    // 6. Invalid balance string is omitted
+    const invalidResult = makeCodexRowWithQuota(
+      { account_id: 'ws-bad' },
+      {
+        planType: 'team',
+        creditsHasCredits: true,
+        creditsBalance: 'NaN',
+        creditsBalanceAccountId: 'ws-bad',
+      }
+    );
+    expect(invalidResult.windows.filter((w) => w.kind === 'billing')).toHaveLength(0);
+
+    // 7. Mismatched accountId or conflicting accountId suppresses balance rendering
+    const mismatchResult = makeCodexRowWithQuota(
+      { account_id: 'ws-new' },
+      {
+        planType: 'team',
+        creditsHasCredits: true,
+        creditsBalance: '999',
+        creditsBalanceScope: 'workspace',
+        creditsBalanceAccountId: 'ws-old',
+      }
+    );
+    expect(mismatchResult.windows.filter((w) => w.kind === 'billing')).toHaveLength(0);
+
+    const conflictResult = makeCodexRowWithQuota(
+      { account_id: 'ws-1', metadata: { chatgpt_account_id: 'ws-2' } },
+      {
+        planType: 'team',
+        creditsHasCredits: true,
+        creditsBalance: '999',
+        creditsBalanceScope: 'workspace',
+        creditsBalanceAccountId: 'ws-1',
+      }
+    );
+    expect(conflictResult.windows.filter((w) => w.kind === 'billing')).toHaveLength(0);
+
+    // 8. End-to-end consistency between quota card and row summary/diagnostics in t1 < t2 < t3
+    const t1 = Date.UTC(2027, 0, 1, 16, 0, 0);
+    const t2 = t1 + 5_000;
+    const t3 = t1 + 10_000;
+    const wsFile: AuthFileItem = {
+      name: 'ws-t123.json',
+      type: 'codex',
+      provider: 'codex',
+      auth_index: 'auth-t123',
+      account_id: 'ws-t123',
+    };
+    const wsKey = getQuotaCredentialStoreKey(wsFile);
+    const arbitratedState: CodexQuotaState = {
+      status: 'success',
+      ...buildQuotaCredentialIdentity(wsFile),
+      planType: 'team',
+      windows: [
+        {
+          id: 'five-hour',
+          label: '5-hour limit',
+          usedPercent: 20,
+          resetLabel: '4h',
+          limitWindowSeconds: 18_000,
+          observedAtMs: t1,
+        },
+      ],
+      creditsHasCredits: true,
+      creditsUnlimited: false,
+      creditsBalance: '10',
+      creditsBalanceScope: 'workspace',
+      creditsBalanceSource: 'workspace_balance_api',
+      creditsBalanceObservedAtMs: t3,
+      creditsBalanceAccountId: 'ws-t123',
+      fetchedAtMs: t1,
+    };
+    const t123Stores: AccountQuotaStores = {
+      ...emptyStores(),
+      codexQuota: { [wsKey]: arbitratedState },
+    };
+    const t123Row = buildAccountRows([wsFile], t123Stores, [], {
+      codexQuotaBySelectionKey: new Map([[`${wsFile.name}\u0000${wsFile.auth_index}`, arbitratedState]]),
+      codexHeaderSnapshotBySelectionKey: new Map([
+        [
+          `${wsFile.name}\u0000${wsFile.auth_index}`,
+          {
+            event_hash: 'ev-t2-summary',
+            timestamp_ms: t2,
+            model: 'gpt-5-codex',
+            auth_account_id_snapshot: 'ws-t123',
+            header_quota_plan_type: 'team',
+            response_metadata: {
+              quota: {
+                plan_type: 'team',
+                credits_has_credits: true,
+                credits_unlimited: true,
+                credits_balance: '20',
+                primary: { used_percent: 25, window_minutes: 300 },
+              },
+            },
+          },
+        ],
+      ]),
+    })[0];
+    const t123Windows = buildAccountQuotaDisplayWindows(t123Row, {
+      stores: t123Stores,
+      getDisplayCodexQuota: () => arbitratedState,
+      translateQuotaWindowLabel: (label, key) => (key ? t(key) : (label ?? '')),
+      t,
+      locale: 'en-US',
+    });
+    const t123Detail = buildAccountDetailViewModel(t123Row, { quotaWindows: t123Windows });
+    expect(
+      t123Windows.find((w) => w.key === CODEX_WORKSPACE_CREDITS_WINDOW_KEY)?.amountLabel
+    ).toBe('10');
+    expect(t123Row.quota.creditsBalance).toBe('10');
+    expect(t123Row.quota.creditsUnlimited).toBe(false);
+    expect(t123Row.quota.creditsBalanceSource).toBe('workspace_balance_api');
+    expect(t123Row.quota.creditsBalanceObservedAtMs).toBe(t3);
+    expect(t123Detail.quota.diagnostics.find((f) => f.key === 'creditsBalance')?.value).toBe('10');
+    expect(t123Detail.quota.diagnostics.find((f) => f.key === 'creditsBalanceSource')?.value).toBe(
+      'accounts.detail_credits_source_workspace_balance_api'
+    );
+
+    // 9. Reverse transition Unlimited -> newer finite balance with omitted credits_unlimited
+    // and unbound Team header lacking plan_type must keep card and diagnostics aligned.
+    const unlimitedState: CodexQuotaState = {
+      ...arbitratedState,
+      creditsUnlimited: true,
+      creditsBalance: null,
+      creditsBalanceObservedAtMs: t1,
+    };
+    const finiteOverrideRow = buildAccountRows([wsFile], { ...emptyStores(), codexQuota: { [wsKey]: unlimitedState } }, [], {
+      codexQuotaBySelectionKey: new Map([[`${wsFile.name}\u0000${wsFile.auth_index}`, unlimitedState]]),
+      codexHeaderSnapshotBySelectionKey: new Map([
+        [
+          `${wsFile.name}\u0000${wsFile.auth_index}`,
+          {
+            event_hash: 'ev-finite-25',
+            timestamp_ms: t3,
+            model: 'gpt-5-codex',
+            auth_account_id_snapshot: 'ws-t123',
+            header_quota_plan_type: 'team',
+            response_metadata: {
+              quota: {
+                plan_type: 'team',
+                credits_balance: '25',
+                primary: { used_percent: 25, window_minutes: 300 },
+              },
+            },
+          },
+        ],
+      ]),
+    })[0];
+    expect(finiteOverrideRow.quota.creditsUnlimited).toBe(false);
+    expect(finiteOverrideRow.quota.creditsBalance).toBe('25');
+
+    const teamFileNoHeaderPlan: AuthFileItem = {
+      ...wsFile,
+      id_token: { plan_type: 'team' },
+    };
+    const unboundSummaryRow = buildAccountRows([teamFileNoHeaderPlan], emptyStores(), [], {
+      codexHeaderSnapshotBySelectionKey: new Map([
+        [
+          `${teamFileNoHeaderPlan.name}\u0000${teamFileNoHeaderPlan.auth_index}`,
+          {
+            event_hash: 'ev-unbound-no-plan',
+            timestamp_ms: t3,
+            model: 'gpt-5-codex',
+            response_metadata: {
+              quota: {
+                credits_has_credits: true,
+                credits_unlimited: true,
+                credits_balance: '500',
+                primary: { used_percent: 25, window_minutes: 300 },
+              },
+            },
+          },
+        ],
+      ]),
+    })[0];
+    expect(unboundSummaryRow.quota.creditsBalance).toBeUndefined();
+    expect(unboundSummaryRow.quota.creditsUnlimited).toBeUndefined();
+
+    // 10. Usage-only Team (file has NO id_token.plan_type) with confirmed workspace balance
+    // + newer header lacking BOTH plan_type and auth_account_id_snapshot must preserve workspace balance.
+    const usageTeamProtectedRow = buildAccountRows(
+      [wsFile],
+      { ...emptyStores(), codexQuota: { [wsKey]: arbitratedState } },
+      [],
+      {
+        codexQuotaBySelectionKey: new Map([[`${wsFile.name}\u0000${wsFile.auth_index}`, arbitratedState]]),
+        codexHeaderSnapshotBySelectionKey: new Map([
+          [
+            `${wsFile.name}\u0000${wsFile.auth_index}`,
+            {
+              event_hash: 'ev-usage-team-unbound',
+              timestamp_ms: t3 + 5_000,
+              model: 'gpt-5-codex',
+              response_metadata: {
+                quota: {
+                  credits_has_credits: true,
+                  credits_unlimited: true,
+                  credits_balance: '999',
+                  primary: { used_percent: 25, window_minutes: 300 },
+                },
+              },
+            },
+          ],
+        ]),
+      }
+    )[0];
+    expect(usageTeamProtectedRow.quota.creditsBalance).toBe('10');
+    expect(usageTeamProtectedRow.quota.creditsUnlimited).toBe(false);
+    expect(usageTeamProtectedRow.quota.creditsBalanceSource).toBe('workspace_balance_api');
+
+    // 11. Older bound Team header (t1, balance=10, matching ws-t123) + newer active provider
+    // query omitting rate-limit inventory (t2, has_credits=false, creditsBalanceAccountId=null):
+    // card, row summary, and detail diagnostics must ALL stay cleared while preserving t1 windows.
+    const olderBoundHeaderSnapshot = {
+      event_hash: 'ev-older-bound-header',
+      timestamp_ms: t1,
+      model: 'gpt-5-codex',
+      auth_account_id_snapshot: 'ws-t123',
+      header_quota_plan_type: 'team',
+      response_metadata: {
+        quota: {
+          credits_has_credits: true,
+          credits_unlimited: false,
+          credits_balance: '10',
+          primary: { used_percent: 25, window_minutes: 300 },
+        },
+      },
+    };
+    const t1BoundHeaderState: CodexQuotaState = {
+      status: 'success',
+      planType: 'team',
+      fetchedAtMs: t1,
+      observedAtMs: t1,
+      observedFromUsageHeaders: true,
+      observedModelScope: { kind: 'family', key: 'codex_main', complete: true },
+      creditsHasCredits: true,
+      creditsUnlimited: false,
+      creditsBalance: '10',
+      creditsBalanceScope: 'workspace',
+      creditsBalanceSource: 'response_header',
+      creditsBalanceObservedAtMs: t1,
+      creditsBalanceAccountId: 'ws-t123',
+      windows: [
+        {
+          id: 'codex-primary',
+          label: '5h',
+          usedPercent: 25,
+          resetLabel: 'later',
+        },
+      ],
+    };
+    const t2ActiveNegativeState: CodexQuotaState = {
+      status: 'success',
+      planType: 'team',
+      fetchedAtMs: t2,
+      quotaInventoryObserved: false,
+      creditsHasCredits: false,
+      creditsUnlimited: false,
+      creditsBalance: null,
+      creditsBalanceScope: null,
+      creditsBalanceSource: null,
+      creditsBalanceObservedAtMs: null,
+      creditsBalanceAccountId: null,
+      windows: [],
+    };
+    const reconciledCleared = reconcileCodexQuotaEvidence({
+      headerQuota: t1BoundHeaderState,
+      providerQuota: t2ActiveNegativeState,
+    });
+    expect(reconciledCleared?.creditsHasCredits).toBe(false);
+    expect(reconciledCleared?.creditsBalance).toBeNull();
+    expect(reconciledCleared?.windows.some((w) => w.id === 'codex-primary')).toBe(true);
+
+    const clearedStores: AccountQuotaStores = {
+      ...emptyStores(),
+      codexQuota: reconciledCleared ? { [wsKey]: reconciledCleared } : {},
+    };
+    const clearedRow = buildAccountRows([wsFile], clearedStores, [], {
+      codexQuotaBySelectionKey: reconciledCleared
+        ? new Map([[`${wsFile.name}\u0000${wsFile.auth_index}`, reconciledCleared]])
+        : new Map(),
+      codexHeaderSnapshotBySelectionKey: new Map([
+        [`${wsFile.name}\u0000${wsFile.auth_index}`, olderBoundHeaderSnapshot],
+      ]),
+    })[0];
+    expect(clearedRow.quota.creditsHasCredits).toBe(false);
+    expect(clearedRow.quota.creditsBalance).toBeNull();
+    expect(clearedRow.quota.creditsBalanceSource).toBeNull();
+
+    const clearedCardWindows = buildAccountQuotaDisplayWindows(clearedRow, {
+      stores: clearedStores,
+      getDisplayCodexQuota: () => reconciledCleared,
+      translateQuotaWindowLabel: (label, key) => (key ? t(key) : (label ?? '')),
+      t,
+      locale: 'en-US',
+    });
+    expect(
+      clearedCardWindows.some(
+        (w) =>
+          w.key === CODEX_WORKSPACE_CREDITS_WINDOW_KEY ||
+          w.key === CODEX_PERSONAL_CREDITS_WINDOW_KEY ||
+          w.key === CODEX_CREDITS_WINDOW_KEY
+      )
+    ).toBe(false);
+
+    const clearedDetail = buildAccountDetailViewModel(clearedRow, {
+      quotaWindows: clearedCardWindows,
+    });
+    expect(
+      clearedDetail.quota.diagnostics.some(
+        (f) => f.key === 'creditsBalance' || f.key === 'creditsBalanceSource'
+      )
+    ).toBe(false);
   });
 });

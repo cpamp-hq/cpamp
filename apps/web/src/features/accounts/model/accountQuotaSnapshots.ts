@@ -31,6 +31,7 @@ import type {
 } from './accountQuotaDisplayWindows';
 import {
   buildGenericQuotaDisplayWindows,
+  isCodexLiveOnlyQuotaWindowId,
   remainingPercentFromUsed,
 } from './accountQuotaDisplayWindows';
 import { buildAccountQuotaWindowDefinitions } from './accountQuotaWindowDefinitions';
@@ -709,6 +710,9 @@ export const filterPersistedAccountQuotaSnapshotsForRow = (
   binding?: GenericQuotaSourceBinding | null
 ): AccountQuotaSnapshotWindow[] => {
   if (!snapshots || snapshots.length === 0) return [];
+  if (row.provider === 'codex') {
+    return snapshots.filter((snapshot) => !isCodexLiveOnlyQuotaWindowId(snapshot.provider_window_id));
+  }
   if (isNativeQuotaProvider(row.provider)) return [...snapshots];
   const effectiveBinding = binding !== undefined ? binding : resolveGenericQuotaBinding(row.raw);
   if (!effectiveBinding) return [];
@@ -830,7 +834,11 @@ export const buildAccountQuotaSnapshotWriteEntries = (
   const observationProviderConfigured = typeof options.getObservation === 'function';
   return rows.flatMap((row) => {
     const rawDefinitions = (definitionsByRowKey.get(row.selectionKey) ?? []).filter(
-      (definition) => definition.provider !== 'summary'
+      (definition) =>
+        definition.provider !== 'summary' &&
+        // Codex credit balances are live-only non-window metrics; keep them out
+        // of snapshot writes without affecting other providers or inventory mode.
+        !(row.provider === 'codex' && isCodexLiveOnlyQuotaWindowId(definition.providerWindowId))
     );
     const stableDefinitions = rawDefinitions.filter(
       (definition) =>
@@ -1098,7 +1106,14 @@ export const mergeAccountQuotaSnapshotWindows = (
             providerWindowAliases.length > 0 ? providerWindowAliases : undefined,
         };
   });
-  const canonicalSnapshots = snapshots.map((snapshot) => {
+  // Drop any legacy Codex live-only credit balance residue on read (strictly
+  // scoped to provider === 'codex' so other providers/plugins using the same
+  // window id are unaffected).
+  const filteredSnapshots =
+    options.provider === 'codex'
+      ? snapshots.filter((snapshot) => !isCodexLiveOnlyQuotaWindowId(snapshot.provider_window_id))
+      : snapshots;
+  const canonicalSnapshots = filteredSnapshots.map((snapshot) => {
     const inferredScope =
       options.provider === 'codex' &&
       snapshot.model_scope_kind.trim().toLowerCase() === 'all' &&

@@ -10,6 +10,8 @@ import type {
   ClaudeQuotaWindow,
   ClaudeResetStatus,
   ClaudeUsagePayload,
+  CodexCreditsBalanceScope,
+  CodexCreditsBalanceSource,
   CodexRateLimitResetCredit,
   CodexRateLimitResetCreditObservation,
   CodexQuotaWindow,
@@ -91,6 +93,10 @@ import {
 } from './resolvers';
 import { buildCodexQuotaWindowInfos, type CodexQuotaScopeResolution } from './codexQuota';
 import {
+  parseCodexCreditsBalance,
+  resolveCodexCreditsPlanScope,
+} from './codexCredits';
+import {
   buildCodexResetCreditsRequestHeaders,
   buildCodexUsageRequestHeaders,
 } from './codexRequestHeaders';
@@ -123,6 +129,10 @@ export type CodexQuotaData = {
   creditsHasCredits?: boolean | null;
   creditsUnlimited?: boolean | null;
   creditsBalance?: string | null;
+  creditsBalanceScope?: CodexCreditsBalanceScope | null;
+  creditsBalanceSource?: CodexCreditsBalanceSource | null;
+  creditsBalanceObservedAtMs?: number | null;
+  creditsBalanceAccountId?: string | null;
   creditsOverageLimitReached?: boolean | null;
   creditsApproxLocalMessages?: number | null;
   creditsApproxCloudMessages?: number | null;
@@ -475,12 +485,47 @@ const normalizeBooleanValue = (value: unknown): boolean | null => {
   return null;
 };
 
-const resolveCodexCreditsInfo = (payload: CodexUsagePayload) => {
+const normalizeStrictBooleanValue = (value: unknown): boolean | null => {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === 'true') return true;
+    if (normalized === 'false') return false;
+  }
+  return null;
+};
+
+const resolveCodexCreditsInfo = (
+  payload: CodexUsagePayload,
+  context: {
+    planType: string | null;
+    observedAtMs: number;
+    accountId: string | null;
+    accountIdInvalid: boolean;
+  }
+) => {
   const credits = payload.credits;
+  const creditsHasCredits = normalizeStrictBooleanValue(credits?.has_credits ?? credits?.hasCredits);
+  const creditsUnlimited = normalizeStrictBooleanValue(credits?.unlimited);
+  const parsedBalance = parseCodexCreditsBalance(credits?.balance, creditsUnlimited);
+  const hasUsageBalance =
+    parsedBalance.kind === 'unlimited' ||
+    parsedBalance.kind === 'amount' ||
+    (parsedBalance.kind === 'zero' && creditsHasCredits === true);
+  const creditsBalance =
+    parsedBalance.kind === 'amount' || parsedBalance.kind === 'zero'
+      ? parsedBalance.normalizedRaw
+      : null;
+
   return {
-    creditsHasCredits: normalizeBooleanValue(credits?.has_credits ?? credits?.hasCredits),
-    creditsUnlimited: normalizeBooleanValue(credits?.unlimited),
-    creditsBalance: normalizeStringValue(credits?.balance),
+    creditsHasCredits,
+    creditsUnlimited,
+    creditsBalance,
+    creditsBalanceScope: hasUsageBalance ? resolveCodexCreditsPlanScope(context.planType) : null,
+    creditsBalanceSource: hasUsageBalance ? ('usage_api' as const) : null,
+    creditsBalanceObservedAtMs: hasUsageBalance ? context.observedAtMs : null,
+    creditsBalanceAccountId:
+      hasUsageBalance && !context.accountIdInvalid ? context.accountId : null,
     creditsOverageLimitReached: normalizeBooleanValue(
       credits?.overage_limit_reached ?? credits?.overageLimitReached
     ),
@@ -713,7 +758,12 @@ export const fetchCodexQuotaSummary = async (
     mainRateLimitHealthy,
     mainRateLimitExhausted,
     subscriptionActiveUntil: resolveCodexSubscriptionActiveUntil(payload),
-    ...resolveCodexCreditsInfo(payload),
+    ...resolveCodexCreditsInfo(payload, {
+      planType,
+      observedAtMs,
+      accountId,
+      accountIdInvalid: isCodexChatgptAccountIdInvalid(file),
+    }),
     ...resolveCodexSpendControlInfo(payload),
     rateLimitResetCreditsAvailableCount: usageResetCreditsAvailableCount,
     resetCreditsCountSource: 'summary',

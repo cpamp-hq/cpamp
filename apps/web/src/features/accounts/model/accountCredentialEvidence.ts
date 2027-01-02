@@ -376,6 +376,7 @@ const mergeQuotaSuccessState = (
     status: 'success',
     windows: stampQuotaEvidenceWindows(event.state, event.source, event.atMs),
     observedAtMs: event.atMs,
+    observedFromUsageHeaders: event.source === 'header' ? true : undefined,
   };
   if (!current) {
     return { ...observedState, fetchedAtMs: event.atMs };
@@ -447,6 +448,10 @@ const CODEX_QUOTA_FACT_KEYS = [
   'creditsHasCredits',
   'creditsUnlimited',
   'creditsBalance',
+  'creditsBalanceScope',
+  'creditsBalanceSource',
+  'creditsBalanceObservedAtMs',
+  'creditsBalanceAccountId',
   'creditsOverageLimitReached',
   'creditsApproxLocalMessages',
   'creditsApproxCloudMessages',

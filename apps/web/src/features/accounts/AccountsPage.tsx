@@ -88,6 +88,11 @@ import {
   getScopedQuotaState,
 } from '@/components/quota/quotaConfigs';
 import {
+  hasDisplayableCodexCredits,
+  isCodexCreditsAccountConsistent,
+  resolveCodexCreditsDisplayScope,
+} from '@/utils/quota/codexCredits';
+import {
   useClientPagination,
   useHeaderRefresh,
   useInterval,
@@ -664,11 +669,23 @@ const getMainListQuotaWindowLimit = (
       ? ANTIGRAVITY_MAIN_LIST_QUOTA_WINDOW_LIMIT
       : 2;
   }
-  if (layoutMode === 'table') return 4;
-  if (row.provider === 'codex' && windows?.some(isCodexImageQuotaWindow)) {
-    return 3;
+  let limit = layoutMode === 'table' ? 4 : 2;
+  if (row.provider === CODEX_CONFIG.type) {
+    if (layoutMode !== 'table' && windows?.some(isCodexImageQuotaWindow)) {
+      limit += 1;
+    }
+    if (hasDisplayableCodexCredits(row.quota)) {
+      const scope = resolveCodexCreditsDisplayScope({
+        creditsBalanceScope: row.quota.creditsBalanceScope,
+        creditsBalanceSource: row.quota.creditsBalanceSource,
+        planType: row.quota.planType ?? row.planType,
+      });
+      if (isCodexCreditsAccountConsistent(row.raw, row.quota.creditsBalanceAccountId, scope)) {
+        limit += 1;
+      }
+    }
   }
-  return 2;
+  return limit;
 };
 
 const getCardQuotaWindowGroups = (
@@ -15380,9 +15397,25 @@ export function AccountsPage() {
     const isMetricOnly = windowRemaining === null && Boolean(metricAmountLabel);
 
     if (isMetricOnly) {
+      const metricObservedAtLabel =
+        window.source === 'codex' &&
+        window.kind === 'billing' &&
+        typeof window.observedAtMs === 'number' &&
+        Number.isFinite(window.observedAtMs)
+          ? `${t(`accounts.quota_observation_source_${window.observationSource ?? 'api_query'}`, {
+              defaultValue: window.observationSource ?? 'api_query',
+            })} · ${new Intl.DateTimeFormat(i18n.language, {
+              year: 'numeric',
+              month: '2-digit',
+              day: '2-digit',
+              hour: '2-digit',
+              minute: '2-digit',
+            }).format(window.observedAtMs)}`
+          : '';
       const metricCardTitle = [
         `${readableLabel}: ${metricAmountLabel}`,
         window.description || '',
+        metricObservedAtLabel,
         resetDisplayLabel && resetDisplayLabel !== '-'
           ? `${t('accounts.col_reset')}: ${resetDisplayLabel}`
           : '',

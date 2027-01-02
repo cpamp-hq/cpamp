@@ -2,6 +2,7 @@ import type { TFunction } from 'i18next';
 import { ANTIGRAVITY_CONFIG } from '@/components/quota';
 import {
   getQuotaWindowShortLabel,
+  isCodexLiveOnlyQuotaWindowId,
   isModelScopedAccountQuotaWindow,
   isStandardAccountQuotaListWindow,
 } from '@/features/accounts/model/accountQuotaDisplayWindows';
@@ -581,7 +582,13 @@ const selectXaiQuotaListFallbackWindows = (
 
 const isCodexMainQuotaListCandidate = (window: AccountQuotaDisplayWindow): boolean =>
   !isModelScopedAccountQuotaWindow(window) &&
-  (window.kind === 'five_hour' || window.kind === 'weekly' || window.kind === 'monthly');
+  (window.kind === 'five_hour' ||
+    window.kind === 'weekly' ||
+    window.kind === 'monthly' ||
+    (window.kind === 'billing' &&
+      window.source === 'codex' &&
+      isCodexLiveOnlyQuotaWindowId(window.key) &&
+      Boolean(window.amountLabel)));
 
 const selectCodexQuotaListWindows = (
   quotaWindows: AccountQuotaDisplayWindow[]
@@ -632,6 +639,9 @@ export const resolveWindowDurationSeconds = (
     window.limitWindowSeconds > 0
   ) {
     return window.limitWindowSeconds;
+  }
+  if (window.source === 'codex' && window.kind === 'billing') {
+    return Number.MAX_SAFE_INTEGER;
   }
   if (window.kind === 'five_hour') return 5 * 3600;
   if (window.kind === 'daily') return 24 * 3600;
@@ -893,7 +903,13 @@ export const selectAccountQuotaMainListWindows = (
     w,
     index,
     tier:
-      row.provider === 'codex' && w.source === 'codex' && isCodexImageQuotaWindow(w) ? 1 : 0,
+      row.provider === 'codex' && w.source === 'codex'
+        ? w.kind === 'billing' && isCodexLiveOnlyQuotaWindowId(w.key)
+          ? 2
+          : isCodexImageQuotaWindow(w)
+            ? 1
+            : 0
+        : 0,
     duration: resolveWindowDurationSeconds(w),
   }));
 

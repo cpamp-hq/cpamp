@@ -3843,4 +3843,119 @@ describe('pending_absent folding and generalized multi-group overview capacity',
       detail.overview.capacity.fields.find((item) => item.key === 'overviewQuotaObservedAt')?.value
     ).toBe(observedAtMs);
   });
+
+  it('surfaces formatted Codex credits balance, scope, source, and observation time independently of reset credits and spend controls', () => {
+    const balanceObservedAt = Date.UTC(2027, 0, 1, 14, 20, 0);
+    const detail = buildAccountDetailViewModel(
+      makeRow({
+        provider: 'codex',
+        planType: 'team',
+        raw: {
+          name: 'team-detail.json',
+          type: 'codex',
+          auth_index: 'auth-team',
+          account_id: 'ws-team-detail',
+        },
+        quota: {
+          status: 'ok',
+          remainingPercent: 72,
+          usedPercent: 28,
+          resetLabel: '3h',
+          resetAtMs: balanceObservedAt + 10_800_000,
+          resetAccuracy: 'exact',
+          planType: 'team',
+          source: 'cache',
+          creditsHasCredits: true,
+          creditsUnlimited: false,
+          creditsBalance: '2347.19982',
+          creditsBalanceScope: 'workspace',
+          creditsBalanceSource: 'workspace_balance_api',
+          creditsBalanceObservedAtMs: balanceObservedAt,
+          creditsBalanceAccountId: 'ws-team-detail',
+          spendControlReached: true,
+          spendControlIndividualLimit: {
+            source: 'workspace_spend_controls',
+            unit: 'USD',
+            limit: '100',
+            used: '95',
+            remaining: '5',
+            usedPercent: 95,
+            remainingPercent: 5,
+            resetAfterSeconds: 3600,
+            resetAtMs: null,
+          },
+        },
+      }),
+      {
+        codexQuota: {
+          status: 'success',
+          windows: [],
+          planType: 'team',
+          creditsHasCredits: true,
+          creditsBalance: '2347.19982',
+          creditsBalanceScope: 'workspace',
+          creditsBalanceSource: 'workspace_balance_api',
+          creditsBalanceObservedAtMs: balanceObservedAt,
+          creditsBalanceAccountId: 'ws-team-detail',
+          rateLimitResetCreditsAvailableCount: 3,
+          rateLimitResetCredits: [
+            {
+              id: 'rc-1',
+              status: 'available',
+              grantedAt: '2027-01-01T00:00:00Z',
+              expiresAt: '2027-02-01T00:00:00Z',
+            },
+          ],
+        },
+        quotaWindows: [
+          {
+            key: 'five-hour',
+            label: '5-hour limit',
+            kind: 'five_hour',
+            remainingPercent: 72,
+            usedPercent: 28,
+            resetLabel: '3h',
+            resetAtMs: balanceObservedAt + 10_800_000,
+            resetAccuracy: 'exact',
+            observationSource: 'api_query',
+            observedAtMs: balanceObservedAt,
+            stale: false,
+            availability: 'active',
+          },
+          {
+            key: 'codex-workspace-credits',
+            label: 'Workspace credits',
+            kind: 'billing',
+            windowMode: 'non_window',
+            remainingPercent: null,
+            usedPercent: null,
+            resetLabel: '-',
+            amountLabel: '2,347.2',
+            observationSource: 'api_query',
+            observedAtMs: balanceObservedAt,
+            stale: false,
+            availability: 'active',
+          },
+        ],
+      }
+    );
+
+    // Overview capacity still tracks the cycle window, never replaced by billing credits
+    expect(detail.overview.capacity.remainingPercent).toBe(72);
+
+    const diagnostics = detail.quota.diagnostics;
+    expect(diagnostics.find((f) => f.key === 'creditsBalance')?.value).toBe('2,347.2');
+    expect(diagnostics.find((f) => f.key === 'creditsBalanceScope')?.value).toBe(
+      'accounts.detail_credits_scope_workspace'
+    );
+    expect(diagnostics.find((f) => f.key === 'creditsBalanceSource')?.value).toBe(
+      'accounts.detail_credits_source_workspace_balance_api'
+    );
+    expect(diagnostics.find((f) => f.key === 'creditsBalanceObservedAtMs')?.value).toBe(
+      balanceObservedAt
+    );
+    expect(diagnostics.find((f) => f.key === 'spendControlReached')?.value).toBe('common.yes');
+    expect(detail.quota.resetCreditsAvailableCount).toBe(3);
+    expect(detail.quota.resetCreditExpiries).toHaveLength(1);
+  });
 });

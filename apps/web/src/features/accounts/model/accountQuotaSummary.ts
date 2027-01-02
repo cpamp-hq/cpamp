@@ -46,6 +46,15 @@ import {
   isCodexMainQuotaModelScope,
   isCodexMainQuotaWindow,
 } from '@/utils/quota/codexQuota';
+import {
+  isCodexWorkspaceCreditsPlan,
+  parseCodexCreditsBalance,
+  resolveCodexCreditsPlanScope,
+} from '@/utils/quota/codexCredits';
+import {
+  resolveCodexChatgptAccountIdEvidence,
+  resolveCodexPlanType,
+} from '@/utils/quota/resolvers';
 import { resolveAuthFilePlanType, resolveAntigravityPlanType } from '@/utils/plans';
 import {
   adjustQuotaResetAtMs,
@@ -86,6 +95,10 @@ export interface AccountQuotaSummary {
   observedErrorCode?: string;
   activeLimit?: string | null;
   creditsBalance?: string | null;
+  creditsBalanceScope?: CodexQuotaState['creditsBalanceScope'];
+  creditsBalanceSource?: CodexQuotaState['creditsBalanceSource'];
+  creditsBalanceObservedAtMs?: number | null;
+  creditsBalanceAccountId?: string | null;
   creditsHasCredits?: boolean | null;
   creditsUnlimited?: boolean | null;
   creditsOverageLimitReached?: boolean | null;
@@ -194,6 +207,10 @@ type AccountQuotaObservationFields = Partial<
     | 'observedErrorCode'
     | 'activeLimit'
     | 'creditsBalance'
+    | 'creditsBalanceScope'
+    | 'creditsBalanceSource'
+    | 'creditsBalanceObservedAtMs'
+    | 'creditsBalanceAccountId'
     | 'creditsHasCredits'
     | 'creditsUnlimited'
     | 'creditsOverageLimitReached'
@@ -954,6 +971,12 @@ const quotaObservationFields = (quota: CodexQuotaState): AccountQuotaObservation
     observedErrorCode: suppressScopedQuotaError ? undefined : quota.observedErrorCode,
     activeLimit: suppressAccountFields ? undefined : quota.activeLimit,
     creditsBalance: suppressAccountFields ? undefined : quota.creditsBalance,
+    creditsBalanceScope: suppressAccountFields ? undefined : quota.creditsBalanceScope,
+    creditsBalanceSource: suppressAccountFields ? undefined : quota.creditsBalanceSource,
+    creditsBalanceObservedAtMs: suppressAccountFields
+      ? undefined
+      : quota.creditsBalanceObservedAtMs,
+    creditsBalanceAccountId: suppressAccountFields ? undefined : quota.creditsBalanceAccountId,
     creditsHasCredits: suppressAccountFields ? undefined : quota.creditsHasCredits,
     creditsUnlimited: suppressAccountFields ? undefined : quota.creditsUnlimited,
     creditsOverageLimitReached: suppressAccountFields
@@ -977,7 +1000,8 @@ const quotaObservationFields = (quota: CodexQuotaState): AccountQuotaObservation
 };
 
 const quotaObservationFieldsFromSnapshot = (
-  snapshot: UsageHeaderSnapshot | undefined
+  snapshot: UsageHeaderSnapshot | undefined,
+  file?: AuthFileItem
 ): AccountQuotaObservationFields => {
   if (!hasUsageHeaderDiagnosticSignal(snapshot)) return {};
   const observedQuota = buildObservedCodexQuotaFromHeaderSnapshot(snapshot);
@@ -997,15 +1021,68 @@ const quotaObservationFieldsFromSnapshot = (
     observedErrorKind: suppressScopedQuotaError ? undefined : observedErrorKind,
     observedErrorCode: suppressScopedQuotaError ? undefined : observedErrorCode,
     activeLimit: accountQuotaObservation ? (observedQuota?.activeLimit ?? undefined) : undefined,
-    creditsBalance: accountQuotaObservation
-      ? (observedQuota?.creditsBalance ?? undefined)
-      : undefined,
-    creditsHasCredits: accountQuotaObservation
-      ? (observedQuota?.creditsHasCredits ?? undefined)
-      : undefined,
-    creditsUnlimited: accountQuotaObservation
-      ? (observedQuota?.creditsUnlimited ?? undefined)
-      : undefined,
+    ...(() => {
+      if (!accountQuotaObservation) {
+        return {
+          creditsBalance: undefined,
+          creditsBalanceScope: undefined,
+          creditsBalanceSource: undefined,
+          creditsBalanceObservedAtMs: undefined,
+          creditsBalanceAccountId: undefined,
+          creditsHasCredits: undefined,
+          creditsUnlimited: undefined,
+        };
+      }
+      const fileAccountEvidence = file
+        ? resolveCodexChatgptAccountIdEvidence(file)
+        : { accountId: null, invalid: false };
+      const snapshotAccountId =
+        typeof snapshot?.auth_account_id_snapshot === 'string' &&
+        snapshot.auth_account_id_snapshot.trim()
+          ? snapshot.auth_account_id_snapshot.trim()
+          : null;
+      const effectivePlanType =
+        observedQuota?.planType ?? (file ? resolveCodexPlanType(file) : null);
+      const inferredScope = resolveCodexCreditsPlanScope(effectivePlanType);
+      const workspaceMissingProvenance =
+        inferredScope === 'workspace' && snapshotAccountId === null;
+      const accountMismatch =
+        fileAccountEvidence.invalid ||
+        (snapshotAccountId !== null &&
+          fileAccountEvidence.accountId !== null &&
+          snapshotAccountId !== fileAccountEvidence.accountId);
+      if (accountMismatch || workspaceMissingProvenance) {
+        return {
+          creditsBalance: undefined,
+          creditsBalanceScope: undefined,
+          creditsBalanceSource: undefined,
+          creditsBalanceObservedAtMs: undefined,
+          creditsBalanceAccountId: undefined,
+          creditsHasCredits: undefined,
+          creditsUnlimited: undefined,
+        };
+      }
+      const parsed = parseCodexCreditsBalance(
+        observedQuota?.creditsBalance,
+        observedQuota?.creditsUnlimited
+      );
+      const hasBalance =
+        parsed.kind === 'unlimited' ||
+        parsed.kind === 'amount' ||
+        (parsed.kind === 'zero' && observedQuota?.creditsHasCredits === true);
+      return {
+        creditsBalance:
+          hasBalance && (parsed.kind === 'amount' || parsed.kind === 'zero')
+            ? (parsed.normalizedRaw ?? undefined)
+            : undefined,
+        creditsBalanceScope: hasBalance ? inferredScope : undefined,
+        creditsBalanceSource: hasBalance ? ('response_header' as const) : undefined,
+        creditsBalanceObservedAtMs: hasBalance ? (snapshot?.timestamp_ms ?? undefined) : undefined,
+        creditsBalanceAccountId: snapshotAccountId ?? undefined,
+        creditsHasCredits: observedQuota?.creditsHasCredits ?? undefined,
+        creditsUnlimited: observedQuota?.creditsUnlimited ?? undefined,
+      };
+    })(),
     rateLimitReachedType: accountQuotaObservation
       ? (observedQuota?.rateLimitReachedType ?? undefined)
       : undefined,
@@ -1037,9 +1114,89 @@ const mergeQuotaObservationFields = (
     merged.observedErrorCode = fields.observedErrorCode;
   }
   if (fields.activeLimit !== undefined) merged.activeLimit = fields.activeLimit;
-  if (fields.creditsBalance !== undefined) merged.creditsBalance = fields.creditsBalance;
-  if (fields.creditsHasCredits !== undefined) merged.creditsHasCredits = fields.creditsHasCredits;
-  if (fields.creditsUnlimited !== undefined) merged.creditsUnlimited = fields.creditsUnlimited;
+  const baseCreditsAtMs = Math.max(
+    typeof summary.creditsBalanceObservedAtMs === 'number' &&
+      Number.isFinite(summary.creditsBalanceObservedAtMs)
+      ? summary.creditsBalanceObservedAtMs
+      : 0,
+    typeof summary.fetchedAtMs === 'number' && Number.isFinite(summary.fetchedAtMs)
+      ? summary.fetchedAtMs
+      : 0
+  );
+  const incomingCreditsAtMs = Math.max(
+    typeof fields.creditsBalanceObservedAtMs === 'number' &&
+      Number.isFinite(fields.creditsBalanceObservedAtMs)
+      ? fields.creditsBalanceObservedAtMs
+      : 0,
+    typeof fields.observedAtMs === 'number' && Number.isFinite(fields.observedAtMs)
+      ? fields.observedAtMs
+      : 0
+  );
+  const baseHasCreditsBalance =
+    summary.creditsUnlimited === true ||
+    parseCodexCreditsBalance(summary.creditsBalance, summary.creditsUnlimited).kind === 'amount' ||
+    (parseCodexCreditsBalance(summary.creditsBalance, summary.creditsUnlimited).kind === 'zero' &&
+      summary.creditsHasCredits === true);
+  const baseHasCreditsDecision = baseHasCreditsBalance || summary.creditsHasCredits === false;
+  const incomingParsedBalance = parseCodexCreditsBalance(
+    fields.creditsBalance,
+    fields.creditsUnlimited
+  );
+  const incomingHasCreditsBalance =
+    incomingParsedBalance.kind === 'unlimited' ||
+    incomingParsedBalance.kind === 'amount' ||
+    (incomingParsedBalance.kind === 'zero' && fields.creditsHasCredits === true);
+
+  const baseIsWorkspace =
+    summary.creditsBalanceScope === 'workspace' || isCodexWorkspaceCreditsPlan(summary.planType);
+  const baseWorkspaceAccountId =
+    typeof summary.creditsBalanceAccountId === 'string' && summary.creditsBalanceAccountId.trim()
+      ? summary.creditsBalanceAccountId.trim()
+      : null;
+  const incomingAccountId =
+    typeof fields.creditsBalanceAccountId === 'string' && fields.creditsBalanceAccountId.trim()
+      ? fields.creditsBalanceAccountId.trim()
+      : null;
+  const unboundWorkspaceHeader =
+    baseIsWorkspace &&
+    (!incomingAccountId ||
+      (baseWorkspaceAccountId !== null && incomingAccountId !== baseWorkspaceAccountId));
+
+  if (unboundWorkspaceHeader) {
+    // Reject unbound/mismatched header credit mutations against a confirmed workspace summary.
+  } else if (incomingHasCreditsBalance) {
+    if (
+      !baseHasCreditsDecision ||
+      (incomingCreditsAtMs > 0 && incomingCreditsAtMs >= baseCreditsAtMs)
+    ) {
+      const winnerUnlimited = incomingParsedBalance.kind === 'unlimited';
+      merged.creditsUnlimited = winnerUnlimited;
+      merged.creditsHasCredits =
+        fields.creditsHasCredits !== undefined ? fields.creditsHasCredits : true;
+      merged.creditsBalance = winnerUnlimited ? null : incomingParsedBalance.normalizedRaw;
+      merged.creditsBalanceScope = fields.creditsBalanceScope ?? null;
+      merged.creditsBalanceSource = fields.creditsBalanceSource ?? null;
+      merged.creditsBalanceObservedAtMs =
+        fields.creditsBalanceObservedAtMs ?? fields.observedAtMs ?? null;
+      merged.creditsBalanceAccountId = fields.creditsBalanceAccountId ?? null;
+    }
+  } else if (
+    fields.creditsHasCredits === false &&
+    fields.creditsUnlimited !== true &&
+    incomingCreditsAtMs > 0 &&
+    incomingCreditsAtMs > baseCreditsAtMs
+  ) {
+    merged.creditsHasCredits = false;
+    merged.creditsUnlimited = false;
+    merged.creditsBalance = null;
+    merged.creditsBalanceScope = null;
+    merged.creditsBalanceSource = null;
+    merged.creditsBalanceObservedAtMs = null;
+    merged.creditsBalanceAccountId = null;
+  } else if (!baseHasCreditsBalance) {
+    if (fields.creditsHasCredits !== undefined) merged.creditsHasCredits = fields.creditsHasCredits;
+    if (fields.creditsUnlimited !== undefined) merged.creditsUnlimited = fields.creditsUnlimited;
+  }
   if (fields.creditsOverageLimitReached !== undefined) {
     merged.creditsOverageLimitReached = fields.creditsOverageLimitReached;
   }
@@ -1289,7 +1446,7 @@ export const resolveAccountQuota = (
       overrides?.codexQuotaBySelectionKey?.get(selectionKey) ??
       getCredentialScopedQuotaState(stores.codexQuota, file);
     const headerSnapshot = overrides?.codexHeaderSnapshotBySelectionKey?.get(selectionKey);
-    const headerObservationFields = quotaObservationFieldsFromSnapshot(headerSnapshot);
+    const headerObservationFields = quotaObservationFieldsFromSnapshot(headerSnapshot, file);
     const headerPlanType = readString(getHeaderSnapshotPlanType(headerSnapshot)).toLowerCase();
     const observedPlanType = headerPlanType || filePlanType;
     if (!quota) {

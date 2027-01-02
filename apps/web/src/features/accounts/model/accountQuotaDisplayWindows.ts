@@ -27,6 +27,12 @@ import {
   isCodexMainQuotaModelScope,
 } from '@/utils/quota/codexQuota';
 import {
+  formatCodexCreditsBalance,
+  hasDisplayableCodexCredits,
+  isCodexCreditsAccountConsistent,
+  resolveCodexCreditsDisplayScope,
+} from '@/utils/quota/codexCredits';
+import {
   adjustQuotaResetAtMs,
   assignOrderIndependentGenericQuotaKeys,
   encodeGenericQuotaIdentitySegment,
@@ -124,6 +130,27 @@ export interface BuildAccountQuotaDisplayWindowsOptions {
   nowMs?: number;
   quotaSnapshotWindows?: readonly AccountQuotaSnapshotWindow[];
 }
+
+/**
+ * Display keys for live-only Codex credit balances (workspace shared credits,
+ * personal paid credits, or unknown-plan paid credits). These are standalone
+ * non-window metrics and must never be persisted to cycle quota snapshots.
+ */
+export const CODEX_WORKSPACE_CREDITS_WINDOW_KEY = 'codex-workspace-credits';
+export const CODEX_PERSONAL_CREDITS_WINDOW_KEY = 'codex-personal-credits';
+export const CODEX_CREDITS_WINDOW_KEY = 'codex-credits';
+
+const CODEX_LIVE_ONLY_WINDOW_IDS: Record<string, true> = {
+  [CODEX_WORKSPACE_CREDITS_WINDOW_KEY]: true,
+  [CODEX_PERSONAL_CREDITS_WINDOW_KEY]: true,
+  [CODEX_CREDITS_WINDOW_KEY]: true,
+  // Legacy key used by earlier draft implementations; keep filtered on Codex reads.
+  'workspace-credits': true,
+};
+
+/** Snapshots persist only usage windows; keep Codex credit balances live-only. */
+export const isCodexLiveOnlyQuotaWindowId = (providerWindowId: string): boolean =>
+  Boolean(CODEX_LIVE_ONLY_WINDOW_IDS[providerWindowId.trim().toLowerCase()]);
 
 const ANTIGRAVITY_GROUP_LABEL_KEYS = new Map<string, string>([
   ['gemini models', 'group_gemini_models'],
@@ -525,8 +552,8 @@ const buildCodexQuotaDisplayWindows = (
   const quota =
     options.getDisplayCodexQuota?.(row.raw) ??
     getCredentialScopedQuotaState(options.stores.codexQuota, row.raw);
-  if (!quota?.windows?.length) return [];
-  return quota.windows.map((window) =>
+  if (!quota) return [];
+  const windows = (quota.windows ?? []).map((window) =>
     buildAccountQuotaDisplayWindow({
       key: window.id,
       label: options.translateQuotaWindowLabel(window.label, window.labelKey, window.labelParams),
@@ -549,6 +576,91 @@ const buildCodexQuotaDisplayWindows = (
       nowMs: options.nowMs,
     })
   );
+
+  const creditsScope = resolveCodexCreditsDisplayScope({
+    creditsBalanceScope: quota.creditsBalanceScope,
+    creditsBalanceSource: quota.creditsBalanceSource,
+    planType: quota.planType ?? row.planType,
+  });
+
+  if (
+    hasDisplayableCodexCredits(quota) &&
+    isCodexCreditsAccountConsistent(row.raw, quota.creditsBalanceAccountId, creditsScope)
+  ) {
+    const amountLabel = formatCodexCreditsBalance(quota.creditsBalance, {
+      unlimited: quota.creditsUnlimited,
+      unlimitedLabel: options.t('codex_quota.credits_unlimited_value', {
+        defaultValue: 'Unlimited',
+      }),
+      locale: options.locale,
+    });
+    if (amountLabel) {
+      const creditsMeta =
+        creditsScope === 'workspace'
+          ? {
+              key: CODEX_WORKSPACE_CREDITS_WINDOW_KEY,
+              label: options.t('codex_quota.workspace_credits_label', {
+                defaultValue: 'Workspace credits',
+              }),
+              description: options.t('codex_quota.workspace_credits_desc', {
+                defaultValue: 'Deducted from the shared workspace pool once the plan allowance runs out',
+              }),
+            }
+          : creditsScope === 'personal'
+            ? {
+                key: CODEX_PERSONAL_CREDITS_WINDOW_KEY,
+                label: options.t('codex_quota.personal_credits_label', {
+                  defaultValue: 'Personal credits',
+                }),
+                description: options.t('codex_quota.personal_credits_desc', {
+                  defaultValue: 'Deducted from personal paid credits once the plan allowance runs out',
+                }),
+              }
+            : {
+                key: CODEX_CREDITS_WINDOW_KEY,
+                label: options.t('codex_quota.credits_balance_label', {
+                  defaultValue: 'Credit balance',
+                }),
+                description: options.t('codex_quota.credits_balance_desc', {
+                  defaultValue: 'Deducted from paid credits once the plan allowance runs out',
+                }),
+              };
+
+      const observedAtMs =
+        quota.creditsBalanceObservedAtMs !== undefined
+          ? quota.creditsBalanceObservedAtMs
+          : quota.creditsBalanceSource === 'workspace_balance_api'
+            ? null
+            : (quota.observedAtMs ?? quota.fetchedAtMs ?? null);
+      const observationSource: QuotaObservationSource =
+        quota.creditsBalanceSource === 'response_header' ||
+        (!quota.creditsBalanceSource &&
+          quota.observedFromUsageHeaders &&
+          quota.fetchedAtMs === undefined)
+          ? 'response_header'
+          : 'api_query';
+
+      windows.push(
+        buildAccountQuotaDisplayWindow({
+          key: creditsMeta.key,
+          label: creditsMeta.label,
+          kind: 'billing',
+          remainingPercent: null,
+          usedPercent: null,
+          resetLabel: '-',
+          amountLabel,
+          description: creditsMeta.description,
+          source: 'codex',
+          observationSource,
+          observedAtMs,
+          windowMode: 'non_window',
+          nowMs: options.nowMs,
+        })
+      );
+    }
+  }
+
+  return windows;
 };
 
 const buildClaudePassiveSnapshotDisplayWindows = (

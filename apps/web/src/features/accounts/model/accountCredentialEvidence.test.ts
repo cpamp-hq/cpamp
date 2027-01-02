@@ -1456,4 +1456,60 @@ describe('account credential evidence', () => {
     expect(undatedProvider401?.failedAtMs).toBeUndefined();
     expect(undatedProvider401?.windows[0]?.observedAtMs).toBeUndefined();
   });
+
+  it('clears an older bound workspace header balance when a newer active provider query without rate-limit inventory reports has_credits=false', () => {
+    const t1Header = providerQuota({
+      status: 'success',
+      planType: 'team',
+      fetchedAtMs: 1_000,
+      observedAtMs: 1_000,
+      observedFromUsageHeaders: true,
+      observedModelScope: { kind: 'family', key: 'codex_main', complete: true },
+      creditsHasCredits: true,
+      creditsUnlimited: false,
+      creditsBalance: '10',
+      creditsBalanceScope: 'workspace',
+      creditsBalanceSource: 'response_header',
+      creditsBalanceObservedAtMs: 1_000,
+      creditsBalanceAccountId: 'ws-team-alpha',
+      windows: [
+        {
+          id: 'codex-primary',
+          label: '5h',
+          usedPercent: 25,
+          resetLabel: 'later',
+        },
+      ],
+    });
+
+    const t2ProviderNegative = providerQuota({
+      status: 'success',
+      planType: 'team',
+      fetchedAtMs: 2_000,
+      quotaInventoryObserved: false,
+      creditsHasCredits: false,
+      creditsUnlimited: false,
+      creditsBalance: null,
+      creditsBalanceScope: null,
+      creditsBalanceSource: null,
+      creditsBalanceObservedAtMs: null,
+      creditsBalanceAccountId: null,
+      windows: [],
+    });
+
+    const reconciled = reconcileCodexQuotaEvidence({
+      headerQuota: t1Header,
+      providerQuota: t2ProviderNegative,
+    });
+
+    expect(reconciled?.status).toBe('success');
+    // Preserves t1 cycle windows because t2 omitted rate-limit inventory
+    expect(reconciled?.windows.some((w) => w.id === 'codex-primary')).toBe(true);
+    // Clears stale workspace credit balance because t2 is an active provider query reporting has_credits=false
+    expect(reconciled?.creditsHasCredits).toBe(false);
+    expect(reconciled?.creditsUnlimited).toBe(false);
+    expect(reconciled?.creditsBalance).toBeNull();
+    expect(reconciled?.creditsBalanceSource).toBeNull();
+    expect(reconciled?.creditsBalanceAccountId).toBeNull();
+  });
 });

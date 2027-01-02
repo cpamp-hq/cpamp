@@ -1413,4 +1413,31 @@ describe('QuotaWindowCard', () => {
       readText(freeCard.root.findByProps({ 'data-quota-usage-period': 'current' }))
     ).toContain('$0.00');
   });
+
+  it('suppresses explicit provisionalReset in the detail card even when windowMode is unknown or snapshot sync is unavailable', () => {
+    const futureResetMs = Date.now() + 5 * 3_600_000;
+    const unknownModeCard = renderCard(
+      makeWindow({
+        windowMode: 'unknown',
+        provisionalReset: true,
+        resetAtMs: futureResetMs,
+        resetLabel: '01/02 17:00',
+        currentCycle: null,
+        snapshotUnavailable: false,
+      })
+    );
+    expect(readText(unknownModeCard.root)).not.toContain('01/02 17:00');
+
+    const degradedCard = renderCard(
+      makeWindow({
+        windowMode: 'fixed',
+        provisionalReset: true,
+        resetAtMs: futureResetMs,
+        resetLabel: '01/02 17:00',
+        currentCycle: null,
+        snapshotUnavailable: true,
+      })
+    );
+    expect(readText(degradedCard.root)).not.toContain('01/02 17:00');
+  });
 });

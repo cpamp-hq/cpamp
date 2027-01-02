@@ -4816,6 +4816,23 @@ func isCodexMonthlyWindowSeconds(seconds int) bool {
 	return seconds >= codexMinMonthWindow && seconds <= codexMaxMonthWindow
 }
 
+// ParseCodexUsagePayload parses a raw Codex /backend-api/wham/usage JSON
+// object into normalized quota windows using the same rules as Codex
+// inspection runs.
+func ParseCodexUsagePayload(
+	payload map[string]any,
+	fallbackPlanType string,
+	observedAt time.Time,
+) (planType string, windows []model.CodexInspectionQuotaWindow, inventoryObserved bool) {
+	if payload == nil {
+		return normalizeCodexPlanType(fallbackPlanType), nil, false
+	}
+	planType = normalizeCodexPlanType(firstNonEmpty(readString(payload, "plan_type", "planType"), fallbackPlanType))
+	windows = buildCodexInspectionQuotaWindows(payload, planType, observedAt)
+	inventoryObserved = codexQuotaInventoryObserved(payload)
+	return planType, windows, inventoryObserved
+}
+
 func buildCodexInspectionQuotaWindows(payload map[string]any, planType string, observedAt time.Time) []model.CodexInspectionQuotaWindow {
 	if payload == nil {
 		return nil
@@ -5509,6 +5526,10 @@ func readNumberPtr(record map[string]any, keys ...string) (*float64, bool) {
 		case int:
 			value := float64(typed)
 			return &value, true
+		case json.Number:
+			if parsed, err := typed.Float64(); err == nil && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) {
+				return &parsed, true
+			}
 		case string:
 			parsed, err := strconvParseFloat(typed)
 			if err == nil {
@@ -5525,6 +5546,10 @@ func readFloat(value any, fallback float64) float64 {
 		return typed
 	case int:
 		return float64(typed)
+	case json.Number:
+		if parsed, err := typed.Float64(); err == nil && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) {
+			return parsed
+		}
 	case string:
 		if parsed, err := strconvParseFloat(typed); err == nil {
 			return parsed

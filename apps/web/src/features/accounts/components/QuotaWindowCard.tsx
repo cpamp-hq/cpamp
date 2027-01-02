@@ -553,13 +553,15 @@ export const QuotaWindowCard = ({
   const resolvedMode = mode ?? inferCardMode(q);
   const usage = q.currentUsage ?? q.usage;
   const previousUsage = q.previousUsage;
+  const confirmedActiveCycle =
+    q.currentCycle?.state === 'active' && isReliableBoundary(q.currentCycle.boundaryAccuracy);
+  const suppressExplicitProvisionalReset = q.provisionalReset === true && !confirmedActiveCycle;
   const unconfirmedLifecycle =
-    q.snapshotUnavailable !== true &&
-    (q.windowMode === 'fixed' || q.windowMode === 'calendar') &&
-    hasLifecycleEvidence(q) &&
-    (!q.currentCycle ||
-      q.currentCycle.state !== 'active' ||
-      !isReliableBoundary(q.currentCycle.boundaryAccuracy));
+    suppressExplicitProvisionalReset ||
+    (q.snapshotUnavailable !== true &&
+      (q.windowMode === 'fixed' || q.windowMode === 'calendar') &&
+      hasLifecycleEvidence(q) &&
+      !confirmedActiveCycle);
   const resetTimestamp =
     !unconfirmedLifecycle && typeof q.resetAtMs === 'number' && Number.isFinite(q.resetAtMs)
       ? q.resetAtMs

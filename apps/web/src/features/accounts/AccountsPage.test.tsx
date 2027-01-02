@@ -10800,7 +10800,7 @@ describe('AccountsPage replacement flows', () => {
               label: 'Five Hour Limit',
               window: '5h',
               remainingFraction: 0.1,
-              resetTime: '2026-07-09T12:00:00Z',
+              resetTime: new Date(Date.now() + 2 * 3_600_000).toISOString(),
             },
           ],
         },
@@ -10813,7 +10813,7 @@ describe('AccountsPage replacement flows', () => {
               label: 'Weekly Limit',
               window: 'weekly',
               remainingFraction: 0.8,
-              resetTime: '2026-07-13T12:00:00Z',
+              resetTime: new Date(Date.now() + 4 * 24 * 3_600_000).toISOString(),
             },
           ],
         },
@@ -26004,7 +26004,7 @@ describe('AccountsPage replacement flows', () => {
                 {
                   window: '5h',
                   remainingFraction: 0.75,
-                  resetTime: '2026-12-08T15:00:00Z',
+                  resetTime: new Date(Date.now() + 2 * 3_600_000).toISOString(),
                   description: '5-hour rolling',
                 },
               ],
@@ -33684,6 +33684,409 @@ describe('AccountsPage replacement flows', () => {
       await flushPromises();
       expect(getAccountCardText(rRecovered, keyUnchanged)).toContain('accounts.health_available');
       await act(async () => rRecovered.unmount());
+    });
+
+    it('renders green bars from persisted snapshots for enabled accounts and stale reset indicator for expired 5h windows', async () => {
+      const nowMs = Date.now();
+      const enabledFile = {
+        name: 'codex-persisted-enabled.json',
+        type: 'codex',
+        provider: 'codex',
+        authIndex: 'codex-persisted-enabled-1',
+        account: 'enabled@example.com',
+        account_id: 'acct-enabled-1',
+        priority: 0,
+        disabled: false,
+      } as AuthFileItem;
+      const disabledFile = {
+        name: 'codex-persisted-disabled.json',
+        type: 'codex',
+        provider: 'codex',
+        authIndex: 'codex-persisted-disabled-1',
+        account: 'disabled@example.com',
+        account_id: 'acct-disabled-1',
+        priority: 0,
+        disabled: true,
+      } as AuthFileItem;
+      const enabledKey = getAuthFileSelectionKey(enabledFile);
+      const disabledKey = getAuthFileSelectionKey(disabledFile);
+
+      mocks.files = [enabledFile, disabledFile];
+      mocks.authFilesList.mockResolvedValue({ files: mocks.files });
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: 'http://manager.local:18317',
+        requestMonitoringAvailable: true,
+        serverCodexInspectionAvailable: false,
+      };
+      vi.mocked(accountQuotaSnapshotApi.query).mockImplementation(async (_base, _key, accounts) => ({
+        generated_at_ms: nowMs,
+        items: accounts.map((account) => ({
+          row_key: account.row_key,
+          account_key: account.row_key,
+          provider: account.provider,
+          windows: [
+            {
+              provider_window_id: 'five-hour',
+              window_kind: 'five_hour',
+              window_mode: 'fixed',
+              model_scope_kind: 'family',
+              model_scope_key: 'codex_main',
+              source: 'response_header',
+              observed_at_ms: nowMs - 6 * 3_600_000,
+              boundary_accuracy: 'derived',
+              cycle_start_ms: nowMs - 11 * 3_600_000,
+              cycle_end_ms: nowMs - 3_600_000,
+              duration_seconds: 18_000,
+              used_percent: 100,
+              remaining_percent: 0,
+              stale: true,
+              logical_window_id: 1,
+              availability: 'active',
+            },
+            {
+              provider_window_id: 'weekly',
+              window_kind: 'weekly',
+              window_mode: 'fixed',
+              model_scope_kind: 'family',
+              model_scope_key: 'codex_main',
+              source: 'response_header',
+              observed_at_ms: nowMs - 10 * 60_000,
+              boundary_accuracy: 'derived',
+              cycle_start_ms: nowMs - 24 * 3_600_000,
+              cycle_end_ms: nowMs + 6 * 24 * 3_600_000,
+              duration_seconds: 604_800,
+              used_percent: 30,
+              remaining_percent: 70,
+              stale: false,
+              logical_window_id: 2,
+              availability: 'active',
+              current_cycle: {
+                id: 20,
+                activation_id: 2,
+                state: 'active',
+                scheduled_start_ms: nowMs - 24 * 3_600_000,
+                scheduled_end_ms: nowMs + 6 * 24 * 3_600_000,
+                actual_start_ms: nowMs - 24 * 3_600_000,
+                duration_seconds: 604_800,
+                boundary_accuracy: 'derived',
+                forecast_eligible: false,
+              },
+            },
+          ],
+        })),
+      }));
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+
+      const enabledCard = findAccountCardByKey(renderer, enabledKey);
+      const disabledCard = findAccountCardByKey(renderer, disabledKey);
+
+      // Enabled account with persisted snapshots gets green bar on fresh 70% weekly window
+      expect(findQuotaBarByWindow(enabledCard, 'weekly').props.className).toContain('quotaBarGood');
+      expect(findQuotaBarByWindow(enabledCard, 'weekly').props.style.width).toBe('70%');
+
+      // Disabled account keeps neutral gray bar
+      expect(findQuotaBarByWindow(disabledCard, 'weekly').props.className).toContain('quotaBarNeutral');
+
+      // Expired stale 5h window renders reset/refresh state instead of stuck 0%
+      const staleFiveHourCard = enabledCard.findByProps({
+        'data-account-quota-window': 'five-hour',
+      });
+      expect(staleFiveHourCard.props['data-quota-window-stale']).toBe('true');
+      const staleText = readText(staleFiveHourCard);
+      expect(staleText).toContain('accounts.quota_window_reset_short');
+      expect(staleText).toContain('accounts.quota_window_stale_hint');
+      expect(staleText).not.toContain('0%');
+      expect(findQuotaBarByWindow(enabledCard, 'five-hour').props.style.width).toBe('0%');
+
+      await act(async () => renderer.unmount());
+    });
+
+    it('suppresses sliding reset countdowns immediately for idle 0% Codex api_query windows before snapshot sync completes', async () => {
+      const nowMs = Date.now();
+      const file = {
+        name: 'codex-idle-zero.json',
+        type: 'codex',
+        provider: 'codex',
+        authIndex: 'codex-idle-zero-1',
+        account: 'idle@example.com',
+        account_id: 'acct-idle-1',
+        priority: 0,
+        disabled: false,
+      } as AuthFileItem;
+      const key = getAuthFileSelectionKey(file);
+
+      mocks.files = [file];
+      mocks.authFilesList.mockResolvedValue({ files: mocks.files });
+      mocks.quotaState.codexQuota = buildCredentialScopedQuotaRecord(file, {
+        status: 'success',
+        planType: 'pro',
+        fetchedAtMs: nowMs,
+        observedAtMs: nowMs,
+        windows: [
+          {
+            id: 'five-hour',
+            label: '5h',
+            usedPercent: 0,
+            resetLabel: '5h',
+            resetAtMs: nowMs + 18_000 * 1000,
+            resetAccuracy: 'exact',
+            limitWindowSeconds: 18_000,
+            resetAfterSeconds: 18_000,
+            observationSource: 'api_query',
+            observedAtMs: nowMs,
+            quotaProgressObservedAtMs: nowMs,
+          },
+          {
+            id: 'weekly',
+            label: 'Weekly',
+            usedPercent: 0,
+            resetLabel: '7d',
+            resetAtMs: nowMs + 604_800 * 1000,
+            resetAccuracy: 'exact',
+            limitWindowSeconds: 604_800,
+            resetAfterSeconds: 604_800,
+            observationSource: 'api_query',
+            observedAtMs: nowMs,
+            quotaProgressObservedAtMs: nowMs,
+          },
+        ],
+      });
+
+      mocks.panelFeatureAvailability = {
+        checking: false,
+        managerServiceBase: 'http://manager.local:18317',
+        requestMonitoringAvailable: true,
+        serverCodexInspectionAvailable: false,
+      };
+      // Keep snapshot sync pending so we verify pre-sync live rendering has zero flicker.
+      const pendingQuery = createDeferred<{
+        generated_at_ms: number;
+        items: Array<{
+          row_key: string;
+          account_key: string;
+          provider: string;
+          windows: AccountQuotaSnapshotWindow[];
+        }>;
+      }>();
+      vi.mocked(accountQuotaSnapshotApi.query).mockImplementation(() => pendingQuery.promise);
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+
+      const assertNoResetTime = () => {
+        const card = findAccountCardByKey(renderer, key);
+        const fiveHourNode = card.findByProps({ 'data-account-quota-window': 'five-hour' });
+        const weeklyNode = card.findByProps({ 'data-account-quota-window': 'weekly' });
+        expect(
+          fiveHourNode.findAll((node) =>
+            String(node.props.className ?? '').includes('quotaWindowResetTime')
+          )
+        ).toHaveLength(0);
+        expect(
+          weeklyNode.findAll((node) =>
+            String(node.props.className ?? '').includes('quotaWindowResetTime')
+          )
+        ).toHaveLength(0);
+        expect(findQuotaBarByWindow(card, 'five-hour').props.className).toContain('quotaBarGood');
+        expect(findQuotaBarByWindow(card, 'five-hour').props.style.width).toBe('100%');
+      };
+
+      // Pre-sync pending state: no sliding reset countdown flashes.
+      assertNoResetTime();
+
+      // Settled unconfirmed snapshot state: countdown stays hidden.
+      pendingQuery.resolve({
+        generated_at_ms: nowMs,
+        items: [
+          {
+            row_key: key,
+            account_key: key,
+            provider: 'codex',
+            windows: [
+              {
+                provider_window_id: 'five-hour',
+                window_kind: 'five_hour',
+                window_mode: 'fixed',
+                model_scope_kind: 'family',
+                model_scope_key: 'codex_main',
+                source: 'api_query',
+                observed_at_ms: nowMs,
+                boundary_accuracy: 'unknown',
+                duration_seconds: 18_000,
+                used_percent: 0,
+                remaining_percent: 100,
+                stale: false,
+                logical_window_id: 1,
+                availability: 'active',
+              },
+              {
+                provider_window_id: 'weekly',
+                window_kind: 'weekly',
+                window_mode: 'fixed',
+                model_scope_kind: 'family',
+                model_scope_key: 'codex_main',
+                source: 'api_query',
+                observed_at_ms: nowMs,
+                boundary_accuracy: 'unknown',
+                duration_seconds: 604_800,
+                used_percent: 0,
+                remaining_percent: 100,
+                stale: false,
+                logical_window_id: 2,
+                availability: 'active',
+              },
+            ],
+          },
+        ],
+      });
+      await flushPromises();
+      assertNoResetTime();
+      await act(async () => renderer.unmount());
+
+      // Snapshot query failure: provisional suppression still holds (no flicker on error).
+      vi.mocked(accountQuotaSnapshotApi.query).mockRejectedValueOnce(new Error('snapshot failed'));
+      const rendererFailed = await renderAccountsPage();
+      await flushPromises();
+      const failedCard = findAccountCardByKey(rendererFailed, key);
+      expect(
+        failedCard
+          .findByProps({ 'data-account-quota-window': 'five-hour' })
+          .findAll((node) => String(node.props.className ?? '').includes('quotaWindowResetTime'))
+      ).toHaveLength(0);
+      await act(async () => rendererFailed.unmount());
+
+      // Settled confirmed active cycle: countdown displays once backend confirms the boundary.
+      vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValueOnce({
+        generated_at_ms: nowMs,
+        items: [
+          {
+            row_key: key,
+            account_key: key,
+            provider: 'codex',
+            windows: [
+              {
+                provider_window_id: 'five-hour',
+                window_kind: 'five_hour',
+                window_mode: 'fixed',
+                model_scope_kind: 'family',
+                model_scope_key: 'codex_main',
+                source: 'api_query',
+                observed_at_ms: nowMs,
+                boundary_accuracy: 'exact',
+                cycle_start_ms: nowMs - 600_000,
+                cycle_end_ms: nowMs + 17_400_000,
+                duration_seconds: 18_000,
+                used_percent: 0,
+                remaining_percent: 100,
+                stale: false,
+                logical_window_id: 1,
+                availability: 'active',
+                current_cycle: {
+                  id: 10,
+                  activation_id: 1,
+                  state: 'active',
+                  scheduled_start_ms: nowMs - 600_000,
+                  scheduled_end_ms: nowMs + 17_400_000,
+                  actual_start_ms: nowMs - 600_000,
+                  duration_seconds: 18_000,
+                  boundary_accuracy: 'exact',
+                  forecast_eligible: false,
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const rendererConfirmed = await renderAccountsPage();
+      await flushPromises();
+      const confirmedCard = findAccountCardByKey(rendererConfirmed, key);
+      expect(
+        confirmedCard
+          .findByProps({ 'data-account-quota-window': 'five-hour' })
+          .findAll((node) => String(node.props.className ?? '').includes('quotaWindowResetTime'))
+      ).toHaveLength(1);
+      await act(async () => rendererConfirmed.unmount());
+    });
+
+    it('does not mark an unconfirmed provisional Codex estimate as stale when its sliding timestamp passes, while marking expired xAI monthly billing stale', async () => {
+      const nowMs = Date.now();
+      const codexFile = {
+        name: 'codex-provisional-past.json',
+        type: 'codex',
+        provider: 'codex',
+        authIndex: 'codex-provisional-past-1',
+        account: 'provisional@example.com',
+        account_id: 'acct-prov-1',
+        priority: 0,
+        disabled: false,
+      } as AuthFileItem;
+      const xaiFile = {
+        name: 'xai-billing-expired.json',
+        type: 'xai',
+        provider: 'xai',
+        authIndex: 'xai-billing-expired-1',
+        account: 'xai@example.com',
+        priority: 0,
+        disabled: false,
+        planType: 'SuperGrok',
+      } as AuthFileItem;
+      const codexKey = getAuthFileSelectionKey(codexFile);
+      const xaiKey = getAuthFileSelectionKey(xaiFile);
+
+      mocks.files = [codexFile, xaiFile];
+      mocks.authFilesList.mockResolvedValue({ files: mocks.files });
+      mocks.quotaState.codexQuota = buildCredentialScopedQuotaRecord(codexFile, {
+        status: 'success',
+        planType: 'pro',
+        fetchedAtMs: nowMs - 6 * 3_600_000,
+        observedAtMs: nowMs - 6 * 3_600_000,
+        windows: [
+          {
+            id: 'five-hour',
+            label: '5h',
+            usedPercent: 0,
+            resetLabel: '5h',
+            resetAtMs: nowMs - 3_600_000,
+            resetAccuracy: 'exact',
+            limitWindowSeconds: 18_000,
+            resetAfterSeconds: 18_000,
+            resetObservationSource: 'api_query',
+            observationSource: 'api_query',
+            observedAtMs: nowMs - 6 * 3_600_000,
+            quotaProgressObservedAtMs: nowMs - 6 * 3_600_000,
+          },
+        ],
+      });
+      mocks.quotaState.xaiQuota = buildCredentialScopedQuotaRecord(xaiFile, {
+        status: 'success',
+        planType: 'SuperGrok',
+        fetchedAtMs: nowMs - 2 * 24 * 3_600_000,
+        billing: {
+          monthlyLimitCents: 10_000,
+          usedCents: 4_000,
+          includedUsedCents: 4_000,
+          usedPercent: 40,
+          billingPeriodEnd: new Date(nowMs - 3_600_000).toISOString(),
+        },
+      });
+
+      const renderer = await renderAccountsPage();
+      await flushPromises();
+
+      const codexCard = findAccountCardByKey(renderer, codexKey);
+      const codexFiveHour = codexCard.findByProps({ 'data-account-quota-window': 'five-hour' });
+      expect(codexFiveHour.props['data-quota-window-stale']).toBeUndefined();
+      expect(readText(codexFiveHour)).toContain('100%');
+
+      const xaiCard = findAccountCardByKey(renderer, xaiKey);
+      const xaiBilling = xaiCard.findByProps({ 'data-account-quota-window': 'billing' });
+      expect(xaiBilling.props['data-quota-window-stale']).toBe('true');
+      expect(readText(xaiBilling)).toContain('accounts.quota_window_reset_short');
+
+      await act(async () => renderer.unmount());
     });
   });
 });

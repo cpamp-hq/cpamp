@@ -55,7 +55,9 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/bootstrapdiscovery"
 	codexinspectionservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/codexinspection"
 	collectorservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/collector"
+	cpaservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaauthfiles"
+	quotasnapshotsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/quotasnapshot"
 	cpaupdateservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpaupdate"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/legacypreflight"
 	runtimeservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/runtime"
@@ -539,6 +541,55 @@ func runServerWithOptions(options legacypreflight.Options) {
 			ManagementKey:  cfg.ManagementKey,
 		},
 	)
+	if quotaSnapshotService := serverApp.AppContext().QuotaSnapshotService; quotaSnapshotService != nil {
+		rateLimitAutoDisableWorker.SetPostRecoveryQuotaRefresher(func(refreshCtx context.Context, target worker.PostRecoveryQuotaRefreshTarget) {
+			payload, err := cpaservice.FetchCodexUsagePayload(
+				refreshCtx,
+				target.BaseURL,
+				target.ManagementKey,
+				target.AuthIndex,
+				target.AccountID,
+			)
+			if err != nil {
+				log.Printf("[quota-auto-disable] post-recovery quota refresh skipped for auth file %q: %v", target.FileName, err)
+				return
+			}
+			observedAt := time.Now().UTC()
+			planType, windows, inventoryObserved := codexinspectionservice.ParseCodexUsagePayload(payload, "", observedAt)
+			if !inventoryObserved && len(windows) == 0 {
+				return
+			}
+			observedAtMS := observedAt.UnixMilli()
+			observationID := fmt.Sprintf("cooldown-recovery:%d:%d", target.CooldownID, observedAtMS)
+			account := quotasnapshotsvc.AccountTarget{
+				AuthFileSnapshot:      target.FileName,
+				AuthProviderSnapshot:  "codex",
+				AuthIndex:             target.AuthIndex,
+				AccountSnapshot:       target.AccountSnapshot,
+				AuthAccountIDSnapshot: target.AccountID,
+				Source:                target.FileName,
+			}
+			if target.AdmitPersist == nil {
+				return
+			}
+			done, ok := target.AdmitPersist()
+			if !ok {
+				return
+			}
+			defer done()
+			if err := quotaSnapshotService.WriteCodexAPIQueryQuota(
+				refreshCtx,
+				account,
+				observationID,
+				observedAtMS,
+				planType,
+				inventoryObserved,
+				windows,
+			); err != nil {
+				log.Printf("[quota-auto-disable] failed to persist post-recovery quota snapshot for auth file %q: %v", target.FileName, err)
+			}
+		})
+	}
 	serverApp.AppContext().QuotaCooldownRecoveryService = rateLimitAutoDisableWorker
 	accountActionWorker := worker.NewAccountActionCandidateWorkerWithMutationCoordinator(
 		db,

@@ -91,7 +91,11 @@ import {
   resolveCodexChatgptAccountId,
   resolveCodexPlanType,
 } from './resolvers';
-import { buildCodexQuotaWindowInfos, type CodexQuotaScopeResolution } from './codexQuota';
+import {
+  buildCodexQuotaWindowInfos,
+  isProvisionalIdleCodexQuotaWindow,
+  type CodexQuotaScopeResolution,
+} from './codexQuota';
 import {
   parseCodexCreditsBalance,
   resolveCodexCreditsPlanScope,
@@ -447,6 +451,16 @@ export const buildCodexQuotaWindows = (
       resetAtMs: window.resetAtMs,
       resetAccuracy: window.resetAccuracy,
       limitWindowSeconds: window.limitWindowSeconds,
+      ...(window.resetAfterSeconds !== undefined
+        ? { resetAfterSeconds: window.resetAfterSeconds }
+        : {}),
+      resetObservationSource: source === 'response_header' ? 'response_header' : 'api_query',
+      resetProvisional: isProvisionalIdleCodexQuotaWindow({
+        usedPercent: window.usedPercent,
+        limitWindowSeconds: window.limitWindowSeconds,
+        resetAfterSeconds: window.resetAfterSeconds,
+        observationSource: source === 'response_header' ? 'response_header' : 'api_query',
+      }),
       observationSource: source === 'response_header' ? 'response_header' : 'api_query',
       observedAtMs,
       quotaProgressObservedAtMs:

@@ -3766,5 +3766,144 @@
       }
     },
     "digest": "sha256:0f717755a5016c5db7296d401b97930cf54c94bf3d1360d264bbaa47b3908ee8"
+  },
+  "v2.0.5": {
+    "info": {
+      "schema_version": 2,
+      "release": {
+        "version": "v2.0.5",
+        "stage": "stable",
+        "source_commit": "98fb890a0a05945e954469617eb761813830bb8b"
+      },
+      "content": {
+        "summary": {
+          "zh": "修复 Codex 生图限流误停整个凭据的问题，完善通用插件配额一致性、前后端费用口径统一和插件安装结果核对，并显著降低 v2 服务端内存占用。",
+          "en": "Stops Codex image-generation rate limits from disabling whole credentials, hardens generic plugin quota state, unifies frontend/backend pricing coverage and plugin install verification, and lowers v2 server memory usage.",
+          "ja": "Codex の画像生成レート制限で認証情報全体が無効化される問題を修正し、汎用プラグインのクォータ整合性・費用計算の一貫性・プラグイン導入結果の照合を改善するとともに、v2 サーバーのメモリ使用量を削減しました。"
+        },
+        "notes": {
+          "zh": "https://github.com/cpamp-hq/cpamp/blob/v2.0.5/docs/release-notes/v2.0.5-zh.md",
+          "en": "https://github.com/cpamp-hq/cpamp/blob/v2.0.5/docs/release-notes/v2.0.5-en.md",
+          "ja": "https://github.com/cpamp-hq/cpamp/blob/v2.0.5/docs/release-notes/v2.0.5-ja.md"
+        }
+      },
+      "update": {
+        "breaking": false,
+        "migration_required": false,
+        "minimum_direct_upgrade_version": "v2.0.0-beta.1",
+        "upgrade_guide_url": "https://cpamp-docs.seakee.dev/operations/update.html"
+      },
+      "distribution": {
+        "docker": {
+          "version_tag": "2.0.5",
+          "images": [
+            {
+              "role": "slim",
+              "name": "seakee/cpamp",
+              "tag": "2.0.5",
+              "digest": "sha256:7da421697e1733e26ac4c0ebafdffb8a9db99fe64dd3e2bff4859e82cc342f60",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            },
+            {
+              "role": "full",
+              "name": "seakee/cpamp",
+              "tag": "2.0.5-full",
+              "digest": "sha256:9dc9e2eb06ba8769f5482a70eb70ecf2496d1c4206b3b9d79cda1179d67a7e91",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            },
+            {
+              "role": "slim",
+              "name": "ghcr.io/cpamp-hq/cpamp",
+              "tag": "2.0.5",
+              "digest": "sha256:7da421697e1733e26ac4c0ebafdffb8a9db99fe64dd3e2bff4859e82cc342f60",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            },
+            {
+              "role": "full",
+              "name": "ghcr.io/cpamp-hq/cpamp",
+              "tag": "2.0.5-full",
+              "digest": "sha256:9dc9e2eb06ba8769f5482a70eb70ecf2496d1c4206b3b9d79cda1179d67a7e91",
+              "platforms": [
+                "linux/amd64",
+                "linux/arm64"
+              ]
+            }
+          ]
+        },
+        "native": {
+          "assets": [
+            "cpamp-native-v2_v2.0.5_linux_amd64.tar.gz",
+            "cpamp-native-v2_v2.0.5_linux_arm64.tar.gz",
+            "cpamp-native-v2_v2.0.5_darwin_amd64.tar.gz",
+            "cpamp-native-v2_v2.0.5_darwin_arm64.tar.gz",
+            "cpamp-native-v2_v2.0.5_windows_amd64.zip",
+            "cpamp-native-v2_v2.0.5_windows_arm64.zip"
+          ]
+        },
+        "compose": {
+          "filename": "docker-compose.v2-embedded.yml",
+          "sha256": "sha256:9e5da8625721703de86c0f8966a4cc9e2b397d27a7482393ef4235c994cfb21e"
+        },
+        "slot": {
+          "assets": [
+            {
+              "name": "cpamp-slot_v2.0.5_linux_amd64.tar.gz",
+              "platform": "linux/amd64",
+              "sha256": "sha256:0d116a4bde746f488bcf9a2f9bf44b6b09130c1ede4695d93fcc784a9bc8fd99",
+              "size": 30390688,
+              "min_base_epoch": 1,
+              "schema_generation": 1
+            },
+            {
+              "name": "cpamp-slot_v2.0.5_linux_arm64.tar.gz",
+              "platform": "linux/arm64",
+              "sha256": "sha256:071b79dbe3eca2b928f8431828b43d8c0092cee5ce2c5b9f652c9f7c2fe2d699",
+              "size": 28053051,
+              "min_base_epoch": 1,
+              "schema_generation": 1
+            }
+          ]
+        }
+      },
+      "compatibility": {
+        "minimum_cpa_version": "v8.1.29"
+      },
+      "supported_modes": [
+        "docker",
+        "native",
+        "panel-only"
+      ],
+      "supported_platforms": {
+        "docker": [
+          "linux/amd64",
+          "linux/arm64"
+        ],
+        "native": [
+          "linux/amd64",
+          "linux/arm64",
+          "darwin/amd64",
+          "darwin/arm64",
+          "windows/amd64",
+          "windows/arm64"
+        ]
+      },
+      "pairing": {
+        "filename": "embedded-release-pairing.json",
+        "source_commit": "98fb890a0a05945e954469617eb761813830bb8b",
+        "fullweb_manifest_sha256": "sha256:14ae674962c457e979e9fff78ddf4fbdd29beeed0e0cef1961cac336699047a2",
+        "api_contract_sha256": "sha256:3c58e25f608451675f2ab7c68f5dcfcc410680e0d4fcf355de9352d442cbd8d5",
+        "compose_sha256": "sha256:9e5da8625721703de86c0f8966a4cc9e2b397d27a7482393ef4235c994cfb21e"
+      }
+    },
+    "digest": "sha256:32f3bd120691ab89bb03258f166f4af2609eb8eff130ae4f9680ee1b52041705"
   }
 }

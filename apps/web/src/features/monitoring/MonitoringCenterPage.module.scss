@@ -2550,3 +2550,110 @@
     background: var(--bg-secondary);
   }
 }
+
+.failureStatusFilterGroup {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.failureStatusFilterRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.failureStatusFilterLabel {
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.failureStatusQuickButton:global(.btn.btn-sm) {
+  height: var(--control-height-sm);
+  min-height: var(--control-height-sm);
+  border-radius: var(--app-radius-sm);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.failureStatusInputWrap {
+  flex: 1 1 220px;
+  max-width: 340px;
+  min-width: 160px;
+}
+
+.failureStatusInputWrap :global(.form-group) {
+  width: 100%;
+  min-width: 0;
+  margin-bottom: 0;
+}
+
+.failureStatusInput {
+  width: 100%;
+  height: var(--control-height-sm);
+  min-height: var(--control-height-sm);
+  padding-top: 0;
+  padding-right: 32px;
+  padding-bottom: 0;
+  border-radius: var(--app-radius-sm);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.failureStatusClearButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  border: 0;
+  border-radius: var(--app-radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+
+  &:hover {
+    color: var(--text-primary);
+    background: var(--bg-secondary);
+  }
+}
+
+.failureStatusValidationError {
+  color: var(--data-badge-danger-text);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.failureStatusScopeNotice {
+  padding: 8px 12px;
+  border-radius: var(--app-radius-md);
+  border: 1px solid color-mix(in srgb, var(--data-blue-base) 24%, var(--border-color));
+  background: color-mix(in srgb, var(--data-blue-base) 8%, var(--bg-primary));
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.failureStatusCompatWarning {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--app-radius-md);
+  border: 1px solid var(--data-badge-warning-border);
+  background: var(--data-badge-warning-bg);
+  color: var(--data-badge-warning-text);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.failureStatusCompatWarning strong {
+  font-size: 12px;
+  font-weight: 700;
+}

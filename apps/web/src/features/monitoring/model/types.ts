@@ -20,6 +20,7 @@ import type {
   MonitoringTimeRange,
 } from '@/entities/monitoring';
 import type { MonitoringDataTab } from '../monitoringCenterUiState';
+import type { MonitoringFailureStatusCodeMode } from './failureStatusCodeFilter';
 
 export type {
   MonitoringAuthMeta,
@@ -384,6 +385,8 @@ export interface MonitoringScopeFilters {
   authIndex?: string;
   clientCategory?: string;
   failCode?: string;
+  failureStatusCodes?: number[];
+  failureStatusCodeMode?: MonitoringFailureStatusCodeMode;
   projectId?: string;
   requestType?: string;
   model?: string;
@@ -443,6 +446,8 @@ export interface UseMonitoringDataReturn {
   eventsTotalCount: number;
   eventsLoadedCount: number;
   coverage?: MonitoringAnalyticsCoverage;
+  serverSupportsFailureStatusCodeFilter?: boolean | null;
+  eventsPaginationDegradedForLocalFilter?: boolean;
   lastRefreshedAt: Date | null;
   isTransitioningScope: boolean;
   analyticsInvalidated?: boolean;

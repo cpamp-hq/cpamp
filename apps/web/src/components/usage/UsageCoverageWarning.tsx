@@ -66,13 +66,23 @@ export function UsageCoverageWarning({
     primaryIncomplete || comparisonIncomplete || auxiliaryIncompleteRanges.length > 0;
   const pricingUnavailable = Boolean(coverage?.pricing_unavailable);
   const comparisonPricingUnavailable = Boolean(coverage?.comparison_pricing_unavailable);
+  const hasFailureStatusCodeRawLimitation = Boolean(
+    coverage?.fidelity_limitations?.includes('failure_status_code_filter_requires_raw_events')
+  );
   const showDeletedBanner =
     !dismissed && Boolean(coverage) && currentDeleted + comparisonDeleted + auxiliaryDeleted > 0;
+  const showStandaloneFailureStatusBanner =
+    Boolean(coverage) && hasFailureStatusCodeRawLimitation && !showDeletedBanner;
   const showIncompleteBanner = Boolean(coverage && hasIncompleteDays);
   const showPricingBanner = Boolean(
     coverage && (pricingUnavailable || comparisonPricingUnavailable)
   );
-  if (!showDeletedBanner && !showIncompleteBanner && !showPricingBanner) {
+  if (
+    !showDeletedBanner &&
+    !showStandaloneFailureStatusBanner &&
+    !showIncompleteBanner &&
+    !showPricingBanner
+  ) {
     return null;
   }
 
@@ -115,6 +125,9 @@ export function UsageCoverageWarning({
                 : 'monitoring.coverage_warning_derived'
             )}
           </span>
+          {hasFailureStatusCodeRawLimitation ? (
+            <span>{t('monitoring.coverage_warning_failure_status_code_raw_only')}</span>
+          ) : null}
         </div>
         {dismissible ? (
           <div className={styles.actions}>
@@ -254,13 +267,34 @@ export function UsageCoverageWarning({
       </section>
     ) : null;
 
-  const banners = [deletedBanner, incompleteBanner, pricingBanner].filter(Boolean);
+  const standaloneFailureStatusBanner =
+    showStandaloneFailureStatusBanner && coverage ? (
+      <section
+        className={styles.notice}
+        role="status"
+        aria-live="polite"
+        data-coverage-mode={coverage.mode}
+      >
+        <div className={styles.body}>
+          <strong>{t('monitoring.coverage_warning_title')}</strong>
+          <span>{t('monitoring.coverage_warning_failure_status_code_raw_only')}</span>
+        </div>
+      </section>
+    ) : null;
+
+  const banners = [
+    deletedBanner,
+    standaloneFailureStatusBanner,
+    incompleteBanner,
+    pricingBanner,
+  ].filter(Boolean);
   if (banners.length === 1) {
     return banners[0];
   }
   return (
     <>
       {deletedBanner}
+      {standaloneFailureStatusBanner}
       {incompleteBanner}
       {pricingBanner}
     </>

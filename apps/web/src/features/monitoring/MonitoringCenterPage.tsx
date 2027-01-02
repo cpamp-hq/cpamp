@@ -119,6 +119,7 @@ import {
   buildChannelOptionsFromValues,
   buildMonitoringInitialStateFromQuery,
   buildModelOptionsFromValues,
+  parseMonitoringFailureStatusFilterFromQuery,
   buildPaginationState,
   buildPrimarySummaryCards,
   buildProviderOptionsFromValues,
@@ -137,6 +138,14 @@ import {
   type StatusFilter,
 } from '@/features/monitoring/model/monitoringCenterPageModel';
 import { resolveMonitoringDimensionCounts } from '@/features/monitoring/model/monitoringAnalyticsModel';
+import {
+  DEFAULT_MONITORING_FAILURE_STATUS_CODE_MODE,
+  MONITORING_FAILURE_STATUS_CODE_MAX_COUNT,
+  formatMonitoringFailureStatusCodes,
+  parseMonitoringFailureStatusCodesInput,
+  toggleQuickExcludeStatusCode,
+  type MonitoringFailureStatusCodeMode,
+} from '@/features/monitoring/model/failureStatusCodeFilter';
 import { useUsageData } from '@/entities/monitoring';
 import { useHeaderSnapshotsLoader } from '@/features/monitoring/hooks/useHeaderSnapshotsLoader';
 import {
@@ -232,11 +241,19 @@ const resolveMonitoringUrlOverrides = (search: string): Set<PersistedMonitoringU
   const channel = params.get('channel')?.trim();
   const searchQuery = params.get('search')?.trim();
   const headerTraceId = params.get('header_trace_id')?.trim();
+  const hasFailureStatusCodesParam = params.has('failure_status_codes');
+  const rawFailureStatusCodeMode = params.get('failure_status_code_mode')?.trim().toLowerCase() || '';
+  const hasFailureStatusCodeModeParam =
+    rawFailureStatusCodeMode === 'exclude' || rawFailureStatusCodeMode === 'include';
+  const parsedUrlFailureStatusCodes = hasFailureStatusCodesParam
+    ? parseMonitoringFailureStatusCodesInput(params.get('failure_status_codes') ?? '')
+    : null;
   const hasStructuredScopeFilter = Boolean(
     params.get('auth_file')?.trim() ||
     params.get('auth_index')?.trim() ||
     params.get('client_category')?.trim() ||
     params.get('fail_code')?.trim() ||
+    (parsedUrlFailureStatusCodes?.valid && parsedUrlFailureStatusCodes.codes.length > 0) ||
     params.get('project_id')?.trim() ||
     params.get('request_type')?.trim() ||
     params.get('min_latency_ms')?.trim() ||
@@ -277,6 +294,12 @@ const resolveMonitoringUrlOverrides = (search: string): Set<PersistedMonitoringU
   }
   if (isAnalyticsDrilldown || status === 'success' || status === 'failed' || status === 'all') {
     overridden.add('selectedStatus');
+  }
+  if (isAnalyticsDrilldown || hasFailureStatusCodesParam) {
+    overridden.add('failureStatusCodes');
+    overridden.add('failureStatusCodeMode');
+  } else if (hasFailureStatusCodeModeParam) {
+    overridden.add('failureStatusCodeMode');
   }
   if (isAnalyticsDrilldown || searchQuery) overridden.add('searchInput');
   if (isAnalyticsDrilldown || headerTraceId) overridden.add('selectedHeaderTraceId');
@@ -431,6 +454,38 @@ export function MonitoringCenterPage() {
   const [selectedStatus, setSelectedStatus] = useState<StatusFilter>(
     () => initialMonitoringCenterUiState.current.selectedStatus
   );
+  const initialFailureStatusFromUrl = useRef(
+    parseMonitoringFailureStatusFilterFromQuery(location.search)
+  );
+  const [failureStatusCodes, setFailureStatusCodes] = useState<number[]>(
+    () => initialMonitoringCenterUiState.current.failureStatusCodes
+  );
+  const [failureStatusCodeMode, setFailureStatusCodeMode] = useState<MonitoringFailureStatusCodeMode>(
+    () => initialMonitoringCenterUiState.current.failureStatusCodeMode
+  );
+  const [failureStatusCodesInput, setFailureStatusCodesInput] = useState<string>(() =>
+    initialFailureStatusFromUrl.current.hasCodesParam
+      ? initialFailureStatusFromUrl.current.rawCodes
+      : formatMonitoringFailureStatusCodes(initialMonitoringCenterUiState.current.failureStatusCodes)
+  );
+  const [failureStatusInvalidModeFromUrl, setFailureStatusInvalidModeFromUrl] = useState<string>(
+    () => initialFailureStatusFromUrl.current.invalidModeRaw
+  );
+  const [failureStatusFilterSuspendedByInvalidUrl, setFailureStatusFilterSuspendedByInvalidUrl] =
+    useState<boolean>(() => initialFailureStatusFromUrl.current.invalidFromUrl);
+  const failureStatusEditBaselineRef = useRef<{
+    codes: number[];
+    input: string;
+    invalidModeFromUrl: string;
+    suspendedByInvalidUrl: boolean;
+  }>({
+    codes: initialMonitoringCenterUiState.current.failureStatusCodes,
+    input: initialFailureStatusFromUrl.current.hasCodesParam
+      ? initialFailureStatusFromUrl.current.rawCodes
+      : formatMonitoringFailureStatusCodes(initialMonitoringCenterUiState.current.failureStatusCodes),
+    invalidModeFromUrl: initialFailureStatusFromUrl.current.invalidModeRaw,
+    suspendedByInvalidUrl: initialFailureStatusFromUrl.current.invalidFromUrl,
+  });
   const [drilldownAuthFile, setDrilldownAuthFile] = useState(
     () => initialMonitoringDrilldownFilters.current.authFile
   );
@@ -647,6 +702,25 @@ export function MonitoringCenterPage() {
     setSelectedApiKeyHashes(nextUiState.selectedApiKeyHashes ?? []);
     setSelectedHeaderTraceId(nextUiState.selectedHeaderTraceId);
     setSelectedStatus(nextUiState.selectedStatus);
+    const parsedUrlFailureStatus = parseMonitoringFailureStatusFilterFromQuery(search);
+    setFailureStatusCodes(nextUiState.failureStatusCodes);
+    setFailureStatusCodeMode(nextUiState.failureStatusCodeMode);
+    setFailureStatusCodesInput(
+      parsedUrlFailureStatus.hasCodesParam
+        ? parsedUrlFailureStatus.rawCodes
+        : formatMonitoringFailureStatusCodes(nextUiState.failureStatusCodes)
+    );
+    const nextRawInput = parsedUrlFailureStatus.hasCodesParam
+      ? parsedUrlFailureStatus.rawCodes
+      : formatMonitoringFailureStatusCodes(nextUiState.failureStatusCodes);
+    setFailureStatusInvalidModeFromUrl(parsedUrlFailureStatus.invalidModeRaw);
+    setFailureStatusFilterSuspendedByInvalidUrl(parsedUrlFailureStatus.invalidFromUrl);
+    failureStatusEditBaselineRef.current = {
+      codes: nextUiState.failureStatusCodes,
+      input: nextRawInput,
+      invalidModeFromUrl: parsedUrlFailureStatus.invalidModeRaw,
+      suspendedByInvalidUrl: parsedUrlFailureStatus.invalidFromUrl,
+    };
     setActiveDataTab(nextUiState.activeDataTab);
     setDrilldownAuthFile(nextDrilldown.authFile);
     setDrilldownAuthIndex(nextDrilldown.authIndex);
@@ -772,6 +846,8 @@ export function MonitoringCenterPage() {
       authIndex: drilldownAuthIndex || undefined,
       clientCategory: drilldownClientCategory || undefined,
       failCode: drilldownFailCode || undefined,
+      failureStatusCodes: failureStatusCodes.length > 0 ? failureStatusCodes : undefined,
+      failureStatusCodeMode: failureStatusCodes.length > 0 ? failureStatusCodeMode : undefined,
       projectId: drilldownProjectId || undefined,
       requestType: drilldownRequestType || undefined,
       minLatencyMs: drilldownMinLatencyMs,
@@ -791,6 +867,8 @@ export function MonitoringCenterPage() {
       drilldownClientCategory,
       drilldownFailCode,
       drilldownMinLatencyMs,
+      failureStatusCodeMode,
+      failureStatusCodes,
       drilldownProjectId,
       drilldownRequestType,
       selectedAccount,
@@ -813,6 +891,8 @@ export function MonitoringCenterPage() {
     accountRows: monitoringAccountRows,
     apiKeyRows: monitoringApiKeyRows,
     coverage: monitoringCoverage,
+    serverSupportsFailureStatusCodeFilter,
+    eventsPaginationDegradedForLocalFilter,
     apiKeyDisplayMap: monitoringApiKeyDisplayMap,
     filterOptions: monitoringFilterOptions,
     filteredRows,
@@ -841,7 +921,10 @@ export function MonitoringCenterPage() {
     scopeFilters: monitoringScopeFilters,
     activeDataTab,
     language: i18n.language,
-    suspendAnalytics: awaitingApiKeyIdResolution || apiKeyIdResolutionFailed,
+    suspendAnalytics:
+      awaitingApiKeyIdResolution ||
+      apiKeyIdResolutionFailed ||
+      failureStatusFilterSuspendedByInvalidUrl,
     paused: !isMonitoringActive,
   });
 
@@ -1251,6 +1334,12 @@ export function MonitoringCenterPage() {
         ? baseline.selectedHeaderTraceId
         : selectedHeaderTraceId,
       selectedStatus: overridden.has('selectedStatus') ? baseline.selectedStatus : selectedStatus,
+      failureStatusCodes: overridden.has('failureStatusCodes')
+        ? baseline.failureStatusCodes
+        : failureStatusCodes,
+      failureStatusCodeMode: overridden.has('failureStatusCodeMode')
+        ? baseline.failureStatusCodeMode
+        : failureStatusCodeMode,
       apiKeyPageSize: overridden.has('apiKeyPageSize') ? baseline.apiKeyPageSize : apiKeyPageSize,
       realtimePageSize: overridden.has('realtimePageSize')
         ? baseline.realtimePageSize
@@ -1265,6 +1354,8 @@ export function MonitoringCenterPage() {
     awaitingApiKeyIdResolution,
     customEndInput,
     customStartInput,
+    failureStatusCodeMode,
+    failureStatusCodes,
     realtimePageSize,
     searchInput,
     selectedAccount,
@@ -1457,12 +1548,16 @@ export function MonitoringCenterPage() {
       selectedModel,
       selectedProvider,
       selectedStatus,
+      failureStatusCodesKey: failureStatusCodes.join(','),
+      failureStatusCodeMode,
       timeRange,
     }),
     [
       customEndInput,
       customStartInput,
       deferredSearch,
+      failureStatusCodeMode,
+      failureStatusCodes,
       selectedAccount,
       selectedApiKeyHash,
       selectedApiKeyHashes,
@@ -1599,6 +1694,8 @@ export function MonitoringCenterPage() {
     selectedApiKeyHashes.length > 0 ||
     selectedHeaderTraceId !== 'all' ||
     selectedStatus !== 'all' ||
+    failureStatusCodes.length > 0 ||
+    failureStatusCodesInput.trim().length > 0 ||
     Boolean(drilldownAuthFile) ||
     Boolean(drilldownAuthIndex) ||
     Boolean(drilldownClientCategory) ||
@@ -1788,6 +1885,8 @@ export function MonitoringCenterPage() {
       'auth_index',
       'client_category',
       'fail_code',
+      'failure_status_codes',
+      'failure_status_code_mode',
       'project_id',
       'request_type',
       'min_latency_ms',
@@ -1810,7 +1909,9 @@ export function MonitoringCenterPage() {
       'selectedApiKeyHash',
       'selectedApiKeyHashes',
       'selectedHeaderTraceId',
-      'selectedStatus'
+      'selectedStatus',
+      'failureStatusCodes',
+      'failureStatusCodeMode'
     );
     setScopedApiKeySelection(null);
     setAppliedApiKeyId(apiKeyIdParam);
@@ -1824,6 +1925,17 @@ export function MonitoringCenterPage() {
     setSelectedApiKeyHashes([]);
     setSelectedHeaderTraceId('all');
     setSelectedStatus('all');
+    setFailureStatusCodes([]);
+    setFailureStatusCodeMode(DEFAULT_MONITORING_FAILURE_STATUS_CODE_MODE);
+    setFailureStatusCodesInput('');
+    setFailureStatusInvalidModeFromUrl('');
+    setFailureStatusFilterSuspendedByInvalidUrl(false);
+    failureStatusEditBaselineRef.current = {
+      codes: [],
+      input: '',
+      invalidModeFromUrl: '',
+      suspendedByInvalidUrl: false,
+    };
     setDrilldownAuthFile('');
     setDrilldownAuthIndex('');
     setDrilldownClientCategory('');
@@ -2374,6 +2486,187 @@ export function MonitoringCenterPage() {
     [markPersistedMonitoringFieldsMutated]
   );
 
+  const parsedFailureStatusCodesInput = useMemo(
+    () => parseMonitoringFailureStatusCodesInput(failureStatusCodesInput),
+    [failureStatusCodesInput]
+  );
+
+  const failureStatusCodesError = useMemo(() => {
+    if (parsedFailureStatusCodesInput.invalidTokens.length > 0) {
+      return t('monitoring.filter_http_status_invalid_error', {
+        tokens: parsedFailureStatusCodesInput.invalidTokens.slice(0, 5).join(', '),
+        defaultValue:
+          'Invalid HTTP status code: {{tokens}}. Enter integers from 100 to 599 separated by commas.',
+      });
+    }
+    if (parsedFailureStatusCodesInput.limitExceeded) {
+      return t('monitoring.filter_http_status_limit_error', {
+        max: MONITORING_FAILURE_STATUS_CODE_MAX_COUNT,
+        defaultValue: 'Enter at most {{max}} HTTP status codes.',
+      });
+    }
+    if (failureStatusInvalidModeFromUrl) {
+      return t('monitoring.filter_http_status_invalid_mode_error', {
+        mode: failureStatusInvalidModeFromUrl,
+        defaultValue:
+          'Invalid HTTP status filter mode "{{mode}}" in URL. Choose Exclude or Only, or clear the filter.',
+      });
+    }
+    return null;
+  }, [failureStatusInvalidModeFromUrl, parsedFailureStatusCodesInput, t]);
+
+  const handleFailureStatusCodesFocus = useCallback(() => {
+    failureStatusEditBaselineRef.current = {
+      codes: failureStatusCodes,
+      input: failureStatusCodesInput,
+      invalidModeFromUrl: failureStatusInvalidModeFromUrl,
+      suspendedByInvalidUrl: failureStatusFilterSuspendedByInvalidUrl,
+    };
+  }, [
+    failureStatusCodes,
+    failureStatusCodesInput,
+    failureStatusFilterSuspendedByInvalidUrl,
+    failureStatusInvalidModeFromUrl,
+  ]);
+
+  const handleFailureStatusCodesInputChange = useCallback(
+    (rawValue: string) => {
+      setFailureStatusCodesInput(rawValue);
+      const parsed = parseMonitoringFailureStatusCodesInput(rawValue);
+      if (!parsed.valid) {
+        return;
+      }
+      // When suspended by a malformed URL filter, wait for explicit commit (Enter/blur/mode/clear)
+      // so typing and pressing Escape never issues a transient query or silently widens scope.
+      if (failureStatusFilterSuspendedByInvalidUrl) {
+        return;
+      }
+      markPersistedMonitoringFieldsMutated('failureStatusCodes', 'failureStatusCodeMode');
+      if (parsed.codes.length === 0) {
+        stripQueryParams('failure_status_codes', 'failure_status_code_mode');
+      }
+      setFailureStatusCodes(parsed.codes);
+    },
+    [
+      failureStatusFilterSuspendedByInvalidUrl,
+      markPersistedMonitoringFieldsMutated,
+      stripQueryParams,
+    ]
+  );
+
+  const handleFailureStatusCodesCommit = useCallback(() => {
+    const parsed = parseMonitoringFailureStatusCodesInput(failureStatusCodesInput);
+    if (!parsed.valid) {
+      return;
+    }
+    markPersistedMonitoringFieldsMutated('failureStatusCodes', 'failureStatusCodeMode');
+    const canonical = formatMonitoringFailureStatusCodes(parsed.codes);
+    const nextInvalidMode = parsed.codes.length === 0 ? '' : failureStatusInvalidModeFromUrl;
+    const nextSuspended = Boolean(nextInvalidMode);
+    setFailureStatusCodes(parsed.codes);
+    setFailureStatusCodesInput(canonical);
+    setFailureStatusInvalidModeFromUrl(nextInvalidMode);
+    setFailureStatusFilterSuspendedByInvalidUrl(nextSuspended);
+    failureStatusEditBaselineRef.current = {
+      codes: parsed.codes,
+      input: canonical,
+      invalidModeFromUrl: nextInvalidMode,
+      suspendedByInvalidUrl: nextSuspended,
+    };
+    if (parsed.codes.length === 0) {
+      stripQueryParams('failure_status_codes', 'failure_status_code_mode');
+    }
+  }, [
+    failureStatusCodesInput,
+    failureStatusInvalidModeFromUrl,
+    markPersistedMonitoringFieldsMutated,
+    stripQueryParams,
+  ]);
+
+  const handleFailureStatusCodesCancel = useCallback(() => {
+    const baseline = failureStatusEditBaselineRef.current;
+    setFailureStatusCodes(baseline.codes);
+    setFailureStatusCodesInput(baseline.input);
+    setFailureStatusInvalidModeFromUrl(baseline.invalidModeFromUrl);
+    setFailureStatusFilterSuspendedByInvalidUrl(baseline.suspendedByInvalidUrl);
+  }, []);
+
+  const handleFailureStatusCodesClear = useCallback(() => {
+    markPersistedMonitoringFieldsMutated('failureStatusCodes', 'failureStatusCodeMode');
+    stripQueryParams('failure_status_codes', 'failure_status_code_mode');
+    setFailureStatusCodes([]);
+    setFailureStatusCodeMode(DEFAULT_MONITORING_FAILURE_STATUS_CODE_MODE);
+    setFailureStatusCodesInput('');
+    setFailureStatusInvalidModeFromUrl('');
+    setFailureStatusFilterSuspendedByInvalidUrl(false);
+    failureStatusEditBaselineRef.current = {
+      codes: [],
+      input: '',
+      invalidModeFromUrl: '',
+      suspendedByInvalidUrl: false,
+    };
+  }, [markPersistedMonitoringFieldsMutated, stripQueryParams]);
+
+  const handleFailureStatusCodeModeChange = useCallback(
+    (nextMode: MonitoringFailureStatusCodeMode) => {
+      markPersistedMonitoringFieldsMutated('failureStatusCodeMode');
+      setFailureStatusCodeMode(nextMode);
+      setFailureStatusInvalidModeFromUrl('');
+      const parsed = parseMonitoringFailureStatusCodesInput(failureStatusCodesInput);
+      if (parsed.valid) {
+        const canonical = formatMonitoringFailureStatusCodes(parsed.codes);
+        setFailureStatusCodes(parsed.codes);
+        setFailureStatusFilterSuspendedByInvalidUrl(false);
+        failureStatusEditBaselineRef.current = {
+          codes: parsed.codes,
+          input: canonical,
+          invalidModeFromUrl: '',
+          suspendedByInvalidUrl: false,
+        };
+      } else {
+        failureStatusEditBaselineRef.current = {
+          ...failureStatusEditBaselineRef.current,
+          invalidModeFromUrl: '',
+        };
+      }
+    },
+    [failureStatusCodesInput, markPersistedMonitoringFieldsMutated]
+  );
+
+  const quickExclude429Disabled =
+    failureStatusCodeMode === 'exclude' &&
+    failureStatusCodes.length >= MONITORING_FAILURE_STATUS_CODE_MAX_COUNT &&
+    !failureStatusCodes.includes(429);
+
+  const handleQuickExclude429Toggle = useCallback(() => {
+    if (quickExclude429Disabled) {
+      return;
+    }
+    const next = toggleQuickExcludeStatusCode(failureStatusCodeMode, failureStatusCodes);
+    markPersistedMonitoringFieldsMutated('failureStatusCodes', 'failureStatusCodeMode');
+    if (next.codes.length === 0) {
+      stripQueryParams('failure_status_codes', 'failure_status_code_mode');
+    }
+    const canonical = formatMonitoringFailureStatusCodes(next.codes);
+    setFailureStatusCodeMode(next.mode);
+    setFailureStatusCodes(next.codes);
+    setFailureStatusCodesInput(canonical);
+    setFailureStatusInvalidModeFromUrl('');
+    setFailureStatusFilterSuspendedByInvalidUrl(false);
+    failureStatusEditBaselineRef.current = {
+      codes: next.codes,
+      input: canonical,
+      invalidModeFromUrl: '',
+      suspendedByInvalidUrl: false,
+    };
+  }, [
+    failureStatusCodeMode,
+    failureStatusCodes,
+    markPersistedMonitoringFieldsMutated,
+    quickExclude429Disabled,
+    stripQueryParams,
+  ]);
+
   const handleSearchChange = useCallback(
     (value: string) => {
       markPersistedMonitoringFieldsMutated('searchInput');
@@ -2854,6 +3147,28 @@ export function MonitoringCenterPage() {
             selectedApiKeyHash={selectedApiKeyHash}
             selectedApiKeyHashes={activeScopedApiKeyHashes}
             selectedStatus={selectedStatus}
+            failureStatusCodeMode={failureStatusCodeMode}
+            failureStatusCodes={failureStatusCodes}
+            failureStatusCodesInput={failureStatusCodesInput}
+            failureStatusCodesError={failureStatusCodesError}
+            failureStatusCodeServerUnsupported={serverSupportsFailureStatusCodeFilter === false}
+            failureStatusModeUnset={Boolean(failureStatusInvalidModeFromUrl)}
+            failureStatusFilterPending={
+              failureStatusCodes.length > 0 && monitoringScopeTransitioning
+            }
+            failureStatusFilterFailed={
+              failureStatusCodes.length > 0 &&
+              (Boolean(monitoringAnalyticsError) || failureStatusFilterSuspendedByInvalidUrl)
+            }
+            quickExclude429Disabled={quickExclude429Disabled}
+            quickExclude429Title={
+              quickExclude429Disabled
+                ? t('monitoring.filter_http_status_quick_exclude_429_limit_hint', {
+                    max: MONITORING_FAILURE_STATUS_CODE_MAX_COUNT,
+                    defaultValue: 'Maximum of {{max}} HTTP status codes reached.',
+                  })
+                : undefined
+            }
             searchInput={searchInput}
             accountOptions={accountOptions}
             providerOptions={providerOptions}
@@ -2901,6 +3216,26 @@ export function MonitoringCenterPage() {
                         setDrilldownClientCategory('');
                         stripQueryParams('client_category');
                       },
+                    },
+                  ]
+                : []),
+              ...(failureStatusCodes.length > 0
+                ? [
+                    {
+                      key: 'failure_status_codes',
+                      label: t(
+                        failureStatusCodeMode === 'include'
+                          ? 'monitoring.filter_http_status_chip_include'
+                          : 'monitoring.filter_http_status_chip_exclude',
+                        {
+                          defaultValue:
+                            failureStatusCodeMode === 'include'
+                              ? 'HTTP failure only'
+                              : 'Exclude HTTP failure',
+                        }
+                      ),
+                      value: formatMonitoringFailureStatusCodes(failureStatusCodes),
+                      onClear: handleFailureStatusCodesClear,
                     },
                   ]
                 : []),
@@ -2982,6 +3317,13 @@ export function MonitoringCenterPage() {
             onApiKeyChange={handleApiKeyFilterChange}
             onApiKeyHashesChange={handleApiKeyHashesChange}
             onStatusChange={handleStatusChange}
+            onFailureStatusCodeModeChange={handleFailureStatusCodeModeChange}
+            onFailureStatusCodesInputChange={handleFailureStatusCodesInputChange}
+            onFailureStatusCodesFocus={handleFailureStatusCodesFocus}
+            onFailureStatusCodesCommit={handleFailureStatusCodesCommit}
+            onFailureStatusCodesCancel={handleFailureStatusCodesCancel}
+            onFailureStatusCodesClear={handleFailureStatusCodesClear}
+            onQuickExclude429Toggle={handleQuickExclude429Toggle}
             onSearchChange={handleSearchChange}
             onClearFilters={clearFilters}
           />
@@ -3074,11 +3416,12 @@ export function MonitoringCenterPage() {
               pageSize={realtimePageSize}
               scopedFailureCount={scopedFailureCount}
               failedOnlyActive={failedOnlyActive}
-              eventsHasMore={eventsHasMore}
+              eventsHasMore={eventsHasMore && !monitoringScopeTransitioning}
               eventsLoadingMore={eventsLoadingMore}
               eventsRetentionLimited={eventsRetentionLimited}
               eventsTotalCount={eventsTotalCount}
               eventsLoadedCount={eventsLoadedCount}
+              eventsPaginationDegradedForLocalFilter={eventsPaginationDegradedForLocalFilter}
               overallLoading={overallLoading}
               hasPrices={rawHasPrices}
               pricingUnavailable={pricingUnavailable}

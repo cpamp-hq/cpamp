@@ -559,4 +559,43 @@ describe('UsageCoverageWarning', () => {
     expect(comparisonPricingHtml).toContain('monitoring.coverage_incomplete_comparison');
     expect(comparisonPricingHtml).toContain('monitoring.comparison_degraded_title');
   });
+
+  it('still renders failure_status_code_filter_requires_raw_events even when generic archive banner was previously dismissed', () => {
+    const storageKey = 'monitoring.test_dismissed_coverage';
+    const originalStorage = globalThis.localStorage;
+    const store = new Map<string, string>([[storageKey, '1']]);
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (key: string) => store.get(key) ?? null,
+        setItem: (key: string, value: string) => store.set(key, value),
+        removeItem: (key: string) => store.delete(key),
+      },
+    });
+    try {
+      const html = renderToStaticMarkup(
+        <UsageCoverageWarning
+          t={t}
+          storageKey={storageKey}
+          coverage={{
+            scope: 'time_range',
+            mode: 'mixed',
+            raw_complete: false,
+            core_aggregate_used: false,
+            raw_event_count: 2,
+            raw_deleted_event_count: 1,
+            min_deleted_timestamp_ms: 1000,
+            max_deleted_timestamp_ms: 2000,
+            fidelity_limitations: ['failure_status_code_filter_requires_raw_events'],
+          }}
+        />
+      );
+      expect(html).toContain('monitoring.coverage_warning_failure_status_code_raw_only');
+    } finally {
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        value: originalStorage,
+      });
+    }
+  });
 });

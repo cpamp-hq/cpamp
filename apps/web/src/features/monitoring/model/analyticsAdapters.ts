@@ -37,6 +37,10 @@ import {
   type ApiKeyDisplayInfo,
 } from '@/entities/monitoring';
 import { buildMonitoringAccountRowId, normalizeMonitoringProvider } from './accountIdentity';
+import {
+  normalizeMonitoringFailureStatusCodeMode,
+  normalizeMonitoringFailureStatusCodes,
+} from './failureStatusCodeFilter';
 import { buildDayLabel, buildHourLabel, buildLocalDayKey, padNumber } from './range';
 import type {
   MonitoringAccountModelSpendRow,
@@ -378,6 +382,15 @@ export const buildAnalyticsFilters = (
   }
   if (isActiveFilterValue(scopeFilters.failCode)) {
     filters.fail_code = scopeFilters.failCode!.trim();
+  }
+  const normalizedFailureStatusCodes = normalizeMonitoringFailureStatusCodes(
+    scopeFilters.failureStatusCodes
+  );
+  if (normalizedFailureStatusCodes.length > 0) {
+    filters.failure_status_codes = normalizedFailureStatusCodes;
+    filters.failure_status_code_mode = normalizeMonitoringFailureStatusCodeMode(
+      scopeFilters.failureStatusCodeMode
+    );
   }
   if (scopeFilters.status === 'success') {
     filters.include_failed = false;

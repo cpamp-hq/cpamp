@@ -167,6 +167,8 @@ export type MonitoringPresentationSnapshot = Pick<
   | 'eventsTotalCount'
   | 'eventsLoadedCount'
   | 'coverage'
+  | 'serverSupportsFailureStatusCodeFilter'
+  | 'eventsPaginationDegradedForLocalFilter'
   | 'lastRefreshedAt'
 >;
 
@@ -349,11 +351,13 @@ export const resolveMonitoringPresentationSnapshot = ({
         ? {
             ...cached,
             filteredRows: lastStableSnapshot.filteredRows,
-            eventsHasMore: lastStableSnapshot.eventsHasMore,
-            eventsLoadingMore: lastStableSnapshot.eventsLoadingMore,
+            eventsHasMore: false,
+            eventsLoadingMore: false,
             eventsRetentionLimited: lastStableSnapshot.eventsRetentionLimited,
             eventsTotalCount: lastStableSnapshot.eventsTotalCount,
             eventsLoadedCount: lastStableSnapshot.eventsLoadedCount,
+            eventsPaginationDegradedForLocalFilter:
+              lastStableSnapshot.eventsPaginationDegradedForLocalFilter,
           }
         : cached;
     return {
@@ -1204,6 +1208,14 @@ export function useMonitoringData({
       eventsTotalCount: displayEventsTotalCount,
       eventsLoadedCount,
       coverage: currentAnalyticsData?.coverage,
+      serverSupportsFailureStatusCodeFilter: currentAnalyticsData
+        ? currentAnalyticsData.filter_capabilities?.failure_status_codes === true
+        : null,
+      eventsPaginationDegradedForLocalFilter: Boolean(
+        currentAnalyticsData &&
+          (scopeFilters?.failureStatusCodes?.length ?? 0) > 0 &&
+          currentAnalyticsData.filter_capabilities?.failure_status_codes !== true
+      ),
       lastRefreshedAt: analytics.lastRefreshedAt,
     }),
     [
@@ -1211,12 +1223,13 @@ export function useMonitoringData({
       accountRows,
       apiKeyRows,
       channelRows,
-      currentAnalyticsData?.coverage,
+      currentAnalyticsData,
       displayEventsHasMore,
       displayEventsTotalCount,
       eventsLoadedCount,
       eventsLoadingMore,
       eventsRetentionLimited,
+      scopeFilters?.failureStatusCodes,
       failureSourceRows,
       filterOptions,
       filteredRows,
@@ -1335,6 +1348,11 @@ export function useMonitoringData({
     eventsTotalCount: presentationSnapshot.eventsTotalCount,
     eventsLoadedCount: presentationSnapshot.eventsLoadedCount,
     coverage: presentationSnapshot.coverage,
+    serverSupportsFailureStatusCodeFilter:
+      presentationSnapshot.serverSupportsFailureStatusCodeFilter ?? null,
+    eventsPaginationDegradedForLocalFilter: Boolean(
+      presentationSnapshot.eventsPaginationDegradedForLocalFilter
+    ),
     lastRefreshedAt: presentationSnapshot.lastRefreshedAt,
     isTransitioningScope: analytics.dataStale,
     analyticsInvalidated: Boolean(analytics.invalidated),

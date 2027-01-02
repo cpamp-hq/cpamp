@@ -149,14 +149,26 @@ type Filters struct {
 	HeaderErrorCodes []string `json:"header_error_codes"`
 	HeaderQuotaPlans []string `json:"header_quota_plans"`
 	HeaderTraceIDs   []string `json:"header_trace_ids"`
-	ClientCategory   string   `json:"client_category"`
-	ClientCategories []string `json:"client_categories"`
-	FailCode         string   `json:"fail_code"`
-	FailCodes        []string `json:"fail_codes"`
-	IncludeFailed    *bool    `json:"include_failed"`
-	FailedOnly       bool     `json:"failed_only"`
-	MinLatencyMS     int64    `json:"min_latency_ms"`
-	CacheStatus      string   `json:"cache_status"`
+	ClientCategory        string   `json:"client_category"`
+	ClientCategories      []string `json:"client_categories"`
+	FailCode              string   `json:"fail_code"`
+	FailCodes             []string `json:"fail_codes"`
+	FailureStatusCodes    []int    `json:"failure_status_codes"`
+	FailureStatusCodeMode string   `json:"failure_status_code_mode"`
+	IncludeFailed         *bool    `json:"include_failed"`
+	FailedOnly            bool     `json:"failed_only"`
+	MinLatencyMS          int64    `json:"min_latency_ms"`
+	CacheStatus           string   `json:"cache_status"`
+}
+
+// ValidateFailureStatusCodeFilter validates and normalizes the HTTP failure
+// status code filter fields on monitoring requests.
+func ValidateFailureStatusCodeFilter(filters Filters) (string, []int, error) {
+	return usageeventrepo.ValidateFailureStatusCodeFilter(filters.FailureStatusCodeMode, filters.FailureStatusCodes)
+}
+
+type FilterCapabilities struct {
+	FailureStatusCodes bool `json:"failure_status_codes,omitempty"`
 }
 
 type Include struct {
@@ -226,6 +238,7 @@ type Response struct {
 	Events              *EventsResponse           `json:"events,omitempty"`
 	DrilldownPreview    *EventsResponse           `json:"drilldown_preview,omitempty"`
 	LineageScopeAliases *LineageScopeAliases      `json:"lineage_scope_aliases,omitempty"`
+	FilterCapabilities  *FilterCapabilities       `json:"filter_capabilities,omitempty"`
 }
 
 type AnalyticsCoverage struct {
@@ -1124,6 +1137,9 @@ func (s *Service) analytics(ctx context.Context, req Request) (Response, error) 
 		GeneratedAtMS:       time.Now().UnixMilli(),
 		Granularity:         granularity,
 		LineageScopeAliases: lineageAliases,
+		FilterCapabilities: &FilterCapabilities{
+			FailureStatusCodes: true,
+		},
 	}
 
 	// summaryTotalCalls caches the count(*) computed for the summary so the
@@ -1666,8 +1682,11 @@ func (s *Service) analytics(ctx context.Context, req Request) (Response, error) 
 		// lightweight count(*).
 		total := summaryTotalCalls
 		if rawCoverage.RawDeletedEventCount > 0 {
-			if !monitoringrollup.PrefersEventProjection(filter) {
+			hasRawScopeFilter := monitoringrollup.PrefersEventProjection(filter) || len(filter.FailureStatusCodes) > 0
+			if !hasRawScopeFilter {
 				total = rawCoverage.RawEventCount
+			} else if summaryComputed && !summaryDerived {
+				total = summaryTotalCalls
 			} else {
 				total, err = s.store.EventsCountWithFilter(ctx, filter)
 			}
@@ -1864,9 +1883,15 @@ func buildAnalyticsCoverage(
 		if req.Include.EventsPage != nil {
 			appendLimitation("event_details_require_raw_events")
 		}
+		if len(req.Filters.FailureStatusCodes) > 0 {
+			appendLimitation("failure_status_code_filter_requires_raw_events")
+		}
 	}
 	if comparisonCoverage != nil && comparisonCoverage.RawDeletedEventCount > 0 && !sources.Comparison {
 		appendLimitation("summary_comparison_requires_raw_events")
+		if len(req.Filters.FailureStatusCodes) > 0 {
+			appendLimitation("failure_status_code_filter_requires_raw_events")
+		}
 	}
 	if sources.PrimaryPricingUnavailable {
 		appendLimitation("pricing_metrics_unavailable")
@@ -2728,12 +2753,14 @@ func buildFilter(req Request) store.AnalyticsFilter {
 		HeaderErrorCodes: req.Filters.HeaderErrorCodes,
 		HeaderQuotaPlans: req.Filters.HeaderQuotaPlans,
 		HeaderTraceIDs:   req.Filters.HeaderTraceIDs,
-		ClientCategories: mergeFilterValue(req.Filters.ClientCategory, req.Filters.ClientCategories),
-		FailCodes:        mergeFilterValue(req.Filters.FailCode, req.Filters.FailCodes),
-		IncludeFailed:    includeFailed,
-		FailedOnly:       req.Filters.FailedOnly,
-		MinLatencyMS:     req.Filters.MinLatencyMS,
-		CacheStatus:      req.Filters.CacheStatus,
+		ClientCategories:      mergeFilterValue(req.Filters.ClientCategory, req.Filters.ClientCategories),
+		FailCodes:             mergeFilterValue(req.Filters.FailCode, req.Filters.FailCodes),
+		FailureStatusCodes:    req.Filters.FailureStatusCodes,
+		FailureStatusCodeMode: req.Filters.FailureStatusCodeMode,
+		IncludeFailed:         includeFailed,
+		FailedOnly:            req.Filters.FailedOnly,
+		MinLatencyMS:          req.Filters.MinLatencyMS,
+		CacheStatus:           req.Filters.CacheStatus,
 	}
 }
 
@@ -2858,6 +2885,7 @@ func filterOptionsMatchMainScope(filter store.AnalyticsFilter) bool {
 		len(filter.HeaderTraceIDs) == 0 &&
 		len(filter.ClientCategories) == 0 &&
 		len(filter.FailCodes) == 0 &&
+		len(filter.FailureStatusCodes) == 0 &&
 		filter.IncludeFailed &&
 		!filter.FailedOnly &&
 		filter.MinLatencyMS == 0 &&
@@ -3405,6 +3433,8 @@ func filterOptionsBaseFilter(filter store.AnalyticsFilter) store.AnalyticsFilter
 	optionFilter.HeaderTraceIDs = nil
 	optionFilter.ClientCategories = nil
 	optionFilter.FailCodes = nil
+	optionFilter.FailureStatusCodes = nil
+	optionFilter.FailureStatusCodeMode = ""
 	optionFilter.IncludeFailed = true
 	optionFilter.FailedOnly = false
 	optionFilter.MinLatencyMS = 0

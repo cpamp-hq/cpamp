@@ -18,6 +18,11 @@ import {
   normalizeScopeProvider,
 } from './analyticsAdapters';
 import { buildMonitoringAccountRowId, normalizeMonitoringProvider } from './accountIdentity';
+import {
+  matchesFailureStatusCodeFilter,
+  normalizeMonitoringFailureStatusCodeMode,
+  normalizeMonitoringFailureStatusCodes,
+} from './failureStatusCodeFilter';
 import { getRangeBounds } from './range';
 import type {
   MonitoringAccountRow,
@@ -129,6 +134,10 @@ export const buildScopeFilteredRows = (
   const authIndex = normalizeScopeValue(scopeFilters.authIndex);
   const clientCategory = normalizeScopeValue(scopeFilters.clientCategory);
   const failCode = normalizeScopeValue(scopeFilters.failCode);
+  const failureStatusCodes = normalizeMonitoringFailureStatusCodes(scopeFilters.failureStatusCodes);
+  const failureStatusCodeMode = normalizeMonitoringFailureStatusCodeMode(
+    scopeFilters.failureStatusCodeMode
+  );
   const projectId = normalizeScopeValue(scopeFilters.projectId);
   const requestType = normalizeScopeValue(scopeFilters.requestType);
   const model = normalizeScopeValue(scopeFilters.model);
@@ -267,6 +276,12 @@ export const buildScopeFilteredRows = (
 
     if (status === 'failed' && !row.failed) return false;
     if (status === 'success' && row.failed) return false;
+    if (
+      failureStatusCodes.length > 0 &&
+      !matchesFailureStatusCodeFilter(row, failureStatusCodes, failureStatusCodeMode)
+    ) {
+      return false;
+    }
     if (minLatencyMs !== null && (row.latencyMs === null || row.latencyMs < minLatencyMs)) {
       return false;
     }

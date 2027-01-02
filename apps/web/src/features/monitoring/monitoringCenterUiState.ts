@@ -6,6 +6,12 @@ import {
   parseDateTimeLocalInput,
   type UsageVisibleTimeRange,
 } from '@/components/usage/timeRangePresets';
+import {
+  DEFAULT_MONITORING_FAILURE_STATUS_CODE_MODE,
+  normalizeMonitoringFailureStatusCodeMode,
+  normalizeMonitoringFailureStatusCodes,
+  type MonitoringFailureStatusCodeMode,
+} from './model/failureStatusCodeFilter';
 
 export type MonitoringDataTab = 'realtime' | 'accounts' | 'apiKeys';
 export type MonitoringCenterTimeRange = UsageVisibleTimeRange;
@@ -40,6 +46,8 @@ export type MonitoringCenterUiState = {
   selectedApiKeyHashes?: string[];
   selectedHeaderTraceId: string;
   selectedStatus: MonitoringCenterStatusFilter;
+  failureStatusCodes: number[];
+  failureStatusCodeMode: MonitoringFailureStatusCodeMode;
   apiKeyPageSize: number;
   realtimePageSize: number;
 };
@@ -122,6 +130,8 @@ export const getDefaultMonitoringCenterUiState = (): MonitoringCenterUiState => 
   selectedApiKeyHash: 'all',
   selectedHeaderTraceId: 'all',
   selectedStatus: 'all',
+  failureStatusCodes: [],
+  failureStatusCodeMode: DEFAULT_MONITORING_FAILURE_STATUS_CODE_MODE,
   apiKeyPageSize: DEFAULT_MONITORING_TABLE_PAGE_SIZE,
   realtimePageSize: DEFAULT_MONITORING_REALTIME_PAGE_SIZE,
 });
@@ -178,6 +188,8 @@ export const normalizeMonitoringCenterUiState = (value: unknown): MonitoringCent
     // supported at runtime, but do not persist hidden trace filters across visits.
     selectedHeaderTraceId: defaults.selectedHeaderTraceId,
     selectedStatus: normalizeMonitoringStatusFilter(record.selectedStatus),
+    failureStatusCodes: normalizeMonitoringFailureStatusCodes(record.failureStatusCodes),
+    failureStatusCodeMode: normalizeMonitoringFailureStatusCodeMode(record.failureStatusCodeMode),
     apiKeyPageSize: normalizePageSize(
       record.apiKeyPageSize,
       TABLE_PAGE_SIZE_OPTIONS,

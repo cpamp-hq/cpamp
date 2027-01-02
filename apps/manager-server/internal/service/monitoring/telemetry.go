@@ -545,6 +545,7 @@ func (s *Service) AnalyticsTelemetry(ctx context.Context, req AnalyticsTelemetry
 		Fallers:      []AnalyticsTelemetryMover{},
 		BaselineMode: BaselineModeUnavailable,
 	}
+	prevWindowFailureStatusRawPruned := false
 	if prevFromMS > 0 {
 		prevFilter := filter
 		prevFilter.FromMS, prevFilter.ToMS = prevFromMS, prevToMS
@@ -555,13 +556,24 @@ func (s *Service) AnalyticsTelemetry(ctx context.Context, req AnalyticsTelemetry
 			prevRawBucketMS = cubeQuarterHourMS
 		}
 		useCubeIfReady := !subHourOffset && !hasCubeEventOnlyFilters(prevFilter)
-		prevRows, _, prevErr := usageeventrepo.QueryTelemetryDimensionBucketsWithBucketTx(ctx, tx, prevFilter, dimension, useCubeIfReady, prevRawBucketMS)
-		if prevErr != nil {
-			return nil, prevErr
+		if len(prevFilter.FailureStatusCodes) > 0 && s.store != nil && s.store.UsageArchives != nil {
+			prevCov, prevCovErr := s.store.UsageArchives.RawCoverageBoundsTx(ctx, tx, prevFromMS, prevToMS)
+			if prevCovErr != nil {
+				return nil, prevCovErr
+			}
+			if prevCov.RawDeletedEventCount > 0 {
+				prevWindowFailureStatusRawPruned = true
+			}
 		}
-		movers, err = buildTelemetryMovers(ctx, dimension, currentDimCalls, prevRows, granularity, loc)
-		if err != nil {
-			return nil, err
+		if !prevWindowFailureStatusRawPruned {
+			prevRows, _, prevErr := usageeventrepo.QueryTelemetryDimensionBucketsWithBucketTx(ctx, tx, prevFilter, dimension, useCubeIfReady, prevRawBucketMS)
+			if prevErr != nil {
+				return nil, prevErr
+			}
+			movers, err = buildTelemetryMovers(ctx, dimension, currentDimCalls, prevRows, granularity, loc)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -577,7 +589,7 @@ func (s *Service) AnalyticsTelemetry(ctx context.Context, req AnalyticsTelemetry
 		return nil, err
 	}
 
-	limitations := make([]string, 0, 1)
+	limitations := make([]string, 0, 3)
 	mode := cubeSourceRaw
 	if isTruncated {
 		limitations = append(limitations, "telemetry_requires_raw_events")
@@ -586,6 +598,9 @@ func (s *Service) AnalyticsTelemetry(ctx context.Context, req AnalyticsTelemetry
 		} else {
 			mode = "raw_incomplete"
 		}
+	}
+	if len(filter.FailureStatusCodes) > 0 && (rawCoverage.RawDeletedEventCount > 0 || prevWindowFailureStatusRawPruned) {
+		limitations = append(limitations, "failure_status_code_filter_requires_raw_events")
 	}
 	analyticsCoverage := &AnalyticsCoverage{
 		Scope:                 "time_range",
@@ -821,6 +836,14 @@ func telemetryQuerySeed(req AnalyticsTelemetryRequest, tzName, granularity, tpsM
 	writeSlice("client_categories", f.ClientCategories)
 	writeStr(f.FailCode)
 	writeSlice("fail_codes", f.FailCodes)
+	if normalizedMode, normalizedCodes, err := usageeventrepo.ValidateFailureStatusCodeFilter(f.FailureStatusCodeMode, f.FailureStatusCodes); err == nil && len(normalizedCodes) > 0 {
+		writeStr("failure_status_code_mode:" + normalizedMode)
+		codeStrings := make([]string, len(normalizedCodes))
+		for i, code := range normalizedCodes {
+			codeStrings[i] = strconv.Itoa(code)
+		}
+		writeSlice("failure_status_codes", codeStrings)
+	}
 	if f.IncludeFailed == nil {
 		writeStr("include_failed:nil")
 	} else {

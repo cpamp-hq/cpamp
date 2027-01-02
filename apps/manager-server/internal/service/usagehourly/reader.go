@@ -134,6 +134,7 @@ func SupportsAnalyticsFilter(filter store.AnalyticsFilter) bool {
 		len(filter.HeaderTraceIDs) == 0 &&
 		len(filter.ClientCategories) == 0 &&
 		len(filter.FailCodes) == 0 &&
+		len(filter.FailureStatusCodes) == 0 &&
 		filter.MinLatencyMS == 0 &&
 		strings.TrimSpace(filter.CacheStatus) == ""
 }

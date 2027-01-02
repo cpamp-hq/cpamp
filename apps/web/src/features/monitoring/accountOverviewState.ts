@@ -70,6 +70,8 @@ export type AccountOverviewPageResetState = {
   selectedModel: string;
   selectedProvider: string;
   selectedStatus: string;
+  failureStatusCodesKey?: string;
+  failureStatusCodeMode?: string;
   timeRange: MonitoringTimeRange;
 };
 export type MonitoringAccountOverviewUiState = {
@@ -326,6 +328,8 @@ export const shouldResetAccountOverviewPage = (
     previous.selectedModel !== next.selectedModel ||
     previous.selectedProvider !== next.selectedProvider ||
     previous.selectedStatus !== next.selectedStatus ||
+    (previous.failureStatusCodesKey ?? '') !== (next.failureStatusCodesKey ?? '') ||
+    (previous.failureStatusCodeMode ?? '') !== (next.failureStatusCodeMode ?? '') ||
     previous.timeRange !== next.timeRange
   );
 };

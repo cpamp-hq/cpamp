@@ -39,6 +39,13 @@ import {
   type MonitoringCenterUiState,
   type MonitoringDataTab,
 } from '@/features/monitoring/monitoringCenterUiState';
+import {
+  DEFAULT_MONITORING_FAILURE_STATUS_CODE_MODE,
+  normalizeMonitoringFailureStatusCodeMode,
+  parseMonitoringFailureStatusCodeModeStrict,
+  parseMonitoringFailureStatusCodesInput,
+  type MonitoringFailureStatusCodeMode,
+} from './failureStatusCodeFilter';
 import type {
   AccountQuotaEntry,
   AccountQuotaState,
@@ -184,6 +191,42 @@ const parseMonitoringQueryTab = (rawTab: string | null): MonitoringDataTab | nul
   return trimmed as MonitoringDataTab;
 };
 
+export interface MonitoringFailureStatusFilterUrlParseResult {
+  hasCodesParam: boolean;
+  rawCodes: string;
+  hasModeParam: boolean;
+  invalidModeRaw: string;
+  invalidFromUrl: boolean;
+  codes: number[];
+  mode: MonitoringFailureStatusCodeMode;
+}
+
+export const parseMonitoringFailureStatusFilterFromQuery = (
+  search: string
+): MonitoringFailureStatusFilterUrlParseResult => {
+  const params = new URLSearchParams(search);
+  const hasCodesParam = params.has('failure_status_codes');
+  const rawCodes = params.get('failure_status_codes') ?? '';
+  const parsedCodes = hasCodesParam
+    ? parseMonitoringFailureStatusCodesInput(rawCodes)
+    : null;
+  const hasModeParam = params.has('failure_status_code_mode');
+  const rawMode = params.get('failure_status_code_mode');
+  const parsedMode = parseMonitoringFailureStatusCodeModeStrict(rawMode);
+  const codesInvalid = Boolean(parsedCodes && !parsedCodes.valid);
+  const modeInvalid = Boolean(parsedMode.invalidMode);
+  const invalidFromUrl = codesInvalid || modeInvalid;
+  return {
+    hasCodesParam,
+    rawCodes,
+    hasModeParam,
+    invalidModeRaw: parsedMode.invalidMode ?? '',
+    invalidFromUrl,
+    codes: !invalidFromUrl && parsedCodes?.valid ? parsedCodes.codes : [],
+    mode: !modeInvalid && hasModeParam ? parsedMode.mode : DEFAULT_MONITORING_FAILURE_STATUS_CODE_MODE,
+  };
+};
+
 export const buildMonitoringInitialStateFromQuery = (
   search: string,
   state: MonitoringCenterUiState
@@ -215,6 +258,11 @@ export const buildMonitoringInitialStateFromQuery = (
   const authIndex = params.get('auth_index')?.trim();
   const clientCategory = params.get('client_category')?.trim();
   const failCode = params.get('fail_code')?.trim();
+  const parsedFailureStatusFromUrl = parseMonitoringFailureStatusFilterFromQuery(search);
+  const hasFailureStatusCodesParam = parsedFailureStatusFromUrl.hasCodesParam;
+  const rawFailureStatusCodeMode = params.get('failure_status_code_mode')?.trim() || '';
+  const hasFailureStatusCodeModeParam =
+    parsedFailureStatusFromUrl.hasModeParam && !parsedFailureStatusFromUrl.invalidModeRaw;
   const projectId = params.get('project_id')?.trim();
   const requestType = params.get('request_type')?.trim();
   const searchQuery = params.get('search')?.trim();
@@ -234,6 +282,8 @@ export const buildMonitoringInitialStateFromQuery = (
     authIndex ||
     clientCategory ||
     failCode ||
+    (!parsedFailureStatusFromUrl.invalidFromUrl && parsedFailureStatusFromUrl.codes.length > 0) ||
+    parsedFailureStatusFromUrl.invalidFromUrl ||
     projectId ||
     requestType ||
     minLatencyMs ||
@@ -282,6 +332,19 @@ export const buildMonitoringInitialStateFromQuery = (
         : isAnalyticsDrilldown
           ? 'all'
           : state.selectedStatus,
+    failureStatusCodes:
+      hasFailureStatusCodesParam || parsedFailureStatusFromUrl.invalidFromUrl
+        ? parsedFailureStatusFromUrl.codes
+        : isAnalyticsDrilldown
+          ? []
+          : state.failureStatusCodes,
+    failureStatusCodeMode: hasFailureStatusCodeModeParam
+      ? normalizeMonitoringFailureStatusCodeMode(rawFailureStatusCodeMode)
+      : hasFailureStatusCodesParam ||
+          parsedFailureStatusFromUrl.invalidFromUrl ||
+          isAnalyticsDrilldown
+        ? DEFAULT_MONITORING_FAILURE_STATUS_CODE_MODE
+        : state.failureStatusCodeMode,
     searchInput: searchQuery || (isAnalyticsDrilldown ? '' : state.searchInput),
     activeDataTab: requestedTab ?? (hasDrilldownScope ? 'realtime' : state.activeDataTab),
   };

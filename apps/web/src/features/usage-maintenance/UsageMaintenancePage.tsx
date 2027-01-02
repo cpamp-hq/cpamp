@@ -102,6 +102,8 @@ import {
   archiveHistoryFilterStatus,
   resumeExpectedStage,
   filterArchiveRunsByQuery,
+  formatKnownBytes,
+  resolveKnownNonNegativeNumber,
   getArchiveRunAction,
   getArchiveRunPresentationStage,
   isArchiveRunActiveStatus,
@@ -1369,9 +1371,11 @@ function UsageMaintenancePageContent() {
     );
   }
 
-  const storageTotalBytes =
-    maintenance?.storage?.total_bytes ?? serviceStatus?.database?.totalBytes ?? 0;
-  const reclaimableBytes = maintenance?.storage?.reclaimable_bytes ?? 0;
+  const storageTotalBytes = resolveKnownNonNegativeNumber(
+    maintenance?.storage?.total_bytes,
+    serviceStatus?.database?.totalBytes
+  );
+  const reclaimableBytes = resolveKnownNonNegativeNumber(maintenance?.storage?.reclaimable_bytes);
 
   const summaryCards: MetricSummaryCardProps[] = [
     {
@@ -1394,18 +1398,18 @@ function UsageMaintenancePageContent() {
     },
     {
       label: t('usage_maintenance.sqlite_total'),
-      value: storageTotalBytes > 0 ? formatFileSize(storageTotalBytes) : '—',
+      value: formatKnownBytes(storageTotalBytes, formatFileSize),
       icon: 'model',
       accent: 'indigo',
       meta: t('usage_maintenance.sqlite_total_hint'),
     },
     {
       label: t('usage_maintenance.reclaimable'),
-      value: maintenance ? formatFileSize(reclaimableBytes) : '—',
+      value: maintenance ? formatKnownBytes(reclaimableBytes, formatFileSize) : '—',
       icon: 'cache',
       accent: 'teal',
       meta:
-        reclaimableBytes > 0
+        reclaimableBytes !== null && reclaimableBytes > 0
           ? t('usage_maintenance.sqlite_reclaimable_hint', {
               size: formatFileSize(reclaimableBytes),
             })
@@ -1792,7 +1796,7 @@ function UsageMaintenancePageContent() {
               <span>{t('usage_maintenance.cleanup_complete_title')}</span>
             </strong>
             <span>
-              {reclaimableBytes > 0
+              {reclaimableBytes !== null && reclaimableBytes > 0
                 ? t('usage_maintenance.cleanup_complete_reclaimable', {
                     size: formatFileSize(reclaimableBytes),
                   })
@@ -1813,7 +1817,9 @@ function UsageMaintenancePageContent() {
       {!isAccountLinksTab &&
       !unsupported &&
       !postDeleteNoticeVisible &&
+      reclaimableBytes !== null &&
       reclaimableBytes > 50 * 1024 * 1024 &&
+      storageTotalBytes !== null &&
       storageTotalBytes > 0 ? (
         <div
           className={`${styles.alertBanner} ${styles.alertInfo}`}
@@ -2226,6 +2232,8 @@ function UsageMaintenancePageContent() {
 
       {activeTab === 'diagnostics' && !unsupported ? (
         <UsageMaintenanceDiagnosticsSection
+          managerBase={managerBase}
+          managementKey={managementKey}
           maintenance={maintenance}
           serviceStatus={serviceStatus}
           onOpenRun={openRunDetail}

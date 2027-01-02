@@ -4,7 +4,10 @@ import { resolveQuotaDisplayState } from '@/components/quota';
 import { buildQuotaCredentialIdentity } from '@/utils/quota/credentialScope';
 import {
   canonicalizeCodexProviderWindowId,
+  filterFreshCodexQuotaWindows,
   inferCodexQuotaScopeFromProviderWindowId,
+  isCodexImageQuotaModelScope,
+  isCodexImageQuotaWindow,
 } from '@/utils/quota/codexQuota';
 import {
   hasActiveCodexInspectionAuthenticationFailure,
@@ -377,6 +380,25 @@ const mergeQuotaSuccessState = (
   if (!current) {
     return { ...observedState, fetchedAtMs: event.atMs };
   }
+  if (
+    current.status === 'error' &&
+    current.errorStatus === 429 &&
+    event.source === 'header' &&
+    isCodexImageQuotaModelScope(event.state.observedModelScope)
+  ) {
+    const existingIds = new Set(current.windows.map((window) => window.id));
+    const mergedWindows = [
+      ...current.windows.map((existing) => {
+        const updated = observedState.windows.find((candidate) => candidate.id === existing.id);
+        return updated ?? existing;
+      }),
+      ...observedState.windows.filter((candidate) => !existingIds.has(candidate.id)),
+    ];
+    return {
+      ...current,
+      windows: mergedWindows,
+    };
+  }
   const comparisonAtMs = event.atMs === currentAtMs ? Math.max(0, event.atMs - 1) : currentAtMs;
   const activeState: CodexQuotaState = {
     ...clearSupersededQuotaFailureMetadata(current),
@@ -395,7 +417,19 @@ const mergeQuotaSuccessState = (
     event.source !== 'header' &&
     event.state.quotaInventoryObserved === true
   ) {
-    next.windows = observedState.windows;
+    const hasObservedImageWindow = observedState.windows.some((window) =>
+      isCodexImageQuotaWindow(window)
+    );
+    const preservedImageWindows = hasObservedImageWindow
+      ? []
+      : filterFreshCodexQuotaWindows(
+          current.windows.filter((window) => isCodexImageQuotaWindow(window)),
+          event.atMs
+        );
+    next.windows =
+      preservedImageWindows.length > 0
+        ? [...observedState.windows, ...preservedImageWindows]
+        : observedState.windows;
   }
   delete next.error;
   delete next.errorStatus;
@@ -796,14 +830,16 @@ export const reconcileCodexQuotaEvidence = ({
 
 export const isKnownHealthyCodexQuota = (quota: CodexQuotaState | null | undefined): boolean => {
   if (quota?.status !== 'success') return false;
+  const imageScopedObservation = isCodexImageQuotaModelScope(quota.observedModelScope);
   if (
-    quota.rateLimitReachedType ||
+    (!imageScopedObservation && quota.rateLimitReachedType) ||
     quota.spendControlReached === true ||
     quota.creditsOverageLimitReached === true
   ) {
     return false;
   }
-  const knownWindows = quota.windows
+  const relevantWindows = quota.windows.filter((window) => !isCodexImageQuotaWindow(window));
+  const knownWindows = relevantWindows
     .map((window) => readFinitePercent(window.usedPercent))
     .filter((value): value is number => value !== null);
   if (knownWindows.length > 0) return knownWindows.every((value) => value < 100);
@@ -825,11 +861,14 @@ const getCodexObservedErrorSignal = (quota: CodexQuotaState | null | undefined):
 
 const hasCodexExplicitQuotaLimitEvidence = (quota: CodexQuotaState | null | undefined): boolean => {
   if (quota?.status !== 'success') return false;
+  const imageScopedObservation = isCodexImageQuotaModelScope(quota.observedModelScope);
   if (
-    quota.rateLimitReachedType ||
+    (!imageScopedObservation && quota.rateLimitReachedType) ||
     quota.spendControlReached === true ||
     quota.creditsOverageLimitReached === true ||
-    quota.windows.some((window) => (readFinitePercent(window.usedPercent) ?? 0) >= 100)
+    quota.windows.some(
+      (window) => !isCodexImageQuotaWindow(window) && (readFinitePercent(window.usedPercent) ?? 0) >= 100
+    )
   ) {
     return true;
   }
@@ -842,6 +881,11 @@ const hasCodexExplicitQuotaLimitEvidence = (quota: CodexQuotaState | null | unde
   );
 };
 
+const hasCodexImageQuotaEvidence = (quota: CodexQuotaState | null | undefined): boolean => {
+  if (quota?.status !== 'success') return false;
+  return (quota.windows ?? []).some(isCodexImageQuotaWindow);
+};
+
 const codexQuotaProvesAuthentication = (
   quota: CodexQuotaState | null | undefined,
   source: 'provider' | 'header'
@@ -850,8 +894,11 @@ const codexQuotaProvesAuthentication = (
   if (source === 'provider') return true;
   if (hasCodexAuthenticationErrorSignal(quota)) return false;
   const hasQuotaLimitEvidence = hasCodexExplicitQuotaLimitEvidence(quota);
-  if (getCodexObservedErrorSignal(quota) && !hasQuotaLimitEvidence) return false;
-  return isKnownHealthyCodexQuota(quota) || hasQuotaLimitEvidence;
+  const hasImageEvidence = hasCodexImageQuotaEvidence(quota);
+  if (getCodexObservedErrorSignal(quota) && !hasQuotaLimitEvidence && !hasImageEvidence) {
+    return false;
+  }
+  return isKnownHealthyCodexQuota(quota) || hasQuotaLimitEvidence || hasImageEvidence;
 };
 
 export const getAccountCredentialEvidenceCutoffs = ({

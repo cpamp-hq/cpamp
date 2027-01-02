@@ -12,22 +12,31 @@ const AccountWindowTargetBatchSize = 100
 type AccountWindowStatsAccumulator map[accountWindowStatKey]*AccountWindowModelStat
 
 type accountWindowStatKey struct {
-	requestIndex     int
-	model            string
-	billingModel     string
-	pricingModel     string
-	contextThreshold int64
-	serviceTier      string
+	requestIndex         int
+	model                string
+	billingModel         string
+	quotaPoolAttribution string
+	pricingModel         string
+	contextThreshold     int64
+	serviceTier          string
 }
 
 // Scan merges one query batch into the logical requests accumulated so far.
 func (grouped AccountWindowStatsAccumulator) Scan(rows *sql.Rows) error {
 	for rows.Next() {
 		var stat AccountWindowModelStat
-		if err := rows.Scan(&stat.RequestIndex, &stat.Model, &stat.BillingModel, &stat.PricingModel, &stat.ContextThresholdTokens, &stat.ServiceTier, &stat.Calls, &stat.SuccessCalls, &stat.FailureCalls, &stat.InputTokens, &stat.OutputTokens, &stat.ReasoningTokens, &stat.CachedTokens, &stat.CacheReadTokens, &stat.CacheCreationTokens, &stat.LongInputTokens, &stat.LongOutputTokens, &stat.LongCachedTokens, &stat.LongCacheReadTokens, &stat.LongCacheCreationTokens, &stat.TotalTokens, &stat.FirstSeenMS, &stat.LastSeenMS); err != nil {
+		if err := rows.Scan(&stat.RequestIndex, &stat.Model, &stat.BillingModel, &stat.QuotaPoolAttribution, &stat.PricingModel, &stat.ContextThresholdTokens, &stat.ServiceTier, &stat.Calls, &stat.SuccessCalls, &stat.FailureCalls, &stat.InputTokens, &stat.OutputTokens, &stat.ReasoningTokens, &stat.CachedTokens, &stat.CacheReadTokens, &stat.CacheCreationTokens, &stat.LongInputTokens, &stat.LongOutputTokens, &stat.LongCachedTokens, &stat.LongCacheReadTokens, &stat.LongCacheCreationTokens, &stat.TotalTokens, &stat.FirstSeenMS, &stat.LastSeenMS); err != nil {
 			return err
 		}
-		key := accountWindowStatKey{requestIndex: stat.RequestIndex, model: stat.Model, billingModel: stat.BillingModel, pricingModel: stat.PricingModel, contextThreshold: stat.ContextThresholdTokens, serviceTier: stat.ServiceTier}
+		key := accountWindowStatKey{
+			requestIndex:         stat.RequestIndex,
+			model:                stat.Model,
+			billingModel:         stat.BillingModel,
+			quotaPoolAttribution: stat.QuotaPoolAttribution,
+			pricingModel:         stat.PricingModel,
+			contextThreshold:     stat.ContextThresholdTokens,
+			serviceTier:          stat.ServiceTier,
+		}
 		current := grouped[key]
 		if current == nil {
 			copy := stat
@@ -75,6 +84,9 @@ func (grouped AccountWindowStatsAccumulator) Rows() []AccountWindowModelStat {
 		}
 		if stats[i].BillingModel != stats[j].BillingModel {
 			return stats[i].BillingModel < stats[j].BillingModel
+		}
+		if stats[i].QuotaPoolAttribution != stats[j].QuotaPoolAttribution {
+			return stats[i].QuotaPoolAttribution < stats[j].QuotaPoolAttribution
 		}
 		if stats[i].PricingModel != stats[j].PricingModel {
 			return stats[i].PricingModel < stats[j].PricingModel
@@ -128,8 +140,15 @@ func CoalesceLineageAccountWindows(windows []AccountWindowUsageQuery) []AccountW
 		if legacy != key {
 			// A resolved legacy key is already an exact selector. Clear the
 			// identity snapshots so it cannot re-expand to its member key.
-			add(AccountWindowUsageQuery{RequestIndex: window.RequestIndex,
-				FromMS: window.FromMS, ToMS: window.ToMS, AccountKey: legacy, Lineage: true}, legacy)
+			add(AccountWindowUsageQuery{
+				RequestIndex:            window.RequestIndex,
+				FromMS:                  window.FromMS,
+				ToMS:                    window.ToMS,
+				AccountKey:              legacy,
+				Lineage:                 true,
+				IncludeRawFirstSeen:     window.IncludeRawFirstSeen,
+				IncludeQuotaAttribution: window.IncludeQuotaAttribution,
+			}, legacy)
 		}
 	}
 	for _, key := range order {
@@ -147,12 +166,16 @@ func CoalesceLineageAccountWindows(windows []AccountWindowUsageQuery) []AccountW
 				merged = next
 				continue
 			}
+			includeRawFirstSeen := merged.IncludeRawFirstSeen || next.IncludeRawFirstSeen
+			includeQuotaAttribution := merged.IncludeQuotaAttribution || next.IncludeQuotaAttribution
 			if merged.Lineage && !next.Lineage {
 				next.FromMS, next.ToMS = merged.FromMS, max(merged.ToMS, next.ToMS)
 				merged = next
 			} else {
 				merged.ToMS = max(merged.ToMS, next.ToMS)
 			}
+			merged.IncludeRawFirstSeen = includeRawFirstSeen
+			merged.IncludeQuotaAttribution = includeQuotaAttribution
 		}
 		result = append(result, merged)
 	}

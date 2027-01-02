@@ -3237,6 +3237,7 @@
     "primary_window": "Лимит на 5 часов",
     "secondary_window": "Недельный лимит",
     "monthly_window": "Месячный лимит",
+    "image_daily_window": "Лимит генерации изображений (24 ч)",
     "generic_window": "Лимит {{duration}}",
     "code_review_primary_window": "Лимит code review на 5 часов",
     "code_review_secondary_window": "Недельный лимит code review",

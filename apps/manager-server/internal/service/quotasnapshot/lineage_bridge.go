@@ -17,6 +17,11 @@ func normalizeCodexForQuery(
 	candidates []model.AccountQuotaSnapshot,
 	states []model.AccountQuotaWindowState,
 ) ([]model.AccountQuotaSnapshot, []model.AccountQuotaWindowState) {
+	if provider == "codex" {
+		for index := range candidates {
+			recoverLegacyCodexImageSnapshot(&candidates[index])
+		}
+	}
 	stateByID := make(map[int64]model.AccountQuotaWindowState, len(states))
 	for _, state := range states {
 		stateByID[state.ID] = state
@@ -760,6 +765,11 @@ func quotaWindowKey(window Window) string {
 }
 
 func legacyInventoryScopeKeyForWindow(provider string, window Window) string {
+	if strings.EqualFold(strings.TrimSpace(provider), "codex") &&
+		(codexquota.IsImageScope(window.ModelScopeKind, window.ModelScopeKey) ||
+			strings.EqualFold(strings.TrimSpace(window.InventoryScopeKey), codexquota.ImageInventoryScopeKey)) {
+		return codexquota.ImageInventoryScopeKey
+	}
 	if strings.EqualFold(strings.TrimSpace(provider), "xai") &&
 		(strings.EqualFold(strings.TrimSpace(window.Source), "response_body") ||
 			strings.EqualFold(strings.TrimSpace(window.ProviderWindowID), "included-free-rolling-24h")) {

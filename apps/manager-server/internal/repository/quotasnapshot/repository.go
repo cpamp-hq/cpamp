@@ -654,6 +654,7 @@ func (r *repository) listCandidates(
 			&item.Description,
 			&item.CreatedAtMS,
 			&item.InventoryScopeKey,
+			&item.LegacyImageEvidence,
 		); err != nil {
 			return nil, err
 		}

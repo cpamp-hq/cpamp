@@ -3233,6 +3233,7 @@
     "primary_window": "5-hour limit",
     "secondary_window": "Weekly limit",
     "monthly_window": "Monthly limit",
+    "image_daily_window": "Image generation quota (24h)",
     "generic_window": "{{duration}} limit",
     "code_review_primary_window": "Code review 5-hour limit",
     "code_review_secondary_window": "Code review weekly limit",

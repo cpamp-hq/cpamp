@@ -477,6 +477,25 @@ const buildRecentFailureSummary = (
   };
 };
 
+const readEventQuotaPool = (value: unknown): string | undefined => {
+  if (!value || typeof value !== 'object') return undefined;
+  const record = value as Record<string, unknown>;
+  if (typeof record.quota_pool === 'string' && record.quota_pool.trim()) {
+    return record.quota_pool.trim().toLowerCase();
+  }
+  const meta = record.response_metadata as Record<string, unknown> | undefined;
+  const quota = meta?.quota as Record<string, unknown> | undefined;
+  if (
+    quota &&
+    quota.active_limit_conflict !== true &&
+    typeof quota.active_limit === 'string' &&
+    quota.active_limit.trim()
+  ) {
+    return quota.active_limit.trim().toLowerCase();
+  }
+  return undefined;
+};
+
 const toLatestRequestFromEvent = (
   event: MonitoringAnalyticsEventRow
 ): MonitoringAccountLatestRequest => ({
@@ -487,6 +506,7 @@ const toLatestRequestFromEvent = (
   header_error_kind: event.header_error_kind,
   header_error_code: event.header_error_code,
   header_trace_id: event.header_trace_id,
+  quota_pool: readEventQuotaPool(event),
 });
 
 const toLatestRequestFromRecentFailure = (
@@ -499,6 +519,7 @@ const toLatestRequestFromRecentFailure = (
   header_error_kind: failure.header_error_kind,
   header_error_code: failure.header_error_code,
   header_trace_id: failure.header_trace_id,
+  quota_pool: readEventQuotaPool(failure),
 });
 
 const buildDetailRequestEvidenceInput = (

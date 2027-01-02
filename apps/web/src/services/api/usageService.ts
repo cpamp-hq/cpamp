@@ -1519,6 +1519,7 @@ export interface AccountQuotaSnapshotWindowInput {
   cycle_start_ms?: number;
   cycle_end_ms?: number;
   duration_seconds?: number;
+  reset_after_seconds?: number;
   used_percent?: number;
   remaining_percent?: number;
   used_value?: number;

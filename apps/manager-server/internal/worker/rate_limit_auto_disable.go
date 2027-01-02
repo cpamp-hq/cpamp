@@ -26,10 +26,12 @@ import (
 )
 
 const (
-	quotaAutoDisableQueueSize     = 256
-	quotaAutoDisableDefaultTick   = 15 * time.Second
-	quotaAutoDisableActionTimeout = 30 * time.Second
-	quotaCooldownDueLimit         = 100
+	quotaAutoDisableQueueSize         = 256
+	quotaAutoDisableDefaultTick       = 15 * time.Second
+	quotaAutoDisableActionTimeout     = 30 * time.Second
+	quotaPostRecoveryRefreshTimeout   = 15 * time.Second
+	quotaPostRecoveryMaxConcurrency   = 2
+	quotaCooldownDueLimit             = 100
 	xaiFreeUsageCooldown          = 24 * time.Hour
 	quotaReasonCodexUsageLimit    = "codex_usage_limit_reached"
 	quotaReasonXAIFreeUsage       = "xai_free_usage_exhausted"
@@ -54,6 +56,26 @@ const (
 // usage limits, Claude shared-window rejections, and xAI free-usage exhaustion. Disables
 // are persisted with CPAMP ownership, so recovery never relies solely on in-memory
 // timers and never re-enables pre-existing/manual disables.
+// PostRecoveryQuotaRefreshTarget identifies a Codex credential that just
+// completed automatic cooldown recovery and should receive a best-effort
+// lightweight quota refresh.
+type PostRecoveryQuotaRefreshTarget struct {
+	CooldownID      int64
+	BaseURL         string
+	ManagementKey   string
+	FileName        string
+	AuthIndex       string
+	AccountSnapshot string
+	AccountID       string
+	Provider        string
+	// AdmitPersist atomically checks that the captured runtime binding is still
+	// active (not superseded or rejected) and acquires a process-wide
+	// BeginBackgroundMutation lease before committing persisted quota data.
+	// Callers must invoke it only around local persistence (never over network)
+	// and defer done() when ok is true.
+	AdmitPersist func() (done func(), ok bool)
+}
+
 type RateLimitAutoDisableWorker struct {
 	store               *store.Store
 	client              *http.Client
@@ -71,6 +93,12 @@ type RateLimitAutoDisableWorker struct {
 	rejectedBaseURL     string
 	rejectedKey         string
 	enableCheckInterval time.Duration
+	runCtx              context.Context
+	postRecoveryRefresh func(context.Context, PostRecoveryQuotaRefreshTarget)
+	refreshMu           sync.Mutex
+	refreshStopped      bool
+	refreshWG           sync.WaitGroup
+	postRecoverySem     chan struct{}
 	lifecycle           workerLifecycle
 }
 
@@ -129,6 +157,7 @@ func NewRateLimitAutoDisableWorkerWithMutationCoordinator(
 		compensationTimeout: authFileMutationCompensationTimeout,
 		jobs:                make(chan quotaAutoDisableCandidate, quotaAutoDisableQueueSize),
 		enableCheckInterval: quotaAutoDisableDefaultTick,
+		postRecoverySem:     make(chan struct{}, quotaPostRecoveryMaxConcurrency),
 	}
 	if len(initial) > 0 {
 		_, _ = w.setRuntimeConfig(context.Background(), initial[0].CPAUpstreamURL, initial[0].ManagementKey)
@@ -136,10 +165,22 @@ func NewRateLimitAutoDisableWorkerWithMutationCoordinator(
 	return w
 }
 
+func (w *RateLimitAutoDisableWorker) SetPostRecoveryQuotaRefresher(fn func(context.Context, PostRecoveryQuotaRefreshTarget)) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.postRecoveryRefresh = fn
+	w.mu.Unlock()
+}
+
 func (w *RateLimitAutoDisableWorker) Start(ctx context.Context) {
 	if w == nil {
 		return
 	}
+	w.mu.Lock()
+	w.runCtx = ctx
+	w.mu.Unlock()
 	w.lifecycle.goRun(ctx, func() { w.run(ctx) })
 }
 
@@ -148,6 +189,10 @@ func (w *RateLimitAutoDisableWorker) Wait() {
 		return
 	}
 	w.lifecycle.wait()
+	w.refreshMu.Lock()
+	w.refreshStopped = true
+	w.refreshMu.Unlock()
+	w.refreshWG.Wait()
 }
 
 func (w *RateLimitAutoDisableWorker) BindRuntimeConfig(ctx context.Context, cfg collectorpkg.RuntimeConfig) {
@@ -1260,6 +1305,7 @@ func (w *RateLimitAutoDisableWorker) recoverCooldown(
 			return false, err
 		}
 		log.Printf("[quota-auto-disable] auth file %q already enabled; marked cooldown recovered", item.AuthFileName)
+		w.schedulePostRecoveryQuotaRefresh(gen, baseURL, managementKey, item, target, provider, authIndex, accountID, accountSnapshot)
 		return true, nil
 	}
 	if claude && conditional {
@@ -1404,7 +1450,142 @@ func (w *RateLimitAutoDisableWorker) recoverCooldown(
 		return false, errors.New(reason)
 	}
 	log.Printf("[quota-auto-disable] enabled auth file %q after quota cooldown", item.AuthFileName)
+	w.schedulePostRecoveryQuotaRefresh(gen, baseURL, managementKey, item, target, provider, authIndex, accountID, accountSnapshot)
 	return true, nil
+}
+
+func (w *RateLimitAutoDisableWorker) schedulePostRecoveryQuotaRefresh(
+	gen uint64,
+	baseURL string,
+	managementKey string,
+	item store.QuotaCooldown,
+	target cpaauthfiles.StatusMutationTarget,
+	provider string,
+	authIndex string,
+	accountID string,
+	accountSnapshot string,
+) {
+	if w == nil || provider != "codex" {
+		return
+	}
+	resolvedAuthIndex := strings.TrimSpace(target.File.AuthIndex)
+	if resolvedAuthIndex == "" {
+		resolvedAuthIndex = strings.TrimSpace(authIndex)
+	}
+	if resolvedAuthIndex == "" {
+		return
+	}
+	w.mu.RLock()
+	refresher := w.postRecoveryRefresh
+	runCtx := w.runCtx
+	capturedGen := gen
+	if capturedGen == 0 {
+		capturedGen = w.configGen
+	}
+	w.mu.RUnlock()
+	if refresher == nil {
+		return
+	}
+	if runCtx != nil && runCtx.Err() != nil {
+		return
+	}
+	fileName := strings.TrimSpace(target.File.Name)
+	if fileName == "" {
+		fileName = strings.TrimSpace(item.AuthFileName)
+	}
+	resolvedAccountID := strings.TrimSpace(target.File.AccountID)
+	if resolvedAccountID == "" {
+		resolvedAccountID = strings.TrimSpace(accountID)
+	}
+	resolvedAccountSnapshot := strings.TrimSpace(target.File.AccountSnapshot)
+	if resolvedAccountSnapshot == "" {
+		resolvedAccountSnapshot = strings.TrimSpace(accountSnapshot)
+	}
+	admitPersist := func() (func(), bool) {
+		done, blocked := middleware.BeginBackgroundMutation()
+		if blocked || done == nil {
+			return nil, false
+		}
+		w.mu.RLock()
+		if !w.isPostRecoveryBindingCurrentLocked(capturedGen, baseURL, managementKey) {
+			w.mu.RUnlock()
+			done()
+			return nil, false
+		}
+		return func() {
+			w.mu.RUnlock()
+			done()
+		}, true
+	}
+	refreshTarget := PostRecoveryQuotaRefreshTarget{
+		CooldownID:      item.ID,
+		BaseURL:         baseURL,
+		ManagementKey:   managementKey,
+		FileName:        fileName,
+		AuthIndex:       resolvedAuthIndex,
+		AccountSnapshot: resolvedAccountSnapshot,
+		AccountID:       resolvedAccountID,
+		Provider:        provider,
+		AdmitPersist:    admitPersist,
+	}
+
+	w.refreshMu.Lock()
+	if w.refreshStopped {
+		w.refreshMu.Unlock()
+		return
+	}
+	select {
+	case w.postRecoverySem <- struct{}{}:
+	default:
+		w.refreshMu.Unlock()
+		log.Printf("[quota-auto-disable] post-recovery quota refresh busy, skipped auth file %q", fileName)
+		return
+	}
+	w.refreshWG.Add(1)
+	w.refreshMu.Unlock()
+
+	go func() {
+		defer w.refreshWG.Done()
+		defer func() { <-w.postRecoverySem }()
+		if middleware.IsProcessTrialHoldActive() {
+			return
+		}
+		if !w.isPostRecoveryBindingCurrent(capturedGen, baseURL, managementKey) {
+			return
+		}
+		baseCtx := runCtx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		refreshCtx, cancel := context.WithTimeout(baseCtx, quotaPostRecoveryRefreshTimeout)
+		defer cancel()
+		refresher(refreshCtx, refreshTarget)
+	}()
+}
+
+func (w *RateLimitAutoDisableWorker) isPostRecoveryBindingCurrent(gen uint64, baseURL, managementKey string) bool {
+	if w == nil {
+		return false
+	}
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.isPostRecoveryBindingCurrentLocked(gen, baseURL, managementKey)
+}
+
+func (w *RateLimitAutoDisableWorker) isPostRecoveryBindingCurrentLocked(gen uint64, baseURL, managementKey string) bool {
+	baseURL = strings.TrimSpace(baseURL)
+	managementKey = strings.TrimSpace(managementKey)
+	if baseURL == "" || managementKey == "" {
+		return false
+	}
+	if w.rejectedKey != "" && managementKey == w.rejectedKey &&
+		(w.rejectedBaseURL == "" || baseURL == w.rejectedBaseURL) {
+		return false
+	}
+	if gen != 0 {
+		return gen == w.configGen && w.baseURL == baseURL && w.managementKey == managementKey
+	}
+	return w.baseURL == baseURL && w.managementKey == managementKey
 }
 
 // newerActiveCooldownGeneration reports the newest active cooldown generation,

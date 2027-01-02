@@ -522,6 +522,9 @@ export interface CodexQuotaWindow {
   resetAtMs?: number | null;
   resetAccuracy?: QuotaResetAccuracy;
   limitWindowSeconds?: number | null;
+  resetAfterSeconds?: number | null;
+  resetObservationSource?: QuotaObservationSource;
+  resetProvisional?: boolean;
   observationSource?: QuotaObservationSource;
   observedAtMs?: number | null;
   quotaProgressObservedAtMs?: number | null;

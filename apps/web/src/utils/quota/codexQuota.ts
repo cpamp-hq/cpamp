@@ -78,6 +78,36 @@ const CODEX_WINDOW_META = {
   },
 } as const satisfies Record<string, CodexQuotaWindowMeta>;
 
+export const CODEX_PROVISIONAL_ZERO_WINDOW_JITTER_SECONDS = 60;
+
+export const isProvisionalIdleCodexQuotaWindow = (window: {
+  usedPercent?: number | null;
+  limitWindowSeconds?: number | null;
+  resetAfterSeconds?: number | null;
+  observationSource?: string;
+}): boolean => {
+  if (window.observationSource === 'response_header') return false;
+  if (window.usedPercent !== 0) return false;
+  if (
+    typeof window.limitWindowSeconds !== 'number' ||
+    !Number.isFinite(window.limitWindowSeconds) ||
+    window.limitWindowSeconds <= 0
+  ) {
+    return false;
+  }
+  if (
+    typeof window.resetAfterSeconds !== 'number' ||
+    !Number.isFinite(window.resetAfterSeconds) ||
+    window.resetAfterSeconds <= 0
+  ) {
+    return false;
+  }
+  return (
+    window.limitWindowSeconds - window.resetAfterSeconds <=
+    CODEX_PROVISIONAL_ZERO_WINDOW_JITTER_SECONDS
+  );
+};
+
 export type CodexQuotaWindowInfo = {
   id: string;
   labelKey: string;
@@ -87,6 +117,7 @@ export type CodexQuotaWindowInfo = {
   resetAtMs: number | null;
   resetAccuracy: 'exact' | 'estimated' | 'unknown';
   limitWindowSeconds: number | null;
+  resetAfterSeconds?: number | null;
   modelScope: QuotaModelScope;
   providerWindowAliases?: string[];
 };
@@ -898,6 +929,13 @@ const addCodexWindowInfo = (
     new Set([...(providerWindowAliases ?? []), ...codexMainProviderWindowAliases(id, modelScope)])
   ).sort();
   const limitWindowSeconds = getWindowSeconds(window);
+  const rawResetAfterSeconds = normalizeNumberValue(
+    window.reset_after_seconds ?? window.resetAfterSeconds
+  );
+  const resetAfterSeconds =
+    rawResetAfterSeconds !== null && rawResetAfterSeconds > 0
+      ? Math.round(rawResetAfterSeconds)
+      : null;
   const resolvedLabelKey =
     isCodexImageQuotaModelScope(modelScope) && limitWindowSeconds === 86_400
       ? 'codex_quota.image_daily_window'
@@ -912,6 +950,7 @@ const addCodexWindowInfo = (
     resetAtMs: reset.resetAtMs,
     resetAccuracy: reset.resetAccuracy,
     limitWindowSeconds,
+    ...(resetAfterSeconds !== null ? { resetAfterSeconds } : {}),
     modelScope,
     ...(aliases.length ? { providerWindowAliases: aliases } : {}),
   });

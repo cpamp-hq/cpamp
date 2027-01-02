@@ -37,6 +37,7 @@ import {
   isCodexMainQuotaWindow,
   isCodexMainQuotaModelScope,
   isCodexWorkspaceCreditsPlan,
+  isProvisionalIdleCodexQuotaWindow,
   isValidQuotaResetAtMs,
   mergeCodexResetCreditsEvidence,
   normalizeStringValue,
@@ -262,19 +263,56 @@ const mergeCodexQuotaWindow = (
       boundaryAccuracy: observedWindow.resetAccuracy,
     }
   );
+  const observedResetAfterSeconds =
+    typeof observedWindow.resetAfterSeconds === 'number' &&
+    Number.isFinite(observedWindow.resetAfterSeconds) &&
+    observedWindow.resetAfterSeconds > 0
+      ? Math.round(observedWindow.resetAfterSeconds)
+      : null;
+  const observedResetSource =
+    observedWindow.resetObservationSource ?? observedWindow.observationSource;
+  const inheritedResetSource =
+    activeWindow.resetObservationSource ?? activeWindow.observationSource;
+  const observedResetProvisional =
+    typeof observedWindow.resetProvisional === 'boolean'
+      ? observedWindow.resetProvisional
+      : isProvisionalIdleCodexQuotaWindow({
+          usedPercent: observedWindow.usedPercent,
+          limitWindowSeconds: observedWindow.limitWindowSeconds,
+          resetAfterSeconds: observedResetAfterSeconds,
+          observationSource: observedResetSource,
+        });
+  const inheritedResetProvisional =
+    typeof activeWindow.resetProvisional === 'boolean'
+      ? activeWindow.resetProvisional
+      : isProvisionalIdleCodexQuotaWindow({
+          usedPercent: activeWindow.usedPercent,
+          limitWindowSeconds: activeWindow.limitWindowSeconds,
+          resetAfterSeconds: activeWindow.resetAfterSeconds,
+          observationSource: inheritedResetSource,
+        });
   const resetMetadata = hasObservedResetAt
     ? {
         resetLabel: hasObservedResetLabel ? observedWindow.resetLabel : '-',
         resetAtMs: observedWindow.resetAtMs ?? null,
         resetAccuracy: observedWindow.resetAccuracy ?? 'unknown',
+        resetAfterSeconds: observedResetAfterSeconds,
+        resetProvisional: observedResetProvisional,
+        ...(observedResetSource ? { resetObservationSource: observedResetSource } : {}),
       }
     : hasObservedResetLabel
       ? {
           resetLabel: observedWindow.resetLabel,
           resetAtMs: null,
           resetAccuracy: 'unknown' as const,
+          resetAfterSeconds: null,
+          resetProvisional: false,
+          ...(observedResetSource ? { resetObservationSource: observedResetSource } : {}),
         }
-      : {};
+      : {
+          resetProvisional: inheritedResetProvisional,
+          ...(inheritedResetSource ? { resetObservationSource: inheritedResetSource } : {}),
+        };
 
   return {
     ...activeWindow,

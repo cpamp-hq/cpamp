@@ -103,6 +103,8 @@ export interface AccountQuotaWindowDefinition {
   cycleStartMs: number | null;
   cycleEndMs: number | null;
   durationSeconds: number | null;
+  resetAfterSeconds?: number | null;
+  provisionalReset?: boolean;
   remainingPercent: number | null;
   usedPercent: number | null;
   stale: boolean;
@@ -454,6 +456,12 @@ export const buildAccountQuotaWindowDefinitions = (
         cycleStartMs: window.cycleStartMs ?? null,
         cycleEndMs: window.cycleEndMs ?? null,
         durationSeconds: window.limitWindowSeconds,
+        ...(typeof window.resetAfterSeconds === 'number' &&
+        Number.isFinite(window.resetAfterSeconds) &&
+        window.resetAfterSeconds > 0
+          ? { resetAfterSeconds: Math.round(window.resetAfterSeconds) }
+          : {}),
+        ...(window.provisionalReset === true ? { provisionalReset: true } : {}),
         remainingPercent: window.remainingPercent,
         usedPercent: window.usedPercent,
         stale,
@@ -707,10 +715,12 @@ export const buildAccountQuotaUsageRanges = (
       true
     );
   }
-  ranges.push({
-    period: 'previous',
-    fromMs: definition.cycleStartMs - durationMs,
-    toMs: definition.cycleStartMs,
-  });
+  if (definition.cycleStartMs <= nowMs) {
+    ranges.push({
+      period: 'previous',
+      fromMs: definition.cycleStartMs - durationMs,
+      toMs: definition.cycleStartMs,
+    });
+  }
   return ranges.filter(isValidUsageRange);
 };

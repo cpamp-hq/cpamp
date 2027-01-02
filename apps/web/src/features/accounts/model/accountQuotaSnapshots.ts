@@ -534,6 +534,11 @@ const toSnapshotWindow = (
     cycle_start_ms: definition.cycleStartMs ?? undefined,
     cycle_end_ms: definition.cycleEndMs ?? undefined,
     duration_seconds: definition.durationSeconds ?? undefined,
+    ...(typeof definition.resetAfterSeconds === 'number' &&
+    Number.isFinite(definition.resetAfterSeconds) &&
+    definition.resetAfterSeconds > 0
+      ? { reset_after_seconds: Math.round(definition.resetAfterSeconds) }
+      : {}),
     ...(quotaProgressBelongsToObservation
       ? {
           used_percent: definition.usedPercent ?? undefined,
@@ -1383,6 +1388,11 @@ export const mergeAccountQuotaSnapshotWindows = (
                 ? definition.cycleEndMs
                 : currentCycle?.scheduledEndMs ?? snapshot.cycle_end_ms ?? null,
             durationSeconds: currentCycle?.durationSeconds ?? snapshot.duration_seconds ?? null,
+            ...(confirmedLifecycle
+              ? { provisionalReset: false }
+              : unconfirmedLifecycle
+                ? { provisionalReset: true }
+                : {}),
             modelScope: mergedModelScope,
             stale: snapshot.stale,
             ...(snapshot.field_sources ? { fieldSources: snapshot.field_sources } : {}),
@@ -1414,9 +1424,10 @@ export const mergeAccountQuotaSnapshotWindows = (
               toMs: null,
               cycleStartMs: null,
               cycleEndMs: null,
+              provisionalReset: true,
             }
           : confirmedLifecycle
-            ? { resetAtMs: currentCycle.scheduledEndMs, resetLabel: '-' }
+            ? { resetAtMs: currentCycle.scheduledEndMs, resetLabel: '-', provisionalReset: false }
             : {}),
         ...(useSnapshotMetadata
           ? {

@@ -58,11 +58,65 @@ func (s *Service) WriteCodexInspectionResult(ctx context.Context, result model.C
 		AuthAccountIDSnapshot: result.AccountID,
 		Source:                result.FileName,
 	}
+	return s.writeCodexQuotaWindows(
+		ctx,
+		account,
+		"inspection",
+		inspectionObservationID(result),
+		observedAtMS,
+		result.PlanType,
+		inventoryMode,
+		result.QuotaWindows,
+	)
+}
+
+// WriteCodexAPIQueryQuota persists standardized Codex quota windows collected
+// from a live API query (such as a post-recovery refresh) without writing an
+// inspection run record.
+func (s *Service) WriteCodexAPIQueryQuota(
+	ctx context.Context,
+	account AccountTarget,
+	sourceObservationID string,
+	observedAtMS int64,
+	planType string,
+	inventoryComplete bool,
+	quotaWindows []model.CodexInspectionQuotaWindow,
+) error {
+	account.AuthProviderSnapshot = "codex"
+	if observedAtMS <= 0 {
+		observedAtMS = s.now().UnixMilli()
+	}
+	inventoryMode := "partial"
+	if inventoryComplete {
+		inventoryMode = "complete"
+	}
+	return s.writeCodexQuotaWindows(
+		ctx,
+		account,
+		"api_query",
+		sourceObservationID,
+		observedAtMS,
+		planType,
+		inventoryMode,
+		quotaWindows,
+	)
+}
+
+func (s *Service) writeCodexQuotaWindows(
+	ctx context.Context,
+	account AccountTarget,
+	source string,
+	sourceObservationID string,
+	observedAtMS int64,
+	planType string,
+	inventoryMode string,
+	quotaWindows []model.CodexInspectionQuotaWindow,
+) error {
 	if _, ok := usageidentity.AccountKey(account.identityFields("codex")); !ok {
 		return nil
 	}
-	windows := make([]WindowInput, 0, len(result.QuotaWindows))
-	for _, window := range result.QuotaWindows {
+	windows := make([]WindowInput, 0, len(quotaWindows))
+	for _, window := range quotaWindows {
 		if strings.TrimSpace(window.ID) == "" {
 			continue
 		}
@@ -112,8 +166,8 @@ func (s *Service) WriteCodexInspectionResult(ctx context.Context, result model.C
 			ModelScopeKind:        modelScope.Kind,
 			ModelScopeKey:         modelScope.Key,
 			ModelIDs:              append([]string(nil), modelScope.Models...),
-			Source:                "inspection",
-			SourceObservationID:   inspectionObservationID(result),
+			Source:                source,
+			SourceObservationID:   sourceObservationID,
 			ObservedAtMS:          observedAtMS,
 			BoundaryAccuracy:      accuracy,
 			CycleStartMS:          cycleStartMS,
@@ -122,7 +176,7 @@ func (s *Service) WriteCodexInspectionResult(ctx context.Context, result model.C
 			ResetAfterSeconds:     roundedPositiveInt64(window.ResetAfterSeconds),
 			UsedPercent:           usedPercent,
 			RemainingPercent:      remainingPercent(usedPercent),
-			PlanType:              result.PlanType,
+			PlanType:              planType,
 		})
 	}
 	if len(windows) == 0 && inventoryMode != "complete" {
@@ -144,7 +198,7 @@ func (s *Service) WriteCodexInspectionResult(ctx context.Context, result model.C
 			Provider: "codex",
 			Account:  account,
 			Observation: &ObservationInput{
-				Source: "inspection", SourceObservationID: inspectionObservationID(result),
+				Source: source, SourceObservationID: sourceObservationID,
 				ObservedAtMS: observedAtMS, InventoryScopeKey: codexquota.MainInventoryScopeKey,
 				InventoryMode: inventoryMode,
 			},
@@ -156,7 +210,7 @@ func (s *Service) WriteCodexInspectionResult(ctx context.Context, result model.C
 			Provider: "codex",
 			Account:  account,
 			Observation: &ObservationInput{
-				Source: "inspection", SourceObservationID: inspectionObservationID(result),
+				Source: source, SourceObservationID: sourceObservationID,
 				ObservedAtMS: observedAtMS, InventoryScopeKey: codexquota.ImageInventoryScopeKey,
 				InventoryMode: "partial",
 			},

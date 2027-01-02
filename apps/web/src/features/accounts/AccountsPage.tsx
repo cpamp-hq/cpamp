@@ -295,6 +295,7 @@ import {
 import { ClaudeQuotaReset } from '@/features/accounts/components/ClaudeQuotaReset';
 import { hasClaudeResetPending } from '@/services/api/claudeQuotaReset';
 import { getClaudeResetsRemaining } from '@/utils/quota/claudeReset';
+import { isValidQuotaResetAtMs } from '@/utils/quota/formatters';
 import {
   buildAccountModelRuleDiff,
   buildAccountModelRuleProjection,
@@ -387,6 +388,7 @@ import {
 } from '@/features/accounts/model/accountOperationalScope';
 import {
   getAccountRequestCredentialEvidence,
+  getEffectiveAccountQuota,
   isAccountQuotaRefreshEvidenceSuperseded,
   isAccountInspectionStatusEvidenceCurrent,
   isAccountRequestCredentialEvidenceCurrent,
@@ -15449,8 +15451,42 @@ export function AccountsPage() {
       );
     }
 
-    const windowWidth = Math.max(0, Math.min(100, windowRemaining ?? 0));
-    const barClass = getFallbackWindowBarClass(quotaLifecycleBarOverride, windowRemaining);
+    const windowLifecycleUnavailable =
+      window.availability === 'pending_absent' || window.availability === 'inactive';
+    const hasConfirmedActiveCycle =
+      quotaDefinition?.currentCycle?.state === 'active' &&
+      (quotaDefinition.currentCycle.boundaryAccuracy === 'exact' ||
+        quotaDefinition.currentCycle.boundaryAccuracy === 'derived');
+    const isUnconfirmedProvisionalReset =
+      (window.provisionalReset === true || quotaDefinition?.provisionalReset === true) &&
+      !hasConfirmedActiveCycle;
+    const effectiveResetAtMs = quotaDefinition?.cycleEndMs ?? window.resetAtMs;
+    const effectiveObservedAtMs =
+      quotaDefinition?.observedAtMs ?? window.observedAtMs ?? window.quotaObservedAtMs ?? null;
+    const hasAuthoritativePeriodMode =
+      window.windowMode === 'fixed' ||
+      window.windowMode === 'calendar' ||
+      (window.kind === 'billing' && windowRemaining !== null);
+    const windowExpired =
+      !windowLifecycleUnavailable &&
+      !isUnconfirmedProvisionalReset &&
+      hasAuthoritativePeriodMode &&
+      typeof effectiveResetAtMs === 'number' &&
+      isValidQuotaResetAtMs(effectiveResetAtMs) &&
+      typeof effectiveObservedAtMs === 'number' &&
+      Number.isFinite(effectiveObservedAtMs) &&
+      effectiveObservedAtMs > 0 &&
+      effectiveObservedAtMs < effectiveResetAtMs &&
+      effectiveResetAtMs <= Date.now();
+    const isStaleWindow =
+      quotaLifecycleBarOverride !== 'bad' &&
+      !windowLifecycleUnavailable &&
+      !isUnconfirmedProvisionalReset &&
+      (window.stale === true || quotaDefinition?.stale === true || windowExpired);
+    const windowWidth = isStaleWindow ? 0 : Math.max(0, Math.min(100, windowRemaining ?? 0));
+    const barClass = isStaleWindow
+      ? styles.quotaBarNeutral
+      : getFallbackWindowBarClass(quotaLifecycleBarOverride, windowRemaining);
     const windowUsageData = resolveAccountQuotaWindowUsageAndForecast(
       row,
       quotaDefinition
@@ -15577,6 +15613,28 @@ export function AccountsPage() {
     ]
       .filter(Boolean)
       .join('. ');
+    const staleResetTooltip = isStaleWindow
+      ? [
+          windowRemaining !== null
+            ? t('accounts.quota_window_stale_prev_remaining', { percent: percentText })
+            : '',
+          resetDisplayLabel && resetDisplayLabel !== '-'
+            ? t('accounts.detail_quota_expired_at', { time: resetDisplayLabel })
+            : '',
+          t('accounts.detail_quota_snapshot_stale'),
+        ]
+          .filter(Boolean)
+          .join('. ')
+      : '';
+    const effectiveCardTitle = isStaleWindow
+      ? [
+          `${readableLabel}: ${t('accounts.quota_window_reset_short')}`,
+          window.description || '',
+          staleResetTooltip,
+        ]
+          .filter(Boolean)
+          .join('. ')
+      : cardTitle;
 
     return (
       <span
@@ -15584,7 +15642,8 @@ export function AccountsPage() {
         className={styles.quotaWindowCard}
         data-account-quota-window={window.key}
         data-quota-forecast-state={windowUsageData.forecastState}
-        title={cardTitle}
+        data-quota-window-stale={isStaleWindow ? 'true' : undefined}
+        title={effectiveCardTitle}
       >
         <span className={styles.quotaWindowHeader}>
           <span className={styles.quotaWindowLabel} title={readableLabel}>
@@ -15610,8 +15669,12 @@ export function AccountsPage() {
                 <span className={styles.quotaWindowSep} aria-hidden="true" />
               </>
             ) : null}
-            <strong className={styles.quotaWindowPercent}>
-              {remainingParts ? (
+            <strong
+              className={`${styles.quotaWindowPercent}${isStaleWindow ? ` ${styles.quotaWindowPercentStale}` : ''}`}
+            >
+              {isStaleWindow ? (
+                t('accounts.quota_window_reset_short')
+              ) : remainingParts ? (
                 <>
                   <span className={styles.quotaWindowPercentPrefix}>
                     {remainingParts.prefix}
@@ -15627,7 +15690,10 @@ export function AccountsPage() {
             {extraMeta}
           </span>
         </span>
-        <span className={styles.quotaTrack} aria-hidden="true">
+        <span
+          className={`${styles.quotaTrack}${isStaleWindow ? ` ${styles.quotaTrackStale}` : ''}`}
+          aria-hidden="true"
+        >
           <span
             className={`${styles.quotaBar} ${barClass}`}
             style={{ width: `${windowWidth}%` }}
@@ -15717,6 +15783,13 @@ export function AccountsPage() {
             >
               {relativeReset}
             </span>
+          ) : isStaleWindow ? (
+            <span
+              className={styles.quotaWindowResetTime}
+              title={staleResetTooltip || undefined}
+            >
+              {t('accounts.quota_window_stale_hint')}
+            </span>
           ) : null}
         </span>
       </span>
@@ -15739,7 +15812,11 @@ export function AccountsPage() {
         : effectiveDefinitions;
     const quotaWindows = (() => {
       if (!preferredDefinitions || preferredDefinitions.length === 0) {
-        return liveQuotaWindows;
+        return liveQuotaWindows.map((liveWindow) =>
+          liveWindow.provisionalReset
+            ? { ...liveWindow, resetAtMs: null, resetLabel: '-' }
+            : liveWindow
+        );
       }
       const mergedByKey = new Map<string, AccountQuotaDisplayWindow>();
       const consumedKeys = new Set<string>();
@@ -15748,9 +15825,18 @@ export function AccountsPage() {
           (typeof definition.usedPercent === 'number' && Number.isFinite(definition.usedPercent)) ||
           (typeof definition.remainingPercent === 'number' &&
             Number.isFinite(definition.remainingPercent));
+        const hasConfirmedActiveCycle =
+          definition.currentCycle?.state === 'active' &&
+          (definition.currentCycle.boundaryAccuracy === 'exact' ||
+            definition.currentCycle.boundaryAccuracy === 'derived');
+        const suppressProvisionalReset =
+          definition.provisionalReset === true && !hasConfirmedActiveCycle;
         const mergedWindow: AccountQuotaDisplayWindow = {
           ...definition.display,
-          resetAtMs: definition.cycleEndMs ?? definition.display.resetAtMs,
+          resetAtMs: suppressProvisionalReset
+            ? null
+            : (definition.cycleEndMs ?? definition.display.resetAtMs),
+          ...(suppressProvisionalReset ? { resetLabel: '-' } : {}),
           observationSource:
             (hasQuotaProgress ? definition.fieldSources?.quota?.source : undefined) ??
             definition.observationSource ??
@@ -15783,7 +15869,9 @@ export function AccountsPage() {
       }
       return orderedWindows;
     })();
-    const quotaLifecycleBarOverride = getAccountQuotaLifecycleBarOverride(row.quota.status);
+    const quotaLifecycleBarOverride = getAccountQuotaLifecycleBarOverride(
+      getEffectiveAccountQuota(row).status
+    );
     const mainListWindows = selectAccountQuotaMainListWindows(
       row,
       quotaWindows,
@@ -17152,6 +17240,7 @@ export function AccountsPage() {
       cycleStartMs: definition.cycleStartMs,
       cycleEndMs: definition.cycleEndMs,
       limitWindowSeconds: definition.durationSeconds,
+      provisionalReset: definition.provisionalReset,
       modelScope: definition.modelScope,
       boundaryAccuracy: definition.boundaryAccuracy,
       stale: definition.stale,

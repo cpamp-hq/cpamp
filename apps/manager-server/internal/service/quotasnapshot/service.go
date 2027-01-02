@@ -86,7 +86,7 @@ type WindowInput struct {
 	CycleStartMS          *int64        `json:"cycle_start_ms,omitempty"`
 	CycleEndMS            *int64        `json:"cycle_end_ms,omitempty"`
 	DurationSeconds       *int64        `json:"duration_seconds,omitempty"`
-	ResetAfterSeconds     *int64        `json:"-"`
+	ResetAfterSeconds     *int64        `json:"reset_after_seconds,omitempty"`
 	UsedPercent           *float64      `json:"used_percent,omitempty"`
 	RemainingPercent      *float64      `json:"remaining_percent,omitempty"`
 	UsedValue             *float64      `json:"used_value,omitempty"`
@@ -1131,6 +1131,16 @@ func normalizeWindowInput(accountKey, provider string, input WindowInput, nowMS 
 	if input.ResetCreditsAvailable != nil && *input.ResetCreditsAvailable < 0 {
 		return model.AccountQuotaSnapshot{}, errors.New("reset_credits_available must be greater than or equal to 0")
 	}
+	var resetAfterSeconds *int64
+	if input.ResetAfterSeconds != nil {
+		if *input.ResetAfterSeconds < 0 {
+			return model.AccountQuotaSnapshot{}, errors.New("reset_after_seconds must be greater than or equal to 0")
+		}
+		if *input.ResetAfterSeconds > 0 {
+			value := *input.ResetAfterSeconds
+			resetAfterSeconds = &value
+		}
+	}
 	modelIDs, err := normalizeStringList(input.ModelIDs, maxModelIDs)
 	if err != nil {
 		return model.AccountQuotaSnapshot{}, err
@@ -1208,7 +1218,7 @@ func normalizeWindowInput(accountKey, provider string, input WindowInput, nowMS 
 		ModelIDsJSON: modelIDsJSON, ScopeFingerprint: scopeFingerprint, Source: source,
 		SourceObservationID: sourceObservationID, ObservedAtMS: observedAtMS,
 		BoundaryAccuracy: accuracy, CycleStartMS: cycleStart, CycleEndMS: cycleEnd,
-		DurationSeconds: duration, ResetAfterSeconds: input.ResetAfterSeconds, UsedPercent: input.UsedPercent,
+		DurationSeconds: duration, ResetAfterSeconds: resetAfterSeconds, UsedPercent: input.UsedPercent,
 		RemainingPercent: input.RemainingPercent, UsedValue: input.UsedValue,
 		LimitValue: input.LimitValue, QuotaUnit: strings.TrimSpace(input.QuotaUnit),
 		ResetCreditsAvailable: input.ResetCreditsAvailable,

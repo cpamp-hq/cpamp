@@ -25,6 +25,7 @@ import {
 import {
   inferCodexQuotaScopeFromProviderWindowId,
   isCodexMainQuotaModelScope,
+  isProvisionalIdleCodexQuotaWindow,
 } from '@/utils/quota/codexQuota';
 import {
   formatCodexCreditsBalance,
@@ -78,6 +79,8 @@ export interface AccountQuotaDisplayWindow {
   resetLabel: string;
   resetAccuracy: QuotaResetAccuracy;
   limitWindowSeconds: number | null;
+  resetAfterSeconds?: number | null;
+  provisionalReset?: boolean;
   resetAtMs: number | null;
   fromMs: number | null;
   toMs: number | null;
@@ -439,6 +442,8 @@ export const buildAccountQuotaDisplayWindow = ({
   resetAtMs,
   resetAccuracy = 'unknown',
   limitWindowSeconds = null,
+  resetAfterSeconds = null,
+  provisionalReset,
   amountLabel,
   usedValue,
   limitValue,
@@ -466,6 +471,8 @@ export const buildAccountQuotaDisplayWindow = ({
   resetAtMs?: number | null;
   resetAccuracy?: QuotaResetAccuracy;
   limitWindowSeconds?: number | null;
+  resetAfterSeconds?: number | null;
+  provisionalReset?: boolean;
   amountLabel?: string;
   usedValue?: number | null;
   limitValue?: number | null;
@@ -502,9 +509,21 @@ export const buildAccountQuotaDisplayWindow = ({
       limitWindowSeconds: normalizedLimitWindowSeconds,
     }) ??
     undefined;
+  const rawCycleEndMs = hasNormalizedResetAt ? resetAtMs : range.resetAtMs;
+  const rawCycleStartMs =
+    rawCycleEndMs !== null &&
+    normalizedLimitWindowSeconds !== null &&
+    normalizedLimitWindowSeconds > 0
+      ? rawCycleEndMs - Math.round(normalizedLimitWindowSeconds * 1000)
+      : null;
+  const hasRawFixedBounds =
+    source === 'codex' &&
+    rawCycleStartMs !== null &&
+    rawCycleStartMs > 0 &&
+    rawCycleEndMs !== null;
   const resolvedMode =
     windowMode ??
-    (range.fromMs !== null && range.resetAtMs !== null
+    ((range.fromMs !== null && range.resetAtMs !== null) || hasRawFixedBounds
       ? 'fixed'
       : resolvedKind === 'billing' ||
           resolvedKind === 'payg' ||
@@ -521,6 +540,12 @@ export const buildAccountQuotaDisplayWindow = ({
     resetLabel: normalizedResetLabel,
     resetAccuracy: range.resetAtMs === null || !hasNormalizedResetAt ? 'unknown' : resetAccuracy,
     limitWindowSeconds: normalizedLimitWindowSeconds,
+    ...(typeof resetAfterSeconds === 'number' &&
+    Number.isFinite(resetAfterSeconds) &&
+    resetAfterSeconds > 0
+      ? { resetAfterSeconds: Math.round(resetAfterSeconds) }
+      : {}),
+    ...(provisionalReset === true ? { provisionalReset: true } : {}),
     amountLabel,
     ...(usedValue !== undefined ? { usedValue } : {}),
     ...(limitValue !== undefined ? { limitValue } : {}),
@@ -537,8 +562,8 @@ export const buildAccountQuotaDisplayWindow = ({
       observedAtMs,
     }),
     windowMode: resolvedMode,
-    cycleStartMs: cycleStartMs ?? range.fromMs,
-    cycleEndMs: cycleEndMs ?? range.resetAtMs,
+    cycleStartMs: cycleStartMs ?? (hasRawFixedBounds ? rawCycleStartMs : range.fromMs),
+    cycleEndMs: cycleEndMs ?? (hasRawFixedBounds ? rawCycleEndMs : range.resetAtMs),
     modelScope,
     providerWindowAliases,
     ...range,
@@ -553,8 +578,22 @@ const buildCodexQuotaDisplayWindows = (
     options.getDisplayCodexQuota?.(row.raw) ??
     getCredentialScopedQuotaState(options.stores.codexQuota, row.raw);
   if (!quota) return [];
-  const windows = (quota.windows ?? []).map((window) =>
-    buildAccountQuotaDisplayWindow({
+  const windows = (quota.windows ?? []).map((window) => {
+    const observationSource =
+      window.observationSource ??
+      (quota.observedFromUsageHeaders && quota.fetchedAtMs === undefined
+        ? 'response_header'
+        : 'api_query');
+    const provisionalReset =
+      typeof window.resetProvisional === 'boolean'
+        ? window.resetProvisional
+        : isProvisionalIdleCodexQuotaWindow({
+            usedPercent: window.usedPercent,
+            limitWindowSeconds: window.limitWindowSeconds,
+            resetAfterSeconds: window.resetAfterSeconds,
+            observationSource: window.resetObservationSource ?? observationSource,
+          });
+    return buildAccountQuotaDisplayWindow({
       key: window.id,
       label: options.translateQuotaWindowLabel(window.label, window.labelKey, window.labelParams),
       remainingPercent: remainingPercentFromUsed(window.usedPercent),
@@ -563,19 +602,17 @@ const buildCodexQuotaDisplayWindows = (
       resetAtMs: window.resetAtMs,
       resetAccuracy: window.resetAccuracy,
       limitWindowSeconds: window.limitWindowSeconds ?? null,
+      resetAfterSeconds: window.resetAfterSeconds ?? null,
+      provisionalReset,
       modelScope: window.modelScope ?? inferCodexQuotaScopeFromProviderWindowId(window.id),
       providerWindowAliases: window.providerWindowAliases,
       source: 'codex',
-      observationSource:
-        window.observationSource ??
-        (quota.observedFromUsageHeaders && quota.fetchedAtMs === undefined
-          ? 'response_header'
-          : 'api_query'),
+      observationSource,
       observedAtMs: window.observedAtMs ?? quota.observedAtMs ?? quota.fetchedAtMs ?? null,
       quotaProgressObservedAtMs: window.quotaProgressObservedAtMs,
       nowMs: options.nowMs,
-    })
-  );
+    });
+  });
 
   const creditsScope = resolveCodexCreditsDisplayScope({
     creditsBalanceScope: quota.creditsBalanceScope,

@@ -2,7 +2,7 @@ import { parseVersion } from './update-contract.mjs';
 
 // Release-line policy only. Artifact/platform qualification and actual live
 // publication gates remain with the existing update/release contracts.
-// Keep the planned RC/stable route expressible without opening that gate.
+// All v2 channels keep update-channel/stable-version.txt strictly 1.x-only.
 export function v2ChannelSourcePolicy(channel) {
   if (!['beta', 'rc', 'stable'].includes(channel)) {
     throw new Error(`Unsupported v2 release channel: ${String(channel)}`);
@@ -12,9 +12,9 @@ export function v2ChannelSourcePolicy(channel) {
     channel,
     sourceRef: channel === 'beta' ? 'origin/v2' : 'origin/main',
     dispatchRef: channel === 'beta' ? 'refs/heads/v2' : 'refs/heads/main',
-    livePublishEnabled: channel === 'beta' || channel === 'rc',
+    livePublishEnabled: channel === 'beta' || channel === 'rc' || channel === 'stable',
     mayAdvanceGlobalStable: stable,
-    advancesStableVersionTxt: stable,
+    advancesStableVersionTxt: false,
     advancesGithubLatest: stable,
   };
 }

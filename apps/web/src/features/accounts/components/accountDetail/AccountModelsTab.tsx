@@ -16,6 +16,7 @@ import {
   buildAccountModelRuleProjection,
   getAccountModelExclusionPriority,
   setEffectiveAccountModelExactRule,
+  type AccountModelRuleProjection,
   type AccountModelRuleRow,
   type AccountModelRuleScope,
 } from '@/features/accounts/model/accountModelRules';
@@ -36,6 +37,7 @@ type AccountModelFilter = 'all' | 'available' | 'disabled';
 interface AccountModelsTabProps {
   row: AccountRow;
   disableControls: boolean;
+  pendingProjection?: AccountModelRuleProjection;
   fileName: string;
   fileType: string;
   loading: boolean;
@@ -98,6 +100,7 @@ const isKnownDisabledScope = (scope: AccountModelRuleScope): boolean =>
 export function AccountModelsTab({
   row,
   disableControls,
+  pendingProjection,
   fileName,
   fileType,
   loading,
@@ -151,7 +154,7 @@ export function AccountModelsTab({
     [draft?.excludedModelsText]
   );
   const credentialPrefix = state?.originalDraft?.prefix ?? '';
-  const projection = useMemo(
+  const liveProjection = useMemo(
     () =>
       buildAccountModelRuleProjection({
         provider: providerKey,
@@ -176,6 +179,8 @@ export function AccountModelsTab({
       sharedSourceReadOnly,
     ]
   );
+  // A previous projection is display-only while its inputs are revalidated.
+  const projection = pendingProjection ?? liveProjection;
   const diff = useMemo(
     () =>
       buildAccountModelRuleDiff(
@@ -235,6 +240,7 @@ export function AccountModelsTab({
   const editorReady = Boolean(state && !state.loading && !state.error && draft && state.record);
   const editingDisabled =
     disableControls ||
+    Boolean(pendingProjection) ||
     row.disabled ||
     row.runtimeOnly ||
     sharedSourceReadOnly ||

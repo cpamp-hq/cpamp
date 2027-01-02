@@ -697,6 +697,9 @@ config-version: 8
 server:
   host: "127.0.0.1"
   port: 8317
+  kv-store:
+    sync-mode: "batch"
+    ttl-refresh-threshold: 0.5
   server-id: e8e68d36-8bae-44fa-a198-6b19cdaa8741
 management:
   allow-remote: false
@@ -767,6 +770,147 @@ observability:
 		{
 			name:    "yaml merge key rejected",
 			content: bytes.Replace(persisted, []byte("server:\n"), []byte("defaults: &d\n  port: 8317\nserver:\n  <<: *d\n"), 1),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sys.mustSeedFile(t, config, tc.content, CPAUID, CPAGID, GatewayConfigMode)
+			if _, err := prepare(PrepareConfig{}, sys); err == nil || !strings.Contains(err.Error(), "modified or incompatible bootstrap config") {
+				t.Fatalf("expected %s to be refused, got: %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestPrepareAcceptsHistoricalV81SeedWithPersistedServerIDAndRefusesTampering(t *testing.T) {
+	const marker = "/data/runtime/.cpamp-v8-bootstrap"
+	const config = "/data/runtime/gateway/config.yaml"
+
+	// Exact prior official default seed (SHA-256 7d2f07c54bb904b6c6691d72a334dddcb6cdf7ad3bd8f346cd71281c1bd2e574).
+	priorSeed := []byte(`# Normal v2 bootstrap: official CPA v8, no client/provider credentials.
+# CPA's empty-key behavior is permissive. Keep it loopback-only while the
+# normal Compose Gateway remains Pending; this is not public admission.
+config-version: 8
+
+server:
+  host: "127.0.0.1"
+  port: 8317
+
+management:
+  allow-remote: false
+  secret-key: ""
+  disable-control-panel: true
+  disable-auto-update-panel: true
+
+access:
+  api-keys: []
+
+oauth:
+  auth-dir: "/runtime/gateway/auth"
+
+plugins:
+  enabled: false
+  dir: "/runtime/gateway/plugins"
+
+observability:
+  logs:
+    logging-to-file: false
+  usage:
+    usage-statistics-enabled: false
+`)
+	const priorIdentity = "official-cpa-v8-bootstrap:7d2f07c54bb904b6c6691d72a334dddcb6cdf7ad3bd8f346cd71281c1bd2e574"
+	if got := computeBootstrapIdentity(priorSeed); got != priorIdentity {
+		t.Fatalf("priorSeed identity = %s, want %s", got, priorIdentity)
+	}
+
+	// Exact CPA v8.1+ rewrite of priorSeed with persisted server.server-id.
+	priorPersisted := []byte(`# Normal v2 bootstrap: official CPA v8, no client/provider credentials.
+# CPA's empty-key behavior is permissive. Keep it loopback-only while the
+# normal Compose Gateway remains Pending; this is not public admission.
+config-version: 8
+server:
+  host: "127.0.0.1"
+  port: 8317
+  server-id: e8e68d36-8bae-44fa-a198-6b19cdaa8741
+management:
+  allow-remote: false
+  secret-key: ""
+  disable-control-panel: true
+  disable-auto-update-panel: true
+access:
+  api-keys: []
+oauth:
+  auth-dir: "/runtime/gateway/auth"
+plugins:
+  enabled: false
+  dir: "/runtime/gateway/plugins"
+observability:
+  logs:
+    logging-to-file: false
+  usage:
+    usage-statistics-enabled: false
+`)
+
+	newSeed, err := os.ReadFile("../../../../docker/runtime/config.v8.default.seed.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lineage, err := os.ReadFile("../../../../docker/runtime/seed-lineage.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if computeBootstrapIdentity(newSeed) == priorIdentity {
+		t.Fatalf("expected new packaged seed to differ from priorIdentity %s", priorIdentity)
+	}
+
+	sys := newFakeSystem(t)
+	// Initialize volume with priorSeed (as older CPAMP release did), then
+	// simulate CPA v8.1+ persisting server.server-id, then upgrade packaged
+	// seed + seed-lineage.json to the new release.
+	sys.mustSeedFile(t, DefaultSeedConfigPath, priorSeed, RootUID, RootGID, 0o444)
+	if _, err := prepare(PrepareConfig{}, sys); err != nil {
+		t.Fatalf("initial priorSeed prepare: %v", err)
+	}
+	sys.mustSeedFile(t, config, priorPersisted, CPAUID, CPAGID, GatewayConfigMode)
+	sys.mustSeedFile(t, DefaultSeedConfigPath, newSeed, RootUID, RootGID, 0o444)
+	sys.mustSeedFile(t, DefaultSeedLineagePath, lineage, RootUID, RootGID, 0o444)
+
+	if _, err := prepare(PrepareConfig{}, sys); err != nil {
+		t.Fatalf("expected historical v8.1+ volume with persisted server-id to pass upgrade startup, got: %v", err)
+	}
+	if actual, err := sys.ReadFile(config); err != nil || !bytes.Equal(actual, priorPersisted) {
+		t.Fatalf("historical persisted config changed: %v", err)
+	}
+	if actual, err := sys.ReadFile(marker); err != nil || string(actual) != priorIdentity+"\n" {
+		t.Fatalf("historical bootstrap marker changed: %q, %v", actual, err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		content []byte
+	}{
+		{
+			name:    "modified host rejected",
+			content: bytes.Replace(priorPersisted, []byte(`host: "127.0.0.1"`), []byte(`host: "0.0.0.0"`), 1),
+		},
+		{
+			name:    "extra key rejected",
+			content: append(bytes.Clone(priorPersisted), []byte("extra: true\n")...),
+		},
+		{
+			name:    "invalid server-id uuid rejected",
+			content: bytes.Replace(priorPersisted, []byte("e8e68d36-8bae-44fa-a198-6b19cdaa8741"), []byte("not-a-uuid"), 1),
+		},
+		{
+			name:    "duplicate server-id rejected",
+			content: bytes.Replace(priorPersisted, []byte("  server-id: e8e68d36-8bae-44fa-a198-6b19cdaa8741\n"), []byte("  server-id: e8e68d36-8bae-44fa-a198-6b19cdaa8741\n  server-id: 11111111-1111-4111-8111-111111111111\n"), 1),
+		},
+		{
+			name:    "yaml anchor on server-id rejected",
+			content: bytes.Replace(priorPersisted, []byte("  server-id: e8e68d36-8bae-44fa-a198-6b19cdaa8741\n"), []byte("  server-id: &sid e8e68d36-8bae-44fa-a198-6b19cdaa8741\n"), 1),
+		},
+		{
+			name:    "trailing yaml document rejected",
+			content: append(bytes.Clone(priorPersisted), []byte("---\nextra: true\n")...),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

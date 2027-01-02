@@ -1802,12 +1802,29 @@ func eventFromExportedRecord(record map[string]any) (Event, bool, error) {
 			return Event{}, true, err
 		}
 	}
-	failStatusCode, failBody := readFailFields(record)
+	failStatusCode, failCode, failBody := readFailFields(record)
 	failSummary := readString(record, "fail_summary", "failSummary")
+	clientCategory := NormalizeClientCategory(readString(record, "client_category", "clientCategory"))
 	if archiveRecord {
 		failStatusCode, err = readArchiveInt(record, "fail_status_code")
 		if err != nil {
 			return Event{}, true, err
+		}
+		if rawCode, ok := record["fail_code"]; ok && rawCode != nil {
+			parsedCode, codeErr := readArchiveString(record, "fail_code")
+			if codeErr != nil {
+				return Event{}, true, codeErr
+			}
+			if sanitized := SanitizeFailCode(parsedCode); sanitized != "" {
+				failCode = sanitized
+			}
+		}
+		if rawCategory, ok := record["client_category"]; ok && rawCategory != nil {
+			parsedCategory, catErr := readArchiveString(record, "client_category")
+			if catErr != nil {
+				return Event{}, true, catErr
+			}
+			clientCategory = NormalizeClientCategory(parsedCategory)
 		}
 		failBody, err = readArchiveString(record, "fail_body")
 		if err != nil {
@@ -1847,6 +1864,9 @@ func eventFromExportedRecord(record map[string]any) (Event, bool, error) {
 		if err != nil {
 			return Event{}, true, err
 		}
+	}
+	if failCode == "" && rawJSON != "" {
+		failCode = ExtractFailCodeFromRawJSON(rawJSON)
 	}
 	rawHints := RawCacheAccountingHintsFromJSON(rawJSON)
 	explicitMode := cacheInputModeFromRecord(record)
@@ -1916,6 +1936,7 @@ func eventFromExportedRecord(record map[string]any) (Event, bool, error) {
 		ClientIP:                      readString(record, "client_ip", "clientIp"),
 		XForwardedFor:                 readString(record, "x_forwarded_for", "xForwardedFor"),
 		UserAgent:                     readString(record, "user_agent", "userAgent"),
+		ClientCategory:                clientCategory,
 		AuthType:                      authType,
 		AuthIndex:                     readString(record, "auth_index", "authIndex", "AuthIndex"),
 		Source:                        readString(record, "source"),
@@ -1949,6 +1970,7 @@ func eventFromExportedRecord(record map[string]any) (Event, bool, error) {
 		LatencyMS:                     readOptionalInt(record, "latency_ms", "latencyMs"),
 		TTFTMS:                        readOptionalInt(record, "ttft_ms", "ttftMs", "time_to_first_token_ms", "timeToFirstTokenMs"),
 		Failed:                        readBool(record, "failed", "is_failed", "isFailed"),
+		FailCode:                      failCode,
 		FailStatusCode:                int(failStatusCode),
 		FailSummary:                   failSummary,
 		FailBody:                      failBody,
@@ -2291,7 +2313,7 @@ func eventFromLegacyDetail(
 	timestampMS, normalizedTimestamp := readTimestamp(detail)
 
 	inputTokens, outputTokens, reasoningTokens, cachedTokens, cacheTokens, cacheReadTokens, cacheCreationTokens, totalTokens := readTokenFields(detail)
-	failStatusCode, failBody := readFailFields(detail)
+	failStatusCode, failCode, failBody := readFailFields(detail)
 	failSummary := readString(detail, "fail_summary", "failSummary")
 	if failSummary == "" {
 		failSummary = FailSummaryFromBody(failBody)
@@ -2398,6 +2420,7 @@ func eventFromLegacyDetail(
 		TotalTokens:                   totalTokens,
 		LatencyMS:                     readOptionalInt(detail, "latency_ms", "latencyMs", "duration_ms", "durationMs", "elapsed_ms", "elapsedMs"),
 		TTFTMS:                        readOptionalInt(detail, "ttft_ms", "ttftMs", "time_to_first_token_ms", "timeToFirstTokenMs"),
+		FailCode:                      failCode,
 		Failed:                        readFailed(detail),
 		FailStatusCode:                int(failStatusCode),
 		FailSummary:                   failSummary,

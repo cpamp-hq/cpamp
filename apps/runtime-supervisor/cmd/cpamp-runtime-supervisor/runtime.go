@@ -153,17 +153,24 @@ func newRuntimeHandler(ctx context.Context, cfg config) (*runtimeHandler, error)
 			}
 			settings.PrepareUpdate = runtime.executor
 			settings.PrepareUpdateUpload = runtime.executor
+		} else if initialRefreshErr == nil && !selected.IsFinalizedStage() {
+			if obs := artifactObserver.Observation(); obs != nil && obs.ArtifactID.IsValid() {
+				bound := selected
+				bound.ArtifactID = obs.ArtifactID
+				if err := runtime.executor.BindBundledArtifact(bound, artifactObserver); err != nil {
+					return nil, errors.Join(fmt.Errorf("bind bundled artifact: %w", err), runtime.executor.Close())
+				}
+			}
 		}
 		settings.Start = runtime.executor
-		// platforms retain existing lifecycle support without advertising Adopt.
+		// Destination staging is enabled cross-platform; non-Linux StageDestination
+		// admits only new_managed and rejects adopt source classes fail-closed.
 		// The bootstrap Gateway shares the Supervisor's parent Runtime root.
-		if goruntime.GOOS == "linux" {
-			gatewayAuth := filepath.Join(filepath.Dir(supervisorRoot), "gateway", "auth")
-			if err := runtime.executor.EnableDestination(filepath.Join(supervisorRoot, "destination"), gatewayAuth, cpaAddr, cfg.cpaIdentity, cfg.cpaListenLoopback); err != nil {
-				return nil, errors.Join(err, runtime.executor.Close())
-			}
-			settings.Destination = runtime.executor
+		gatewayAuth := filepath.Join(filepath.Dir(supervisorRoot), "gateway", "auth")
+		if err := runtime.executor.EnableDestination(filepath.Join(supervisorRoot, "destination"), gatewayAuth, cpaAddr, cfg.cpaIdentity, cfg.cpaListenLoopback); err != nil {
+			return nil, errors.Join(err, runtime.executor.Close())
 		}
+		settings.Destination = runtime.executor
 		settings.Stop = runtime.executor
 		settings.Restart = runtime.executor
 		settings.Status = observer

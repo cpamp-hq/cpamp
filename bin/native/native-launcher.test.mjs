@@ -281,7 +281,10 @@ const createMockNativeHome = (baseDir) => {
     '  if (hostMatch) host = hostMatch[1];',
     '}',
     'if (!port) { process.exit(2); }',
-    'const eventLog = process.env.MOCK_EVENT_LOG || "";',
+    'const path = require("node:path");',
+    'let mockCfg = {};',
+    'try { mockCfg = JSON.parse(fs.readFileSync(path.resolve(__dirname, "..", ".mock-harness-env.json"), "utf8")); } catch {}',
+    'const eventLog = process.env.MOCK_EVENT_LOG || mockCfg.MOCK_EVENT_LOG || "";',
     'const record = (event) => {',
     '  if (eventLog) {',
     '    fs.appendFileSync(eventLog, JSON.stringify({ ts: Date.now(), role: "cpa", pid: process.pid, event }) + "\\n");',
@@ -324,14 +327,21 @@ const createMockNativeHome = (baseDir) => {
   writeFileSync(
     mockServiceJs,
     [
-      'import { appendFileSync, writeFileSync } from "node:fs";',
+      'import { appendFileSync, readFileSync, writeFileSync } from "node:fs";',
       'import { spawn } from "node:child_process";',
       'import http from "node:http";',
       'import path from "node:path";',
+      'import { fileURLToPath } from "node:url";',
       '',
       'const role = process.argv[2];',
-      'const eventLog = process.env.MOCK_EVENT_LOG || "";',
-      'const envDumpDir = process.env.MOCK_ENV_DUMP_DIR || "";',
+      'let mockCfg = {};',
+      'try {',
+      '  const cfgPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", ".mock-harness-env.json");',
+      '  mockCfg = JSON.parse(readFileSync(cfgPath, "utf8"));',
+      '} catch {}',
+      'const mockVal = (key) => process.env[key] || mockCfg[key] || "";',
+      'const eventLog = mockVal("MOCK_EVENT_LOG");',
+      'const envDumpDir = mockVal("MOCK_ENV_DUMP_DIR");',
       'const recordEvent = (event) => {',
       '  if (eventLog) {',
       '    appendFileSync(eventLog, JSON.stringify({ ts: Date.now(), role, pid: process.pid, event }) + "\\n");',
@@ -343,13 +353,13 @@ const createMockNativeHome = (baseDir) => {
       '  writeFileSync(path.join(envDumpDir, `${role}-env.json`), JSON.stringify({ pid: process.pid, cwd: process.cwd(), env: process.env }, null, 2));',
       '}',
       '',
-      'const failRole = process.env.MOCK_FAIL_ROLE || "";',
+      'const failRole = mockVal("MOCK_FAIL_ROLE");',
       'if (failRole === role) {',
       '  recordEvent("forced-failure");',
       '  process.exit(1);',
       '}',
       '',
-      'const delayMs = Number(process.env[`MOCK_DELAY_${role.toUpperCase().replace(/-/g, "_")}_MS`] || "0");',
+      'const delayMs = Number(mockVal(`MOCK_DELAY_${role.toUpperCase().replace(/-/g, "_")}_MS`) || "0");',
       'let ready = delayMs <= 0;',
       'if (!ready) {',
       '  setTimeout(() => {',
@@ -388,18 +398,19 @@ const createMockNativeHome = (baseDir) => {
       '  servers.push(srv);',
       '  // Mirrors the real Supervisor: CPA is a direct child started with',
       '  // `-config <gateway>/config.yaml`, and Close never stops it.',
-      '  if (process.env.MOCK_SUPERVISOR_SPAWN_CPA === "1") {',
+      '  if (mockVal("MOCK_SUPERVISOR_SPAWN_CPA") === "1") {',
       '    const configPath = path.join(process.cwd(), "config.yaml");',
-      '    const cpaExec = process.env.MOCK_CPA_SPAWN_EXECUTABLE || process.env.CPAMP_CPA_EXECUTABLE;',
+      '    const cpaExec = mockVal("MOCK_CPA_SPAWN_EXECUTABLE") || process.env.CPAMP_CPA_EXECUTABLE;',
       '    const child = spawn(cpaExec, ["-config", configPath], { stdio: "ignore" });',
       '    recordEvent("cpa-spawn:" + child.pid);',
-      '    if (process.env.MOCK_CPA_PID_FILE) {',
-      '      writeFileSync(process.env.MOCK_CPA_PID_FILE, String(child.pid));',
+      '    const cpaPidFile = mockVal("MOCK_CPA_PID_FILE");',
+      '    if (cpaPidFile) {',
+      '      writeFileSync(cpaPidFile, String(child.pid));',
       '    }',
       '  }',
       '} else if (role === "manager") {',
       '  const { host, port } = parseHostPort(process.env.HTTP_ADDR);',
-      '  const discoveryOnly = process.env.MOCK_MANAGER_DISCOVERY_ONLY === "1";',
+      '  const discoveryOnly = mockVal("MOCK_MANAGER_DISCOVERY_ONLY") === "1";',
       '  const srv = http.createServer((req, res) => {',
       '    if (!ready) { res.writeHead(503); res.end("starting"); return; }',
       '    if (req.url === "/health") {',
@@ -449,7 +460,7 @@ const createMockNativeHome = (baseDir) => {
       '  if (shuttingDown) return;',
       '  shuttingDown = true;',
       '  recordEvent(`sig:${sig}`);',
-      '  const drainMs = role === "ingress" ? Number(process.env.MOCK_INGRESS_DRAIN_MS || 0) : 0;',
+      '  const drainMs = role === "ingress" ? Number(mockVal("MOCK_INGRESS_DRAIN_MS") || 0) : 0;',
       '  setTimeout(() => {',
       '    Promise.all(servers.map((s) => new Promise((r) => s.close(() => r())))).finally(() => {',
       '      recordEvent("exit");',
@@ -481,9 +492,26 @@ const createMockNativeHome = (baseDir) => {
   return { homeDir, binDir, dataDir, runDir, logDir, cpaBin, cpaSha };
 };
 
+const writeMockHarnessConfig = (homeDir, overrides = {}) => {
+  if (!homeDir || !existsSync(homeDir)) return;
+  const cfgPath = path.join(homeDir, '.mock-harness-env.json');
+  const mockEntries = {};
+  for (const [key, val] of Object.entries(overrides)) {
+    if (key.startsWith('MOCK_') && val !== undefined && val !== '') {
+      mockEntries[key] = String(val);
+    }
+  }
+  if (Object.keys(mockEntries).length > 0) {
+    writeFileSync(cfgPath, JSON.stringify(mockEntries), { mode: 0o600 });
+  } else {
+    rmSync(cfgPath, { force: true });
+  }
+};
+
 const buildPortEnv = async (homeDir, overrides = {}) => {
   const [ingressPort, runtimePort, managerPort, controlPort, cpaPort] =
     await allocateLoopbackPorts(5);
+  writeMockHarnessConfig(homeDir, overrides);
   return {
     ...process.env,
     CPAMP_HOME: homeDir,
@@ -949,7 +977,16 @@ describe('v2 Native linux/amd64 3-process launcher, ctl, and packaging', () => {
     const envDumpDir = path.join(baseDir, 'env-dumps');
     mkdirSync(envDumpDir, { recursive: true });
 
-    const rawEnv = await buildPortEnv(homeDir, { MOCK_ENV_DUMP_DIR: envDumpDir });
+    const rawEnv = await buildPortEnv(homeDir, {
+      MOCK_ENV_DUMP_DIR: envDumpDir,
+      HTTP_PROXY: 'http://proxy.internal:3128',
+      CPAMP_ADMIN_KEY: 'manager-admin-key-fixture',
+      CPA_MANAGER_ADMIN_KEY: 'legacy-admin-key-fixture',
+      CPAMP_DATA_KEY: 'manager-data-key-fixture',
+      CPA_MANAGEMENT_KEY: 'cpa-management-key-fixture',
+      MYSQL_DSN: 'user:pass@tcp(127.0.0.1:3306)/cpamp',
+      REDIS_PASSWORD: 'redis-password-fixture',
+    });
     const { _ports: ports, ...env } = rawEnv;
 
     const proc = spawn('bash', [path.join(binDir, 'cpamp-native-launcher')], {
@@ -977,6 +1014,20 @@ describe('v2 Native linux/amd64 3-process launcher, ctl, and packaging', () => {
     const ingressDump = JSON.parse(
       readFileSync(path.join(envDumpDir, 'ingress-env.json'), 'utf8')
     );
+    if (process.platform === 'linux') {
+      const probe = spawnSync('bash', ['-c', 'exec 9<"$1"; flock -n 9', 'probe', dataDir], { encoding: 'utf8' });
+      assert.notEqual(probe.status, 0, 'Bash launcher must retain the instance lock while running');
+      const dataStat = statSync(dataDir);
+      for (const child of [runtimeDump, managerDump, ingressDump]) {
+        const fdDir = `/proc/${child.pid}/fd`;
+        for (const fd of readdirSync(fdDir)) {
+          let descriptor;
+          try { descriptor = statSync(path.join(fdDir, fd)); } catch { continue; }
+          assert.ok(descriptor.dev !== dataStat.dev || descriptor.ino !== dataStat.ino, `service ${child.pid} inherited the instance directory`);
+        }
+      }
+    }
+
 
     // Verify Runtime Supervisor env wiring
     assert.equal(runtimeDump.env.CPAMP_RUNTIME_ADDR, `127.0.0.1:${ports.runtimePort}`);
@@ -994,6 +1045,17 @@ describe('v2 Native linux/amd64 3-process launcher, ctl, and packaging', () => {
       runtimeDump.env.CPAMP_CPA_ARTIFACT_MANIFEST,
       path.join(homeDir, 'share/cpamp/runtime/cpa-artifact.json')
     );
+    assert.equal(runtimeDump.env.HTTP_PROXY, 'http://proxy.internal:3128');
+    for (const key of [
+      'CPAMP_ADMIN_KEY',
+      'CPA_MANAGER_ADMIN_KEY',
+      'CPAMP_DATA_KEY',
+      'CPA_MANAGEMENT_KEY',
+      'MYSQL_DSN',
+      'REDIS_PASSWORD',
+    ]) {
+      assert.equal(runtimeDump.env[key], undefined, `${key} must not enter runtime-supervisor`);
+    }
 
     // Verify Manager Server env wiring
     assert.equal(managerDump.env.HTTP_ADDR, `127.0.0.1:${ports.managerPort}`);
@@ -1021,6 +1083,17 @@ describe('v2 Native linux/amd64 3-process launcher, ctl, and packaging', () => {
     assert.equal(ingressDump.env.CPAMP_INGRESS_CONTROL_ADDR, `127.0.0.1:${ports.controlPort}`);
     assert.equal(ingressDump.env.CPAMP_RUNTIME_TOKEN, undefined);
     assert.equal(ingressDump.env.CPAMP_RUNTIME_CPA_LISTEN_LOOPBACK, undefined);
+    for (const key of [
+      'CPAMP_ADMIN_KEY',
+      'CPA_MANAGER_ADMIN_KEY',
+      'CPAMP_DATA_KEY',
+      'CPA_MANAGEMENT_KEY',
+      'MYSQL_DSN',
+      'REDIS_PASSWORD',
+    ]) {
+      assert.equal(managerDump.env[key], env[key], `${key} should reach manager`);
+      assert.equal(ingressDump.env[key], undefined, `${key} must not enter ingress`);
+    }
 
     // The bootstrap Gateway seed must never disable CPA client authentication.
     const gatewayConfig = readFileSync(
@@ -1706,6 +1779,7 @@ describe('v2 Native linux/amd64 3-process launcher, ctl, and packaging', () => {
 
     // 2. Startup failure rollback: if manager fails during startup, runtime-supervisor is stopped cleanly
     const eventLog = path.join(baseDir, 'rollback-events.jsonl');
+    writeMockHarnessConfig(homeDir, { MOCK_FAIL_ROLE: 'manager', MOCK_EVENT_LOG: eventLog });
     const failRes = spawnSync('bash', [path.join(binDir, 'cpamp-native-launcher')], {
       env: { ...env1, MOCK_FAIL_ROLE: 'manager', MOCK_EVENT_LOG: eventLog },
       encoding: 'utf8',
@@ -1733,6 +1807,7 @@ describe('v2 Native linux/amd64 3-process launcher, ctl, and packaging', () => {
       MOCK_MANAGER_DISCOVERY_ONLY: '1',
     };
     delete env2.HTTP_ADDR;
+    writeMockHarnessConfig(homeDir, env2);
 
     const proc = spawn('bash', [path.join(binDir, 'cpamp-native-launcher')], {
       env: env2,
@@ -4148,6 +4223,7 @@ describe('v2 Native linux/amd64 3-process launcher, ctl, and packaging', () => {
         MOCK_CPA_SPAWN_EXECUTABLE: unkillableCpa,
         MOCK_CPA_PID_FILE: cpaPid2,
       };
+      writeMockHarnessConfig(homeDir, env2);
       execFileSync('bash', [path.join(homeDir, 'cpampctl'), 'start'], { env: env2, encoding: 'utf8' });
       assert.equal(await waitForFile(cpaPid2), true);
       const pinnedPid2 = Number(readFileSync(cpaPid2, 'utf8').trim());
@@ -5553,6 +5629,110 @@ describe('v2 Native linux/amd64 3-process launcher, ctl, and packaging', () => {
       assert.equal(readdirSync(targetHome).filter((n) => n.startsWith('.upgrade-backup.')).length, 0);
       assert.equal(existsSync(path.join(targetHome, '.upgrade.lock')), false);
     }
+  });
+
+  it('guards both Bash engine paths against slot state before starting services', async () => {
+    const base = makeTempDir('cpamp-bash-slot-guard-');
+    const { homeDir, binDir } = createMockNativeHome(base);
+    const runtimeRoot = path.join(base, 'custom-runtime');
+    const slotDir = path.join(runtimeRoot, 'cpamp');
+    const slotFile = path.join(slotDir, 'slot-state.json');
+    mkdirSync(slotDir, { recursive: true, mode: 0o700 });
+    // The missing binary makes accepted cases exit immediately, before spawning services.
+    rmSync(path.join(binDir, 'cpamp-runtime-supervisor'));
+    const env = { ...process.env, CPAMP_HOME: homeDir, CPAMP_RUNTIME_DATA_DIR: path.join(base, 'different-runtime'), CPAMP_RUNTIME_JOURNAL_PATH: path.join(runtimeRoot, 'supervisor/operations.sqlite') };
+    const invoke = (mode, extraEnv = {}) => spawnSync('bash', [path.join(binDir, 'cpamp-native-launcher'), `--engine=${mode}`], { env: { ...env, ...extraEnv }, encoding: 'utf8' });
+    for (const mode of ['bash', 'auto']) {
+      assert.match(invoke(mode, { CPAMP_RUNTIME_JOURNAL_PATH: 'operations.sqlite' }).stderr, /CPAMP_RUNTIME_JOURNAL_PATH must be absolute/);
+      for (const state of [
+        { schema_version: 1, state: 'trial', active_slot: 'v2.0.0-rc.3' },
+        { schema_version: 1, state: 'recovery_required', active_slot: 'v2.0.0-rc.3' },
+        { schema_version: 2, state: 'awaiting_group_exit', active_slot: 'v2.0.0-rc.3', pending_supervisor_pgid: 123 },
+        { schema_version: 2, state: 'decided', outcome: 'rollback' },
+        { schema_version: 1, state: 'committed', active_slot: 'v2.0.0-rc.3' },
+        { schema_version: 1, state: 'rolled_back', active_slot: 'v2.0.0-rc.3' },
+      ]) {
+        writeFileSync(slotFile, JSON.stringify(state), { mode: 0o600 });
+        const res = invoke(mode);
+        assert.notEqual(res.status, 0, `${mode}: ${state.state}`);
+        assert.match(res.stderr, /Refusing Bash launcher/);
+        assert.doesNotMatch(res.stderr, /Binary for runtime-supervisor/);
+      }
+      writeFileSync(slotFile, '{broken', { mode: 0o600 });
+      assert.match(invoke(mode).stderr, /invalid slot-state\.json/);
+      for (const state of [null, { schema_version: 1, state: 'none' }, { schema_version: 1, state: 'rolled_back' }]) {
+        rmSync(slotFile, { force: true });
+        if (state) writeFileSync(slotFile, JSON.stringify(state), { mode: 0o600 });
+        const res = invoke(mode);
+        assert.match(res.stderr, /Binary for runtime-supervisor is missing or not executable/, `${mode}: ${JSON.stringify(state)}: ${res.stderr}`);
+      }
+      rmSync(slotFile, { force: true });
+      symlinkSync(path.join(base, 'missing'), slotFile);
+      assert.match(invoke(mode).stderr, /slot-state path is a symlink/);
+      rmSync(slotFile);
+    }
+    const alias = path.join(base, 'runtime-alias');
+    symlinkSync(runtimeRoot, alias);
+    for (const mode of ['bash', 'auto']) {
+      assert.match(invoke(mode, { CPAMP_RUNTIME_JOURNAL_PATH: path.join(alias, 'supervisor/operations.sqlite') }).stderr, /runtime path component is a symlink/);
+      assert.match(invoke(mode, { CPAMP_RUNTIME_JOURNAL_PATH: `${runtimeRoot}/../custom-runtime/supervisor/operations.sqlite` }).stderr, /unsafe runtime path component/);
+    }
+    // A custom home cannot substitute its own checker for the wrapper's checker.
+    const customHome = path.join(base, 'custom-home');
+    mkdirSync(customHome);
+    const called = path.join(base, 'untrusted-checker-called');
+    writeFileSync(path.join(customHome, 'cpampctl'), `#!/bin/sh\ntouch '${called}'\n`, { mode: 0o755 });
+    writeFileSync(slotFile, '{bad', { mode: 0o600 });
+    assert.match(invoke('bash', { CPAMP_HOME: customHome }).stderr, /invalid slot-state\.json/);
+    assert.equal(existsSync(called), false);
+    // A holder using the directory inode (the Go launcher's lock target) must
+    // block both entry points even when the persisted state is otherwise safe.
+    writeFileSync(slotFile, JSON.stringify({ schema_version: 1, state: 'none' }), { mode: 0o600 });
+    const held = path.join(base, 'lock-held');
+    const dataDir = path.join(homeDir, 'data');
+    const holder = process.platform === 'darwin'
+      ? spawn('python3', ['-c', 'import fcntl, os, sys; fd=os.open(sys.argv[1], os.O_RDONLY); fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB); open(sys.argv[2], "w").close(); sys.stdin.read()', dataDir, held], { stdio: ['pipe', 'ignore', 'ignore'] })
+      : spawn('bash', ['-c', 'exec 9<"$1"; flock -n 9 || exit 1; : > "$2"; read -r _ || true', 'lock-holder', dataDir, held], { stdio: ['pipe', 'ignore', 'ignore'] });
+    activeProcesses.push(holder);
+    const holderExit = waitForExit(holder);
+    try {
+      assert.equal(await waitForFile(held), true, 'instance lock holder must be ready');
+      for (const mode of ['bash', 'auto']) {
+        const blocked = invoke(mode);
+        assert.match(blocked.stderr, /cannot exclusively lock instance data directory/);
+        assert.doesNotMatch(blocked.stderr, /Binary for runtime-supervisor/);
+      }
+    } finally {
+      holder.stdin.end();
+      await holderExit;
+    }
+    for (const mode of ['bash', 'auto']) {
+      assert.match(invoke(mode).stderr, /Binary for runtime-supervisor is missing or not executable/);
+      const notDir = path.join(base, `not-a-dir-${mode}`);
+      writeFileSync(notDir, 'file');
+      assert.match(invoke(mode, { USAGE_DATA_DIR: notDir }).stderr, /non-directory runtime path/);
+      const newDir = path.join(base, `new-data-${mode}`);
+      assert.match(invoke(mode, { USAGE_DATA_DIR: newDir }).stderr, /Binary for runtime-supervisor is missing or not executable/);
+      assert.equal(statSync(newDir).isDirectory(), true);
+    }
+    const noParserPath = path.join(base, 'no-parser');
+    mkdirSync(noParserPath);
+    for (const tool of ['bash', 'dirname', 'basename', 'realpath', 'readlink', 'uname', 'id', 'chmod', ...(process.platform === 'linux' ? ['flock'] : [])]) {
+      const found = spawnSync('which', [tool], { encoding: 'utf8' }).stdout.trim();
+      if (found && existsSync(found)) symlinkSync(found, path.join(noParserPath, tool));
+    }
+    writeFileSync(slotFile, JSON.stringify({ schema_version: 1, state: 'none' }), { mode: 0o600 });
+    for (const mode of ['bash', 'auto']) {
+      assert.match(invoke(mode, { PATH: noParserPath }).stderr, process.platform === 'darwin' ? /instance locking requires python3/ : /strict JSON parser unavailable/);
+    }
+    if (process.platform === 'linux') {
+      rmSync(path.join(noParserPath, 'flock'), { force: true });
+      for (const mode of ['bash', 'auto']) {
+        assert.match(invoke(mode, { PATH: noParserPath }).stderr, /instance locking requires flock/);
+      }
+    }
+    rmSync(path.join(homeDir, 'cpampctl'));
+    assert.match(invoke('bash').stderr, /checker is missing or unsafe/);
   });
 
   it('hands off cpamp-native-launcher to cpamp-launcher in go engine mode and resets superseded slot-state.json on cpampctl upgrade', async () => {
@@ -8370,6 +8550,34 @@ describe('v2 Native linux/amd64 3-process launcher, ctl, and packaging', () => {
       }
 
       for (const parserEnv of [{ label: 'default', env: {} }, { label: 'node-fallback', env: { PATH: nodeOnlyPathDir } }]) {
+        for (const state of [
+          { schema_version: 1, state: 'awaiting_group_exit', active_slot: 'v2.0.0-beta.2', pending_supervisor_pgid: 123 },
+          { schema_version: 2, state: 'trial', active_slot: 'v2.0.0-beta.2' },
+          { schema_version: 2, state: 'awaiting_group_exit', active_slot: 'v2.0.0-beta.2', pending_supervisor_pgid: 123 },
+          { schema_version: 2, state: 'recovery_required', active_slot: 'v2.0.0-beta.2' },
+          { schema_version: 2, state: 'decided', outcome: 'commit', active_slot: 'v2.0.0-beta.2', snapshot_dir: '/tmp/snapshot' },
+          { schema_version: 2, state: 'decided', outcome: 'rollback', active_slot: '', snapshot_dir: '/tmp/snapshot' },
+        ]) {
+          const scenario = await runRawSlotState(JSON.stringify(state), parserEnv.env);
+          assert.notEqual(scenario.res.status, 0, `${parserEnv.label}/${state.state} must block upgrade`);
+          assert.doesNotMatch(scenario.res.stderr, /malformed or invalid slot-state/);
+          assert.match(scenario.res.stderr, /recover-slot --confirm-stopped/);
+          if (state.state === 'decided') assert.doesNotMatch(scenario.res.stderr, /restore-pre-migrate/);
+          assert.equal(JSON.parse(readFileSync(path.join(scenario.targetHome, 'data/runtime/cpamp/slot-state.json'), 'utf8')).state, state.state);
+          assert.equal(JSON.parse(readFileSync(path.join(scenario.targetHome, 'share/cpamp/provenance.json'), 'utf8')).version, 'v2.0.0-beta.1');
+        }
+        for (const state of [
+          { schema_version: 2, state: 'committed', active_slot: 'v2.0.0-beta.2' },
+          { schema_version: 1, state: 'decided', outcome: 'commit', active_slot: 'v2.0.0-beta.2' },
+          { schema_version: 2, state: 'decided', outcome: 'unknown', active_slot: '' },
+          { schema_version: 2, state: 'trial', outcome: 'rollback', active_slot: 'v2.0.0-beta.2' },
+          { schema_version: 2, state: 'awaiting_group_exit', pending_supervisor_pgid: 1, active_slot: 'v2.0.0-beta.2' },
+          { schema_version: 2, state: 'trial', pending_supervisor_pgid: 123, active_slot: 'v2.0.0-beta.2' },
+        ]) {
+          const scenario = await runRawSlotState(JSON.stringify(state), parserEnv.env);
+          assert.notEqual(scenario.res.status, 0);
+          assert.match(scenario.res.stderr, /malformed or invalid slot-state/);
+        }
         // Truncated JSON -> fails closed
         const trunc = await runRawSlotState('{"schema_version": 1, "state": "committed", "active_slot": "v2.0.0-beta.2"', parserEnv.env);
         assert.notEqual(trunc.res.status, 0, `${parserEnv.label}: truncated JSON must fail closed`);
@@ -8992,5 +9200,454 @@ describe('v2 Native linux/amd64 3-process launcher, ctl, and packaging', () => {
       assert.equal(resetState.active_slot, '');
       assert.equal(existsSync(path.join(slotsDir, 'v2.0.0')), false, `base version ${baseVer} must prune superseded v2.0.0 slot`);
     }
+  });
+
+  it('persists install --http-addr to unit and cpamp.env and aligns subsequent --refresh', () => {
+    const baseDir = makeTempDir('cpamp-install-http-addr-');
+    const { homeDir } = createMockNativeHome(baseDir);
+    const ctl = path.join(homeDir, 'cpampctl');
+    const systemdDir = path.join(baseDir, 'systemd');
+    const envPath = path.join(homeDir, 'cpamp.env');
+    const unitPath = path.join(systemdDir, 'cpamp.service');
+    mkdirSync(systemdDir, { recursive: true });
+    writeFileSync(envPath, 'CPAMP_CUSTOM_KEEP=1\n', { mode: 0o600 });
+
+    const cleanEnv = {
+      PATH: process.env.PATH || '',
+      HOME: process.env.HOME || '',
+    };
+
+    const badAddrRes = spawnSync(
+      'bash',
+      [ctl, 'install', '--home', homeDir, '--unit-dir', systemdDir, '--http-addr', 'bad-addr', '--no-systemctl'],
+      { env: cleanEnv, encoding: 'utf8' }
+    );
+    assert.notEqual(badAddrRes.status, 0);
+
+    const installRes = spawnSync(
+      'bash',
+      [ctl, 'install', '--home', homeDir, '--unit-dir', systemdDir, '--http-addr', '127.0.0.1:19317', '--no-systemctl'],
+      { env: cleanEnv, encoding: 'utf8' }
+    );
+    assert.equal(installRes.status, 0, `install stderr: ${installRes.stderr}`);
+    assert.match(readFileSync(unitPath, 'utf8'), /^Environment="HTTP_ADDR=127\.0\.0\.1:19317"$/m);
+    const envAfter = readFileSync(envPath, 'utf8');
+    assert.match(envAfter, /^CPAMP_CUSTOM_KEEP=1$/m);
+    assert.match(envAfter, /^HTTP_ADDR=127\.0\.0\.1:19317$/m);
+    assert.equal(statSync(envPath).mode & 0o777, 0o600);
+
+    // Subsequent --refresh without --http-addr aligns unit with cpamp.env.
+    const refreshRes = spawnSync(
+      'bash',
+      [ctl, 'install', '--refresh', '--home', homeDir, '--unit-dir', systemdDir, '--no-systemctl'],
+      { env: cleanEnv, encoding: 'utf8' }
+    );
+    assert.equal(refreshRes.status, 0, `refresh stderr: ${refreshRes.stderr}`);
+    assert.match(readFileSync(unitPath, 'utf8'), /^Environment="HTTP_ADDR=127\.0\.0\.1:19317"$/m);
+
+    // Conflicting caller HTTP_ADDR warns that cpamp.env overrides unit HTTP_ADDR.
+    const warnRes = spawnSync(
+      'bash',
+      [ctl, 'install', '--refresh', '--home', homeDir, '--unit-dir', systemdDir, '--no-systemctl'],
+      { env: { ...cleanEnv, HTTP_ADDR: '0.0.0.0:18317' }, encoding: 'utf8' }
+    );
+    assert.equal(warnRes.status, 0, `warn refresh stderr: ${warnRes.stderr}`);
+    assert.match(warnRes.stderr, /cpamp\.env defines HTTP_ADDR=127\.0\.0\.1:19317/);
+    assert.match(warnRes.stderr, /--http-addr/);
+
+    // Internal refresh marker prefers cpamp.env HTTP_ADDR silently without warning.
+    const silentRefreshRes = spawnSync(
+      'bash',
+      [ctl, 'install', '--refresh', '--home', homeDir, '--unit-dir', systemdDir, '--no-systemctl'],
+      { env: { ...cleanEnv, HTTP_ADDR: '0.0.0.0:18317', CPAMP_INTERNAL_UNIT_REFRESH: '1' }, encoding: 'utf8' }
+    );
+    assert.equal(silentRefreshRes.status, 0, `silent refresh stderr: ${silentRefreshRes.stderr}`);
+    assert.doesNotMatch(silentRefreshRes.stderr, /overrides unit Environment=/);
+    assert.match(readFileSync(unitPath, 'utf8'), /^Environment="HTTP_ADDR=127\.0\.0\.1:19317"$/m);
+
+    // install --http-addr fails cleanly before mutating unit when cpamp.env is a symlink.
+    const symBase = makeTempDir('cpamp-install-sym-env-');
+    const { homeDir: symHome } = createMockNativeHome(symBase);
+    const symCtl = path.join(symHome, 'cpampctl');
+    const symUnitDir = path.join(symBase, 'systemd');
+    const symUnitPath = path.join(symUnitDir, 'cpamp.service');
+    const symTarget = path.join(symBase, 'target.env');
+    const symEnvPath = path.join(symHome, 'cpamp.env');
+    mkdirSync(symUnitDir, { recursive: true });
+    writeFileSync(symTarget, 'HTTP_ADDR=127.0.0.1:18317\n', { mode: 0o600 });
+    symlinkSync(symTarget, symEnvPath);
+    const sentinelUnit = '[Unit]\nDescription=sentinel\n';
+    writeFileSync(symUnitPath, sentinelUnit, { mode: 0o644 });
+    const symRes = spawnSync(
+      'bash',
+      [symCtl, 'install', '--home', symHome, '--unit-dir', symUnitDir, '--http-addr', '127.0.0.1:19399', '--no-systemctl'],
+      { env: cleanEnv, encoding: 'utf8' }
+    );
+    assert.notEqual(symRes.status, 0);
+    assert.match(symRes.stderr, /Refusing symlinked cpamp\.env/);
+    assert.equal(readFileSync(symUnitPath, 'utf8'), sentinelUnit);
+    assert.equal(readdirSync(symHome).filter((name) => name.startsWith('cpamp.env.tmp.')).length, 0);
+  });
+
+  it('resolves instance env and forwards args in cpampctl access show', () => {
+    const baseDir = makeTempDir('cpamp-access-show-');
+    const { homeDir } = createMockNativeHome(baseDir);
+    const ctl = path.join(homeDir, 'cpampctl');
+    const systemdDir = path.join(baseDir, 'systemd');
+    mkdirSync(systemdDir, { recursive: true });
+
+    const dumpFile = path.join(baseDir, 'access-dump.json');
+    const stubCpamp = path.join(homeDir, 'bin/cpamp');
+    writeFileSync(
+      stubCpamp,
+      [
+        '#!/usr/bin/env node',
+        'const fs = require("node:fs");',
+        `fs.writeFileSync(${JSON.stringify(dumpFile)}, JSON.stringify({`,
+        '  args: process.argv.slice(2),',
+        '  USAGE_DB_PATH: process.env.USAGE_DB_PATH || "",',
+        '  USAGE_DATA_DIR: process.env.USAGE_DATA_DIR || "",',
+        '  CPAMP_PUBLIC_ORIGIN: process.env.CPAMP_PUBLIC_ORIGIN || "",',
+        '  CPAMP_INGRESS_CONTROL_URL: process.env.CPAMP_INGRESS_CONTROL_URL || "",',
+        '  CPAMP_INGRESS_CONTROL_ADDR: process.env.CPAMP_INGRESS_CONTROL_ADDR || "",',
+        '  CPAMP_INGRESS_CONTROL_TOKEN: process.env.CPAMP_INGRESS_CONTROL_TOKEN || "",',
+        '}));',
+        '',
+      ].join('\n'),
+      { mode: 0o755 }
+    );
+    chmodSync(stubCpamp, 0o755);
+
+    const cleanEnv = {
+      PATH: process.env.PATH || '',
+      HOME: process.env.HOME || '',
+    };
+
+    // 1. Defaults without unit or cpamp.env.
+    const defRes = spawnSync('bash', [ctl, 'access', 'show', '--home', homeDir, '--unit-dir', systemdDir], {
+      env: cleanEnv,
+      encoding: 'utf8',
+    });
+    assert.equal(defRes.status, 0, `default stderr: ${defRes.stderr}`);
+    const defDump = JSON.parse(readFileSync(dumpFile, 'utf8'));
+    assert.deepEqual(defDump.args, ['access', 'show']);
+    assert.equal(defDump.USAGE_DB_PATH, path.join(homeDir, 'data/usage.sqlite'));
+    assert.equal(defDump.CPAMP_INGRESS_CONTROL_URL, 'http://127.0.0.1:18320');
+
+    // 2. Unit Environment= provides fallback, cpamp.env overrides unit, caller overrides both, extra args pass through.
+    writeFileSync(
+      path.join(systemdDir, 'cpamp.service'),
+      [
+        '[Service]',
+        `Environment="USAGE_DB_PATH=${path.join(baseDir, 'unit.sqlite')}"`,
+        'Environment="CPAMP_INGRESS_CONTROL_ADDR=127.0.0.1:18321"',
+        '',
+      ].join('\n')
+    );
+    writeFileSync(
+      path.join(homeDir, 'cpamp.env'),
+      [
+        `USAGE_DB_PATH=${path.join(baseDir, 'envfile.sqlite')}`,
+        'CPAMP_PUBLIC_ORIGIN=https://env.example.com',
+        'CPAMP_INGRESS_CONTROL_ADDR=127.0.0.1:18322',
+        'CPAMP_INGRESS_CONTROL_TOKEN=tok-123',
+        '',
+      ].join('\n'),
+      { mode: 0o600 }
+    );
+
+    const fileRes = spawnSync(
+      'bash',
+      [
+        ctl,
+        'access',
+        'show',
+        '--home',
+        homeDir,
+        '--unit-dir',
+        systemdDir,
+        '--origin',
+        'https://flag.example.com',
+        '--db-path',
+        '/tmp/override.sqlite',
+      ],
+      { env: cleanEnv, encoding: 'utf8' }
+    );
+    assert.equal(fileRes.status, 0, `file stderr: ${fileRes.stderr}`);
+    const fileDump = JSON.parse(readFileSync(dumpFile, 'utf8'));
+    assert.deepEqual(fileDump.args, [
+      'access',
+      'show',
+      '--origin',
+      'https://flag.example.com',
+      '--db-path',
+      '/tmp/override.sqlite',
+    ]);
+    assert.equal(fileDump.USAGE_DB_PATH, path.join(baseDir, 'envfile.sqlite'));
+    assert.equal(fileDump.CPAMP_PUBLIC_ORIGIN, 'https://env.example.com');
+    assert.equal(fileDump.CPAMP_INGRESS_CONTROL_URL, 'http://127.0.0.1:18322');
+    assert.equal(fileDump.CPAMP_INGRESS_CONTROL_TOKEN, 'tok-123');
+
+    const callerRes = spawnSync(
+      'bash',
+      [ctl, 'access', 'show', '--home', homeDir, '--unit-dir', systemdDir],
+      {
+        env: {
+          ...cleanEnv,
+          USAGE_DB_PATH: path.join(baseDir, 'caller.sqlite'),
+          CPAMP_INGRESS_CONTROL_URL: 'http://127.0.0.1:19999',
+        },
+        encoding: 'utf8',
+      }
+    );
+    assert.equal(callerRes.status, 0, `caller stderr: ${callerRes.stderr}`);
+    const callerDump = JSON.parse(readFileSync(dumpFile, 'utf8'));
+    assert.equal(callerDump.USAGE_DB_PATH, path.join(baseDir, 'caller.sqlite'));
+    assert.equal(callerDump.CPAMP_INGRESS_CONTROL_URL, 'http://127.0.0.1:19999');
+
+
+    const upperSchemeRes = spawnSync(
+      'bash',
+      [ctl, 'access', 'show', '--home', homeDir, '--unit-dir', systemdDir],
+      {
+        env: {
+          ...cleanEnv,
+          CPAMP_INGRESS_CONTROL_ADDR: 'HTTP://127.0.0.1:18322',
+        },
+        encoding: 'utf8',
+      }
+    );
+    assert.equal(upperSchemeRes.status, 0, `upper scheme stderr: ${upperSchemeRes.stderr}`);
+    const upperSchemeDump = JSON.parse(readFileSync(dumpFile, 'utf8'));
+    assert.equal(upperSchemeDump.CPAMP_INGRESS_CONTROL_URL, 'http://127.0.0.1:18322');
+    // 3. Unreadable cpamp.env surfaces a clear permission error suggesting sudo (non-root only).
+    if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const envPath = path.join(homeDir, 'cpamp.env');
+      chmodSync(envPath, 0o000);
+      try {
+        const permRes = spawnSync('bash', [ctl, 'access', 'show', '--home', homeDir, '--unit-dir', systemdDir], {
+          env: cleanEnv,
+          encoding: 'utf8',
+        });
+        assert.notEqual(permRes.status, 0);
+        assert.match(permRes.stderr, /Permission denied.*cpamp\.env.*sudo/);
+        const helpRes = spawnSync(
+          'bash',
+          [ctl, 'access', 'show', '--home', homeDir, '--unit-dir', systemdDir, '--help'],
+          { env: cleanEnv, encoding: 'utf8' }
+        );
+        assert.equal(helpRes.status, 0, `help stderr: ${helpRes.stderr}`);
+        assert.match(helpRes.stdout, /access show \[opts\]/);
+      } finally {
+        chmodSync(envPath, 0o600);
+      }
+    }
+
+    // 4. Unit CPAMP_HOME mismatch discards default unit env unless --service-name/--unit-dir is explicit.
+    const otherHomeDir = path.join(baseDir, 'other-home');
+    const otherBinDir = path.join(otherHomeDir, 'bin');
+    mkdirSync(otherBinDir, { recursive: true });
+    copyFileSync(stubCpamp, path.join(otherBinDir, 'cpamp'));
+    chmodSync(path.join(otherBinDir, 'cpamp'), 0o755);
+    const isoUnitDir = path.join(baseDir, 'systemd-iso');
+    mkdirSync(isoUnitDir, { recursive: true });
+    writeFileSync(
+      path.join(isoUnitDir, 'cpamp.service'),
+      [
+        '[Service]',
+        `Environment="CPAMP_HOME=${homeDir}"`,
+        `Environment="USAGE_DB_PATH=${path.join(baseDir, 'other-unit.sqlite')}"`,
+        'Environment="CPAMP_INGRESS_CONTROL_ADDR=127.0.0.1:18391"',
+        '',
+      ].join('\n')
+    );
+    const mismatchRes = spawnSync('bash', [ctl, 'access', 'show', `--home=${otherHomeDir}`], {
+      env: { ...cleanEnv, CPAMP_SYSTEMD_DIR: isoUnitDir },
+      encoding: 'utf8',
+    });
+    assert.equal(mismatchRes.status, 0, `mismatch stderr: ${mismatchRes.stderr}`);
+    const mismatchDump = JSON.parse(readFileSync(dumpFile, 'utf8'));
+    assert.equal(mismatchDump.USAGE_DB_PATH, path.join(otherHomeDir, 'data/usage.sqlite'));
+    assert.equal(mismatchDump.CPAMP_INGRESS_CONTROL_URL, 'http://127.0.0.1:18320');
+    assert.equal(mismatchDump.CPAMP_INGRESS_CONTROL_ADDR, '');
+
+    // Matching CPAMP_HOME on default unit retains unit settings (with =joined --home=...).
+    const matchHomeEnv = path.join(homeDir, 'cpamp.env');
+    rmSync(matchHomeEnv, { force: true });
+    const matchRes = spawnSync('bash', [ctl, 'access', 'show', `--home=${homeDir}/`], {
+      env: { ...cleanEnv, CPAMP_SYSTEMD_DIR: isoUnitDir },
+      encoding: 'utf8',
+    });
+    assert.equal(matchRes.status, 0, `match stderr: ${matchRes.stderr}`);
+    const matchDump = JSON.parse(readFileSync(dumpFile, 'utf8'));
+    assert.equal(matchDump.USAGE_DB_PATH, path.join(baseDir, 'other-unit.sqlite'));
+    assert.equal(matchDump.CPAMP_INGRESS_CONTROL_URL, 'http://127.0.0.1:18391');
+
+    // Explicit --service-name= / --unit-dir= keeps unit settings even when CPAMP_HOME differs.
+    const explicitSvcRes = spawnSync(
+      'bash',
+      [ctl, 'access', 'show', `--home=${otherHomeDir}`, '--service-name=cpamp.service'],
+      { env: { ...cleanEnv, CPAMP_SYSTEMD_DIR: isoUnitDir }, encoding: 'utf8' }
+    );
+    assert.equal(explicitSvcRes.status, 0, `explicit svc stderr: ${explicitSvcRes.stderr}`);
+    const explicitSvcDump = JSON.parse(readFileSync(dumpFile, 'utf8'));
+    assert.equal(explicitSvcDump.USAGE_DB_PATH, path.join(baseDir, 'other-unit.sqlite'));
+    assert.equal(explicitSvcDump.CPAMP_INGRESS_CONTROL_URL, 'http://127.0.0.1:18391');
+
+    const explicitUnitDirRes = spawnSync(
+      'bash',
+      [ctl, 'access', 'show', `--home=${otherHomeDir}`, `--unit-dir=${isoUnitDir}`],
+      { env: cleanEnv, encoding: 'utf8' }
+    );
+    assert.equal(explicitUnitDirRes.status, 0, `explicit unit-dir stderr: ${explicitUnitDirRes.stderr}`);
+    const explicitUnitDirDump = JSON.parse(readFileSync(dumpFile, 'utf8'));
+    assert.equal(explicitUnitDirDump.USAGE_DB_PATH, path.join(baseDir, 'other-unit.sqlite'));
+    assert.equal(explicitUnitDirDump.CPAMP_INGRESS_CONTROL_URL, 'http://127.0.0.1:18391');
+
+    // Empty values after = fail closed.
+    for (const emptyFlag of ['--home=', '--service-name=', '--unit-dir=']) {
+      const emptyRes = spawnSync('bash', [ctl, 'access', 'show', emptyFlag], {
+        env: cleanEnv,
+        encoding: 'utf8',
+      });
+      assert.notEqual(emptyRes.status, 0, `expected failure for ${emptyFlag}`);
+      assert.match(emptyRes.stderr, /Missing value/);
+    }
+
+    // 5. Caller USAGE_DATA_DIR / CPAMP_DATA_DIR derives <dir>/usage.sqlite instead of falling back to unit USAGE_DB_PATH.
+    const overrideDataDir = path.join(baseDir, 'override-data');
+    const dataDirRes = spawnSync(
+      'bash',
+      [ctl, 'access', 'show', `--home=${otherHomeDir}`, `--unit-dir=${isoUnitDir}`],
+      { env: { ...cleanEnv, USAGE_DATA_DIR: `${overrideDataDir}/` }, encoding: 'utf8' }
+    );
+    assert.equal(dataDirRes.status, 0, `data dir stderr: ${dataDirRes.stderr}`);
+    const dataDirDump = JSON.parse(readFileSync(dumpFile, 'utf8'));
+    assert.equal(dataDirDump.USAGE_DATA_DIR, `${overrideDataDir}/`);
+    assert.equal(dataDirDump.USAGE_DB_PATH, path.join(overrideDataDir, 'usage.sqlite'));
+
+    // 6. Whitespace-only control addr falls back cleanly and ambient caller token is not forwarded to default loopback.
+    const wsRes = spawnSync('bash', [ctl, 'access', 'show', `--home=${otherHomeDir}`], {
+      env: {
+        ...cleanEnv,
+        CPAMP_SYSTEMD_DIR: isoUnitDir,
+        CPAMP_INGRESS_CONTROL_ADDR: '   ',
+        CPAMP_INGRESS_CONTROL_TOKEN: 'ambient-secret-token',
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(wsRes.status, 0, `ws stderr: ${wsRes.stderr}`);
+    const wsDump = JSON.parse(readFileSync(dumpFile, 'utf8'));
+    assert.equal(wsDump.CPAMP_INGRESS_CONTROL_URL, 'http://127.0.0.1:18320');
+    assert.equal(wsDump.CPAMP_INGRESS_CONTROL_ADDR, '');
+    assert.equal(wsDump.CPAMP_INGRESS_CONTROL_TOKEN, '');
+
+    // cpamp.env token IS forwarded even when control target uses default loopback.
+    writeFileSync(
+      path.join(otherHomeDir, 'cpamp.env'),
+      'CPAMP_INGRESS_CONTROL_TOKEN=instance-env-token\n',
+      { mode: 0o600 }
+    );
+    const envTokRes = spawnSync('bash', [ctl, 'access', 'show', `--home=${otherHomeDir}`], {
+      env: {
+        ...cleanEnv,
+        CPAMP_SYSTEMD_DIR: isoUnitDir,
+        CPAMP_INGRESS_CONTROL_ADDR: '   ',
+        CPAMP_INGRESS_CONTROL_TOKEN: 'ambient-secret-token',
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(envTokRes.status, 0, `envTok stderr: ${envTokRes.stderr}`);
+    const envTokDump = JSON.parse(readFileSync(dumpFile, 'utf8'));
+    assert.equal(envTokDump.CPAMP_INGRESS_CONTROL_URL, 'http://127.0.0.1:18320');
+    assert.equal(envTokDump.CPAMP_INGRESS_CONTROL_TOKEN, 'instance-env-token');
+
+    // Whitespace-only caller addr falls through to configured unit addr and allows caller token.
+    const wsFallthroughRes = spawnSync(
+      'bash',
+      [ctl, 'access', 'show', `--home=${otherHomeDir}`, `--unit-dir=${isoUnitDir}`],
+      {
+        env: {
+          ...cleanEnv,
+          CPAMP_INGRESS_CONTROL_ADDR: '   ',
+          CPAMP_INGRESS_CONTROL_TOKEN: 'caller-configured-token',
+        },
+        encoding: 'utf8',
+      }
+    );
+    assert.equal(wsFallthroughRes.status, 0, `wsFallthrough stderr: ${wsFallthroughRes.stderr}`);
+    const wsFallthroughDump = JSON.parse(readFileSync(dumpFile, 'utf8'));
+    assert.equal(wsFallthroughDump.CPAMP_INGRESS_CONTROL_URL, 'http://127.0.0.1:18391');
+    assert.equal(wsFallthroughDump.CPAMP_INGRESS_CONTROL_ADDR, '127.0.0.1:18391');
+    assert.equal(wsFallthroughDump.CPAMP_INGRESS_CONTROL_TOKEN, 'caller-configured-token');
+  });
+
+  function recoveryFixture(home) {
+    const tools = path.join(home, 'tools');
+    const launcher = path.join(home, 'launcher');
+    mkdirSync(tools);
+    const realStat = spawnSync('which', ['stat'], { encoding: 'utf8' }).stdout.trim();
+    writeFileSync(path.join(tools, 'stat'), `#!/bin/sh\nif [ "$2" = '%u:%g:%a' ]; then echo 0:0:755; else exec '${realStat}' "$@"; fi\n`, { mode: 0o755 });
+    writeFileSync(path.join(tools, 'uname'), '#!/bin/sh\necho Darwin\n', { mode: 0o755 });
+    return { launcher, env: { ...process.env, PATH: `${tools}:${process.env.PATH}` } };
+  }
+
+  it('forwards the effective CPA upstream to offline slot recovery', () => {
+    const home = makeTempDir('cpamp-slot-recover-gateway-');
+    const { launcher, env } = recoveryFixture(home);
+    const output = path.join(home, 'gateway');
+    writeFileSync(launcher, `#!/bin/sh\nif [ "\${1:-}" = --help ]; then echo slot-recover; else printf '%s' "\${CPAMP_GATEWAY_URL:-}" > '${output}'; fi\n`, { mode: 0o755 });
+    writeFileSync(path.join(home, 'cpamp.env'), 'CPA_UPSTREAM_URL=http://127.0.0.1:8123\n');
+    const invoke = (overrides) => spawnSync('bash', [ctlScript, 'recover-slot', '--home', home, '--confirm-stopped', '--launcher', launcher], { env: { ...env, CPA_UPSTREAM_URL: '', CPAMP_GATEWAY_URL: '', ...overrides }, encoding: 'utf8' });
+    let res = invoke({});
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(readFileSync(output, 'utf8'), 'http://127.0.0.1:8123');
+    res = invoke({ CPA_UPSTREAM_URL: 'http://127.0.0.1:8124', CPAMP_GATEWAY_URL: 'http://127.0.0.1:8125' });
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(readFileSync(output, 'utf8'), 'http://127.0.0.1:8125');
+    writeFileSync(launcher, `#!/bin/sh\nif [ "\${1:-}" = --help ]; then echo slot-recover; else printf '%s|%s|%s|%s' "\${USAGE_DATA_DIR:-}" "\${CPAMP_CONFIG:-}" "\${CPA_MANAGER_CONFIG:-}" "\${CPAMP_CPA_EXECUTABLE:-}" > '${output}'; fi\n`, { mode: 0o755 });
+    const defaults = { USAGE_DATA_DIR: '', CPAMP_DATA_DIR: '', CPAMP_NATIVE_DATA_DIR: '', USAGE_DB_PATH: '', CPAMP_CONFIG: '', CPA_MANAGER_CONFIG: '', CPAMP_CPA_EXECUTABLE: '' };
+    res = invoke(defaults);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(readFileSync(output, 'utf8'), `${home}/data|||`);
+    writeFileSync(path.join(home, 'cpamp.env'), 'CPAMP_CONFIG=/custom/a\nCPA_MANAGER_CONFIG=/custom/b\nCPAMP_CPA_EXECUTABLE=/custom/cpa\n');
+    res = invoke(defaults);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(readFileSync(output, 'utf8'), '|/custom/a|/custom/b|/custom/cpa');
+  });
+
+  it('refuses unsafe or unconfirmed offline slot recovery without invoking a launcher', () => {
+    const home = makeTempDir('cpamp-slot-recover-');
+    const launcher = path.join(home, 'launcher');
+    const called = path.join(home, 'called');
+    writeFileSync(launcher, `#!/bin/sh\ntouch '${called}'\n`, { mode: 0o755 });
+    const invoke = (...args) => spawnSync('bash', [ctlScript, 'recover-slot', '--home', home, ...args], { encoding: 'utf8' });
+
+    const unconfirmed = invoke('--launcher', launcher);
+    assert.notEqual(unconfirmed.status, 0);
+    assert.match(unconfirmed.stderr, /--confirm-stopped/);
+    const relative = invoke('--confirm-stopped', '--launcher=relative');
+    assert.notEqual(relative.status, 0);
+    assert.match(relative.stderr, /absolute path/);
+    const untrusted = invoke('--confirm-stopped', '--launcher', launcher);
+    assert.notEqual(untrusted.status, 0);
+    assert.match(untrusted.stderr, /root-owned|group\/world writable/);
+    assert.equal(existsSync(called), false);
+    assert.equal(existsSync(path.join(home, '.upgrade.lock')), false);
+  });
+
+  it('keeps recovery from racing an existing upgrade lock', () => {
+    const home = makeTempDir('cpamp-slot-recover-lock-');
+    const lock = path.join(home, '.upgrade.lock');
+    mkdirSync(lock);
+    writeFileSync(path.join(lock, 'pid'), `${process.pid}\n`);
+    const { launcher, env } = recoveryFixture(home);
+    const called = path.join(home, 'called');
+    writeFileSync(launcher, `#!/bin/sh\ntouch '${called}'\n`, { mode: 0o755 });
+    const res = spawnSync('bash', [ctlScript, 'recover-slot', `--home=${home}`, '--confirm-stopped', `--launcher=${launcher}`], { env, encoding: 'utf8' });
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /another upgrade is active/);
+    assert.equal(existsSync(called), false);
+    assert.equal(readFileSync(path.join(lock, 'pid'), 'utf8'), `${process.pid}\n`);
   });
 });

@@ -4,10 +4,13 @@ import type * as ReactDomModule from 'react-dom';
 import { MemoryRouter, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MainLayout } from './MainLayout';
+import { acquireOverlayScrollLock } from '@/components/ui/overlayEscapeStack';
 import { getPinnedNavStorageKey } from './navPreferences';
 import { shellText } from '@/i18n/consoleShell';
 import type { PluginExtensionManifest, PluginListEntry } from '@/types';
 import { STORAGE_KEY_SIDEBAR } from '@/utils/constants';
+import { useHeaderRefresh, type HeaderRefreshHandler } from '@/hooks/useHeaderRefresh';
+import { apiClient } from '@/services/api/client';
 
 const catalogListeners = new Set<() => void>();
 const notifyCatalog = () => {
@@ -19,6 +22,7 @@ const notifyCatalog = () => {
 const state = vi.hoisted(() => ({
   fetchConfig: vi.fn().mockResolvedValue({}),
   ensurePluginCatalogLoaded: vi.fn().mockResolvedValue(undefined),
+  showNotification: vi.fn(),
   pluginCatalog: {
     pluginsEnabled: false,
     plugins: [] as PluginListEntry[],
@@ -29,7 +33,11 @@ const state = vi.hoisted(() => ({
   monitoringReason: '',
   supportsPlugin: false,
   connectionStatus: 'disconnected',
+  apiBase: '',
+  isAuthenticated: true,
   lastGetRouteOrder: null as ((pathname: string) => number | null) | null,
+  lastPageTransitionSuppressScroll: false,
+  lastPageTransitionRender: null as ((location: { pathname: string; search: string; hash: string; state: unknown; key: string }) => ReactNode) | null,
 }));
 vi.mock('react-dom', async () => {
   const actual = await vi.importActual<typeof ReactDomModule>('react-dom');
@@ -46,7 +54,8 @@ vi.mock('@/stores', () => {
     selector({
       connectionStatus: state.connectionStatus,
       supportsPlugin: state.supportsPlugin,
-      apiBase: '',
+      apiBase: state.apiBase,
+      isAuthenticated: state.isAuthenticated,
       config: {},
       fetchConfig: state.fetchConfig,
       clearCache: vi.fn(),
@@ -57,7 +66,7 @@ vi.mock('@/stores', () => {
       setMode: vi.fn(),
       language: 'en',
       setLanguage: vi.fn(),
-      showNotification: vi.fn(),
+      showNotification: state.showNotification,
     });
   const usePluginCatalogStore = <T,>(
     selector: (
@@ -76,7 +85,7 @@ vi.mock('@/stores', () => {
         })
     );
   return {
-    useAuthStore: store,
+    useAuthStore: Object.assign(store, { getState: () => state }),
     useConfigStore: store,
     useThemeStore: store,
     useVisualEffectsStore: store,
@@ -96,10 +105,16 @@ vi.mock('@/router/MainRoutes', () => ({ MainRoutes: () => null }));
 vi.mock('@/components/common/PageTransition', () => ({
   PageTransition: ({
     getRouteOrder,
+    suppressScroll,
+    render,
   }: {
     getRouteOrder?: (pathname: string) => number | null;
+    suppressScroll?: boolean;
+    render?: (location: { pathname: string; search: string; hash: string; state: unknown; key: string }) => ReactNode;
   }) => {
     state.lastGetRouteOrder = getRouteOrder ?? null;
+    state.lastPageTransitionSuppressScroll = Boolean(suppressScroll);
+    state.lastPageTransitionRender = render ?? null;
     return null;
   },
 }));
@@ -119,13 +134,22 @@ function Navigation() {
   }, [routerNavigate]);
   return null;
 }
+function HeaderRefreshFixture({ handler }: { handler: HeaderRefreshHandler }) {
+  useHeaderRefresh(handler);
+  return null;
+}
 const memory = new Map<string, string>();
 const windowListeners = new Map<string, Set<EventListener>>();
 const focusedLabels: string[] = [];
+let footerTriggerMounts = 0;
 async function mount(
   path: string,
   hostRoutes = true,
-  options: { enablePinnedNav?: boolean; routeBase?: string } = {}
+  options: {
+    enablePinnedNav?: boolean;
+    routeBase?: string;
+    headerRefresh?: HeaderRefreshHandler;
+  } = {}
 ) {
   const routeBase = options.routeBase ?? '';
   const initialEntry = routeBase ? `${routeBase}${path === '/' ? '' : path}` : path;
@@ -133,6 +157,7 @@ async function mount(
     renderer = create(
       <MemoryRouter initialEntries={[initialEntry]}>
         <Navigation />
+        {options.headerRefresh && <HeaderRefreshFixture handler={options.headerRefresh} />}
         <MainLayout
           routeBase={routeBase}
           navigationBase={routeBase}
@@ -144,6 +169,9 @@ async function mount(
         createNodeMock: (element) => {
           if (element.type === 'button' || element.type === 'a') {
             const props = element.props as Record<string, unknown>;
+            if (props['data-testid'] === 'license-notices-trigger') {
+              footerTriggerMounts += 1;
+            }
             const label = String(props['aria-label'] ?? props.href ?? element.type);
             return {
               focus: () => {
@@ -177,8 +205,10 @@ beforeEach(() => {
   memory.clear();
   windowListeners.clear();
   focusedLabels.length = 0;
+  footerTriggerMounts = 0;
   catalogListeners.clear();
-  state.fetchConfig.mockClear();
+  state.fetchConfig.mockReset().mockResolvedValue({});
+  state.showNotification.mockClear();
   state.ensurePluginCatalogLoaded.mockClear();
   state.ensurePluginCatalogLoaded.mockResolvedValue(undefined);
   state.pluginCatalog = {
@@ -191,6 +221,10 @@ beforeEach(() => {
   state.monitoringReason = '';
   state.supportsPlugin = false;
   state.connectionStatus = 'disconnected';
+  state.apiBase = '';
+  state.isAuthenticated = true;
+  state.lastPageTransitionSuppressScroll = false;
+  state.lastPageTransitionRender = null;
   state.lastGetRouteOrder = null;
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('localStorage', {
@@ -202,7 +236,7 @@ beforeEach(() => {
     removeEventListener: vi.fn(),
     activeElement: null,
     body: { style: { overflow: '' } },
-    documentElement: { style: { setProperty: vi.fn(), removeProperty: vi.fn() } },
+    documentElement: { style: { overflow: '', setProperty: vi.fn(), removeProperty: vi.fn() } },
   });
   vi.stubGlobal('window', {
     location: { origin: 'http://localhost:5173' },
@@ -224,6 +258,103 @@ afterEach(async () => {
   if (renderer) await act(async () => renderer?.unmount());
   renderer = undefined;
   vi.unstubAllGlobals();
+});
+
+describe('MainLayout header refresh notifications', () => {
+  const sessionA = { apiBase: 'https://cpa-a.test', managementKey: 'test-a-key' };
+  const sessionB = { apiBase: 'https://cpa-b.test', managementKey: 'test-b-key' };
+  const clickRefresh = (): Promise<void> =>
+    renderer!.root
+      .findAllByType('button')
+      .find((node) => node.props['aria-label'] === 'header.refresh_all')!
+      .props.onClick();
+
+  beforeEach(() => {
+    apiClient.setConfig(sessionA, { newSession: true });
+    state.apiBase = sessionA.apiBase;
+    state.connectionStatus = 'connected';
+    state.supportsPlugin = true;
+  });
+
+  it.each([
+    ['config', 'logout'],
+    ['plugin catalog', 'same-credentials reconnect'],
+    ['active page', 'A → B → A'],
+  ])('ignores a batch with %s still pending across %s', async (lastTask, transition) => {
+    // Test source targets ES2022; use an externally controlled promise for the last task.
+    let finish!: () => void;
+    const remaining = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const pageRefresh = vi.fn().mockResolvedValue(undefined);
+    await mount('/system/runtime', true, { headerRefresh: pageRefresh });
+    if (lastTask === 'config') {
+      state.fetchConfig.mockImplementationOnce(async () => {
+        await remaining;
+        throw new Error('Config store reset during fetch');
+      });
+    } else if (lastTask === 'plugin catalog') {
+      state.ensurePluginCatalogLoaded.mockReturnValueOnce(remaining);
+      pageRefresh.mockRejectedValueOnce(new Error('old model failure'));
+    } else {
+      pageRefresh.mockReturnValueOnce(remaining);
+    }
+
+    let refresh!: Promise<void>;
+    await act(async () => {
+      refresh = clickRefresh();
+    });
+    expect(state.fetchConfig).toHaveBeenCalledWith(undefined, true);
+    expect(state.ensurePluginCatalogLoaded).toHaveBeenCalledWith({ force: true });
+    expect(pageRefresh).toHaveBeenCalledOnce();
+    expect(state.showNotification).not.toHaveBeenCalled();
+
+    if (transition === 'logout') {
+      state.isAuthenticated = false;
+      apiClient.setConfig({ apiBase: '', managementKey: '' }, { newSession: true });
+    } else if (transition === 'same-credentials reconnect') {
+      apiClient.setConfig(sessionA, { newSession: true });
+    } else {
+      apiClient.setConfig(sessionB);
+      apiClient.setConfig(sessionA);
+    }
+    finish();
+    await act(async () => {
+      await refresh;
+    });
+    expect(state.showNotification).not.toHaveBeenCalled();
+  });
+
+  it('keeps current notifications and does not publish from a replaced layout instance', async () => {
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    await mount('/system/runtime', true, { headerRefresh: () => pending });
+    let refresh!: Promise<void>;
+    await act(async () => {
+      refresh = clickRefresh();
+    });
+    await act(async () => {
+      renderer?.unmount();
+    });
+
+    const pageRefresh = vi.fn().mockRejectedValueOnce(new Error('current failure'));
+    await mount('/system/runtime', true, { headerRefresh: pageRefresh });
+    await act(clickRefresh);
+    expect(state.showNotification).toHaveBeenLastCalledWith(
+      'notification.refresh_failed: current failure',
+      'error'
+    );
+    await act(clickRefresh);
+    expect(state.showNotification).toHaveBeenLastCalledWith('notification.data_refreshed', 'success');
+
+    finish();
+    await act(async () => {
+      await refresh;
+    });
+    expect(state.showNotification).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe('original MainLayout console navigation', () => {
@@ -255,6 +386,47 @@ describe('original MainLayout console navigation', () => {
     expect(document.removeEventListener).toHaveBeenCalledWith('keydown', keyboardListener);
     expect(mobileViewport.removeEventListener).toHaveBeenCalledWith('change', onViewportChange);
     expect(previousFocus.focus).toHaveBeenCalledWith({ preventScroll: true });
+  });
+
+  it('coordinates mobile sidebar scroll lock with overlayEscapeStack without leaking overflow hidden', async () => {
+    const mobileViewport = {
+      matches: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    vi.spyOn(window, 'matchMedia').mockReturnValue(mobileViewport as unknown as MediaQueryList);
+    await mount('/accounts');
+
+    // Sequence 1: sidebar opens -> modal acquires lock -> sidebar closes -> modal releases lock
+    await act(async () =>
+      renderer!.root.findByProps({ className: 'hamburger-container' }).props.onClick()
+    );
+    expect(document.body.style.overflow).toBe('hidden');
+    expect(document.documentElement.style.overflow).toBe('hidden');
+
+    const releaseModalA = acquireOverlayScrollLock('modal');
+    await act(async () =>
+      renderer!.root.findByProps({ className: 'hamburger-container' }).props.onClick()
+    );
+    expect(document.body.style.overflow).toBe('hidden');
+
+    releaseModalA();
+    expect(document.body.style.overflow).toBe('');
+    expect(document.documentElement.style.overflow).toBe('');
+
+    // Sequence 2: modal acquires lock -> sidebar opens -> modal releases lock -> sidebar closes
+    const releaseModalB = acquireOverlayScrollLock('modal');
+    await act(async () =>
+      renderer!.root.findByProps({ className: 'hamburger-container' }).props.onClick()
+    );
+    releaseModalB();
+    expect(document.body.style.overflow).toBe('hidden');
+
+    await act(async () =>
+      renderer!.root.findByProps({ className: 'hamburger-container' }).props.onClick()
+    );
+    expect(document.body.style.overflow).toBe('');
+    expect(document.documentElement.style.overflow).toBe('');
   });
 
   it('opens only the current group and keeps dashboard directly reachable', async () => {
@@ -761,5 +933,98 @@ describe('Full Web pinned navigation (Option A multi-expand)', () => {
     expect(appShell().props.className.split(/\s+/)).not.toContain(
       'plugin-resource-shell-transparent'
     );
+  });
+
+  it('remounts AppFooter across distinct routes and logs viewport mode changes', async () => {
+    await mount('/accounts', true);
+    expect(footerTriggerMounts).toBe(1);
+
+    // Distinct routes mount a fresh footer element.
+    await act(async () => navigate('/ai-providers'));
+    expect(footerTriggerMounts).toBe(2);
+
+    // Same-route search updates keep the current footer mounted.
+    await act(async () => navigate('/ai-providers?tab=codex'));
+    expect(footerTriggerMounts).toBe(2);
+
+    // Normalized aliases share the same footer key.
+    await act(async () => navigate('/dashboard'));
+    expect(footerTriggerMounts).toBe(3);
+    await act(async () => navigate('/'));
+    expect(footerTriggerMounts).toBe(3);
+
+    // Logs viewport-locked mode and scrollable log tabs use distinct footer keys.
+    await act(async () => navigate('/logs'));
+    expect(footerTriggerMounts).toBe(4);
+    await act(async () => navigate('/logs?tab=errors'));
+    expect(footerTriggerMounts).toBe(5);
+    await act(async () => navigate('/logs?tab=settings'));
+    expect(footerTriggerMounts).toBe(5);
+  });
+
+  it('wires NavSelectionHighlight frame and desktop HotRouteHost mutual exclusion with PageTransition', async () => {
+    await mount('/accounts', true, { routeBase: '/console' });
+
+    // Sidebar nav items sit inside NavSelectionHighlight with stable highlight keys.
+    expect(renderer!.root.findAllByProps({ className: 'nav-highlight-frame' })).toHaveLength(1);
+    expect(renderer!.root.findAllByProps({ className: 'nav-selection-highlight' })).toHaveLength(1);
+    expect(
+      navLinks().every((link) => typeof link.props['data-nav-highlight-key'] === 'string')
+    ).toBe(true);
+
+    // Desktop hot route (/accounts) mounts in HotRouteHost while PageTransition returns null & suppresses scroll.
+    expect(state.lastPageTransitionSuppressScroll).toBe(true);
+    expect(
+      state.lastPageTransitionRender?.({
+        pathname: '/console/accounts',
+        search: '',
+        hash: '',
+        state: null,
+        key: 'k1',
+      })
+    ).toBeNull();
+    expect(
+      renderer!.root.findByProps({ 'data-hot-route': '/accounts' }).props['data-hot-route-active']
+    ).toBe('true');
+
+    // Navigating to a non-hot route (/system) parks /accounts in HotRouteHost and hands off to PageTransition.
+    await act(async () => navigate('/console/system'));
+    expect(state.lastPageTransitionSuppressScroll).toBe(false);
+    expect(
+      state.lastPageTransitionRender?.({
+        pathname: '/console/system',
+        search: '',
+        hash: '',
+        state: null,
+        key: 'k2',
+      })
+    ).not.toBeNull();
+    expect(
+      renderer!.root.findByProps({ 'data-hot-route': '/accounts' }).props['data-hot-route-active']
+    ).toBe('false');
+  });
+
+  it('disables HotRouteHost on narrow/mobile viewports so PageTransition renders hot routes directly', async () => {
+    vi.spyOn(window, 'matchMedia').mockImplementation(
+      (query: string) =>
+        ({
+          matches: query === '(max-width: 900px)',
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        }) as unknown as MediaQueryList
+    );
+    await mount('/accounts', true, { routeBase: '/console' });
+
+    expect(renderer!.root.findAllByProps({ className: 'hot-route-host' })).toHaveLength(0);
+    expect(state.lastPageTransitionSuppressScroll).toBe(false);
+    expect(
+      state.lastPageTransitionRender?.({
+        pathname: '/console/accounts',
+        search: '',
+        hash: '',
+        state: null,
+        key: 'k-mobile',
+      })
+    ).not.toBeNull();
   });
 });

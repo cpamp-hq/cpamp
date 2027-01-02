@@ -78,6 +78,7 @@ type Service struct {
 	client               *http.Client
 	authFileMutations    *cpaauthfiles.MutationCoordinator
 	quotaSnapshots       quotaSnapshotWriter
+	now                  func() time.Time
 
 	mu                             sync.Mutex
 	cancelMu                       sync.Mutex
@@ -346,6 +347,7 @@ func NewWithOptions(st *store.Store, managerConfigService *managerconfig.Service
 		client:                         client,
 		authFileMutations:              authFileMutations,
 		quotaSnapshots:                 quotasnapshotsvc.New(st),
+		now:                            time.Now,
 		ownerID:                        ownerID,
 		leaseDuration:                  leaseDuration,
 		heartbeatInterval:              heartbeatInterval,
@@ -1851,6 +1853,8 @@ func (s *Service) inspectSingleAccount(
 		})
 		return base, nil
 	}
+	observedAt := s.now()
+	base.CreatedAtMS = observedAt.UnixMilli()
 	if !response.HasStatusCode {
 		base.Action = "keep"
 		base.ActionReason = "探测响应缺少 status_code，保留账号"
@@ -1895,7 +1899,7 @@ func (s *Service) inspectSingleAccount(
 		base.ActionReason += "；禁用来源不受巡检管理，仅允许手动启用"
 	}
 	base.PlanType = planType
-	base.QuotaWindows = buildCodexInspectionQuotaWindows(payload, planType)
+	base.QuotaWindows = buildCodexInspectionQuotaWindows(payload, planType, observedAt)
 	base.QuotaInventoryObserved = codexQuotaInventoryObserved(payload)
 	if base.QuotaInventoryObserved && len(base.QuotaWindows) == 0 {
 		// Preserve the distinction between an explicitly observed empty inventory
@@ -1933,15 +1937,8 @@ const (
 	managementAPICallLegacyPath = "/v0/management/api-call"
 )
 
-func isLegacyManagementFallbackStatus(status int) bool {
-	return status == http.StatusNotFound || status == http.StatusMethodNotAllowed
-}
-
 // postManagementAPICall sends one api-call request to the v8 path and retries
-// it once on the legacy v0 path only when the v8 route answers 404/405. A CPA
-// that predates the v8 route is the only server that answer identifies; every
-// other status, including authentication refusals and server errors, is
-// returned to the caller unchanged.
+// it once on the legacy v0 path only for a possible legacy route miss.
 func (s *Service) postManagementAPICall(
 	ctx context.Context,
 	baseURL string,
@@ -1967,7 +1964,7 @@ func (s *Service) postManagementAPICall(
 	if err != nil {
 		return nil, 0, err
 	}
-	if path == managementAPICallV8Path && isLegacyManagementFallbackStatus(res.StatusCode) {
+	if path == managementAPICallV8Path && cpa.CanFallbackToLegacyManagement(res) {
 		// Keep any External saved-credential gate held across the intermediate
 		// v8 404/405 response so only the final v0 fallback response releases it.
 		cpa.ObserveExternalResponseStatus(cpa.WithoutExternalHeaderRelease(ctx), res.StatusCode)
@@ -4819,7 +4816,7 @@ func isCodexMonthlyWindowSeconds(seconds int) bool {
 	return seconds >= codexMinMonthWindow && seconds <= codexMaxMonthWindow
 }
 
-func buildCodexInspectionQuotaWindows(payload map[string]any, planType string) []model.CodexInspectionQuotaWindow {
+func buildCodexInspectionQuotaWindows(payload map[string]any, planType string, observedAt time.Time) []model.CodexInspectionQuotaWindow {
 	if payload == nil {
 		return nil
 	}
@@ -4836,6 +4833,7 @@ func buildCodexInspectionQuotaWindows(payload map[string]any, planType string) [
 		nil,
 		teamPlan,
 		codexquota.MainScope(),
+		observedAt,
 	)
 	addCodexRateLimitWindows(
 		&windows,
@@ -4848,8 +4846,9 @@ func buildCodexInspectionQuotaWindows(payload map[string]any, planType string) [
 		nil,
 		teamPlan,
 		codexquota.CodeReviewScope(),
+		observedAt,
 	)
-	addAdditionalRateLimitWindows(&windows, readMapSlice(payload, "additional_rate_limits", "additionalRateLimits"), teamPlan)
+	addAdditionalRateLimitWindows(&windows, readMapSlice(payload, "additional_rate_limits", "additionalRateLimits"), teamPlan, observedAt)
 	return windows
 }
 
@@ -4890,21 +4889,22 @@ func addCodexRateLimitWindows(
 	genericLabelParams map[string]any,
 	teamPlan bool,
 	modelScope codexquota.ModelScope,
+	observedAt time.Time,
 ) {
 	if limit == nil {
 		return
 	}
 	classified := classifyWindows(limit, codexPlanTypeForTeam(teamPlan))
 	added := make(map[*codexWindow]bool)
-	addCodexWindowInfo(windows, fiveHourMeta.ID, fiveHourMeta.LabelKey, genericLabelParams, classified.FiveHour, limit.LimitReached, limit.Allowed, modelScope)
+	addCodexWindowInfo(windows, fiveHourMeta.ID, fiveHourMeta.LabelKey, genericLabelParams, classified.FiveHour, limit.LimitReached, limit.Allowed, modelScope, observedAt)
 	if classified.FiveHour != nil {
 		added[classified.FiveHour] = true
 	}
-	addCodexWindowInfo(windows, weeklyMeta.ID, weeklyMeta.LabelKey, genericLabelParams, classified.Weekly, limit.LimitReached, limit.Allowed, modelScope)
+	addCodexWindowInfo(windows, weeklyMeta.ID, weeklyMeta.LabelKey, genericLabelParams, classified.Weekly, limit.LimitReached, limit.Allowed, modelScope, observedAt)
 	if classified.Weekly != nil {
 		added[classified.Weekly] = true
 	}
-	addCodexWindowInfo(windows, monthlyMeta.ID, monthlyMeta.LabelKey, genericLabelParams, classified.Monthly, limit.LimitReached, limit.Allowed, modelScope)
+	addCodexWindowInfo(windows, monthlyMeta.ID, monthlyMeta.LabelKey, genericLabelParams, classified.Monthly, limit.LimitReached, limit.Allowed, modelScope, observedAt)
 	if classified.Monthly != nil {
 		added[classified.Monthly] = true
 	}
@@ -4926,6 +4926,7 @@ func addCodexRateLimitWindows(
 			limit.LimitReached,
 			limit.Allowed,
 			modelScope,
+			observedAt,
 		)
 	}
 }
@@ -4953,11 +4954,11 @@ func addCodexWindowInfo(
 	limitReached bool,
 	allowed *bool,
 	modelScope codexquota.ModelScope,
+	observedAt time.Time,
 ) {
 	if window == nil {
 		return
 	}
-	observedAt := time.Now()
 	resetAtMS, resetAccuracy := resolveCodexInspectionReset(window, observedAt)
 	resetLabel := formatCodexResetLabelAt(window, observedAt)
 	usedPercent := window.UsedPercent
@@ -4972,6 +4973,7 @@ func addCodexWindowInfo(
 		ResetLabel:         resetLabel,
 		ResetAtMS:          resetAtMS,
 		ResetAccuracy:      resetAccuracy,
+		ResetAfterSeconds:  window.ResetAfterSeconds,
 		LimitWindowSeconds: window.LimitWindowSeconds,
 		ModelScope:         codexInspectionQuotaModelScope(modelScope),
 	})
@@ -4986,7 +4988,7 @@ func codexInspectionQuotaModelScope(scope codexquota.ModelScope) *model.CodexIns
 	}
 }
 
-func addAdditionalRateLimitWindows(windows *[]model.CodexInspectionQuotaWindow, additionalRateLimits []map[string]any, teamPlan bool) {
+func addAdditionalRateLimitWindows(windows *[]model.CodexInspectionQuotaWindow, additionalRateLimits []map[string]any, teamPlan bool, observedAt time.Time) {
 	families := make([]codexAdditionalRateLimitFamily, 0, len(additionalRateLimits))
 	baseIDPrefixCounts := make(map[string]int)
 	legacyBaseIDPrefixCounts := make(map[string]int)
@@ -5068,6 +5070,7 @@ func addAdditionalRateLimitWindows(windows *[]model.CodexInspectionQuotaWindow, 
 			map[string]any{"name": family.limitName},
 			teamPlan,
 			family.modelScope,
+			observedAt,
 		)
 		applyCodexProviderWindowAliases((*windows)[start:], family.idPrefix, family.legacyPrefixes)
 	}

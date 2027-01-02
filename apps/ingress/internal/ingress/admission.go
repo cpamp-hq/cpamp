@@ -306,6 +306,9 @@ func (a *GatewayAdmitter) Admitted(ctx context.Context) bool {
 		a.invokeRevocationHook()
 		return false
 	}
+	if ctx.Err() != nil {
+		return false
+	}
 	now := a.now()
 	if snap := a.cache.Load(); snap != nil && snap.state == state {
 		if snap.confirmed != nil && now.Before(snap.expires) &&
@@ -318,6 +321,11 @@ func (a *GatewayAdmitter) Admitted(ctx context.Context) bool {
 		}
 	}
 	a.refreshMu.Lock()
+	// A caller that left while waiting must not start another detached read.
+	if ctx.Err() != nil {
+		a.refreshMu.Unlock()
+		return false
+	}
 	state = a.routes.State()
 	if state.InstallationID == "" || state.Generation == "" || !state.Committed {
 		a.refreshMu.Unlock()

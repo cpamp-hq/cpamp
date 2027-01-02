@@ -2,9 +2,12 @@ package freshadopt
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"math"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -61,6 +64,26 @@ func matchCredentialDocument(sourceBytes, destinationBytes []byte, allowTargetDi
 	provider := canonicalOAuthProvider(srcType)
 
 	if disabledOK && !aliasConflict && equalConfigValue(src, dst) {
+		return credentialMatchResult{
+			Kind:     credentialMatchExact,
+			Provider: provider,
+		}
+	}
+
+	// CPA v8's async Antigravity capability probe can persist
+	// antigravity_capability_hints (or JSON null on strict AICode denial)
+	// immediately after upload without performing an OAuth token refresh.
+	// Accept hints-only evolution as credentialMatchExact when every other
+	// field is strictly unchanged so read-back, post-disable read-back, and
+	// retry/resume all pass without falsely counting an OAuth token refresh.
+	if disabledOK && !aliasConflict &&
+		provider == "antigravity" &&
+		srcType != "" &&
+		dstType == srcType &&
+		!isAPIKeyAuthKind(src) &&
+		!isAPIKeyAuthKind(dst) &&
+		equalCredentialMapExcept(src, dst, antigravityCapabilityHintsKey) &&
+		validateAntigravityCapabilityHints(src, dst) {
 		return credentialMatchResult{
 			Kind:     credentialMatchExact,
 			Provider: provider,
@@ -524,18 +547,18 @@ func validateProviderRefresh(
 	}
 	advanced := expAdv
 
-	switch provider {
-	case "antigravity":
+	lrOK, lrAdv := checkRFC3339Field(src, dst, "last_refresh")
+	if !lrOK {
+		return false
+	}
+
+	if provider == "antigravity" {
 		tsOK, tsAdv := checkUnixMillisField(src, dst, "timestamp")
 		if !tsOK {
 			return false
 		}
 		advanced = advanced || tsAdv
-	default:
-		lrOK, lrAdv := checkRFC3339Field(src, dst, "last_refresh")
-		if !lrOK {
-			return false
-		}
+	} else {
 		advanced = advanced || lrAdv
 	}
 	if !advanced {
@@ -593,6 +616,8 @@ func validateProviderRefresh(
 		allowedKeys["organization_name"] = true
 		allowedKeys["claude_account_profile_checked_at"] = true
 		allowedKeys["claude_device_ids"] = true
+		allowedKeys["organization_type"] = true
+		allowedKeys["rate_limit_tier"] = true
 
 		emailOK, emailMatched := validateBackfillStringField(src, dst, "email", true)
 		if !emailOK {
@@ -616,13 +641,25 @@ func validateProviderRefresh(
 		if !validateBackfillStringSliceField(src, dst, "claude_device_ids") {
 			return false
 		}
+		if !validateOptionalMutableNonEmptyString(src, dst, "organization_type") {
+			return false
+		}
+		if !validateOptionalMutableNonEmptyString(src, dst, "rate_limit_tier") {
+			return false
+		}
 		hasMatchedAnchor = emailMatched || acctMatched
 
 	case "antigravity":
 		allowedKeys["timestamp"] = true
+		allowedKeys["last_refresh"] = true
 		allowedKeys["expires_in"] = true
 		allowedKeys["email"] = true
 		allowedKeys["project_id"] = true
+		allowedKeys["paid_tier"] = true
+		allowedKeys["cpa_signature_cache_grant"] = true
+		allowedKeys["cpa_signature_cache_grant_binding"] = true
+		allowedKeys["cpa_signature_cache_grant_home_binding"] = true
+		allowedKeys[antigravityCapabilityHintsKey] = true
 
 		if !validatePositiveFiniteNumberField(src, dst, "expires_in") {
 			return false
@@ -633,6 +670,15 @@ func validateProviderRefresh(
 		}
 		projOK, projMatched := validateBackfillStringField(src, dst, "project_id", false)
 		if !projOK {
+			return false
+		}
+		if !validateOptionalMutableNonEmptyString(src, dst, "paid_tier") {
+			return false
+		}
+		if !validateAntigravitySignatureGrant(src, dst, srcRT, dstRT) {
+			return false
+		}
+		if !validateAntigravityCapabilityHints(src, dst) {
 			return false
 		}
 		hasMatchedAnchor = emailMatched || projMatched
@@ -680,6 +726,7 @@ func validateProviderRefresh(
 		allowedKeys["sub"] = true
 		allowedKeys["base_url"] = true
 		allowedKeys["auth_kind"] = true
+		allowedKeys["token_endpoint"] = true
 
 		if !validateMutableNonEmptyString(src, dst, "token_type") {
 			return false
@@ -710,6 +757,9 @@ func validateProviderRefresh(
 			return false
 		}
 		if !validateXAIAuthKindField(src, dst) {
+			return false
+		}
+		if !validateXAITokenEndpoint(src, dst) {
 			return false
 		}
 		hasMatchedAnchor = subMatched || emailMatched
@@ -1098,6 +1148,473 @@ func validateMutableNonEmptyString(src, dst map[string]any, key string) bool {
 		return hasSrc && !srcNonEmpty
 	}
 	return true
+}
+
+// validateOptionalMutableNonEmptyString preserves an untouched source value
+// (including legacy empty strings), deletes when cleared upstream, and
+// requires newly added or modified values in dst to be non-empty strings.
+func validateOptionalMutableNonEmptyString(src, dst map[string]any, key string) bool {
+	srcRaw, hasSrc := src[key]
+	dstRaw, hasDst := dst[key]
+	if hasSrc && hasDst && equalConfigValue(srcRaw, dstRaw) {
+		return true
+	}
+	if !hasDst {
+		return true
+	}
+	dstStr, dstIsStr := dstRaw.(string)
+	return dstIsStr && strings.TrimSpace(dstStr) != ""
+}
+
+// antigravitySignatureBinding mirrors CPA's AntigravitySignatureGrant token
+// binding format ("grant:" + first 8 bytes of sha256(rt + "\x00" + at) hex).
+func antigravitySignatureBinding(refreshToken, accessToken string) string {
+	rt := strings.TrimSpace(refreshToken)
+	at := strings.TrimSpace(accessToken)
+	if rt == "" && at == "" {
+		return ""
+	}
+	digest := sha256.Sum256([]byte(rt + "\x00" + at))
+	return "grant:" + hex.EncodeToString(digest[:8])
+}
+
+// validateAntigravitySignatureGrant enforces CPA's AntigravitySignatureGrant and
+// BindAntigravitySignatureGrant invariants when signature grant keys evolve.
+func validateAntigravitySignatureGrant(src, dst map[string]any, srcRT, dstRT string) bool {
+	const (
+		grantKey       = "cpa_signature_cache_grant"
+		bindingKey     = "cpa_signature_cache_grant_binding"
+		homeBindingKey = "cpa_signature_cache_grant_home_binding"
+	)
+
+	srcGrantRaw, hasSrcGrant := src[grantKey]
+	srcBindRaw, hasSrcBind := src[bindingKey]
+	srcHomeRaw, hasSrcHome := src[homeBindingKey]
+	dstGrantRaw, hasDstGrant := dst[grantKey]
+	dstBindRaw, hasDstBind := dst[bindingKey]
+	dstHomeRaw, hasDstHome := dst[homeBindingKey]
+
+	// Standalone Managed CPA never introduces home_binding when absent in src.
+	if !hasSrcHome && hasDstHome {
+		return false
+	}
+
+	if hasDstGrant {
+		s, ok := dstGrantRaw.(string)
+		if !ok || strings.TrimSpace(s) == "" {
+			return false
+		}
+	}
+	if hasDstBind {
+		s, ok := dstBindRaw.(string)
+		if !ok || strings.TrimSpace(s) == "" {
+			return false
+		}
+	}
+
+	grantUnchanged := hasSrcGrant == hasDstGrant && (!hasSrcGrant || equalConfigValue(srcGrantRaw, dstGrantRaw))
+	bindUnchanged := hasSrcBind == hasDstBind && (!hasSrcBind || equalConfigValue(srcBindRaw, dstBindRaw))
+	if grantUnchanged && bindUnchanged {
+		if !hasSrcHome {
+			return !hasDstHome
+		}
+		if hasDstHome {
+			return equalConfigValue(srcHomeRaw, dstHomeRaw)
+		}
+		// hasSrcHome && !hasDstHome: fall through to verify that dst carries a
+		// valid standalone re-bind (e.g. a refresh returning unchanged tokens
+		// that clears home_binding via BindAntigravitySignatureGrant(id, "")).
+	}
+
+	srcAT := trimmedStringField(src, "access_token")
+	dstAT := trimmedStringField(dst, "access_token")
+	srcBinding := antigravitySignatureBinding(srcRT, srcAT)
+	dstBinding := antigravitySignatureBinding(dstRT, dstAT)
+	if srcBinding == "" || dstBinding == "" {
+		return false
+	}
+
+	expectedGrant := srcBinding
+	if srcGrant := trimmedStringField(src, grantKey); srcGrant != "" && trimmedStringField(src, bindingKey) == srcBinding {
+		expectedGrant = srcGrant
+	}
+
+	dstGrant, hasGrantStr := dstGrantRaw.(string)
+	dstBind, hasBindStr := dstBindRaw.(string)
+	return hasDstGrant && hasDstBind && hasGrantStr && hasBindStr &&
+		dstGrant == expectedGrant && dstBind == dstBinding && !hasDstHome
+}
+
+const antigravityCapabilityHintsKey = "antigravity_capability_hints"
+
+func equalCredentialMapExcept(src, dst map[string]any, skipKey string) bool {
+	for k, srcVal := range src {
+		if k == skipKey {
+			continue
+		}
+		dstVal, hasDst := dst[k]
+		if !hasDst || !equalConfigValue(srcVal, dstVal) {
+			return false
+		}
+	}
+	for k := range dst {
+		if k == skipKey {
+			continue
+		}
+		if _, hasSrc := src[k]; !hasSrc {
+			return false
+		}
+	}
+	return true
+}
+
+// validateAntigravityCapabilityHints enforces CPA v8's persisted
+// antigravity_capability_hints contract (BuildPersistedAntigravityCapabilityHints
+// and persistAntigravityCapabilityHints). Untouched source hints are preserved;
+// strict AICode denial persists JSON null rather than deleting the key; any new
+// or updated object must contain only the documented CPA keys and value shapes.
+func validateAntigravityCapabilityHints(src, dst map[string]any) bool {
+	srcRaw, hasSrc := src[antigravityCapabilityHintsKey]
+	dstRaw, hasDst := dst[antigravityCapabilityHintsKey]
+
+	if hasSrc && hasDst && equalConfigValue(srcRaw, dstRaw) {
+		return true
+	}
+	if !hasDst {
+		// CPA's persistAntigravityCapabilityHints clears hints by persisting
+		// JSON null via PersistMetadataEntry rather than deleting the key.
+		return !hasSrc
+	}
+	if dstRaw == nil {
+		// Strict AICode denial persists "antigravity_capability_hints": null.
+		return true
+	}
+	hints, ok := dstRaw.(map[string]any)
+	if !ok {
+		return false
+	}
+
+	// model_ids is always written by BuildPersistedAntigravityCapabilityHints
+	// (an empty array [] is valid for a known-empty catalog).
+	rawModelIDs, hasModelIDs := hints["model_ids"]
+	if !hasModelIDs || !isAntigravityStringList(rawModelIDs, true) {
+		return false
+	}
+
+	for key, val := range hints {
+		switch key {
+		case "model_ids":
+			// Validated above.
+		case "unavailable_model_ids",
+			"web_search_model_ids",
+			"adaptiveThinkingModelIds",
+			"thoughtCirculationModelIds",
+			"deferredToolLoadingModelIds",
+			"midConversationDeveloperInstructionsModelIds":
+			if !isAntigravityStringList(val, true) {
+				return false
+			}
+		case "project_id":
+			proj, ok := isTrimmedNonEmptyString(val)
+			if !ok {
+				return false
+			}
+			if dstProj := antigravityCredentialProjectID(dst); dstProj != "" && proj != dstProj {
+				return false
+			}
+			if srcProj := antigravityCredentialProjectID(src); srcProj != "" && proj != srcProj {
+				return false
+			}
+		case "endpoint":
+			if !isValidAntigravityPersistedEndpoint(val) {
+				return false
+			}
+		case "route_fingerprint",
+			"grant_fingerprint",
+			"aicode_user_tier",
+			"aicode_user_tier_endpoint",
+			"aicode_catalog_endpoint":
+			if _, ok := isTrimmedNonEmptyString(val); !ok {
+				return false
+			}
+		case "updated_at", "expires_at":
+			s, ok := val.(string)
+			if !ok {
+				return false
+			}
+			if _, ok := parseStrictRFC3339(s); !ok {
+				return false
+			}
+		case "thinking_web_search", "aicode_experiment_flags":
+			if !isAntigravityBoolMap(val) {
+				return false
+			}
+		case "deprecated_model_reroutes":
+			if !isAntigravityStringMap(val, true) {
+				return false
+			}
+		case "deprecated_model_enums", "aicode_experiences":
+			if !isAntigravityStringMap(val, false) {
+				return false
+			}
+		case "modelThinkingLevels":
+			if !isAntigravityThinkingLevelMap(val) {
+				return false
+			}
+		case "aicode_flags_loaded":
+			if _, ok := val.(bool); !ok {
+				return false
+			}
+		case "tieredModelIds":
+			if !isValidAntigravityTieredModelIDs(val) {
+				return false
+			}
+		case "aicode_surface_config":
+			if !isValidAntigravityAICodeSurfaceConfig(val) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func antigravityCredentialProjectID(obj map[string]any) string {
+	for _, key := range []string{"project_id", "projectId", "project"} {
+		if v := trimmedStringField(obj, key); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func isTrimmedNonEmptyString(raw any) (string, bool) {
+	s, ok := raw.(string)
+	if !ok {
+		return "", false
+	}
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" || trimmed != s {
+		return "", false
+	}
+	return s, true
+}
+
+func isAntigravityStringList(raw any, allowEmpty bool) bool {
+	items, ok := raw.([]any)
+	if !ok {
+		return false
+	}
+	if !allowEmpty && len(items) == 0 {
+		return false
+	}
+	for _, item := range items {
+		if _, ok := isTrimmedNonEmptyString(item); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidAntigravityPersistedEndpoint(raw any) bool {
+	s, ok := isTrimmedNonEmptyString(raw)
+	if !ok || strings.HasSuffix(s, "/") || strings.ContainsAny(s, " \t\r\n") {
+		return false
+	}
+	parsed, err := url.Parse(s)
+	if err != nil ||
+		parsed.Scheme != "https" ||
+		parsed.Hostname() == "" ||
+		parsed.User != nil ||
+		parsed.Opaque != "" ||
+		parsed.RawQuery != "" ||
+		parsed.ForceQuery ||
+		parsed.Fragment != "" ||
+		strings.Contains(s, "#") {
+		return false
+	}
+	if portStr := parsed.Port(); portStr != "" {
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return false
+		}
+	} else if strings.HasSuffix(parsed.Host, ":") {
+		return false
+	}
+	return true
+}
+
+func isAntigravityBoolMap(raw any) bool {
+	entries, ok := raw.(map[string]any)
+	if !ok {
+		return false
+	}
+	for k, v := range entries {
+		if _, ok := isTrimmedNonEmptyString(k); !ok {
+			return false
+		}
+		if _, ok := v.(bool); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func isAntigravityStringMap(raw any, rejectSelfReroute bool) bool {
+	entries, ok := raw.(map[string]any)
+	if !ok {
+		return false
+	}
+	for k, v := range entries {
+		key, ok := isTrimmedNonEmptyString(k)
+		if !ok {
+			return false
+		}
+		val, ok := isTrimmedNonEmptyString(v)
+		if !ok {
+			return false
+		}
+		if rejectSelfReroute && strings.EqualFold(key, val) {
+			return false
+		}
+	}
+	return true
+}
+
+func isAntigravityThinkingLevelMap(raw any) bool {
+	entries, ok := raw.(map[string]any)
+	if !ok {
+		return false
+	}
+	for k, v := range entries {
+		if _, ok := isTrimmedNonEmptyString(k); !ok {
+			return false
+		}
+		level, ok := isTrimmedNonEmptyString(v)
+		if !ok || !isCanonicalAntigravityThinkingLevel(level) {
+			return false
+		}
+	}
+	return true
+}
+
+func isCanonicalAntigravityThinkingLevel(level string) bool {
+	switch level {
+	case "minimal", "low", "medium", "high", "xhigh", "max":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidAntigravityTieredModelIDs(raw any) bool {
+	tiered, ok := raw.(map[string]any)
+	if !ok || len(tiered) == 0 {
+		return false
+	}
+	for k, v := range tiered {
+		switch k {
+		case "flashLite", "flash", "pro":
+			if !isAntigravityStringList(v, false) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isValidAntigravityAICodeSurfaceConfig(raw any) bool {
+	sc, ok := raw.(map[string]any)
+	if !ok || len(sc) == 0 {
+		return false
+	}
+	for k, v := range sc {
+		switch k {
+		case "imageGenerationExperiences",
+			"commitMessageExperiences",
+			"webSearchExperiences",
+			"agentExperiences",
+			"tieredFlashLiteExperiences",
+			"tieredFlashExperiences",
+			"tieredProExperiences",
+			"audioTranscriptionExperiences":
+			if !isValidAntigravityAICodeExperienceGroup(v) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isValidAntigravityAICodeExperienceGroup(raw any) bool {
+	group, ok := raw.(map[string]any)
+	if !ok || len(group) == 0 {
+		return false
+	}
+	for k, v := range group {
+		switch k {
+		case "experienceNames":
+			if !isAntigravityStringList(v, false) {
+				return false
+			}
+		case "defaultExperience":
+			if _, ok := isTrimmedNonEmptyString(v); !ok {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// validateXAITokenEndpoint mirrors RefreshXAI and xai.ValidateOAuthEndpoint:
+// it preserves/whitespace-normalizes an existing non-empty HTTPS x.ai
+// token_endpoint without userinfo, query, fragment, or opaque syntax, and
+// forbids introducing or redirecting to another endpoint.
+func validateXAITokenEndpoint(src, dst map[string]any) bool {
+	srcRaw, hasSrc := src["token_endpoint"]
+	dstRaw, hasDst := dst["token_endpoint"]
+	if !hasSrc {
+		return !hasDst
+	}
+	srcStr, isStr := srcRaw.(string)
+	if !isStr {
+		return hasDst && equalConfigValue(srcRaw, dstRaw)
+	}
+	srcTrimmed := strings.TrimSpace(srcStr)
+	if srcTrimmed == "" {
+		if !hasDst {
+			return false
+		}
+		dstStr, dstIsStr := dstRaw.(string)
+		return dstIsStr && dstStr == srcStr
+	}
+	if !hasDst {
+		return false
+	}
+	dstStr, dstIsStr := dstRaw.(string)
+	if !dstIsStr || dstStr != srcTrimmed {
+		return false
+	}
+	parsed, err := url.Parse(dstStr)
+	if err != nil ||
+		parsed.Scheme != "https" ||
+		parsed.User != nil ||
+		parsed.RawQuery != "" ||
+		parsed.ForceQuery ||
+		parsed.Fragment != "" ||
+		strings.Contains(dstStr, "#") ||
+		parsed.Opaque != "" {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
+	return host == "x.ai" || (strings.HasSuffix(host, ".x.ai") && !strings.HasPrefix(host, "."))
 }
 
 func validateBackfillRFC3339Field(src, dst map[string]any, key string) bool {

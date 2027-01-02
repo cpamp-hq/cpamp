@@ -475,31 +475,67 @@ func TestNormalizeCollectorMode(t *testing.T) {
 
 func TestTrustedSupervisorRootsMatchesDeploymentLayouts(t *testing.T) {
 	clearConfigEnv(t)
+	// Windows layout validation runs on every OS via trustedSupervisorRootsForOS,
+	// and also via TrustedSupervisorRoots() when running on Windows CI.
+	for name, cfg := range map[string]Config{
+		"empty":          {},
+		"posix-data":     {DataDir: "/data"},
+		"unc-volume":     {DataDir: `\\server\share\cpa-manager-plus\data`},
+		"device-volume":  {DataDir: `\\?\C:\ProgramData\cpa-manager-plus\data`},
+		"bare-drive":     {DataDir: `C:\`},
+		"drive-relative": {DataDir: `C:ProgramData\cpa-manager-plus\data`},
+		"root-journal":   {RuntimeJournalPath: `C:\operations.sqlite`},
+	} {
+		if got := cfg.trustedSupervisorRootsForOS("windows"); len(got) != 0 {
+			t.Fatalf("windows %s roots = %v, want fail-closed empty slice", name, got)
+		}
+	}
+	if got := (Config{DataDir: `c:\ProgramData\cpa-manager-plus\data`}).trustedSupervisorRootsForOS("windows"); len(got) != 1 || got[0] != "C:/ProgramData/cpa-manager-plus/data/runtime/supervisor" {
+		t.Fatalf("windows drive DataDir roots = %v, want [C:/ProgramData/cpa-manager-plus/data/runtime/supervisor]", got)
+	}
+	if got := (Config{
+		DataDir:        `C:\ProgramData\cpa-manager-plus\data`,
+		RuntimeDataDir: `D:\cpamp\rt-data`,
+	}).trustedSupervisorRootsForOS("windows"); len(got) != 1 || got[0] != "D:/cpamp/rt-data/supervisor" {
+		t.Fatalf("windows RuntimeDataDir roots = %v, want [D:/cpamp/rt-data/supervisor]", got)
+	}
+	if got := (Config{
+		DataDir:            `C:\ProgramData\cpa-manager-plus\data`,
+		RuntimeDataDir:     `D:\cpamp\rt-data`,
+		RuntimeJournalPath: `E:\cpamp\custom-sup\operations.sqlite`,
+	}).trustedSupervisorRootsForOS("windows"); len(got) != 1 || got[0] != "E:/cpamp/custom-sup" {
+		t.Fatalf("windows RuntimeJournalPath roots = %v, want [E:/cpamp/custom-sup]", got)
+	}
+
 	if runtime.GOOS == "windows" {
-		for name, cfg := range map[string]Config{
-			"empty":        {},
-			"posix-data":   {DataDir: "/data"},
-			"drive-volume": {DataDir: `C:\ProgramData\cpa-manager-plus\data`},
-			"unc-volume":   {DataDir: `\\server\share\cpa-manager-plus\data`},
-		} {
-			if got := cfg.TrustedSupervisorRoots(); len(got) != 0 {
-				t.Fatalf("windows %s roots = %v, want fail-closed empty slice", name, got)
-			}
+		if got := (Config{}).TrustedSupervisorRoots(); len(got) != 0 {
+			t.Fatalf("windows empty roots = %v, want empty", got)
+		}
+		if got := (Config{DataDir: `C:\ProgramData\cpa-manager-plus\data`}).TrustedSupervisorRoots(); len(got) != 1 || got[0] != "C:/ProgramData/cpa-manager-plus/data/runtime/supervisor" {
+			t.Fatalf("windows TrustedSupervisorRoots() = %v", got)
 		}
 		customRoot := t.TempDir()
 		t.Setenv("USAGE_DATA_DIR", filepath.Join(customRoot, "data"))
 		t.Setenv("CPAMP_RUNTIME_DATA_DIR", filepath.Join(customRoot, "rt-data"))
-		t.Setenv("CPAMP_RUNTIME_JOURNAL_PATH", filepath.Join(customRoot, "custom-sup", "operations.sqlite"))
 		loaded, err := LoadWithoutCreatingDefault()
 		if err != nil {
 			t.Fatalf("LoadWithoutCreatingDefault() error = %v", err)
 		}
-		if got := loaded.TrustedSupervisorRoots(); len(got) != 0 {
-			t.Fatalf("windows env-configured roots = %v, want fail-closed empty slice", got)
+		wantRT := cleanCanonicalPathForOS(filepath.Join(customRoot, "rt-data"), "windows") + "/supervisor"
+		if got := loaded.TrustedSupervisorRoots(); len(got) != 1 || got[0] != wantRT {
+			t.Fatalf("windows CPAMP_RUNTIME_DATA_DIR roots = %v, want [%s]", got, wantRT)
+		}
+		t.Setenv("CPAMP_RUNTIME_JOURNAL_PATH", filepath.Join(customRoot, "custom-sup", "operations.sqlite"))
+		loadedJournal, err := LoadWithoutCreatingDefault()
+		if err != nil {
+			t.Fatalf("LoadWithoutCreatingDefault() error = %v", err)
+		}
+		wantSup := cleanCanonicalPathForOS(filepath.Join(customRoot, "custom-sup"), "windows")
+		if got := loadedJournal.TrustedSupervisorRoots(); len(got) != 1 || got[0] != wantSup {
+			t.Fatalf("windows CPAMP_RUNTIME_JOURNAL_PATH roots = %v, want [%s]", got, wantSup)
 		}
 		return
 	}
-
 	if got := (Config{}).TrustedSupervisorRoots(); len(got) != 2 || got[0] != "/data/runtime/supervisor" || got[1] != "/runtime/supervisor" {
 		t.Fatalf("empty DataDir roots = %v, want container defaults", got)
 	}
@@ -625,6 +661,35 @@ func TestCPAMPEnvPrecedenceAndLegacyFallback(t *testing.T) {
 	if cfg.AdminKey != "primary-admin-inline" || cfg.DataKey != "primary-data-inline" {
 		t.Fatalf("unexpected primary inline secrets: admin=%q data=%q", cfg.AdminKey, cfg.DataKey)
 	}
+
+	// 4. CPAMP_GATEWAY_URL provides the supervised gateway fallback when CPA_UPSTREAM_URL is unset,
+	// and explicit CPA_UPSTREAM_URL overrides both CPAMP_GATEWAY_URL and config file values.
+	if err := os.WriteFile(primaryCfgPath, []byte(`{"httpAddr":"127.0.0.1:19102","cpaUpstreamUrl":"http://file-gateway.local:8317"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = LoadWithoutCreatingDefault()
+	if err != nil {
+		t.Fatalf("config file upstream LoadWithoutCreatingDefault() error = %v", err)
+	}
+	if cfg.CPAUpstreamURL != "http://file-gateway.local:8317" {
+		t.Fatalf("unexpected file upstream fallback: %q", cfg.CPAUpstreamURL)
+	}
+	t.Setenv("CPAMP_GATEWAY_URL", "http://127.0.0.1:28521")
+	cfg, err = LoadWithoutCreatingDefault()
+	if err != nil {
+		t.Fatalf("gateway env fallback LoadWithoutCreatingDefault() error = %v", err)
+	}
+	if cfg.CPAUpstreamURL != "http://127.0.0.1:28521" {
+		t.Fatalf("unexpected CPAMP_GATEWAY_URL fallback: %q", cfg.CPAUpstreamURL)
+	}
+	t.Setenv("CPA_UPSTREAM_URL", "http://127.0.0.1:29521")
+	cfg, err = LoadWithoutCreatingDefault()
+	if err != nil {
+		t.Fatalf("explicit upstream override LoadWithoutCreatingDefault() error = %v", err)
+	}
+	if cfg.CPAUpstreamURL != "http://127.0.0.1:29521" {
+		t.Fatalf("unexpected explicit CPA_UPSTREAM_URL override: %q", cfg.CPAUpstreamURL)
+	}
 }
 
 func clearConfigEnv(t *testing.T) {
@@ -636,6 +701,7 @@ func clearConfigEnv(t *testing.T) {
 		"USAGE_DATA_DIR",
 		"USAGE_DB_PATH",
 		"CPA_UPSTREAM_URL",
+		"CPAMP_GATEWAY_URL",
 		"CPA_MANAGEMENT_KEY",
 		"CPA_MANAGEMENT_KEY_FILE",
 		"CPAMP_ADMIN_KEY",
@@ -926,6 +992,38 @@ func TestLoadDataDirEnvPrecedence(t *testing.T) {
 		}
 		if wantDB := filepath.Join(wantDir, "usage.sqlite"); cfg.DBPath != wantDB {
 			t.Fatalf("cfg.DBPath = %q, want %q", cfg.DBPath, wantDB)
+		}
+	})
+}
+
+func TestLoadBackfillReaderSocketFromEnv(t *testing.T) {
+	configDir := t.TempDir()
+	configPath := filepath.Join(configDir, "config.json")
+	if err := os.WriteFile(configPath, []byte(`{}`), 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+
+	t.Run("unset leaves BackfillReaderSocket empty", func(t *testing.T) {
+		t.Setenv("CPAMP_CONFIG", configPath)
+		t.Setenv("CPAMP_BACKFILL_READER_SOCKET", "")
+		cfg, err := LoadWithoutCreatingDefault()
+		if err != nil {
+			t.Fatalf("LoadWithoutCreatingDefault: %v", err)
+		}
+		if cfg.BackfillReaderSocket != "" {
+			t.Fatalf("BackfillReaderSocket = %q, want empty", cfg.BackfillReaderSocket)
+		}
+	})
+
+	t.Run("trims CPAMP_BACKFILL_READER_SOCKET", func(t *testing.T) {
+		t.Setenv("CPAMP_CONFIG", configPath)
+		t.Setenv("CPAMP_BACKFILL_READER_SOCKET", "  /run/cpamp-backfill/reader.sock  ")
+		cfg, err := LoadWithoutCreatingDefault()
+		if err != nil {
+			t.Fatalf("LoadWithoutCreatingDefault: %v", err)
+		}
+		if cfg.BackfillReaderSocket != "/run/cpamp-backfill/reader.sock" {
+			t.Fatalf("BackfillReaderSocket = %q, want /run/cpamp-backfill/reader.sock", cfg.BackfillReaderSocket)
 		}
 	})
 }

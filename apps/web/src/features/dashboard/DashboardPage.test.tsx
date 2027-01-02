@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { loadMonitoringMetaPayload } from '@/entities/monitoring';
 import { DashboardPage } from './DashboardPage';
 
 const mocks = vi.hoisted(() => ({
@@ -169,15 +170,19 @@ vi.mock('@/services/api/usageService', () => ({
   },
 }));
 
-vi.mock('@/features/monitoring/services/monitoringMetaService', () => ({
-  loadMonitoringMetaPayload: vi.fn(async () => ({
-    authFiles: [],
-    authFilesLoaded: true,
-    channels: [],
-    channelsLoaded: true,
-    error: '',
-  })),
-}));
+vi.mock('@/entities/monitoring', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/entities/monitoring')>();
+  return {
+    ...actual,
+    loadMonitoringMetaPayload: vi.fn(async () => ({
+      authFiles: [],
+      authFilesLoaded: true,
+      channels: [],
+      channelsLoaded: true,
+      error: '',
+    })),
+  };
+});
 vi.stubGlobal('window', {
   setInterval: () => 0,
   clearInterval: () => undefined,
@@ -253,6 +258,23 @@ afterEach(async () => {
 });
 
 describe('DashboardPage P0 + P1 Plan A', () => {
+  it('reports a channel-only failure without discarding valid provider statistics', async () => {
+    vi.mocked(loadMonitoringMetaPayload).mockResolvedValueOnce({
+      authFiles: [],
+      authFilesLoaded: true,
+      channels: [],
+      channelsLoaded: false,
+      error: 'notification.channels_unavailable',
+    });
+    await act(async () => {
+      renderer = create(<DashboardPage />);
+    });
+    const text = textOf(renderer!.root);
+    expect(text).toContain('notification.channels_unavailable');
+    expect(text).not.toContain('notification.refresh_failed');
+    expect(text).toContain('Gemini 2 · Codex 1 · Claude 3');
+  });
+
   it('hides proxy API Base in Full Web header, fixes shortcut links, and renders readable provider breakdown', async () => {
     await act(async () => {
       renderer = create(<DashboardPage />);

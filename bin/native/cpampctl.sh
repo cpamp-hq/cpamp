@@ -136,11 +136,13 @@ Usage: $(basename "$0") <command> [args...]
 Commands:
   install [opts]         Install systemd unit and initialize v2 native directories
   upgrade [opts]         Atomically upgrade an existing v2 native installation
+  recover-slot [opts]    Recover an unfinished slot transaction while stopped
   migrate-from-v1 [opts] Migrate a stopped 1.x Native installation to v2 Native
   start [args...]        Start cpamp in the background
   stop                   Stop the background process(es)
   restart                Restart the background process(es)
   status                 Show process status
+  access show [opts]     Show saved management/inference access prefixes
   logs [lines|-f|--follow]
                          Print recent logs, or follow with -f/--follow
 
@@ -148,6 +150,7 @@ install options:
   --unit-dir DIR        systemd unit directory, default: /etc/systemd/system
   --service-name NAME   Unit name, default: cpamp.service
   --home DIR            Installation root, default: ${home_dir}
+  --http-addr ADDR      Public ingress listen address (writes unit and cpamp.env HTTP_ADDR)
   --refresh             Rewrite the unit file and daemon-reload without enabling
   --start               Start the service after installing or refreshing
   --no-systemctl        Write the unit without daemon-reload/enable/start
@@ -159,16 +162,30 @@ upgrade options:
   --no-systemctl        Skip systemctl stop/daemon-reload/start
   --no-restart          Do not restart the service after upgrading
 
+recover-slot options:
+  --home DIR            Installation root, default: ${home_dir}
+  --confirm-stopped     Confirm the service and its processes are stopped (required)
+  --service-name NAME   Unit name to check, default: cpamp.service
+  --launcher ABS_PATH   Trusted compatible launcher, default: HOME/bin/cpamp-launcher
+  Runtime paths from HOME/cpamp.env and the caller environment are preserved.
+  Export matching settings from custom systemd Environment/EnvironmentFile
+  directives and drop-ins before recovery; they are not discovered here.
+
 migrate-from-v1 options:
   --from-home DIR       1.x Native installation root, default: /opt/cpa-manager-plus
   --from-service NAME   1.x systemd unit name, default: cpa-manager-plus.service
   --from-data-dir DIR   1.x data directory (auto-detected if omitted)
   --from-cpa-dir DIR    1.x managed CPA directory with config.yaml (auto-detected if present)
-  --source-version VER  1.x source release version, default: v1.14.10
+  --from-cpa-version VER
+                        Confirmed 1.x CPA v8 release (alias: --cpa-version; required for unversioned config.yaml)
+  --from-cpa-service NAME
+                        1.x CPA systemd unit to stop/disable on migration and restore on rollback
+  --source-version VER  Optional 1.x source release version (source schema is qualified if omitted)
   --home DIR            Target v2 installation root, default: /opt/cpamp
   --state-dir DIR       Upgrade state directory, default: /var/lib/cpamp-v2-upgrade
   --scratch-dir DIR     Optional isolated scratch directory for upgrade staging
   --public-origin URL   Public HTTP(S) origin written as CPAMP_PUBLIC_ORIGIN in cpamp.env
+  --http-addr ADDR      Public ingress listen address (default: 0.0.0.0:18317; persisted in unit and cpamp.env)
   --user NAME           Service account (must match install root default if given)
   --group NAME          Service group (must match install root default if given)
   --unit-dir DIR        systemd unit directory, default: /etc/systemd/system
@@ -176,6 +193,11 @@ migrate-from-v1 options:
   --no-systemctl        Skip systemctl stop/disable/enable/start calls
   --confirm             Execute the migration (without this flag, prints read-only plan)
   --rollback            Stop/disable v2 and restore/start the recorded 1.x service
+
+access show options:
+  --home DIR            Installation root, default: ${home_dir}
+  --service-name NAME   Unit name, default: cpamp.service
+  --unit-dir DIR        systemd unit directory, default: /etc/systemd/system
 
 install creates the dedicated unprivileged CPA identity (CPAMP_CPA_USER,
 default cpamp-cpa) when absent, sets the Docker-equivalent ownership layout,
@@ -1533,6 +1555,502 @@ _parse_env_file_kv() {
 
     "${callback_fn}" "${key}" "${parsed_val}"
   done <"${env_file}"
+}
+
+_env_lookup_key=""
+_env_lookup_val=""
+_capture_env_lookup_val() {
+  if [ "$1" = "${_env_lookup_key}" ]; then
+    _env_lookup_val="$2"
+  fi
+}
+
+_read_env_file_key() {
+  local env_path="$1"
+  local target_key="$2"
+
+  if [ ! -e "${env_path}" ] && [ ! -L "${env_path}" ]; then
+    return 0
+  fi
+  if [ -L "${env_path}" ]; then
+    echo "Refusing symlinked cpamp.env file: ${env_path}" >&2
+    return 1
+  fi
+  if [ ! -f "${env_path}" ]; then
+    echo "Refusing non-regular cpamp.env path: ${env_path}" >&2
+    return 1
+  fi
+  if [ ! -r "${env_path}" ]; then
+    echo "Permission denied reading ${env_path}; re-run with sudo or adjust permissions." >&2
+    return 1
+  fi
+
+  _env_lookup_key="${target_key}"
+  _env_lookup_val=""
+  _parse_env_file_kv "${env_path}" "_capture_env_lookup_val"
+  if [ -n "${_env_lookup_val}" ]; then
+    printf '%s\n' "${_env_lookup_val}"
+  fi
+}
+
+_upsert_cpamp_env_kv() {
+  local env_path="$1"
+  local target_key="$2"
+  local target_val="$3"
+  local tmp_file="${env_path}.tmp.$$"
+  local raw_line trimmed replaced=0 copy_failed=0
+
+  if ! [[ "${target_key}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+    echo "Invalid environment key name: ${target_key}" >&2
+    exit 1
+  fi
+  require_safe_unit_value "${target_key}" "${target_val}"
+
+  if [ -L "${env_path}" ]; then
+    echo "Refusing symlinked cpamp.env file: ${env_path}" >&2
+    exit 1
+  fi
+  if [ -e "${env_path}" ] && [ ! -f "${env_path}" ]; then
+    echo "Refusing non-regular cpamp.env path: ${env_path}" >&2
+    exit 1
+  fi
+  if [ -e "${env_path}" ] && [ ! -r "${env_path}" ]; then
+    echo "Permission denied reading ${env_path}; re-run with sudo or adjust permissions." >&2
+    exit 1
+  fi
+  if [ -L "${tmp_file}" ]; then
+    echo "Refusing symlinked temporary cpamp.env file: ${tmp_file}" >&2
+    exit 1
+  fi
+  if [ -e "${tmp_file}" ] && [ ! -f "${tmp_file}" ]; then
+    echo "Refusing non-regular temporary cpamp.env path: ${tmp_file}" >&2
+    exit 1
+  fi
+
+  if ! : >"${tmp_file}"; then
+    rm -f "${tmp_file}" 2>/dev/null || true
+    exit 1
+  fi
+  if [ -f "${env_path}" ]; then
+    if ! {
+      while IFS= read -r raw_line || [ -n "${raw_line}" ]; do
+        raw_line="${raw_line%$'\r'}"
+        trimmed="${raw_line#"${raw_line%%[![:space:]]*}"}"
+        if [[ "${trimmed}" =~ ^(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] &&
+          [ "${BASH_REMATCH[2]}" = "${target_key}" ]; then
+          if [ "${replaced}" -eq 0 ]; then
+            printf '%s=%s\n' "${target_key}" "${target_val}" >>"${tmp_file}" || { copy_failed=1; break; }
+            replaced=1
+          fi
+          continue
+        fi
+        printf '%s\n' "${raw_line}" >>"${tmp_file}" || { copy_failed=1; break; }
+      done <"${env_path}"
+    }; then
+      copy_failed=1
+    fi
+  fi
+  if [ "${copy_failed}" -eq 0 ] && [ "${replaced}" -eq 0 ]; then
+    printf '%s=%s\n' "${target_key}" "${target_val}" >>"${tmp_file}" || copy_failed=1
+  fi
+  if [ "${copy_failed}" -ne 0 ]; then
+    rm -f "${tmp_file}" 2>/dev/null || true
+    exit 1
+  fi
+  chmod 0600 "${tmp_file}" || {
+    rm -f "${tmp_file}" 2>/dev/null || true
+    exit 1
+  }
+  if [ "$(id -u)" -eq 0 ]; then
+    chown -h 0:0 "${tmp_file}" 2>/dev/null || true
+  fi
+  mv -f "${tmp_file}" "${env_path}" || {
+    rm -f "${tmp_file}" 2>/dev/null || true
+    exit 1
+  }
+  chmod 0600 "${env_path}"
+}
+
+_read_unit_env_kv() {
+  local unit_file="$1"
+  local callback_fn="$2"
+  local in_service=0 raw_line trimmed_line env_rhs token_kv k v
+
+  while IFS= read -r raw_line || [ -n "${raw_line}" ]; do
+    raw_line="${raw_line%$'\r'}"
+    trimmed_line="${raw_line#"${raw_line%%[![:space:]]*}"}"
+    trimmed_line="${trimmed_line%"${trimmed_line##*[![:space:]]}"}"
+    case "${trimmed_line}" in
+      '' | '#'* | ';'*) continue ;;
+      '[Service]') in_service=1; continue ;;
+      '['*']') in_service=0; continue ;;
+    esac
+    [ "${in_service}" -eq 1 ] || continue
+    if [[ "${trimmed_line}" =~ ^Environment[[:space:]]*=(.*)$ ]]; then
+      env_rhs="${BASH_REMATCH[1]}"
+      while true; do
+        env_rhs="${env_rhs#"${env_rhs%%[![:space:]]*}"}"
+        [ -n "${env_rhs}" ] || break
+        if [[ "${env_rhs}" == \"* ]]; then
+          env_rhs="${env_rhs:1}"
+          if [[ "${env_rhs}" == *\"* ]]; then
+            token_kv="${env_rhs%%\"*}"
+            env_rhs="${env_rhs#*\"}"
+          else
+            token_kv="${env_rhs}"
+            env_rhs=""
+          fi
+        elif [[ "${env_rhs}" == \'* ]]; then
+          env_rhs="${env_rhs:1}"
+          if [[ "${env_rhs}" == *\'* ]]; then
+            token_kv="${env_rhs%%\'*}"
+            env_rhs="${env_rhs#*\'}"
+          else
+            token_kv="${env_rhs}"
+            env_rhs=""
+          fi
+        else
+          token_kv="${env_rhs%%[[:space:]]*}"
+          if [ "${token_kv}" = "${env_rhs}" ]; then
+            env_rhs=""
+          else
+            env_rhs="${env_rhs#*[[:space:]]}"
+          fi
+        fi
+        case "${token_kv}" in
+          *=*)
+            k="${token_kv%%=*}"
+            v="${token_kv#*=}"
+            "${callback_fn}" "${k}" "${v}"
+            ;;
+        esac
+      done
+    fi
+  done <"${unit_file}"
+}
+
+_acc_unit_USAGE_DB_PATH=""
+_acc_unit_CPAMP_HOME=""
+_acc_unit_USAGE_DATA_DIR=""
+_acc_unit_CPAMP_DATA_DIR=""
+_acc_unit_CPAMP_INGRESS_CONTROL_ADDR=""
+_acc_unit_CPAMP_INGRESS_CONTROL_URL=""
+_acc_file_USAGE_DB_PATH=""
+_acc_file_USAGE_DATA_DIR=""
+_acc_file_CPAMP_DATA_DIR=""
+_acc_file_CPAMP_PUBLIC_ORIGIN=""
+_acc_file_CPAMP_INGRESS_CONTROL_ADDR=""
+_acc_file_CPAMP_INGRESS_CONTROL_URL=""
+_acc_file_CPAMP_INGRESS_CONTROL_TOKEN=""
+
+_access_capture_unit_env() {
+  case "$1" in
+    CPAMP_HOME) _acc_unit_CPAMP_HOME="$2" ;;
+    USAGE_DB_PATH) _acc_unit_USAGE_DB_PATH="$2" ;;
+    USAGE_DATA_DIR) _acc_unit_USAGE_DATA_DIR="$2" ;;
+    CPAMP_DATA_DIR) _acc_unit_CPAMP_DATA_DIR="$2" ;;
+    CPAMP_INGRESS_CONTROL_ADDR) _acc_unit_CPAMP_INGRESS_CONTROL_ADDR="$2" ;;
+    CPAMP_INGRESS_CONTROL_URL) _acc_unit_CPAMP_INGRESS_CONTROL_URL="$2" ;;
+  esac
+  return 0
+}
+
+_access_capture_file_env() {
+  case "$1" in
+    USAGE_DB_PATH) _acc_file_USAGE_DB_PATH="$2" ;;
+    USAGE_DATA_DIR) _acc_file_USAGE_DATA_DIR="$2" ;;
+    CPAMP_DATA_DIR) _acc_file_CPAMP_DATA_DIR="$2" ;;
+    CPAMP_PUBLIC_ORIGIN) _acc_file_CPAMP_PUBLIC_ORIGIN="$2" ;;
+    CPAMP_INGRESS_CONTROL_ADDR) _acc_file_CPAMP_INGRESS_CONTROL_ADDR="$2" ;;
+    CPAMP_INGRESS_CONTROL_URL) _acc_file_CPAMP_INGRESS_CONTROL_URL="$2" ;;
+    CPAMP_INGRESS_CONTROL_TOKEN) _acc_file_CPAMP_INGRESS_CONTROL_TOKEN="$2" ;;
+  esac
+  return 0
+}
+
+_normalize_ingress_control_url() {
+  local raw="$1"
+  local trimmed scheme rest lower_scheme
+
+  trimmed="${raw#"${raw%%[![:space:]]*}"}"
+  trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+  if [[ "${trimmed}" =~ ^([hH][tT][tT][pP][sS]?)://(.*)$ ]]; then
+    scheme="${BASH_REMATCH[1]}"
+    rest="${BASH_REMATCH[2]}"
+    lower_scheme="$(printf '%s' "${scheme}" | tr '[:upper:]' '[:lower:]')"
+    printf '%s://%s\n' "${lower_scheme}" "${rest}"
+    return 0
+  fi
+  printf 'http://%s\n' "${trimmed}"
+}
+
+access_app() {
+  if [ "$#" -eq 0 ]; then
+    echo "Usage: $(basename "$0") access show [opts...]" >&2
+    exit 1
+  fi
+  case "$1" in
+    -h | --help)
+      usage
+      return 0
+      ;;
+    show)
+      shift
+      ;;
+    *)
+      echo "Unknown access subcommand: $1 (supported: show)" >&2
+      exit 1
+      ;;
+  esac
+
+  local target_home="${home_dir}"
+  local service_name="${CPAMP_SERVICE_NAME:-cpamp.service}"
+  local unit_dir="${CPAMP_SYSTEMD_DIR:-/etc/systemd/system}"
+  local service_name_explicit=0
+  local unit_dir_explicit=0
+  local opt_val=""
+  local passthrough_args=()
+
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -h | --help)
+        usage
+        return 0
+        ;;
+      --home)
+        [ "$#" -ge 2 ] || { echo "Missing value for --home" >&2; exit 1; }
+        [ -n "$2" ] || { echo "Missing value for --home" >&2; exit 1; }
+        target_home="$(resolve_path "$2")"
+        shift 2
+        ;;
+      --home=*)
+        opt_val="${1#--home=}"
+        [ -n "${opt_val}" ] || { echo "Missing value for --home" >&2; exit 1; }
+        target_home="$(resolve_path "${opt_val}")"
+        shift
+        ;;
+      --service-name)
+        [ "$#" -ge 2 ] || { echo "Missing value for --service-name" >&2; exit 1; }
+        [ -n "$2" ] || { echo "Missing value for --service-name" >&2; exit 1; }
+        service_name="$2"
+        service_name_explicit=1
+        shift 2
+        ;;
+      --service-name=*)
+        opt_val="${1#--service-name=}"
+        [ -n "${opt_val}" ] || { echo "Missing value for --service-name" >&2; exit 1; }
+        service_name="${opt_val}"
+        service_name_explicit=1
+        shift
+        ;;
+      --unit-dir)
+        [ "$#" -ge 2 ] || { echo "Missing value for --unit-dir" >&2; exit 1; }
+        [ -n "$2" ] || { echo "Missing value for --unit-dir" >&2; exit 1; }
+        unit_dir="$2"
+        unit_dir_explicit=1
+        shift 2
+        ;;
+      --unit-dir=*)
+        opt_val="${1#--unit-dir=}"
+        [ -n "${opt_val}" ] || { echo "Missing value for --unit-dir" >&2; exit 1; }
+        unit_dir="${opt_val}"
+        unit_dir_explicit=1
+        shift
+        ;;
+      --)
+        shift
+        while [ "$#" -gt 0 ]; do
+          passthrough_args+=("$1")
+          shift
+        done
+        break
+        ;;
+      *)
+        passthrough_args+=("$1")
+        shift
+        ;;
+    esac
+  done
+
+  case "${service_name}" in
+    *.service) ;;
+    *) service_name="${service_name}.service" ;;
+  esac
+  require_install_service_name "${service_name}"
+  while [ "${unit_dir}" != "/" ] && [ "${unit_dir%/}" != "${unit_dir}" ]; do
+    unit_dir="${unit_dir%/}"
+  done
+
+  local cpamp_bin="${CPAMP_MANAGER_BIN:-${CPAMP_BIN:-${target_home}/bin/cpamp}}"
+  if [ -z "${cpamp_bin}" ] || [ -L "${cpamp_bin}" ] || [ ! -f "${cpamp_bin}" ] || [ ! -x "${cpamp_bin}" ]; then
+    echo "Missing executable cpamp binary: ${cpamp_bin}" >&2
+    exit 1
+  fi
+
+  _acc_unit_USAGE_DB_PATH=""
+  _acc_unit_CPAMP_HOME=""
+  _acc_unit_USAGE_DATA_DIR=""
+  _acc_unit_CPAMP_DATA_DIR=""
+  _acc_unit_CPAMP_INGRESS_CONTROL_ADDR=""
+  _acc_unit_CPAMP_INGRESS_CONTROL_URL=""
+  _acc_file_USAGE_DB_PATH=""
+  _acc_file_USAGE_DATA_DIR=""
+  _acc_file_CPAMP_DATA_DIR=""
+  _acc_file_CPAMP_PUBLIC_ORIGIN=""
+  _acc_file_CPAMP_INGRESS_CONTROL_ADDR=""
+  _acc_file_CPAMP_INGRESS_CONTROL_URL=""
+  _acc_file_CPAMP_INGRESS_CONTROL_TOKEN=""
+
+  local unit_path="${unit_dir}/${service_name}"
+  if [ ! -L "${unit_path}" ] && [ -f "${unit_path}" ] && [ -r "${unit_path}" ]; then
+    _read_unit_env_kv "${unit_path}" "_access_capture_unit_env"
+  fi
+  local unit_home_trimmed="" canon_unit_home="" canon_target_home=""
+  if [ "${service_name_explicit}" -eq 0 ] && [ "${unit_dir_explicit}" -eq 0 ] && [ -n "${_acc_unit_CPAMP_HOME}" ]; then
+    unit_home_trimmed="$(_trim_ws "${_acc_unit_CPAMP_HOME}")"
+    if [ -n "${unit_home_trimmed}" ]; then
+      canon_unit_home="$(resolve_path "${unit_home_trimmed}")"
+      while [ "${canon_unit_home}" != "/" ] && [ "${canon_unit_home%/}" != "${canon_unit_home}" ]; do
+        canon_unit_home="${canon_unit_home%/}"
+      done
+      canon_target_home="$(resolve_path "${target_home}")"
+      while [ "${canon_target_home}" != "/" ] && [ "${canon_target_home%/}" != "${canon_target_home}" ]; do
+        canon_target_home="${canon_target_home%/}"
+      done
+      if [ "${canon_unit_home}" != "${canon_target_home}" ]; then
+        _acc_unit_CPAMP_HOME=""
+        _acc_unit_USAGE_DB_PATH=""
+        _acc_unit_USAGE_DATA_DIR=""
+        _acc_unit_CPAMP_DATA_DIR=""
+        _acc_unit_CPAMP_INGRESS_CONTROL_ADDR=""
+        _acc_unit_CPAMP_INGRESS_CONTROL_URL=""
+      fi
+    fi
+  fi
+
+  local env_file="${target_home}/cpamp.env"
+  if [ -L "${env_file}" ]; then
+    echo "Refusing symlinked cpamp.env file: ${env_file}" >&2
+    exit 1
+  fi
+  if [ -e "${env_file}" ]; then
+    if [ ! -f "${env_file}" ]; then
+      echo "Refusing non-regular cpamp.env path: ${env_file}" >&2
+      exit 1
+    fi
+    if [ ! -r "${env_file}" ]; then
+      echo "Permission denied reading ${env_file}; re-run with sudo so cpampctl access show can read instance settings." >&2
+      exit 1
+    fi
+    _parse_env_file_kv "${env_file}" "_access_capture_file_env"
+  fi
+
+  local caller_data_dir="" env_data_dir="" unit_data_dir=""
+  if [ -n "${USAGE_DATA_DIR:-}" ]; then
+    caller_data_dir="${USAGE_DATA_DIR}"
+  elif [ -n "${CPAMP_DATA_DIR:-}" ]; then
+    caller_data_dir="${CPAMP_DATA_DIR}"
+  fi
+  if [ -n "${_acc_file_USAGE_DATA_DIR}" ]; then
+    env_data_dir="${_acc_file_USAGE_DATA_DIR}"
+  elif [ -n "${_acc_file_CPAMP_DATA_DIR}" ]; then
+    env_data_dir="${_acc_file_CPAMP_DATA_DIR}"
+  fi
+  if [ -n "${_acc_unit_USAGE_DATA_DIR}" ]; then
+    unit_data_dir="${_acc_unit_USAGE_DATA_DIR}"
+  elif [ -n "${_acc_unit_CPAMP_DATA_DIR}" ]; then
+    unit_data_dir="${_acc_unit_CPAMP_DATA_DIR}"
+  fi
+
+  local resolved_data_dir=""
+  if [ -n "${caller_data_dir}" ]; then
+    resolved_data_dir="${caller_data_dir}"
+  elif [ -n "${env_data_dir}" ]; then
+    resolved_data_dir="${env_data_dir}"
+  elif [ -n "${unit_data_dir}" ]; then
+    resolved_data_dir="${unit_data_dir}"
+  else
+    resolved_data_dir="${target_home%/}/data"
+  fi
+
+  local resolved_db_path=""
+  if [ -n "${USAGE_DB_PATH:-}" ]; then
+    resolved_db_path="${USAGE_DB_PATH}"
+  elif [ -n "${caller_data_dir}" ]; then
+    resolved_db_path="${caller_data_dir%/}/usage.sqlite"
+  elif [ -n "${_acc_file_USAGE_DB_PATH}" ]; then
+    resolved_db_path="${_acc_file_USAGE_DB_PATH}"
+  elif [ -n "${env_data_dir}" ]; then
+    resolved_db_path="${env_data_dir%/}/usage.sqlite"
+  elif [ -n "${_acc_unit_USAGE_DB_PATH}" ]; then
+    resolved_db_path="${_acc_unit_USAGE_DB_PATH}"
+  elif [ -n "${unit_data_dir}" ]; then
+    resolved_db_path="${unit_data_dir%/}/usage.sqlite"
+  else
+    resolved_db_path="${target_home%/}/data/usage.sqlite"
+  fi
+
+  local caller_control_url="" caller_control_addr=""
+  local env_control_url="" env_control_addr=""
+  local unit_control_url="" unit_control_addr=""
+  caller_control_url="$(_trim_ws "${CPAMP_INGRESS_CONTROL_URL:-}")"
+  caller_control_addr="$(_trim_ws "${CPAMP_INGRESS_CONTROL_ADDR:-}")"
+  env_control_url="$(_trim_ws "${_acc_file_CPAMP_INGRESS_CONTROL_URL}")"
+  env_control_addr="$(_trim_ws "${_acc_file_CPAMP_INGRESS_CONTROL_ADDR}")"
+  unit_control_url="$(_trim_ws "${_acc_unit_CPAMP_INGRESS_CONTROL_URL}")"
+  unit_control_addr="$(_trim_ws "${_acc_unit_CPAMP_INGRESS_CONTROL_ADDR}")"
+
+  local resolved_public_origin="${CPAMP_PUBLIC_ORIGIN:-"${_acc_file_CPAMP_PUBLIC_ORIGIN}"}"
+  local resolved_control_addr="${caller_control_addr:-"${env_control_addr:-"${unit_control_addr}"}"}"
+  local control_target_configured=0
+  local resolved_control_url=""
+  if [ -n "${caller_control_url}" ]; then
+    resolved_control_url="${caller_control_url}"
+    control_target_configured=1
+  elif [ -n "${caller_control_addr}" ]; then
+    resolved_control_url="$(_normalize_ingress_control_url "${caller_control_addr}")"
+    control_target_configured=1
+  elif [ -n "${env_control_url}" ]; then
+    resolved_control_url="${env_control_url}"
+    control_target_configured=1
+  elif [ -n "${env_control_addr}" ]; then
+    resolved_control_url="$(_normalize_ingress_control_url "${env_control_addr}")"
+    control_target_configured=1
+  elif [ -n "${unit_control_url}" ]; then
+    resolved_control_url="${unit_control_url}"
+    control_target_configured=1
+  elif [ -n "${unit_control_addr}" ]; then
+    resolved_control_url="$(_normalize_ingress_control_url "${unit_control_addr}")"
+    control_target_configured=1
+  else
+    resolved_control_url="http://127.0.0.1:18320"
+  fi
+  local resolved_control_token=""
+  if [ "${control_target_configured}" -eq 1 ]; then
+    resolved_control_token="${CPAMP_INGRESS_CONTROL_TOKEN:-"${_acc_file_CPAMP_INGRESS_CONTROL_TOKEN}"}"
+  elif [ -n "${_acc_file_CPAMP_INGRESS_CONTROL_TOKEN}" ]; then
+    resolved_control_token="${_acc_file_CPAMP_INGRESS_CONTROL_TOKEN}"
+  fi
+
+  export CPAMP_HOME="${target_home}"
+  export USAGE_DATA_DIR="${resolved_data_dir}"
+  export USAGE_DB_PATH="${resolved_db_path}"
+  export CPAMP_INGRESS_CONTROL_URL="${resolved_control_url}"
+  if [ -n "${resolved_control_addr}" ]; then
+    export CPAMP_INGRESS_CONTROL_ADDR="${resolved_control_addr}"
+  else
+    unset CPAMP_INGRESS_CONTROL_ADDR
+  fi
+  if [ -n "${resolved_public_origin}" ]; then
+    export CPAMP_PUBLIC_ORIGIN="${resolved_public_origin}"
+  fi
+  if [ -n "${resolved_control_token}" ]; then
+    export CPAMP_INGRESS_CONTROL_TOKEN="${resolved_control_token}"
+  else
+    unset CPAMP_INGRESS_CONTROL_TOKEN
+  fi
+
+  exec "${cpamp_bin}" access show ${passthrough_args[@]+"${passthrough_args[@]}"}
 }
 
 _stop_env_drain_raw=""
@@ -2908,6 +3426,8 @@ install_service() {
   local refresh_only="0"
   local start_after_install="0"
   local omit_install_section="0"
+  local opt_http_addr=""
+  local opt_http_addr_set=0
 
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -2924,6 +3444,12 @@ install_service() {
       --home)
         [ "$#" -ge 2 ] || { echo "Missing value for --home" >&2; exit 1; }
         target_home="$(resolve_path "$2")"
+        shift 2
+        ;;
+      --http-addr)
+        [ "$#" -ge 2 ] || { echo "Missing value for --http-addr" >&2; exit 1; }
+        opt_http_addr="$2"
+        opt_http_addr_set=1
         shift 2
         ;;
       --user | --group)
@@ -2960,6 +3486,9 @@ install_service() {
   if [ "${omit_install_section}" = "1" ] && [ "${refresh_only}" != "1" ]; then
     echo "install --omit-install-section is only supported with --refresh" >&2
     exit 1
+  fi
+  if [ "${opt_http_addr_set}" -eq 1 ]; then
+    require_unit_address "public ingress" "${opt_http_addr}" "false"
   fi
   case "${service_name}" in
     *.service) ;;
@@ -3203,7 +3732,40 @@ install_service() {
   fi
   mkdir -p "${unit_dir}"
 
-  local public_http_addr="${HTTP_ADDR:-"${CPAMP_INGRESS_ADDR:-0.0.0.0:18317}"}"
+  local target_env_file="${target_home}/cpamp.env"
+  local env_file_http_addr=""
+  local public_http_addr=""
+  if [ "${opt_http_addr_set}" -eq 1 ]; then
+    if [ -L "${target_env_file}" ]; then
+      echo "Refusing symlinked cpamp.env file: ${target_env_file}" >&2
+      exit 1
+    fi
+    if [ -e "${target_env_file}" ] && [ ! -f "${target_env_file}" ]; then
+      echo "Refusing non-regular cpamp.env path: ${target_env_file}" >&2
+      exit 1
+    fi
+    if [ -e "${target_env_file}" ] && [ ! -r "${target_env_file}" ]; then
+      echo "Permission denied reading ${target_env_file}; re-run with sudo or adjust permissions." >&2
+      exit 1
+    fi
+    public_http_addr="${opt_http_addr}"
+  else
+    env_file_http_addr="$(_read_env_file_key "${target_env_file}" "HTTP_ADDR")" || exit 1
+    if [ "${refresh_only}" = "1" ] && [ "${CPAMP_INTERNAL_UNIT_REFRESH:-0}" = "1" ] && [ -n "${env_file_http_addr}" ]; then
+      public_http_addr="${env_file_http_addr}"
+    elif [ -z "${HTTP_ADDR:-}" ] && [ -z "${CPAMP_INGRESS_ADDR:-}" ]; then
+      if [ -n "${env_file_http_addr}" ]; then
+        public_http_addr="${env_file_http_addr}"
+      else
+        public_http_addr="0.0.0.0:18317"
+      fi
+    else
+      public_http_addr="${HTTP_ADDR:-"${CPAMP_INGRESS_ADDR:-0.0.0.0:18317}"}"
+      if [ -n "${env_file_http_addr}" ] && [ "${public_http_addr}" != "${env_file_http_addr}" ]; then
+        echo "Note: ${target_env_file} defines HTTP_ADDR=${env_file_http_addr}, which overrides unit Environment=\"HTTP_ADDR=${public_http_addr}\" at runtime; pass --http-addr ${public_http_addr} to update both." >&2
+      fi
+    fi
+  fi
   local runtime_addr="${CPAMP_RUNTIME_ADDR:-127.0.0.1:18318}"
   local manager_addr="${CPAMP_MANAGER_ADDR:-127.0.0.1:18319}"
   local ingress_control_addr="${CPAMP_INGRESS_CONTROL_ADDR:-127.0.0.1:18320}"
@@ -3390,6 +3952,12 @@ EOF
       rm -f "${unit_tmp}" 2>/dev/null || true
       exit 1
     }
+  fi
+  if [ "${opt_http_addr_set}" -eq 1 ]; then
+    if ! ( _upsert_cpamp_env_kv "${target_env_file}" "HTTP_ADDR" "${opt_http_addr}" ); then
+      rm -f "${unit_tmp}" 2>/dev/null || true
+      exit 1
+    fi
   fi
   mv -f "${unit_tmp}" "${unit_path}" || {
     rm -f "${unit_tmp}" 2>/dev/null || true
@@ -4114,6 +4682,8 @@ ALLOWED_FIELDS = {
     "previous_schema_generation": "int",
     "last_failure_code": "str",
     "last_rolled_back_slot": "str",
+    "pending_supervisor_pgid": "int",
+    "outcome": "str",
     "updated_at": "str",
 }
 SLOT_VER_RE = re.compile(r"^v2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$", re.ASCII)
@@ -4196,11 +4766,21 @@ try:
             if has_ctrl(v):
                 raise ValueError("control character in slot-state field: " + k)
     sv = doc.get("schema_version")
-    if type(sv) is not int or sv != 1:
-        raise ValueError("schema_version must be integer 1")
+    if type(sv) is not int or sv not in (1, 2):
+        raise ValueError("schema_version must be integer 1 or 2")
     st = doc.get("state")
-    if type(st) is not str or st not in ("none", "trial", "committed", "rolled_back", "recovery_required"):
+    if type(st) is not str or st not in ("none", "trial", "committed", "rolled_back", "recovery_required", "awaiting_group_exit", "decided"):
         raise ValueError("invalid state")
+    if sv == 2 and st not in ("trial", "awaiting_group_exit", "recovery_required", "decided"):
+        raise ValueError("invalid schema_version 2 state")
+    if sv == 1 and st == "decided":
+        raise ValueError("decided requires schema_version 2")
+    outcome = doc.get("outcome", "")
+    if (st == "decided" and outcome not in ("commit", "rollback")) or (st != "decided" and outcome != ""):
+        raise ValueError("invalid outcome")
+    pgid = doc.get("pending_supervisor_pgid", 0)
+    if (st == "awaiting_group_exit" and pgid <= 1) or (st != "awaiting_group_exit" and pgid != 0):
+        raise ValueError("invalid pending_supervisor_pgid")
     active = doc.get("active_slot", "")
     prev = doc.get("previous_slot", "")
     last_rb = doc.get("last_rolled_back_slot", "")
@@ -4210,7 +4790,7 @@ try:
         raise ValueError("invalid previous_slot: " + prev)
     if last_rb != "" and not is_valid_canonical_slot_version(last_rb):
         raise ValueError("invalid last_rolled_back_slot: " + last_rb)
-    if st in ("trial", "committed", "recovery_required") and active == "":
+    if (st in ("trial", "committed", "recovery_required", "awaiting_group_exit") or (st == "decided" and outcome == "commit")) and active == "":
         raise ValueError("active_slot is required for state " + st)
     if st == "none" and active != "":
         raise ValueError("active_slot must be empty for state none")
@@ -4242,6 +4822,8 @@ const ALLOWED_FIELDS = Object.assign(Object.create(null), {
   previous_schema_generation: 'int',
   last_failure_code: 'str',
   last_rolled_back_slot: 'str',
+  pending_supervisor_pgid: 'int',
+  outcome: 'str',
   updated_at: 'str',
 });
 const SLOT_VER_RE = /^v2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/;
@@ -4427,17 +5009,23 @@ for (const k of Object.keys(root)) {
   }
 }
 const sv = root.schema_version;
-if (!sv || typeof sv !== 'object' || sv.__num !== true || sv.isFloat || sv.val !== 1) fail('schema_version must be integer 1');
+if (!sv || typeof sv !== 'object' || sv.__num !== true || sv.isFloat || ![1, 2].includes(sv.val)) fail('schema_version must be integer 1 or 2');
 const st = root.state;
-const validStates = new Set(['none', 'trial', 'committed', 'rolled_back', 'recovery_required']);
+const validStates = new Set(['none', 'trial', 'committed', 'rolled_back', 'recovery_required', 'awaiting_group_exit', 'decided']);
 if (typeof st !== 'string' || !validStates.has(st)) fail('invalid state');
+if (sv.val === 2 && !['trial', 'awaiting_group_exit', 'recovery_required', 'decided'].includes(st)) fail('invalid schema_version 2 state');
+if (sv.val === 1 && st === 'decided') fail('decided requires schema_version 2');
+const outcome = root.outcome === undefined ? '' : root.outcome;
+if ((st === 'decided' && !['commit', 'rollback'].includes(outcome)) || (st !== 'decided' && outcome !== '')) fail('invalid outcome');
+const pgid = root.pending_supervisor_pgid === undefined ? 0 : root.pending_supervisor_pgid.val;
+if ((st === 'awaiting_group_exit' && pgid <= 1) || (st !== 'awaiting_group_exit' && pgid !== 0)) fail('invalid pending_supervisor_pgid');
 const active = Object.prototype.hasOwnProperty.call(root, 'active_slot') ? root.active_slot : '';
 const prev = Object.prototype.hasOwnProperty.call(root, 'previous_slot') ? root.previous_slot : '';
 const lastRb = Object.prototype.hasOwnProperty.call(root, 'last_rolled_back_slot') ? root.last_rolled_back_slot : '';
 if (active !== '' && !isValidCanonicalSlotVersion(active)) fail('invalid active_slot: ' + active);
 if (prev !== '' && !isValidCanonicalSlotVersion(prev)) fail('invalid previous_slot: ' + prev);
 if (lastRb !== '' && !isValidCanonicalSlotVersion(lastRb)) fail('invalid last_rolled_back_slot: ' + lastRb);
-if ((st === 'trial' || st === 'committed' || st === 'recovery_required') && active === '') fail('active_slot required');
+if ((['trial', 'committed', 'recovery_required', 'awaiting_group_exit'].includes(st) || (st === 'decided' && outcome === 'commit')) && active === '') fail('active_slot required');
 if (st === 'none' && active !== '') fail('active_slot must be empty for none');
 const snap = Object.prototype.hasOwnProperty.call(root, 'snapshot_dir') ? root.snapshot_dir : '';
 process.stdout.write('1:' + st + '\n2:' + active + '\n3:' + snap + '\n');
@@ -4804,6 +5392,48 @@ EOF
   _parsed_snapshot_dir="${line3#3:}"
 }
 
+_check_bash_slot_state() {
+  if [ "$#" -ne 4 ]; then
+    echo "Refusing Bash launcher: invalid slot-state check arguments." >&2
+    return 1
+  fi
+  # The launcher's shell paths are not whitespace-trimmed. Do not let the
+  # upgrade resolver normalize a different path or hide a symlink behind '..'.
+  local path_arg
+  for path_arg in "$2" "$3" "$4"; do
+    if [ "${path_arg}" != "$(_trim_ws "${path_arg}")" ]; then
+      echo "Refusing Bash launcher: unsafe whitespace in runtime path." >&2
+      return 1
+    fi
+    case "/${path_arg}/" in
+      */../*) echo "Refusing Bash launcher: unsafe runtime path component '..'." >&2; return 1 ;;
+    esac
+  done
+  # A relative journal can resolve via a symlink before Bash takes dirname,
+  # while the slot resolver takes dirname first. Never check a different root.
+  if [ -n "$4" ] && [[ "$4" != /* ]]; then
+    echo "Refusing Bash launcher: CPAMP_RUNTIME_JOURNAL_PATH must be absolute." >&2
+    return 1
+  fi
+  _resolve_canonical_runtime_root "$1" "$2" "$3" "$4" || return 1
+  if [ ! -e "${_eff_slot_state_file}" ] && [ ! -L "${_eff_slot_state_file}" ]; then
+    return 0
+  fi
+  local payload _parsed_slot_state="" _parsed_active_slot="" _parsed_snapshot_dir=""
+  if ! payload="$(_parse_slot_state_json_strict "${_eff_slot_state_file}")"; then
+    echo "Refusing Bash launcher: invalid slot-state.json at ${_eff_slot_state_file}." >&2
+    return 1
+  fi
+  _read_parsed_slot_state_lines "${payload}"
+  case "${_parsed_slot_state}" in
+    none|rolled_back)
+      if [ -z "${_parsed_active_slot}" ]; then return 0; fi
+      ;;
+  esac
+  echo "Refusing Bash launcher: slot-state.json has state ${_parsed_slot_state} or an active slot." >&2
+  return 1
+}
+
 _check_upgrade_slot_state_preflight() {
   local target_home="$1"
   local eff_data_dir="$2"
@@ -4866,8 +5496,16 @@ _check_upgrade_slot_state_preflight() {
   fi
 
   case "${prev_slot_state}" in
+    decided)
+      echo "Refusing upgrade: slot transaction is decided but not yet published (${phase_note}). Stop the service, then run cpampctl recover-slot --confirm-stopped with a compatible launcher; do not restore a snapshot." >&2
+      exit 1
+      ;;
+    awaiting_group_exit)
+      echo "Refusing upgrade: slot transaction is awaiting_group_exit (${phase_note}). Stop the service, ensure the old process group is gone, then run cpampctl recover-slot --confirm-stopped with a compatible launcher." >&2
+      exit 1
+      ;;
     recovery_required)
-      echo "Refusing upgrade: slot-state.json is in recovery_required for slot ${prev_active_slot:-<unknown>} (${phase_note}). Preserving slot-state.json, slots/, and snapshot untouched. Recover first (${restore_guidance}) before running cpampctl upgrade." >&2
+      echo "Refusing upgrade: slot-state.json is in recovery_required for slot ${prev_active_slot:-<unknown>} (${phase_note}). Preserving slot-state.json, slots/, and snapshot untouched. Stop the service and run cpampctl recover-slot --confirm-stopped with a compatible launcher; do not restore snapshots manually unless recovery instructions require it (${restore_guidance})." >&2
       exit 1
       ;;
     trial)
@@ -4875,7 +5513,7 @@ _check_upgrade_slot_state_preflight() {
       # staged bundle version is below, equal to, above, empty, or non-SemVer
       # relative to active_slot. A full-package upgrade must never stop an
       # active trial or overwrite its base rollback target.
-      echo "Refusing upgrade: unfinished slot trial ${prev_active_slot:-<unknown>} cannot be silently reset, pruned, or interrupted by full-package upgrade (staged bundle version ${staged_bundle_version:-<unknown>}; ${phase_note}). Preserving slot-state.json, slots/, and snapshot untouched. Complete or roll back the active trial first, or recover via: ${restore_guidance}" >&2
+      echo "Refusing upgrade: unfinished slot trial ${prev_active_slot:-<unknown>} cannot be silently reset, pruned, or interrupted by full-package upgrade (staged bundle version ${staged_bundle_version:-<unknown>}; ${phase_note}). Preserving slot-state.json, slots/, and snapshot untouched. Stop the service and run cpampctl recover-slot --confirm-stopped with a compatible launcher; manual snapshot restore only if recovery instructions require it: ${restore_guidance}" >&2
       exit 1
       ;;
     none|committed|rolled_back)
@@ -7120,7 +7758,7 @@ upgrade_app() {
     _read_parsed_slot_state_lines "${reset_parsed_payload}"
     local prev_slot_state="${_parsed_slot_state}"
     local prev_active_slot="${_parsed_active_slot}"
-    if [ "${prev_slot_state}" = "trial" ] || [ "${prev_slot_state}" = "recovery_required" ]; then
+    if [ "${prev_slot_state}" = "trial" ] || [ "${prev_slot_state}" = "recovery_required" ] || [ "${prev_slot_state}" = "awaiting_group_exit" ] || [ "${prev_slot_state}" = "decided" ]; then
       rollback_and_fail "Upgrade failed: slot-state.json transitioned to ${prev_slot_state} before reset; rolling back"
     fi
     if { [ "${prev_slot_state}" = "committed" ] || [ "${prev_slot_state}" = "rolled_back" ]; } &&
@@ -7206,6 +7844,7 @@ EOF
       install_args+=(--no-systemctl)
     fi
     if ! CPAMP_UPGRADE_LOCK_TOKEN="${_cpamp_upgrade_lock_token}" \
+      CPAMP_INTERNAL_UNIT_REFRESH=1 \
       CPAMP_PRESERVED_ENV_FILES="${preserved_env_files%$'\n'}" \
       CPAMP_PRESERVED_RW_PATHS="${preserved_rw_paths%$'\n'}" \
       CPAMP_PRESERVED_INSTALL_LINES="${preserved_install_lines%$'\n'}" \
@@ -7939,6 +8578,286 @@ _detect_v1_data_dir() {
   printf '%s/data\n' "${from_home}"
 }
 
+_is_wildcard_listen_host() {
+  case "$1" in
+    '' | 0.0.0.0 | '[::]' | '::') return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+_public_origin_host() {
+  local raw="$1"
+  local authority="${raw#"${raw%%[![:space:]]*}"}"
+  authority="${authority%"${authority##*[![:space:]]}"}"
+  if [[ "${authority}" =~ ^[hH][tT][tT][pP][sS]?://(.*)$ ]]; then
+    authority="${BASH_REMATCH[1]}"
+  fi
+  authority="${authority%%/*}"
+  authority="${authority%%\?*}"
+  authority="${authority%%#*}"
+  authority="${authority##*@}"
+  if [[ "${authority}" == \[* ]]; then
+    if [[ "${authority}" == *\]* ]]; then
+      printf '%s\n' "${authority%%\]*}]"
+    else
+      printf '%s\n' "${authority}"
+    fi
+    return 0
+  fi
+  printf '%s\n' "${authority%%:*}"
+}
+
+_validate_v1_cpa_version() {
+  local ver="$1"
+  local semver_re='^[vV]?([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})(-[0-9A-Za-z._-]+)?(\+[0-9A-Za-z.+_-]+)?$'
+  local major minor patch pre
+
+  require_safe_unit_value "1.x CPA version" "${ver}"
+  if ! [[ "${ver}" =~ ${semver_re} ]]; then
+    echo "Invalid 1.x CPA release version: ${ver} (expected exact v8.x semver, e.g., 8.0.63 or v8.0.63)" >&2
+    exit 1
+  fi
+  major="$((10#${BASH_REMATCH[1]}))"
+  minor="$((10#${BASH_REMATCH[2]}))"
+  patch="$((10#${BASH_REMATCH[3]}))"
+  pre="${BASH_REMATCH[4]:-}"
+  if [ "${major}" -lt 8 ] || { [ "${major}" -eq 8 ] && [ "${minor}" -eq 0 ] && [ "${patch}" -eq 0 ] && [ -n "${pre}" ]; }; then
+    echo "Unsupported 1.x CPA release (${ver}): CPA must be v8.0.0 or a later v8 release" >&2
+    exit 1
+  fi
+  if [ "${major}" -ne 8 ]; then
+    echo "Unsupported 1.x CPA major release (${ver}): only CPA v8 releases (v8.0.0 or later v8) are supported" >&2
+    exit 1
+  fi
+}
+
+_v1_cpa_cfg_version_state=""
+_v1_cpa_cfg_version_observed=""
+_inspect_v1_cpa_config_version() {
+  local config_path="$1"
+  local utf8_bom raw_line val line_no=0
+  local seen_doc_start=0 seen_doc_content=0 key_count=0
+  local doc_end_re='^\.\.\.([[:space:]]|$)'
+  local doc_start_re='^---([[:space:]]|$)'
+  local blank_or_comment_re='^[[:space:]]*(#.*)?$'
+  local key_re='^(config-version|"config-version"|'\''config-version'\'')[[:space:]]*:([[:space:]].*|$)'
+  local inline_comment_re='[[:space:]]+#.*$'
+
+  _v1_cpa_cfg_version_state="v7_unversioned"
+  _v1_cpa_cfg_version_observed=""
+
+  if [ ! -r "${config_path}" ]; then
+    echo "Refusing migrate-from-v1: cannot read 1.x CPA config.yaml: ${config_path}" >&2
+    exit 1
+  fi
+
+  utf8_bom="$(printf '\357\273\277')"
+  while IFS= read -r raw_line || [ -n "${raw_line}" ]; do
+    line_no=$((line_no + 1))
+    if [ "${line_no}" -eq 1 ]; then
+      raw_line="${raw_line#"${utf8_bom}"}"
+    fi
+    raw_line="${raw_line%$'\r'}"
+    if [[ "${raw_line}" =~ ${doc_end_re} ]]; then
+      break
+    fi
+    if [[ "${raw_line}" =~ ${doc_start_re} ]]; then
+      if [ "${seen_doc_start}" -eq 1 ] || [ "${seen_doc_content}" -eq 1 ]; then
+        break
+      fi
+      seen_doc_start=1
+      continue
+    fi
+    if [[ "${raw_line}" =~ ${blank_or_comment_re} ]]; then
+      continue
+    fi
+    if [ "${seen_doc_start}" -eq 0 ] && [ "${seen_doc_content}" -eq 0 ] && [[ "${raw_line}" == %* ]]; then
+      continue
+    fi
+    seen_doc_content=1
+    if [[ "${raw_line}" =~ ${key_re} ]]; then
+      key_count=$((key_count + 1))
+      if [ "${key_count}" -gt 1 ]; then
+        _v1_cpa_cfg_version_state="unsupported"
+        _v1_cpa_cfg_version_observed="duplicate config-version"
+        return 0
+      fi
+      val="${BASH_REMATCH[2]}"
+      if [[ "${val}" =~ ${inline_comment_re} ]]; then
+        val="${val%"${BASH_REMATCH[0]}"}"
+      fi
+      val="${val#"${val%%[![:space:]]*}"}"
+      val="${val%"${val##*[![:space:]]}"}"
+      if [ "${val}" = "8" ]; then
+        _v1_cpa_cfg_version_state="v8_explicit"
+        _v1_cpa_cfg_version_observed="8"
+      else
+        val="${val//[[:cntrl:]]/}"
+        _v1_cpa_cfg_version_state="unsupported"
+        _v1_cpa_cfg_version_observed="${val:-<empty>}"
+        return 0
+      fi
+    fi
+  done <"${config_path}"
+}
+
+_path_matches_cpa_dir() {
+  local candidate="$1"
+  local base_dir="$2"
+
+  candidate="${candidate% (deleted)}"
+  [ -n "${candidate}" ] && [ -n "${base_dir}" ] || return 1
+  if [ "${candidate}" = "${base_dir}" ]; then
+    return 0
+  fi
+  case "${candidate}" in
+    "${base_dir}/"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+_is_cpa_process_name() {
+  local name="$1"
+  local restore_ncm=0 rc=1
+
+  shopt -q nocasematch && restore_ncm=1
+  shopt -s nocasematch
+  case "${name}" in
+    cli-proxy-api* | cliproxyapi*) rc=0 ;;
+  esac
+  [ "${restore_ncm}" -eq 0 ] && shopt -u nocasematch
+  return "${rc}"
+}
+
+_find_live_cpa_pids() {
+  local cpa_dir="$1"
+  local restore_noglob=0
+
+  if [ -n "${CPAMP_TEST_CPA_LIVE_PIDS:-}" ]; then
+    local hooked="${CPAMP_TEST_CPA_LIVE_PIDS//,/ }"
+    local out="" tok
+    case "$-" in *f*) restore_noglob=1 ;; esac
+    set -f
+    for tok in ${hooked}; do
+      [ -n "${tok}" ] || continue
+      out="${out:+${out} }${tok}"
+    done
+    [ "${restore_noglob}" -eq 0 ] && set +f
+    if [ -n "${out}" ]; then
+      printf '%s\n' "${out}"
+    fi
+    return 0
+  fi
+
+  if [ "$(uname -s)" != "Linux" ] || [ ! -d /proc ] || [ ! -r /proc ]; then
+    return 0
+  fi
+  while [ "${cpa_dir}" != "/" ] && [ "${cpa_dir%/}" != "${cpa_dir}" ]; do
+    cpa_dir="${cpa_dir%/}"
+  done
+  [ -n "${cpa_dir}" ] || return 0
+
+  local ancestors="|"
+  local cur="${BASHPID:-$$}"
+  local depth=0 stat_line after_comm _proc_state ppid
+  while [ -n "${cur}" ] && [ "${depth}" -lt 64 ]; do
+    case "${cur}" in
+      '' | *[!0-9]*) break ;;
+    esac
+    case "${ancestors}" in
+      *"|${cur}|"*) break ;;
+    esac
+    ancestors="${ancestors}${cur}|"
+    [ "${cur}" = "1" ] && break
+    [ -r "/proc/${cur}/stat" ] || break
+    stat_line="$(cat "/proc/${cur}/stat" 2>/dev/null || true)"
+    [ -n "${stat_line}" ] || break
+    after_comm="${stat_line##*)}"
+    read -r _proc_state ppid _ <<<"${after_comm}" || break
+    cur="${ppid:-}"
+    depth=$((depth + 1))
+  done
+  case "${ancestors}" in
+    *"|$$|"*) ;;
+    *) ancestors="${ancestors}$$|" ;;
+  esac
+
+  local entry pid exe_target exe_clean exe_base comm_name matched cwd_target cmd_arg fd_link fd_target label matches=""
+  case "$-" in *f*) restore_noglob=1 ;; esac
+  set +f
+  for entry in /proc/[0-9]*; do
+    [ -d "${entry}" ] || continue
+    pid="${entry#/proc/}"
+    case "${pid}" in
+      '' | *[!0-9]*) continue ;;
+    esac
+    case "${ancestors}" in
+      *"|${pid}|"*) continue ;;
+    esac
+
+    matched=0
+    exe_target="$(readlink "${entry}/exe" 2>/dev/null || true)"
+    exe_clean="${exe_target% (deleted)}"
+    exe_base="${exe_clean##*/}"
+    if [ -n "${exe_clean}" ]; then
+      case "${exe_clean}" in
+        "${cpa_dir}/"*) matched=1 ;;
+      esac
+    fi
+
+    comm_name=""
+    if [ "${matched}" -eq 0 ]; then
+      if [ -r "${entry}/comm" ]; then
+        { IFS= read -r comm_name <"${entry}/comm"; } 2>/dev/null || comm_name=""
+        comm_name="${comm_name%$'\r'}"
+      fi
+      if _is_cpa_process_name "${comm_name}" || _is_cpa_process_name "${exe_base}"; then
+        cwd_target="$(readlink "${entry}/cwd" 2>/dev/null || true)"
+        if _path_matches_cpa_dir "${cwd_target}" "${cpa_dir}"; then
+          matched=1
+        fi
+        if [ "${matched}" -eq 0 ] && [ -r "${entry}/cmdline" ]; then
+          {
+            while IFS= read -r -d '' cmd_arg || [ -n "${cmd_arg}" ]; do
+              if _path_matches_cpa_dir "${cmd_arg}" "${cpa_dir}"; then
+                matched=1
+                break
+              fi
+              case "${cmd_arg}" in
+                *=*)
+                  if _path_matches_cpa_dir "${cmd_arg#*=}" "${cpa_dir}"; then
+                    matched=1
+                    break
+                  fi
+                  ;;
+              esac
+            done <"${entry}/cmdline"
+          } 2>/dev/null || true
+        fi
+        if [ "${matched}" -eq 0 ] && [ -d "${entry}/fd" ] && [ -r "${entry}/fd" ]; then
+          for fd_link in "${entry}/fd/"*; do
+            [ -L "${fd_link}" ] || continue
+            fd_target="$(readlink "${fd_link}" 2>/dev/null || true)"
+            if _path_matches_cpa_dir "${fd_target}" "${cpa_dir}"; then
+              matched=1
+              break
+            fi
+          done
+        fi
+      fi
+    fi
+
+    if [ "${matched}" -eq 1 ]; then
+      label="${comm_name:-${exe_base:-cpa}}"
+      matches="${matches:+${matches} }${pid}(${label})"
+    fi
+  done
+  [ "${restore_noglob}" -eq 1 ] && set -f
+  if [ -n "${matches}" ]; then
+    printf '%s\n' "${matches}"
+  fi
+}
+
 _write_migrate_manifest() {
   local manifest_path="$1"
   local tmp_file="${manifest_path}.tmp.$$"
@@ -7953,15 +8872,29 @@ _write_migrate_manifest() {
     printf 'from_service\t%s\n' "${_mig_from_service}"
     printf 'from_data_dir\t%s\n' "${_mig_from_data_dir}"
     printf 'from_cpa_dir\t%s\n' "${_mig_from_cpa_dir}"
+    if [ -n "${_mig_from_cpa_version:-}" ]; then
+      printf 'from_cpa_version\t%s\n' "${_mig_from_cpa_version}"
+    fi
+    if [ -n "${_mig_from_cpa_service:-}" ]; then
+      printf 'from_cpa_service\t%s\n' "${_mig_from_cpa_service}"
+      printf 'from_cpa_service_was_active\t%s\n' "${_mig_from_cpa_active:-false}"
+      printf 'from_cpa_service_was_enabled\t%s\n' "${_mig_from_cpa_enabled:-false}"
+    fi
     printf 'source_version\t%s\n' "${_mig_source_version}"
     printf 'from_service_was_active\t%s\n' "${_mig_from_active}"
     printf 'from_service_was_enabled\t%s\n' "${_mig_from_enabled}"
     printf 'target_home\t%s\n' "${_mig_target_home}"
     printf 'target_data_dir\t%s\n' "${_mig_target_data_dir}"
+    if [ -n "${_mig_target_run_dir:-}" ]; then
+      printf 'target_run_dir\t%s\n' "${_mig_target_run_dir}"
+    fi
     printf 'bundle_dir\t%s\n' "${_mig_bundle_dir}"
     printf 'v2_service\t%s\n' "${_mig_v2_service}"
     printf 'unit_dir\t%s\n' "${_mig_unit_dir}"
     printf 'public_origin\t%s\n' "${_mig_public_origin}"
+    if [ -n "${_mig_http_addr:-}" ]; then
+      printf 'http_addr\t%s\n' "${_mig_http_addr}"
+    fi
     printf 'phase\t%s\n' "${_mig_phase}"
   } >"${tmp_file}"
   chmod 0600 "${tmp_file}"
@@ -7987,15 +8920,21 @@ _read_migrate_manifest() {
   _mig_from_service=""
   _mig_from_data_dir=""
   _mig_from_cpa_dir=""
+  _mig_from_cpa_version=""
+  _mig_from_cpa_service=""
+  _mig_from_cpa_active="false"
+  _mig_from_cpa_enabled="false"
   _mig_source_version=""
   _mig_from_active=""
   _mig_from_enabled=""
   _mig_target_home=""
   _mig_target_data_dir=""
+  _mig_target_run_dir=""
   _mig_bundle_dir=""
   _mig_v2_service=""
   _mig_unit_dir=""
   _mig_public_origin=""
+  _mig_http_addr=""
   _mig_phase=""
 
   while IFS= read -r line || [ -n "${line}" ]; do
@@ -8036,15 +8975,21 @@ _read_migrate_manifest() {
       from_service) _mig_from_service="${v}" ;;
       from_data_dir) _mig_from_data_dir="${v}" ;;
       from_cpa_dir) _mig_from_cpa_dir="${v}" ;;
+      from_cpa_version) _mig_from_cpa_version="${v}" ;;
+      from_cpa_service) _mig_from_cpa_service="${v}" ;;
+      from_cpa_service_was_active) _mig_from_cpa_active="${v}" ;;
+      from_cpa_service_was_enabled) _mig_from_cpa_enabled="${v}" ;;
       source_version) _mig_source_version="${v}" ;;
       from_service_was_active) _mig_from_active="${v}" ;;
       from_service_was_enabled) _mig_from_enabled="${v}" ;;
       target_home) _mig_target_home="${v}" ;;
       target_data_dir) _mig_target_data_dir="${v}" ;;
+      target_run_dir) _mig_target_run_dir="${v}" ;;
       bundle_dir) _mig_bundle_dir="${v}" ;;
       v2_service) _mig_v2_service="${v}" ;;
       unit_dir) _mig_unit_dir="${v}" ;;
       public_origin) _mig_public_origin="${v}" ;;
+      http_addr) _mig_http_addr="${v}" ;;
       phase) _mig_phase="${v}" ;;
       *)
         echo "Corrupt migration manifest (unknown key ${k}): ${manifest_path}" >&2
@@ -8065,11 +9010,11 @@ _read_migrate_manifest() {
     exit 1
   fi
   case "${_mig_from_active}" in
-    true | false) ;;
+    true | false | unknown) ;;
     *) echo "Corrupt migration manifest (invalid from_service_was_active): ${manifest_path}" >&2; exit 1 ;;
   esac
   case "${_mig_from_enabled}" in
-    true | false) ;;
+    true | false | unknown) ;;
     *) echo "Corrupt migration manifest (invalid from_service_was_enabled): ${manifest_path}" >&2; exit 1 ;;
   esac
   case "${_mig_phase}" in
@@ -8082,10 +9027,39 @@ _read_migrate_manifest() {
   require_absolute_install_path "recorded from_data_dir" "${_mig_from_data_dir}"
   require_absolute_install_path "recorded target_home" "${_mig_target_home}"
   require_absolute_install_path "recorded target_data_dir" "${_mig_target_data_dir}"
+  if [ -n "${_mig_target_run_dir}" ]; then
+    require_absolute_install_path "recorded target_run_dir" "${_mig_target_run_dir}"
+  fi
   require_absolute_install_path "recorded bundle_dir" "${_mig_bundle_dir}"
   require_absolute_install_path "recorded unit_dir" "${_mig_unit_dir}"
   if [ -n "${_mig_from_cpa_dir}" ]; then
     require_absolute_install_path "recorded from_cpa_dir" "${_mig_from_cpa_dir}"
+  fi
+  if [ -n "${_mig_from_cpa_version}" ]; then
+    _validate_v1_cpa_version "${_mig_from_cpa_version}"
+  fi
+  if [ -n "${_mig_from_cpa_service}" ]; then
+    require_install_service_name "${_mig_from_cpa_service}"
+    case "${_mig_from_cpa_active}" in
+      true | false | unknown) ;;
+      *) echo "Corrupt migration manifest (invalid from_cpa_service_was_active): ${manifest_path}" >&2; exit 1 ;;
+    esac
+    case "${_mig_from_cpa_enabled}" in
+      true | false | unknown) ;;
+      *) echo "Corrupt migration manifest (invalid from_cpa_service_was_enabled): ${manifest_path}" >&2; exit 1 ;;
+    esac
+  else
+    case "${_mig_from_cpa_active}" in
+      '' | true | false | unknown) ;;
+      *) echo "Corrupt migration manifest (invalid from_cpa_service_was_active): ${manifest_path}" >&2; exit 1 ;;
+    esac
+    case "${_mig_from_cpa_enabled}" in
+      '' | true | false | unknown) ;;
+      *) echo "Corrupt migration manifest (invalid from_cpa_service_was_enabled): ${manifest_path}" >&2; exit 1 ;;
+    esac
+  fi
+  if [ -n "${_mig_http_addr}" ]; then
+    require_unit_address "recorded http_addr" "${_mig_http_addr}" "false"
   fi
 }
 
@@ -8096,6 +9070,8 @@ _upsert_cpamp_env() {
   local bundle_dir="$4"
   local cpa_root="$5"
   local public_origin="$6"
+  local cpa_version="${7:-}"
+  local http_addr="${8:-}"
   local tmp_file="${env_path}.tmp.$$"
   local existing_origin=""
   local raw_line trimmed key
@@ -8123,9 +9099,14 @@ _upsert_cpamp_env() {
         key="${BASH_REMATCH[2]}"
         case "${key}" in
           CPAMP_UPGRADE_WORKER_SOCKET | CPAMP_UPGRADE_SOURCE_ROOT | CPAMP_UPGRADE_BUNDLE_DIR | \
-          CPAMP_UPGRADE_CPA_ROOT | CPAMP_UPGRADE_MANAGER_UID | CPAMP_UPGRADE_MANAGER_GID | \
-          CPAMP_LEGACY_ROOT)
+          CPAMP_UPGRADE_CPA_ROOT | CPAMP_UPGRADE_CPA_VERSION | CPAMP_UPGRADE_MANAGER_UID | \
+          CPAMP_UPGRADE_MANAGER_GID | CPAMP_LEGACY_ROOT)
             continue
+            ;;
+          HTTP_ADDR)
+            if [ -n "${http_addr}" ]; then
+              continue
+            fi
             ;;
           CPAMP_PUBLIC_ORIGIN)
             if [ -z "${public_origin}" ]; then
@@ -8156,9 +9137,17 @@ _upsert_cpamp_env() {
     require_safe_unit_value "CPAMP_UPGRADE_CPA_ROOT" "${cpa_root}"
     printf 'CPAMP_UPGRADE_CPA_ROOT=%s\n' "${cpa_root}" >>"${tmp_file}"
   fi
+  if [ -n "${cpa_version}" ]; then
+    require_safe_unit_value "CPAMP_UPGRADE_CPA_VERSION" "${cpa_version}"
+    printf 'CPAMP_UPGRADE_CPA_VERSION=%s\n' "${cpa_version}" >>"${tmp_file}"
+  fi
   if [ -n "${public_origin}" ]; then
     require_safe_unit_value "CPAMP_PUBLIC_ORIGIN" "${public_origin}"
     printf 'CPAMP_PUBLIC_ORIGIN=%s\n' "${public_origin}" >>"${tmp_file}"
+  fi
+  if [ -n "${http_addr}" ]; then
+    require_safe_unit_value "HTTP_ADDR" "${http_addr}"
+    printf 'HTTP_ADDR=%s\n' "${http_addr}" >>"${tmp_file}"
   fi
   chmod 0600 "${tmp_file}"
   if [ "$(id -u)" -eq 0 ]; then
@@ -8321,45 +9310,316 @@ _json_escape_fallback() {
   printf '%s' "${s}"
 }
 
+_shell_quote_posix() {
+  local s="$1"
+  printf "'%s'" "$(printf '%s' "${s}" | sed "s/'/'\\\\''/g")"
+}
+
+_parse_darwin_preflight_json() {
+  local json_file="$1"
+  if ! command -v python3 >/dev/null 2>&1; then
+    printf 'error:python3_missing\n'
+    return 0
+  fi
+  python3 - "$json_file" <<'PY'
+import json, sys
+def no_dups(pairs):
+    d = {}
+    for k, v in pairs:
+        if k in d:
+            raise ValueError("duplicate key")
+        d[k] = v
+    return d
+def reject_const(val):
+    raise ValueError(f"invalid constant: {val}")
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        obj = json.load(fh, object_pairs_hook=no_dups, parse_constant=reject_const)
+except Exception:
+    print("error:invalid_json")
+    sys.exit(0)
+if not isinstance(obj, dict):
+    print("error:invalid_json")
+elif isinstance(obj.get("ready"), bool) and obj["ready"] is True:
+    print("ok")
+elif isinstance(obj.get("ready"), bool) and obj["ready"] is False:
+    print("blocked")
+else:
+    print("error:missing_ready")
+PY
+}
+
+_parse_darwin_reconcile_json() {
+  local rc="$1"
+  local json_file="$2"
+  if ! command -v python3 >/dev/null 2>&1; then
+    printf 'error:python3_missing\n'
+    return 0
+  fi
+  python3 - "$rc" "$json_file" <<'PY'
+import json, sys
+def no_dups(pairs):
+    d = {}
+    for k, v in pairs:
+        if k in d:
+            raise ValueError("duplicate key")
+        d[k] = v
+    return d
+def reject_const(val):
+    raise ValueError(f"invalid constant: {val}")
+rc = int(sys.argv[1])
+try:
+    with open(sys.argv[2], "r", encoding="utf-8") as fh:
+        obj = json.load(fh, object_pairs_hook=no_dups, parse_constant=reject_const)
+except Exception:
+    print("error:invalid_json")
+    sys.exit(0)
+if not isinstance(obj, dict):
+    print("error:invalid_json")
+    sys.exit(0)
+err_code = obj.get("errorCode", "")
+if err_code is None:
+    err_code = ""
+if not isinstance(err_code, str):
+    print("error:invalid_error_code")
+    sys.exit(0)
+preflight = obj.get("preflight")
+report = obj.get("report")
+preflight_ready = isinstance(preflight, dict) and isinstance(preflight.get("ready"), bool) and preflight["ready"] is True
+report_recorded_true = isinstance(report, dict) and isinstance(report.get("recorded"), bool) and report["recorded"] is True
+report_recorded_false = isinstance(report, dict) and isinstance(report.get("recorded"), bool) and report["recorded"] is False
+if rc == 0:
+    if preflight_ready and report_recorded_true and err_code == "":
+        print("ok")
+    else:
+        print("error:unrecorded")
+elif rc == 1 and err_code == "upgrade_reconcile_mismatch" and preflight_ready and report_recorded_false:
+    print("mismatch")
+else:
+    print(f"error:{err_code or f'exit_{rc}'}")
+PY
+}
+
+
+_canonicalize_darwin_migrate_path() {
+  local label="$1"
+  local raw_path="$2"
+  case "${raw_path}" in
+    '')
+      echo "Refusing empty ${label}" >&2
+      exit 1
+      ;;
+    *[[:cntrl:]]*)
+      echo "Refusing unsafe ${label} with control characters" >&2
+      exit 1
+      ;;
+    /*) ;;
+    *) raw_path="${PWD%/}/${raw_path}" ;;
+  esac
+  while [ "${raw_path}" != "/" ] && [ "${raw_path%/}" != "${raw_path}" ]; do
+    raw_path="${raw_path%/}"
+  done
+  if [ "${raw_path}" = "/" ]; then
+    echo "Refusing ${label} set to /" >&2
+    exit 1
+  fi
+  case "${raw_path}/" in
+    *//* | */./* | */../*)
+      echo "Refusing unsafe ${label} path with unexpected components: ${raw_path}" >&2
+      exit 1
+      ;;
+  esac
+  if [ -L "${raw_path}" ]; then
+    echo "Refusing symlinked ${label}: ${raw_path}" >&2
+    exit 1
+  fi
+  _check_prefix_no_symlinks "${label}" "${raw_path}" "Darwin"
+
+  local anc="${raw_path}" tail="" canon_anc="" canon=""
+  while [ ! -e "${anc}" ]; do
+    if [ -L "${anc}" ]; then
+      echo "Refusing symlinked ${label}: ${anc}" >&2
+      exit 1
+    fi
+    tail="/${anc##*/}${tail}"
+    anc="${anc%/*}"
+    anc="${anc:-/}"
+    [ "${anc}" = "/" ] && break
+  done
+
+  if [ -L "${anc}" ]; then
+    if [ "${anc}" = "/tmp" ] || [ "${anc}" = "/var" ]; then
+      canon_anc="$(resolve_path "${anc}")"
+    else
+      echo "Refusing symlinked ${label} ancestor: ${anc}" >&2
+      exit 1
+    fi
+  else
+    canon_anc="$(resolve_path "${anc}")"
+  fi
+  while [ "${canon_anc}" != "/" ] && [ "${canon_anc%/}" != "${canon_anc}" ]; do
+    canon_anc="${canon_anc%/}"
+  done
+  if [ "${canon_anc}" = "/" ]; then
+    canon="${tail:-/}"
+  else
+    canon="${canon_anc}${tail}"
+  fi
+  if [ -L "${canon}" ]; then
+    echo "Refusing symlinked ${label}: ${canon}" >&2
+    exit 1
+  fi
+  _check_prefix_no_symlinks "${label}" "${canon}" "Darwin"
+  _reject_protected_system_path "${label}" "${canon}"
+  printf '%s\n' "${canon}"
+}
+
+_darwin_check_paths_overlap_physical() {
+  python3 - "$@" <<'PY'
+import os, stat, sys, unicodedata
+
+args = sys.argv[1:]
+if "--" not in args:
+    sys.exit(2)
+sep = args.index("--")
+left_paths = args[:sep]
+right_paths = args[sep + 1:]
+
+def ancestor_chain(p):
+    p = os.path.normpath(p)
+    parts = []
+    cur = p
+    out = []
+    while True:
+        try:
+            st = os.lstat(cur)
+            if not stat.S_ISDIR(st.st_mode):
+                raise NotADirectoryError(cur)
+            # Treat equivalent spellings of missing components conservatively:
+            # they may resolve to the same name on the destination volume.
+            tail = tuple(unicodedata.normalize("NFD", name.casefold()) for name in reversed(parts))
+            out.append(((st.st_dev, st.st_ino), tail))
+        except FileNotFoundError:
+            pass
+        parent, base = os.path.split(cur)
+        if parent == cur:
+            break
+        if base:
+            parts.append(base)
+        cur = parent
+    return out
+
+def same_or_desc(a, b):
+    ca = ancestor_chain(a)
+    cb = ancestor_chain(b)
+    if not ca or not cb:
+        return False
+    a_id, a_tail = ca[0]
+    for b_id, b_tail in cb:
+        if b_id == a_id and len(b_tail) >= len(a_tail) and b_tail[:len(a_tail)] == a_tail:
+            return True
+    return False
+
+try:
+    for a in left_paths:
+        for b in right_paths:
+            if same_or_desc(a, b) or same_or_desc(b, a):
+                sys.exit(f"Refusing overlapping physical paths ({a} and {b}).")
+except OSError as exc:
+    sys.exit(f"Refusing migration: unable to verify physical path separation: {exc}")
+PY
+}
+
+_darwin_check_target_data_dir_mode() {
+  local dir_path="$1"
+  local mode_out=""
+  mode_out="$(python3 - "$dir_path" <<'PY'
+import os, stat, sys
+st = os.lstat(sys.argv[1])
+mode = stat.S_IMODE(st.st_mode)
+print(f"{'ok' if (mode & 0o077) == 0 else 'bad'}:{mode:04o}")
+PY
+)"
+  case "${mode_out}" in
+    ok:*) return 0 ;;
+    bad:*)
+      echo "Refusing target data directory with group/world permissions (${mode_out#bad:}): ${dir_path}. Run chmod 700 first." >&2
+      exit 1
+      ;;
+    *)
+      echo "Refusing target data directory with unreadable permissions: ${dir_path}" >&2
+      exit 1
+      ;;
+  esac
+}
+
 _write_darwin_migrate_evidence() {
-  local bundle_dir="$1"
+  local state_dir="$1"
   local status="$2"
   local from_home="$3"
   local legacy_data_dir="$4"
   local target_data_dir="$5"
-  local err_msg="${6:-}"
-  mkdir -p "${bundle_dir}"
-  chmod 700 "${bundle_dir}"
+  local bundle_dir="$6"
+  local err_msg="${7:-}"
+  if [ -L "${state_dir}" ]; then
+    echo "Refusing symlinked migration state directory: ${state_dir}" >&2
+    exit 1
+  fi
+  if [ -e "${state_dir}" ] && [ ! -d "${state_dir}" ]; then
+    echo "Refusing non-directory migration state path: ${state_dir}" >&2
+    exit 1
+  fi
+  (umask 077 && mkdir -p "${state_dir}")
+  chmod 700 "${state_dir}"
   local ts
   ts="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-  local state_file="${bundle_dir}/migrate-from-v1-state.json"
+  local state_file="${state_dir}/migrate-from-v1-state.json"
+  if [ -L "${state_file}" ]; then
+    echo "Refusing symlinked migration state file: ${state_file}" >&2
+    exit 1
+  fi
+  if [ -e "${state_file}" ] && [ ! -f "${state_file}" ]; then
+    echo "Refusing non-regular migration state file: ${state_file}" >&2
+    exit 1
+  fi
+  local tmp_file
+  tmp_file="$(umask 077 && mktemp "${state_dir}/.migrate-from-v1-state.tmp.XXXXXX")"
+  if [ -L "${tmp_file}" ] || [ ! -f "${tmp_file}" ]; then
+    rm -f "${tmp_file}" 2>/dev/null || true
+    echo "Refusing unsafe temporary migration state file: ${tmp_file}" >&2
+    exit 1
+  fi
   if command -v python3 >/dev/null 2>&1; then
     python3 -c '
 import json, sys
-out_path, status, from_home, legacy_data_dir, target_data_dir, bundle_dir, ts, err_msg = sys.argv[1:9]
+out_path, status, from_home, legacy_data_dir, target_data_dir, bundle_dir, state_dir, ts, err_msg = sys.argv[1:10]
 payload = {
     "status": status,
     "fromHome": from_home,
     "legacyDataDir": legacy_data_dir,
     "targetDataDir": target_data_dir,
     "bundleDir": bundle_dir,
+    "stateDir": state_dir,
     "updatedAtUtc": ts,
     "error": err_msg,
 }
 with open(out_path, "w", encoding="utf-8") as fh:
     json.dump(payload, fh, indent=2)
     fh.write("\n")
-' "${state_file}" "${status}" "${from_home}" "${legacy_data_dir}" "${target_data_dir}" "${bundle_dir}" "${ts}" "${err_msg}"
+' "${tmp_file}" "${status}" "${from_home}" "${legacy_data_dir}" "${target_data_dir}" "${bundle_dir}" "${state_dir}" "${ts}" "${err_msg}"
   else
-    printf '{\n  "status": "%s",\n  "fromHome": "%s",\n  "legacyDataDir": "%s",\n  "targetDataDir": "%s",\n  "bundleDir": "%s",\n  "updatedAtUtc": "%s",\n  "error": "%s"\n}\n' \
+    printf '{\n  "status": "%s",\n  "fromHome": "%s",\n  "legacyDataDir": "%s",\n  "targetDataDir": "%s",\n  "bundleDir": "%s",\n  "stateDir": "%s",\n  "updatedAtUtc": "%s",\n  "error": "%s"\n}\n' \
       "$(_json_escape_fallback "${status}")" \
       "$(_json_escape_fallback "${from_home}")" \
       "$(_json_escape_fallback "${legacy_data_dir}")" \
       "$(_json_escape_fallback "${target_data_dir}")" \
       "$(_json_escape_fallback "${bundle_dir}")" \
+      "$(_json_escape_fallback "${state_dir}")" \
       "$(_json_escape_fallback "${ts}")" \
-      "$(_json_escape_fallback "${err_msg}")" >"${state_file}"
+      "$(_json_escape_fallback "${err_msg}")" >"${tmp_file}"
   fi
+  chmod 600 "${tmp_file}"
+  mv -f "${tmp_file}" "${state_file}"
   chmod 600 "${state_file}"
 }
 
@@ -8380,7 +9640,11 @@ migrate_from_v1_darwin() {
   local from_home=""
   local from_cpa_dir=""
   local external_cpa_url=""
-  local target_home="${home_dir}"
+  local from_cpa_version_set=0
+  local from_cpa_version_flag="--from-cpa-version"
+  local from_cpa_service_set=0
+  local http_addr_set=0
+  local target_home="${CPAMP_HOME:-${CPA_MANAGER_PLUS_HOME:-${home_dir}}}"
   local scratch_dir=""
   local dry_run=0
   local confirm=0
@@ -8389,12 +9653,28 @@ migrate_from_v1_darwin() {
     case "$1" in
       --from-home | --from-dir)
         [ "$#" -ge 2 ] || { echo "Missing value for $1" >&2; exit 1; }
-        from_home="$(resolve_path "$2")"
+        from_home="$2"
         shift 2
         ;;
       --from-cpa-dir)
         [ "$#" -ge 2 ] || { echo "Missing value for --from-cpa-dir" >&2; exit 1; }
-        from_cpa_dir="$(resolve_path "$2")"
+        from_cpa_dir="$2"
+        shift 2
+        ;;
+      --from-cpa-version | --cpa-version)
+        [ "$#" -ge 2 ] || { echo "Missing value for $1" >&2; exit 1; }
+        from_cpa_version_flag="$1"
+        from_cpa_version_set=1
+        shift 2
+        ;;
+      --from-cpa-service)
+        [ "$#" -ge 2 ] || { echo "Missing value for --from-cpa-service" >&2; exit 1; }
+        from_cpa_service_set=1
+        shift 2
+        ;;
+      --http-addr)
+        [ "$#" -ge 2 ] || { echo "Missing value for --http-addr" >&2; exit 1; }
+        http_addr_set=1
         shift 2
         ;;
       --external-cpa-url)
@@ -8404,12 +9684,12 @@ migrate_from_v1_darwin() {
         ;;
       --home)
         [ "$#" -ge 2 ] || { echo "Missing value for --home" >&2; exit 1; }
-        target_home="$(resolve_path "$2")"
+        target_home="$2"
         shift 2
         ;;
       --scratch-dir)
         [ "$#" -ge 2 ] || { echo "Missing value for --scratch-dir" >&2; exit 1; }
-        scratch_dir="$(resolve_path "$2")"
+        scratch_dir="$2"
         shift 2
         ;;
       --dry-run)
@@ -8434,8 +9714,20 @@ migrate_from_v1_darwin() {
     echo "--from-cpa-dir is not supported by macOS migrate-from-v1: macOS migrate-from-v1 currently migrates 1.x Manager data only." >&2
     exit 1
   fi
+  if [ "${from_cpa_version_set}" -eq 1 ]; then
+    echo "${from_cpa_version_flag} is not supported by macOS migrate-from-v1: macOS migrate-from-v1 currently migrates 1.x Manager data only." >&2
+    exit 1
+  fi
+  if [ "${from_cpa_service_set}" -eq 1 ]; then
+    echo "--from-cpa-service is not supported by macOS migrate-from-v1: macOS migrate-from-v1 currently migrates 1.x Manager data only." >&2
+    exit 1
+  fi
   if [ -n "${external_cpa_url}" ]; then
     echo "--external-cpa-url is not supported by macOS migrate-from-v1: macOS migrate-from-v1 currently migrates 1.x Manager data only." >&2
+    exit 1
+  fi
+  if [ "${http_addr_set}" -eq 1 ]; then
+    echo "--http-addr is not supported by macOS migrate-from-v1: configure HTTP_ADDR in cpamp.env instead." >&2
     exit 1
   fi
   if [ "${dry_run}" -eq 1 ] && [ "${confirm}" -eq 1 ]; then
@@ -8447,44 +9739,91 @@ migrate_from_v1_darwin() {
     exit 1
   fi
 
+  if ! command -v python3 >/dev/null 2>&1 || ! python3 -c 'import json, os, stat' >/dev/null 2>&1; then
+    echo "migrate-from-v1 on macOS requires a working python3 in PATH." >&2
+    exit 1
+  fi
+
   if [ -z "${from_home}" ]; then
     echo "migrate-from-v1 on macOS requires --from-home <dir> (or --from-dir <dir>)" >&2
     exit 1
   fi
-  if [ ! -d "${from_home}" ]; then
-    echo "1.x source directory does not exist: ${from_home}" >&2
+
+  local canon_from_home canon_target_home legacy_data_dir raw_target_data_dir target_data_dir bundle_parent bundle_dir state_dir canon_scratch_dir=""
+  local data_dir_overridden=0
+  canon_from_home="$(_canonicalize_darwin_migrate_path "source home (--from-home)" "${from_home}")"
+  if [ ! -d "${canon_from_home}" ]; then
+    echo "1.x source directory does not exist: ${canon_from_home}" >&2
     exit 1
   fi
-
-  local target_manager_bin="${CPAMP_MANAGER_BIN:-${target_home}/bin/cpamp}"
+  canon_target_home="$(_canonicalize_darwin_migrate_path "target home (--home)" "${target_home}")"
+  local target_manager_bin="${CPAMP_MANAGER_BIN:-${canon_target_home}/bin/cpamp}"
   if [ ! -x "${target_manager_bin}" ]; then
     echo "v2 manager binary is missing or not executable: ${target_manager_bin}" >&2
     exit 1
   fi
-
-  local canon_from_home canon_target_home legacy_data_dir target_data_dir bundle_dir
-  canon_from_home="$(resolve_path "${from_home}")"
-  canon_target_home="$(resolve_path "${target_home}")"
-  legacy_data_dir="${canon_from_home}/data"
-  if [ ! -d "${legacy_data_dir}" ]; then
-    legacy_data_dir="${canon_from_home}"
+  if [ -d "${canon_from_home}/data" ] || [ -L "${canon_from_home}/data" ]; then
+    legacy_data_dir="$(_canonicalize_darwin_migrate_path "1.x data directory" "${canon_from_home}/data")"
   else
-    legacy_data_dir="$(resolve_path "${legacy_data_dir}")"
+    legacy_data_dir="${canon_from_home}"
   fi
-  target_data_dir="$(resolve_path "${canon_target_home}/data")"
-  bundle_dir="${canon_target_home}/upgrade-bundle"
+  if [ -n "${USAGE_DATA_DIR:-}" ] || [ -n "${CPAMP_DATA_DIR:-}" ] || [ -n "${CPA_MANAGER_PLUS_DATA_DIR:-}" ]; then
+    raw_target_data_dir="${USAGE_DATA_DIR:-"${CPAMP_DATA_DIR:-"${CPA_MANAGER_PLUS_DATA_DIR}"}"}"
+    data_dir_overridden=1
+  else
+    raw_target_data_dir="${canon_target_home}/data"
+  fi
+  target_data_dir="$(_canonicalize_darwin_migrate_path "target data directory" "${raw_target_data_dir}")"
+  bundle_parent="$(_canonicalize_darwin_migrate_path "backup parent directory" "${canon_target_home}/upgrade-backups")"
+  bundle_dir="$(_canonicalize_darwin_migrate_path "backup bundle directory" "${bundle_parent}/upgrade-bundle")"
+  state_dir="$(_canonicalize_darwin_migrate_path "migration state directory" "${canon_target_home}/upgrade-state")"
+  if [ -n "${scratch_dir}" ]; then
+    canon_scratch_dir="$(_canonicalize_darwin_migrate_path "scratch directory (--scratch-dir)" "${scratch_dir}")"
+  fi
 
-  if _paths_overlap "${canon_from_home}" "${canon_target_home}" || \
-     _paths_overlap "${legacy_data_dir}" "${target_data_dir}" || \
-     _paths_overlap "${canon_from_home}" "${target_data_dir}" || \
-     _paths_overlap "${legacy_data_dir}" "${canon_target_home}"; then
-    echo "Refusing overlapping source (${canon_from_home}) and target (${canon_target_home} / ${target_data_dir}) paths." >&2
+  if [ -e "${target_data_dir}" ]; then
+    if [ ! -d "${target_data_dir}" ] || [ -L "${target_data_dir}" ]; then
+      echo "Refusing non-directory or symlinked target data path: ${target_data_dir}" >&2
+      exit 1
+    fi
+    _darwin_check_target_data_dir_mode "${target_data_dir}"
+  fi
+
+  local src_p dst_p
+  for src_p in "${canon_from_home}" "${legacy_data_dir}"; do
+    for dst_p in "${canon_target_home}" "${target_data_dir}" "${bundle_parent}" "${bundle_dir}" "${state_dir}" ${canon_scratch_dir:+"${canon_scratch_dir}"}; do
+      if _paths_overlap "${src_p}" "${dst_p}"; then
+        echo "Refusing overlapping source (${src_p}) and target (${dst_p}) paths." >&2
+        exit 1
+      fi
+    done
+  done
+  _darwin_check_paths_overlap_physical "${canon_from_home}" "${legacy_data_dir}" -- \
+    "${canon_target_home}" "${target_data_dir}" "${bundle_parent}" "${bundle_dir}" "${state_dir}" ${canon_scratch_dir:+"${canon_scratch_dir}"}
+  if _paths_overlap "${state_dir}" "${bundle_parent}" || \
+     _paths_overlap "${state_dir}" "${bundle_dir}" || \
+     _paths_overlap "${state_dir}" "${target_data_dir}" || \
+     _paths_overlap "${bundle_parent}" "${target_data_dir}" || \
+     _paths_overlap "${bundle_dir}" "${target_data_dir}"; then
+    echo "Refusing overlapping target migration paths (data=${target_data_dir}, backup=${bundle_dir}, state=${state_dir})." >&2
     exit 1
+  fi
+  _darwin_check_paths_overlap_physical "${state_dir}" -- "${bundle_parent}" "${bundle_dir}" "${target_data_dir}"
+  _darwin_check_paths_overlap_physical "${bundle_parent}" "${bundle_dir}" -- "${target_data_dir}"
+  if [ -n "${canon_scratch_dir}" ]; then
+    if _paths_overlap "${canon_scratch_dir}" "${target_data_dir}" || \
+       _paths_overlap "${canon_scratch_dir}" "${bundle_parent}" || \
+       _paths_overlap "${canon_scratch_dir}" "${bundle_dir}" || \
+       _paths_overlap "${canon_scratch_dir}" "${state_dir}"; then
+      echo "Refusing overlapping scratch directory (${canon_scratch_dir}) and target migration paths." >&2
+      exit 1
+    fi
+    _darwin_check_paths_overlap_physical "${canon_scratch_dir}" -- "${target_data_dir}" "${bundle_parent}" "${bundle_dir}" "${state_dir}"
   fi
 
   local scratch_args=()
-  if [ -n "${scratch_dir}" ]; then
-    scratch_args+=(--scratch-dir "${scratch_dir}")
+  if [ -n "${canon_scratch_dir}" ]; then
+    scratch_args+=(--scratch-dir "${canon_scratch_dir}")
   fi
 
   if [ "${dry_run}" -eq 1 ]; then
@@ -8493,9 +9832,8 @@ migrate_from_v1_darwin() {
     return 0
   fi
 
-  _write_darwin_migrate_evidence "${bundle_dir}" "stopping_v1" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}"
-
-  local legacy_name legacy_pid_file current_bin orig_start now_start now_bin
+  _write_darwin_migrate_evidence "${state_dir}" "stopping_v1" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}" "${bundle_dir}"
+  local legacy_name legacy_pid_file current_bin orig_start now_start now_bin stopped_legacy_v1=0
   for legacy_name in cpa-manager-plus cpamp; do
     legacy_pid_file="${canon_from_home}/run/${legacy_name}.pid"
     if [ ! -e "${legacy_pid_file}" ] && [ ! -L "${legacy_pid_file}" ]; then
@@ -8544,6 +9882,7 @@ migrate_from_v1_darwin() {
             exit 1
           fi
         fi
+        stopped_legacy_v1=1
         ;;
       conflict)
         echo "Refusing to stop 1.x ${legacy_name}: PID file ${legacy_pid_file} points to a running process (PID ${record_pid:-unknown}) that could not be strongly verified." >&2
@@ -8558,25 +9897,157 @@ migrate_from_v1_darwin() {
     esac
   done
 
-  _write_darwin_migrate_evidence "${bundle_dir}" "running" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}"
-  if ! "${target_manager_bin}" upgrade preflight --legacy "${legacy_data_dir}" --target-dir "${target_data_dir}" --bundle "${bundle_dir}" ${scratch_args[@]+"${scratch_args[@]}"}; then
-    _write_darwin_migrate_evidence "${bundle_dir}" "failed" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}" "preflight failed"
+  local created_target_data_dir=0
+  if [ ! -e "${target_data_dir}" ]; then
+    (umask 077 && mkdir -p "${target_data_dir}")
+    chmod 0700 "${target_data_dir}"
+    created_target_data_dir=1
+  fi
+  local created_bundle_parent=0
+  if [ ! -e "${bundle_parent}" ]; then
+    (umask 077 && mkdir -p "${bundle_parent}")
+    chmod 0700 "${bundle_parent}"
+    created_bundle_parent=1
+  else
+    if [ ! -d "${bundle_parent}" ] || [ -L "${bundle_parent}" ]; then
+      echo "Refusing non-directory or symlinked backup parent directory: ${bundle_parent}" >&2
+      _write_darwin_migrate_evidence "${state_dir}" "failed" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}" "${bundle_dir}" "unsafe backup parent"
+      exit 1
+    fi
+    chmod 0700 "${bundle_parent}"
+  fi
+
+  local q_mgr q_legacy q_target q_bundle q_ctl q_scratch="" scratch_hint="" data_env_hint=""
+  q_mgr="$(_shell_quote_posix "${target_manager_bin}")"
+  q_legacy="$(_shell_quote_posix "${legacy_data_dir}")"
+  q_target="$(_shell_quote_posix "${target_data_dir}")"
+  q_bundle="$(_shell_quote_posix "${bundle_dir}")"
+  q_ctl="$(_shell_quote_posix "${canon_target_home}/cpampctl")"
+  if [ -n "${canon_scratch_dir}" ]; then
+    q_scratch="$(_shell_quote_posix "${canon_scratch_dir}")"
+    scratch_hint=" --scratch-dir ${q_scratch}"
+  fi
+  if [ "${data_dir_overridden}" -eq 1 ]; then
+    data_env_hint="USAGE_DATA_DIR=${q_target} "
+  fi
+
+  _write_darwin_migrate_evidence "${state_dir}" "running" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}" "${bundle_dir}"
+
+  local preflight_rc=0 preflight_stdout_file preflight_stderr_file preflight_verdict=""
+  preflight_stdout_file="$(umask 077 && mktemp "${state_dir}/.preflight-out.XXXXXX")"
+  preflight_stderr_file="$(umask 077 && mktemp "${state_dir}/.preflight-err.XXXXXX")"
+  set +e
+  "${target_manager_bin}" upgrade preflight --legacy "${legacy_data_dir}" --target-dir "${target_data_dir}" --bundle "${bundle_dir}" ${scratch_args[@]+"${scratch_args[@]}"} --json >"${preflight_stdout_file}" 2>"${preflight_stderr_file}"
+  preflight_rc=$?
+  set -e
+  preflight_verdict="$(_parse_darwin_preflight_json "${preflight_stdout_file}")"
+  if [ "${preflight_rc}" -ne 0 ] || [ "${preflight_verdict}" != "ok" ]; then
+    echo "Upgrade preflight failed or blocked migration (${preflight_verdict:-exit_${preflight_rc}}):" >&2
+    if [ -s "${preflight_stdout_file}" ]; then
+      _print_preflight_blocked_summary "$(cat "${preflight_stdout_file}")"
+      cat "${preflight_stdout_file}" >&2
+    fi
+    if [ -s "${preflight_stderr_file}" ]; then
+      cat "${preflight_stderr_file}" >&2
+    fi
+    rm -f "${preflight_stdout_file}" "${preflight_stderr_file}"
+    if [ "${created_target_data_dir}" -eq 1 ] && _is_dir_empty_posix "${target_data_dir}"; then
+      rmdir "${target_data_dir}" 2>/dev/null || true
+    fi
+    if [ "${created_bundle_parent}" -eq 1 ] && _is_dir_empty_posix "${bundle_parent}"; then
+      rmdir "${bundle_parent}" 2>/dev/null || true
+    fi
+    if [ "${stopped_legacy_v1}" -eq 1 ]; then
+      echo "Note: the 1.x Manager process was stopped before preflight failed, and 1.x data at ${legacy_data_dir} was left untouched. You may restart 1.x safely." >&2
+    fi
+    _write_darwin_migrate_evidence "${state_dir}" "failed" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}" "${bundle_dir}" "preflight failed (${preflight_verdict:-exit_${preflight_rc}})"
     exit 1
   fi
+  rm -f "${preflight_stdout_file}" "${preflight_stderr_file}"
+
   if ! "${target_manager_bin}" upgrade run --legacy "${legacy_data_dir}" --target "${target_data_dir}" --bundle "${bundle_dir}" ${scratch_args[@]+"${scratch_args[@]}"}; then
-    _write_darwin_migrate_evidence "${bundle_dir}" "failed" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}" "run failed"
+    if [ "${stopped_legacy_v1}" -eq 1 ]; then
+      echo "Note: the 1.x Manager process was stopped; 1.x data at ${legacy_data_dir} was not modified." >&2
+    fi
+    _write_darwin_migrate_evidence "${state_dir}" "failed" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}" "${bundle_dir}" "run failed"
     exit 1
   fi
-  if ! "${target_manager_bin}" upgrade reconcile --legacy "${legacy_data_dir}" --target "${target_data_dir}" --bundle "${bundle_dir}" --json ${scratch_args[@]+"${scratch_args[@]}"}; then
-    _write_darwin_migrate_evidence "${bundle_dir}" "failed" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}" "reconcile failed"
+
+  local reconcile_code=0 reconcile_stdout_file reconcile_stderr_file reconcile_verdict=""
+  reconcile_stdout_file="$(umask 077 && mktemp "${state_dir}/.reconcile-out.XXXXXX")"
+  reconcile_stderr_file="$(umask 077 && mktemp "${state_dir}/.reconcile-err.XXXXXX")"
+  set +e
+  "${target_manager_bin}" upgrade reconcile --legacy "${legacy_data_dir}" --target "${target_data_dir}" --bundle "${bundle_dir}" --json ${scratch_args[@]+"${scratch_args[@]}"} >"${reconcile_stdout_file}" 2>"${reconcile_stderr_file}"
+  reconcile_code=$?
+  set -e
+  reconcile_verdict="$(_parse_darwin_reconcile_json "${reconcile_code}" "${reconcile_stdout_file}")"
+  if [ "${reconcile_verdict}" = "ok" ]; then
+    rm -f "${reconcile_stdout_file}" "${reconcile_stderr_file}"
+  elif [ "${reconcile_verdict}" = "mismatch" ]; then
+    _write_darwin_migrate_evidence "${state_dir}" "reconcile-pending" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}" "${bundle_dir}" "upgrade_reconcile_mismatch"
+    [ -s "${reconcile_stdout_file}" ] && cat "${reconcile_stdout_file}" >&2
+    [ -s "${reconcile_stderr_file}" ] && cat "${reconcile_stderr_file}" >&2
+    rm -f "${reconcile_stdout_file}" "${reconcile_stderr_file}"
+    echo "Reconciliation requires an explicit operator decision (upgrade_reconcile_mismatch); no discrepancies were silently accepted." >&2
+    echo "Review the mismatch report above, then acknowledge each affected UTC day (replace YYYY-MM-DD and repeat --acknowledge per affected day) before connecting CPA and running verify:" >&2
+    echo "  ${q_mgr} upgrade reconcile --legacy ${q_legacy} --target ${q_target} --bundle ${q_bundle}${scratch_hint} --acknowledge 'YYYY-MM-DD'" >&2
+    exit 1
+  else
+    local err_detail="${reconcile_verdict#error:}"
+    echo "Reconcile refused (${err_detail:-exit_${reconcile_code}})." >&2
+    [ -s "${reconcile_stdout_file}" ] && cat "${reconcile_stdout_file}" >&2
+    [ -s "${reconcile_stderr_file}" ] && cat "${reconcile_stderr_file}" >&2
+    rm -f "${reconcile_stdout_file}" "${reconcile_stderr_file}"
+    if [ "${stopped_legacy_v1}" -eq 1 ]; then
+      echo "Note: the 1.x Manager process was stopped; 1.x data at ${legacy_data_dir} was left untouched." >&2
+    fi
+    _write_darwin_migrate_evidence "${state_dir}" "failed" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}" "${bundle_dir}" "reconcile failed (${err_detail:-exit_${reconcile_code}})"
     exit 1
   fi
-  if ! "${target_manager_bin}" upgrade verify --legacy "${legacy_data_dir}" --target "${target_data_dir}" --bundle "${bundle_dir}" ${scratch_args[@]+"${scratch_args[@]}"}; then
-    _write_darwin_migrate_evidence "${bundle_dir}" "failed" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}" "verify failed"
-    exit 1
+
+  _write_darwin_migrate_evidence "${state_dir}" "reconciled" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}" "${bundle_dir}"
+  echo "Manager data copy-in and reconciliation from 1.x to v2 completed."
+  echo "Target data directory: ${target_data_dir}"
+  echo "Backup bundle: ${bundle_dir}"
+  echo "Migration state: ${state_dir}/migrate-from-v1-state.json"
+  echo "Next steps to finish v2 activation (desktop migrate-from-v1 completes via these External CPA CLI steps, not Upgrade UI Managed import; legacy Managed CPA import is Linux-only):"
+  echo "  1. Connect your External CPA v8 instance (replace the URL and management key file path with your values):"
+  echo "     ${q_mgr} upgrade external-connect --cpa-base-url 'http://127.0.0.1:8317' --management-key-file '/path/to/cpa-management.key' --legacy ${q_legacy} --target ${q_target} --bundle ${q_bundle}${scratch_hint}"
+  echo "  2. Verify and commit the v2 management route (/console is an example control prefix — replace it with your own private canonical prefix before running verify; committed routes are protected after verify):"
+  echo "     ${q_mgr} upgrade verify --legacy ${q_legacy} --target ${q_target} --bundle ${q_bundle}${scratch_hint} --control-base-path /console"
+  echo "  3. Start v2 and inspect routes:"
+  echo "     ${data_env_hint}${q_ctl} start"
+  echo "     ${data_env_hint}${q_ctl} access show"
+}
+
+_resolve_migrate_ctl_display() {
+  local target_home="$1"
+  local candidate="${target_home}/cpampctl"
+  if [ -x "${candidate}" ] && [ ! -L "${candidate}" ]; then
+    printf '%s\n' "${candidate}"
+    return 0
   fi
-  _write_darwin_migrate_evidence "${bundle_dir}" "completed" "${canon_from_home}" "${legacy_data_dir}" "${target_data_dir}"
-  echo "Migration from 1.x to v2 completed and verified."
+  printf '%s/%s\n' "${script_dir}" "$(basename "${BASH_SOURCE[0]}")"
+}
+
+_format_migrate_rollback_cmd() {
+  local ctl_path="$1"
+  local state_dir_val="$2"
+  local target_home_val="$3"
+  local no_sys="$4"
+  local q_ctl q_state q_home cmd
+  q_ctl="$(_shell_quote_posix "${ctl_path}")"
+  q_state="$(_shell_quote_posix "${state_dir_val}")"
+  cmd="sudo ${q_ctl} migrate-from-v1 --state-dir ${q_state}"
+  if [ "${target_home_val}" != "/opt/cpamp" ]; then
+    q_home="$(_shell_quote_posix "${target_home_val}")"
+    cmd="${cmd} --home ${q_home}"
+  fi
+  if [ "${no_sys}" = "1" ]; then
+    cmd="${cmd} --no-systemctl"
+  fi
+  cmd="${cmd} --rollback"
+  printf '%s\n' "${cmd}"
 }
 
 migrate_from_v1() {
@@ -8588,11 +10059,18 @@ migrate_from_v1() {
   local from_service="cpa-manager-plus.service"
   local raw_from_data_dir=""
   local raw_from_cpa_dir=""
-  local source_version="v1.14.10"
+  local raw_from_cpa_version=""
+  local from_cpa_version_set=0
+  local from_cpa_service=""
+  local from_cpa_service_set=0
+  local source_version=""
+  local source_version_set=0
   local raw_target_home="/opt/cpamp"
   local raw_state_dir="/var/lib/cpamp-v2-upgrade"
   local raw_scratch_dir=""
   local raw_public_origin=""
+  local opt_http_addr=""
+  local opt_http_addr_set=0
   local opt_user=""
   local opt_group=""
   local unit_dir="${CPAMP_SYSTEMD_DIR:-/etc/systemd/system}"
@@ -8623,9 +10101,22 @@ migrate_from_v1() {
         raw_from_cpa_dir="$2"
         shift 2
         ;;
+      --from-cpa-version | --cpa-version)
+        [ "$#" -ge 2 ] || { echo "Missing value for $1" >&2; exit 1; }
+        raw_from_cpa_version="$2"
+        from_cpa_version_set=1
+        shift 2
+        ;;
+      --from-cpa-service)
+        [ "$#" -ge 2 ] || { echo "Missing value for --from-cpa-service" >&2; exit 1; }
+        from_cpa_service="$2"
+        from_cpa_service_set=1
+        shift 2
+        ;;
       --source-version)
         [ "$#" -ge 2 ] || { echo "Missing value for --source-version" >&2; exit 1; }
         source_version="$2"
+        source_version_set=1
         shift 2
         ;;
       --home)
@@ -8646,6 +10137,12 @@ migrate_from_v1() {
       --public-origin)
         [ "$#" -ge 2 ] || { echo "Missing value for --public-origin" >&2; exit 1; }
         raw_public_origin="$2"
+        shift 2
+        ;;
+      --http-addr)
+        [ "$#" -ge 2 ] || { echo "Missing value for --http-addr" >&2; exit 1; }
+        opt_http_addr="$2"
+        opt_http_addr_set=1
         shift 2
         ;;
       --user)
@@ -8761,35 +10258,121 @@ migrate_from_v1() {
     fi
 
     local v2_ctl="${_mig_target_home}/cpampctl"
-    if [ -x "${v2_ctl}" ] && [ ! -L "${v2_ctl}" ] && [ -d "${_mig_target_home}/run" ] && [ ! -L "${_mig_target_home}/run" ]; then
-      CPAMP_HOME="${_mig_target_home}" "${v2_ctl}" stop >/dev/null 2>&1 || true
-    fi
-
-    if [ -n "${systemctl_bin}" ]; then
-      if [ "${_mig_from_enabled}" = "true" ]; then
-        "${systemctl_bin}" enable "${_mig_from_service}"
-      fi
-      if [ "${_mig_from_active}" = "true" ]; then
-        "${systemctl_bin}" start "${_mig_from_service}"
-        if ! systemctl_unit_is_active_healthy "${systemctl_bin}" "${_mig_from_service}"; then
-          echo "Rollback warning: ${_mig_from_service} was started but did not report healthy active state" >&2
-          exit 1
+    local v2_env_file="${_mig_target_home}/cpamp.env"
+    local v2_run_dir="${_mig_target_run_dir:-}"
+    if [ -z "${v2_run_dir}" ]; then
+      v2_run_dir="${_mig_target_home}/run"
+      local env_run_dir=""
+      if [ -f "${v2_env_file}" ] && [ ! -L "${v2_env_file}" ] && [ -r "${v2_env_file}" ]; then
+        env_run_dir="$(_read_env_file_key "${v2_env_file}" "CPAMP_RUN_DIR")" || exit 1
+        if [ -n "${env_run_dir}" ]; then
+          case "${env_run_dir}" in
+            /*) v2_run_dir="${env_run_dir%/}" ;;
+            *) v2_run_dir="${_mig_target_home}/${env_run_dir%/}" ;;
+          esac
+          [ -n "${v2_run_dir}" ] || v2_run_dir="/"
         fi
       fi
+    fi
+    if [ -x "${v2_ctl}" ] && [ ! -L "${v2_ctl}" ] && [ -d "${v2_run_dir}" ] && [ ! -L "${v2_run_dir}" ]; then
+      if ! CPAMP_HOME="${_mig_target_home}" USAGE_DATA_DIR="${_mig_target_data_dir}" CPAMP_RUN_DIR="${v2_run_dir}" "${v2_ctl}" stop >/dev/null; then
+        echo "Rollback failed: could not stop direct v2 launcher (run dir ${v2_run_dir}); manifest preserved at ${manifest_path}" >&2
+        exit 1
+      fi
+    fi
+    local cpa_restore_err=0
+    local from_restore_err=0
+    if [ -n "${systemctl_bin}" ]; then
+      if [ -n "${_mig_from_cpa_service}" ]; then
+        if [ "${_mig_from_cpa_enabled}" = "true" ]; then
+          if ! "${systemctl_bin}" enable "${_mig_from_cpa_service}"; then
+            echo "Rollback warning: failed to enable ${_mig_from_cpa_service}" >&2
+            cpa_restore_err=1
+          fi
+        fi
+        if [ "${_mig_from_cpa_active}" = "true" ]; then
+          if ! "${systemctl_bin}" start "${_mig_from_cpa_service}"; then
+            echo "Rollback warning: failed to start ${_mig_from_cpa_service}" >&2
+            cpa_restore_err=1
+          elif ! systemctl_unit_is_active_healthy "${systemctl_bin}" "${_mig_from_cpa_service}"; then
+            echo "Rollback warning: ${_mig_from_cpa_service} was started but did not report healthy active state" >&2
+            cpa_restore_err=1
+          fi
+        fi
+      fi
+      if [ "${_mig_from_enabled}" = "true" ]; then
+        if ! "${systemctl_bin}" enable "${_mig_from_service}"; then
+          echo "Rollback warning: failed to enable ${_mig_from_service}" >&2
+          from_restore_err=1
+        fi
+      fi
+      if [ "${_mig_from_active}" = "true" ]; then
+        if ! "${systemctl_bin}" start "${_mig_from_service}"; then
+          echo "Rollback warning: failed to start ${_mig_from_service}" >&2
+          from_restore_err=1
+        elif ! systemctl_unit_is_active_healthy "${systemctl_bin}" "${_mig_from_service}"; then
+          echo "Rollback warning: ${_mig_from_service} was started but did not report healthy active state" >&2
+          from_restore_err=1
+        fi
+      fi
+    fi
+    if [ "${cpa_restore_err}" -ne 0 ] || [ "${from_restore_err}" -ne 0 ]; then
+      echo "Rollback incomplete: failed to restore original 1.x service state (cpa_error=${cpa_restore_err}, manager_error=${from_restore_err}); manifest preserved at ${manifest_path}" >&2
+      exit 1
     fi
 
     _mig_phase="rolled-back"
     _write_migrate_manifest "${manifest_path}"
 
-    echo "Rollback complete:"
-    echo "  v2 service (${_mig_v2_service}): stopped and disabled"
-    if [ "${_mig_from_active}" = "true" ]; then
-      echo "  1.x service (${_mig_from_service}): restored and started (1.x data untouched at ${_mig_from_data_dir})"
+    if [ -n "${systemctl_bin}" ]; then
+      echo "Rollback complete:"
+      echo "  v2 service (${_mig_v2_service}): stopped and disabled"
+      if [ "${_mig_from_active}" = "true" ]; then
+        echo "  1.x service (${_mig_from_service}): restored and started (1.x data untouched at ${_mig_from_data_dir})"
+      elif [ "${_mig_from_active}" = "unknown" ]; then
+        echo "  1.x service (${_mig_from_service}): left stopped (prior state was not observed during migration; 1.x data untouched at ${_mig_from_data_dir})"
+      else
+        echo "  1.x service (${_mig_from_service}): left stopped as originally recorded (1.x data untouched at ${_mig_from_data_dir})"
+      fi
+      if [ -n "${_mig_from_cpa_service}" ]; then
+        if [ "${_mig_from_cpa_active}" = "true" ]; then
+          echo "  1.x CPA service (${_mig_from_cpa_service}): restored and started"
+        elif [ "${_mig_from_cpa_active}" = "unknown" ]; then
+          echo "  1.x CPA service (${_mig_from_cpa_service}): left stopped (prior state was not observed during migration)"
+        else
+          echo "  1.x CPA service (${_mig_from_cpa_service}): left stopped as originally recorded"
+        fi
+      fi
+      echo "  Backup bundle preserved at: ${_mig_bundle_dir}"
+      echo "  v2 home preserved at: ${_mig_target_home}"
+      echo "  Migration state: ${canon_state_dir} (phase=rolled-back)"
     else
-      echo "  1.x service (${_mig_from_service}): left stopped as originally recorded (1.x data untouched at ${_mig_from_data_dir})"
+      local rollback_skip_reason="systemctl unavailable"
+      if [ "${skip_systemctl}" = "1" ]; then
+        rollback_skip_reason="--no-systemctl"
+      fi
+      echo "Rollback state recorded (${rollback_skip_reason}; systemd lifecycle calls skipped):"
+      echo "  v2 service (${_mig_v2_service}): NOT stopped or disabled via systemctl (direct non-systemd launcher stopped if present; manage manually with: sudo systemctl stop ${_mig_v2_service} && sudo systemctl disable ${_mig_v2_service})"
+      if [ "${_mig_from_active}" = "true" ]; then
+        echo "  1.x service (${_mig_from_service}): NOT restored or started via systemctl (${rollback_skip_reason}; 1.x data untouched at ${_mig_from_data_dir}); start manually if desired (e.g., sudo systemctl enable --now ${_mig_from_service})"
+      elif [ "${_mig_from_active}" = "unknown" ]; then
+        echo "  1.x service (${_mig_from_service}): NOT modified via systemctl (${rollback_skip_reason}; prior state not observed during migration; 1.x data untouched at ${_mig_from_data_dir})"
+      else
+        echo "  1.x service (${_mig_from_service}): NOT modified via systemctl (${rollback_skip_reason}; originally recorded inactive; 1.x data untouched at ${_mig_from_data_dir})"
+      fi
+      if [ -n "${_mig_from_cpa_service}" ]; then
+        if [ "${_mig_from_cpa_active}" = "true" ]; then
+          echo "  1.x CPA service (${_mig_from_cpa_service}): NOT restored or started via systemctl (${rollback_skip_reason}); start manually if desired (e.g., sudo systemctl enable --now ${_mig_from_cpa_service})"
+        elif [ "${_mig_from_cpa_active}" = "unknown" ]; then
+          echo "  1.x CPA service (${_mig_from_cpa_service}): NOT modified via systemctl (${rollback_skip_reason}; prior state not observed during migration)"
+        else
+          echo "  1.x CPA service (${_mig_from_cpa_service}): NOT modified via systemctl (${rollback_skip_reason}; originally recorded inactive)"
+        fi
+      fi
+      echo "  Backup bundle preserved at: ${_mig_bundle_dir}"
+      echo "  v2 home preserved at: ${_mig_target_home}"
+      echo "  Migration state: ${canon_state_dir} (phase=rolled-back)"
     fi
-    echo "  Backup bundle preserved at: ${_mig_bundle_dir}"
-    echo "  v2 home preserved at: ${_mig_target_home}"
     _cpamp_cleanup_migrate_state
     trap - EXIT
     return 0
@@ -8818,11 +10401,40 @@ migrate_from_v1() {
     echo "Refusing migrate-from-v1: --from-service and --service-name must be distinct (${from_service})" >&2
     exit 1
   fi
-  if [ -n "${source_version}" ]; then
-    require_safe_unit_value "source version" "${source_version}"
-  else
-    echo "Refusing empty --source-version" >&2
-    exit 1
+  if [ "${from_cpa_service_set}" -eq 1 ]; then
+    case "${from_cpa_service}" in
+      '')
+        echo "Refusing empty --from-cpa-service" >&2
+        exit 1
+        ;;
+      *.service) ;;
+      *) from_cpa_service="${from_cpa_service}.service" ;;
+    esac
+    require_install_service_name "${from_cpa_service}"
+    if [ "${from_cpa_service}" = "${from_service}" ] || [ "${from_cpa_service}" = "${v2_service_name}" ]; then
+      echo "Refusing migrate-from-v1: --from-cpa-service (${from_cpa_service}) must be distinct from --from-service (${from_service}) and --service-name (${v2_service_name})" >&2
+      exit 1
+    fi
+  fi
+  if [ "${from_cpa_version_set}" -eq 1 ]; then
+    _validate_v1_cpa_version "${raw_from_cpa_version}"
+  fi
+  if [ "${opt_http_addr_set}" -eq 1 ]; then
+    require_unit_address "public ingress" "${opt_http_addr}" "false"
+  fi
+  local effective_http_addr="${opt_http_addr:-"${HTTP_ADDR:-"${CPAMP_INGRESS_ADDR:-0.0.0.0:18317}"}"}"
+  require_unit_address "public ingress" "${effective_http_addr}" "false"
+  local parsed_http_addr effective_http_host effective_http_port
+  parsed_http_addr="$(split_host_port "${effective_http_addr}")"
+  effective_http_host="$(printf '%s\n' "${parsed_http_addr}" | sed -n '1p')"
+  effective_http_port="$(printf '%s\n' "${parsed_http_addr}" | sed -n '2p')"
+  if [ "${source_version_set}" -eq 1 ]; then
+    if [ -n "${source_version}" ]; then
+      require_safe_unit_value "source version" "${source_version}"
+    else
+      echo "Refusing empty --source-version" >&2
+      exit 1
+    fi
   fi
 
   local norm_public_origin=""
@@ -8838,6 +10450,32 @@ migrate_from_v1() {
   fi
   canon_target_home="$(_canonicalize_migrate_path "target v2 home (--home)" "${raw_target_home}")"
   require_install_home "${canon_target_home}"
+  local target_env_file="${canon_target_home}/cpamp.env"
+  if [ -e "${target_env_file}" ] || [ -L "${target_env_file}" ]; then
+    if [ -L "${target_env_file}" ]; then
+      echo "Refusing symlinked cpamp.env file: ${target_env_file}" >&2
+      exit 1
+    fi
+    if [ ! -f "${target_env_file}" ]; then
+      echo "Refusing non-regular cpamp.env path: ${target_env_file}" >&2
+      exit 1
+    fi
+    if [ ! -r "${target_env_file}" ]; then
+      echo "Permission denied reading ${target_env_file}; re-run with sudo or adjust permissions." >&2
+      exit 1
+    fi
+    if [ "${opt_http_addr_set}" -eq 0 ]; then
+      local existing_env_http_addr=""
+      existing_env_http_addr="$(_read_env_file_key "${target_env_file}" "HTTP_ADDR")" || exit 1
+      if [ -n "${existing_env_http_addr}" ]; then
+        require_unit_address "public ingress" "${existing_env_http_addr}" "false"
+        effective_http_addr="${existing_env_http_addr}"
+        parsed_http_addr="$(split_host_port "${effective_http_addr}")"
+        effective_http_host="$(printf '%s\n' "${parsed_http_addr}" | sed -n '1p')"
+        effective_http_port="$(printf '%s\n' "${parsed_http_addr}" | sed -n '2p')"
+      fi
+    fi
+  fi
   canon_state_dir="$(_canonicalize_migrate_path "state directory (--state-dir)" "${raw_state_dir}")"
 
   if [ -z "${raw_from_data_dir}" ]; then
@@ -8887,6 +10525,14 @@ migrate_from_v1() {
         canon_from_cpa_dir="$(_canonicalize_migrate_path "1.x CPA directory" "${canon_from_home}/cpa")"
       fi
     fi
+  fi
+  if [ "${from_cpa_version_set}" -eq 1 ] && [ -z "${canon_from_cpa_dir}" ]; then
+    echo "Refusing migrate-from-v1: --from-cpa-version requires a 1.x CPA directory (--from-cpa-dir <dir> or auto-detected <from-home>/cpa/config.yaml)" >&2
+    exit 1
+  fi
+  if [ -n "${from_cpa_service}" ] && [ -z "${canon_from_cpa_dir}" ]; then
+    echo "Refusing migrate-from-v1: --from-cpa-service requires a 1.x CPA directory (--from-cpa-dir <dir> or auto-detected <from-home>/cpa/config.yaml)" >&2
+    exit 1
   fi
 
   local raw_target_data_dir="${USAGE_DATA_DIR:-"${CPAMP_DATA_DIR:-"${canon_target_home}/data"}"}"
@@ -8966,6 +10612,17 @@ migrate_from_v1() {
     _reject_protect_home_path "target v2 data directory" "${canon_target_data_dir}"
     _reject_protect_home_path "target v2 run directory" "${canon_target_run_dir}"
   fi
+  if [ -n "${canon_from_cpa_dir}" ]; then
+    _inspect_v1_cpa_config_version "${canon_from_cpa_dir}/config.yaml"
+    if [ "${_v1_cpa_cfg_version_state}" = "unsupported" ]; then
+      echo "Refusing migrate-from-v1: 1.x CPA config.yaml declares unsupported config-version (${_v1_cpa_cfg_version_observed}); requires unquoted integer 8 or an unversioned v7 layout with CPA v8.x." >&2
+      exit 1
+    fi
+    if [ "${_v1_cpa_cfg_version_state}" = "v7_unversioned" ] && [ -z "${raw_from_cpa_version}" ]; then
+      echo "Refusing migrate-from-v1: 1.x CPA config.yaml lacks 'config-version: 8'; confirm the 1.x CPA release is v8.x (v8.0.0+) and pass --from-cpa-version <version> (e.g., --from-cpa-version 8.0.63)." >&2
+      exit 1
+    fi
+  fi
 
   local source_bundle_dir=""
   source_bundle_dir="$(resolve_path "${script_dir}")"
@@ -8989,9 +10646,11 @@ migrate_from_v1() {
     exit 1
   fi
 
-  local from_service_was_active="false"
-  local from_service_was_enabled="false"
+  local from_service_was_active="unknown"
+  local from_service_was_enabled="unknown"
   if [ -n "${systemctl_bin}" ]; then
+    from_service_was_active="false"
+    from_service_was_enabled="false"
     inspect_systemd_unit_state "${systemctl_bin}" "${from_service}"
     if [ "${_systemd_unit_state}" = "busy" ]; then
       from_service_was_active="true"
@@ -9000,34 +10659,149 @@ migrate_from_v1() {
       from_service_was_enabled="true"
     fi
   fi
+  local from_cpa_service_was_active="false"
+  local from_cpa_service_was_enabled="false"
+  if [ -n "${from_cpa_service}" ]; then
+    if [ -n "${systemctl_bin}" ]; then
+      inspect_systemd_unit_state "${systemctl_bin}" "${from_cpa_service}"
+      if [ "${_systemd_load_state}" = "not-found" ]; then
+        echo "Refusing migrate-from-v1: 1.x CPA service ${from_cpa_service} was not found (LoadState=not-found)" >&2
+        exit 1
+      fi
+      if [ "${_systemd_load_state}" = "masked" ]; then
+        echo "Refusing migrate-from-v1: 1.x CPA service ${from_cpa_service} is masked (LoadState=masked)" >&2
+        exit 1
+      fi
+      if [ "${_systemd_unit_state}" = "busy" ]; then
+        from_cpa_service_was_active="true"
+      fi
+      _query_systemd_enablement_state "${systemctl_bin}" "${from_cpa_service}"
+      if [ "${_systemd_enablement_query_failed}" -eq 0 ] && [ "${_systemd_enablement_state}" = "enabled" ]; then
+        from_cpa_service_was_enabled="true"
+      fi
+    else
+      from_cpa_service_was_active="unknown"
+      from_cpa_service_was_enabled="unknown"
+    fi
+  fi
 
   local cpa_args=()
   if [ -n "${canon_from_cpa_dir}" ]; then
     cpa_args=(--cpa-dir "${canon_from_cpa_dir}")
   fi
-  local version_args=(--source-version "${source_version}")
+  local version_args=()
+  if [ -n "${source_version}" ]; then
+    version_args=(--source-version "${source_version}")
+  fi
+
+  local resolved_runtime_root="${canon_target_data_dir}/runtime"
+  local existing_env_runtime_root=""
+  local existing_env_journal_path=""
+  if [ -f "${target_env_file}" ] && [ ! -L "${target_env_file}" ] && [ -r "${target_env_file}" ]; then
+    existing_env_runtime_root="$(_read_env_file_key "${target_env_file}" "CPAMP_RUNTIME_DATA_DIR")" || exit 1
+    existing_env_journal_path="$(_read_env_file_key "${target_env_file}" "CPAMP_RUNTIME_JOURNAL_PATH")" || exit 1
+  fi
+  if [ -n "${existing_env_journal_path}" ]; then
+    local _journal_rt_parent=""
+    _journal_rt_parent="$(_go_dirname "$(_go_dirname "$(_go_clean_path "${existing_env_journal_path}")")")"
+    resolved_runtime_root="$(_lexical_clean_abs_path "${canon_target_home}" "${_journal_rt_parent}")"
+  elif [ -n "${existing_env_runtime_root}" ]; then
+    resolved_runtime_root="$(_lexical_clean_abs_path "${canon_target_home}" "${existing_env_runtime_root}")"
+  fi
+  [ -n "${resolved_runtime_root}" ] || resolved_runtime_root="/"
+  local v2_unit_path="${unit_dir}/${v2_service_name}"
+  local systemd_managed=0
+  local lifecycle_skip_reason="systemctl unavailable"
+  if [ "${skip_systemctl}" = "1" ]; then
+    lifecycle_skip_reason="--no-systemctl"
+  elif [ -n "${systemctl_bin}" ]; then
+    systemd_managed=1
+  fi
 
   if [ "${do_confirm}" -ne 1 ]; then
+    local dry_opt_flags=""
+    if [ "${#scratch_args[@]}" -gt 0 ]; then
+      dry_opt_flags="${dry_opt_flags} ${scratch_args[*]}"
+    fi
+    if [ "${#version_args[@]}" -gt 0 ]; then
+      dry_opt_flags="${dry_opt_flags} ${version_args[*]}"
+    fi
+    if [ "${#cpa_args[@]}" -gt 0 ]; then
+      dry_opt_flags="${dry_opt_flags} ${cpa_args[*]}"
+    fi
     echo "Dry-run migration plan (no changes applied; pass --confirm to execute):"
+    if [ "${skip_systemctl}" = "1" ]; then
+      echo "  Lifecycle mode:   --no-systemctl (files and unit staged only; systemd stop/enable/start and Upgrade UI reachability checks skipped)"
+    else
+      echo "  Lifecycle mode:   systemd-managed (${v2_service_name})"
+    fi
     echo "  1.x home:         ${canon_from_home}"
-    echo "  1.x service:      ${from_service} (active=${from_service_was_active}, enabled=${from_service_was_enabled})"
+    if [ "${skip_systemctl}" = "1" ]; then
+      echo "  1.x service:      ${from_service} (not queried: --no-systemctl; ensure stopped manually before --confirm)"
+    elif [ -n "${systemctl_bin}" ]; then
+      echo "  1.x service:      ${from_service} (active=${from_service_was_active}, enabled=${from_service_was_enabled})"
+    else
+      echo "  1.x service:      ${from_service} (not queried without root/systemctl; active/enabled checked when run via sudo --confirm)"
+    fi
     echo "  1.x data dir:     ${canon_from_data_dir}"
     echo "  1.x CPA dir:      ${canon_from_cpa_dir:-none (external CPA or manual configuration in UI)}"
-    echo "  Source version:   ${source_version}"
+    if [ -n "${canon_from_cpa_dir}" ]; then
+      echo "  1.x CPA version:  ${raw_from_cpa_version:-v8 (config-version: 8)}"
+    fi
+    if [ -n "${from_cpa_service}" ]; then
+      if [ "${skip_systemctl}" = "1" ]; then
+        echo "  1.x CPA service:  ${from_cpa_service} (not queried: --no-systemctl; ensure stopped manually before --confirm)"
+      elif [ -n "${systemctl_bin}" ]; then
+        echo "  1.x CPA service:  ${from_cpa_service} (active=${from_cpa_service_was_active}, enabled=${from_cpa_service_was_enabled})"
+      else
+        echo "  1.x CPA service:  ${from_cpa_service} (not queried without root/systemctl; active/enabled checked when run via sudo --confirm)"
+      fi
+    fi
+    echo "  Source version:   ${source_version:-not supplied (source schema will be qualified)}"
     echo "  Target v2 home:   ${canon_target_home}"
     echo "  Target v2 data:   ${canon_target_data_dir}"
+    echo "  Target v2 run:    ${canon_target_run_dir}"
+    echo "  Environment file: ${target_env_file}"
+    echo "  Runtime root:     ${resolved_runtime_root}"
     echo "  Backup bundle:    ${canon_bundle_dir}"
     echo "  State dir:        ${canon_state_dir}"
     [ -n "${canon_scratch_dir}" ] && echo "  Scratch dir:      ${canon_scratch_dir}"
     echo "  v2 service:       ${v2_service_name} (unit dir: ${unit_dir})"
     echo "  Public origin:    ${norm_public_origin:-<not set>}"
+    echo "  Listen addr:      ${effective_http_addr}"
+    if [ -n "${norm_public_origin}" ] && [ "${opt_http_addr_set}" -eq 0 ] && _is_wildcard_listen_host "${effective_http_host}"; then
+      echo "  Note:             behind a local reverse proxy, pass --http-addr 127.0.0.1:${effective_http_port} to bind loopback only."
+    fi
+    if [ -n "${canon_from_cpa_dir}" ]; then
+      local dry_live_cpa_pids=""
+      dry_live_cpa_pids="$(_find_live_cpa_pids "${canon_from_cpa_dir}")"
+      if [ -n "${dry_live_cpa_pids}" ]; then
+        echo "  WARNING:          live CPA process(es) still using ${canon_from_cpa_dir}: ${dry_live_cpa_pids}; pass --from-cpa-service <unit> or stop them before --confirm."
+      fi
+    fi
     echo "  v2 cpamp binary:  ${v2_cpamp_bin}"
     echo "Planned stages:"
-    echo "  1. Stop ${from_service} (if active) while preserving 1.x files read-only"
-    echo "  2. ${v2_cpamp_bin} upgrade preflight --legacy ${canon_from_data_dir} --target-dir ${canon_target_data_dir} --bundle ${canon_bundle_dir} ${scratch_args[*]:-} ${version_args[*]} ${cpa_args[*]:-}"
-    echo "  3. ${v2_cpamp_bin} upgrade run --legacy ${canon_from_data_dir} --target ${canon_target_data_dir} --bundle ${canon_bundle_dir} ${scratch_args[*]:-} ${version_args[*]} ${cpa_args[*]:-}"
-    echo "  4. ${v2_cpamp_bin} upgrade reconcile --legacy ${canon_from_data_dir} --target ${canon_target_data_dir} --bundle ${canon_bundle_dir} ${scratch_args[*]:-} ${version_args[*]} ${cpa_args[*]:-} --json"
-    echo "  5. Install v2 Native home/env/systemd unit (${v2_service_name}) and start v2"
+    if [ "${skip_systemctl}" = "1" ]; then
+      if [ -n "${from_cpa_service}" ]; then
+        echo "  1. Skip stopping ${from_service} and ${from_cpa_service} (--no-systemctl); ensure both are stopped manually while preserving 1.x files read-only"
+      else
+        echo "  1. Skip stopping ${from_service} (--no-systemctl); ensure it is stopped manually while preserving 1.x files read-only"
+      fi
+    else
+      if [ -n "${from_cpa_service}" ]; then
+        echo "  1. Stop ${from_service} then ${from_cpa_service} (if active) while preserving 1.x files read-only"
+      else
+        echo "  1. Stop ${from_service} (if active) while preserving 1.x files read-only"
+      fi
+    fi
+    echo "  2. ${v2_cpamp_bin} upgrade preflight --legacy ${canon_from_data_dir} --target-dir ${canon_target_data_dir} --bundle ${canon_bundle_dir}${dry_opt_flags} --json"
+    echo "  3. ${v2_cpamp_bin} upgrade run --legacy ${canon_from_data_dir} --target ${canon_target_data_dir} --bundle ${canon_bundle_dir}${dry_opt_flags}"
+    echo "  4. ${v2_cpamp_bin} upgrade reconcile --legacy ${canon_from_data_dir} --target ${canon_target_data_dir} --bundle ${canon_bundle_dir}${dry_opt_flags} --json"
+    if [ "${skip_systemctl}" = "1" ]; then
+      echo "  5. Stage v2 Native home/env/systemd unit (${v2_unit_path}) without systemctl daemon-reload/enable/start; start service manually before opening Upgrade UI"
+    else
+      echo "  5. Install v2 Native home/env/systemd unit (${v2_service_name}) and start v2"
+    fi
     return 0
   fi
 
@@ -9049,7 +10823,6 @@ migrate_from_v1() {
       exit 1
     fi
   fi
-  local v2_unit_path="${unit_dir}/${v2_service_name}"
   _resolve_effective_systemd_unit "${unit_dir}" "${v2_service_name}"
   if [ "${_eff_unit_shadowed_by_higher}" -eq 1 ]; then
     echo "Refusing migrate-from-v1: target v2 unit ${v2_unit_path} is shadowed by ${_eff_unit_shadowed_by_path}" >&2
@@ -9137,22 +10910,73 @@ migrate_from_v1() {
       exit 1
     fi
   fi
+  if [ -n "${systemctl_bin}" ] && [ -n "${from_cpa_service}" ] && [ "${from_cpa_service_was_active}" = "true" ]; then
+    if ! "${systemctl_bin}" stop "${from_cpa_service}"; then
+      if [ "${from_service_was_active}" = "true" ]; then
+        echo "Restarting previously active 1.x service (${from_service})..." >&2
+        "${systemctl_bin}" start "${from_service}" || echo "Warning: failed to restart ${from_service}" >&2
+      fi
+      echo "Refusing migrate-from-v1: failed to stop 1.x CPA service ${from_cpa_service}" >&2
+      exit 1
+    fi
+    local cpa_stop_wait=0
+    while [ "${cpa_stop_wait}" -lt 50 ]; do
+      inspect_systemd_unit_state "${systemctl_bin}" "${from_cpa_service}"
+      [ "${_systemd_unit_state}" = "stopped" ] && break
+      sleep 0.1
+      cpa_stop_wait=$((cpa_stop_wait + 1))
+    done
+    if [ "${_systemd_unit_state}" = "busy" ]; then
+      if [ "${from_service_was_active}" = "true" ]; then
+        echo "Restarting previously active 1.x service (${from_service})..." >&2
+        "${systemctl_bin}" start "${from_service}" || echo "Warning: failed to restart ${from_service}" >&2
+      fi
+      echo "Refusing migrate-from-v1: 1.x CPA service ${from_cpa_service} remained active after stop" >&2
+      exit 1
+    fi
+  fi
 
   _mig_from_home="${canon_from_home}"
   _mig_from_service="${from_service}"
   _mig_from_data_dir="${canon_from_data_dir}"
   _mig_from_cpa_dir="${canon_from_cpa_dir}"
+  _mig_from_cpa_version="${raw_from_cpa_version}"
+  _mig_from_cpa_service="${from_cpa_service}"
+  _mig_from_cpa_active="${from_cpa_service_was_active}"
+  _mig_from_cpa_enabled="${from_cpa_service_was_enabled}"
   _mig_source_version="${source_version}"
   _mig_from_active="${from_service_was_active}"
   _mig_from_enabled="${from_service_was_enabled}"
   _mig_target_home="${canon_target_home}"
   _mig_target_data_dir="${canon_target_data_dir}"
+  _mig_target_run_dir="${canon_target_run_dir}"
   _mig_bundle_dir="${canon_bundle_dir}"
   _mig_v2_service="${v2_service_name}"
   _mig_unit_dir="${unit_dir}"
   _mig_public_origin="${norm_public_origin}"
+  _mig_http_addr="${opt_http_addr}"
   _mig_phase="stopped"
   _write_migrate_manifest "${manifest_path}"
+
+  if [ -n "${canon_from_cpa_dir}" ]; then
+    local live_cpa_pids=""
+    live_cpa_pids="$(_find_live_cpa_pids "${canon_from_cpa_dir}")"
+    if [ -n "${live_cpa_pids}" ]; then
+      echo "Refusing migrate-from-v1: live CPA process(es) are still using ${canon_from_cpa_dir}: ${live_cpa_pids}. Pass --from-cpa-service <unit> or stop the 1.x CPA process before retrying." >&2
+      rm -f "${manifest_path}" 2>/dev/null || true
+      if [ -n "${systemctl_bin}" ]; then
+        if [ -n "${from_cpa_service}" ] && [ "${from_cpa_service_was_active}" = "true" ]; then
+          echo "Restarting previously active 1.x CPA service (${from_cpa_service})..." >&2
+          "${systemctl_bin}" start "${from_cpa_service}" || echo "Warning: failed to restart ${from_cpa_service}" >&2
+        fi
+        if [ "${from_service_was_active}" = "true" ]; then
+          echo "Restarting previously active 1.x service (${from_service})..." >&2
+          "${systemctl_bin}" start "${from_service}" || echo "Warning: failed to restart ${from_service}" >&2
+        fi
+      fi
+      exit 1
+    fi
+  fi
 
   local created_target_home=0 created_target_data_dir=0
   if [ ! -e "${canon_target_home}" ]; then
@@ -9177,13 +11001,19 @@ migrate_from_v1() {
     chmod 0700 "${canon_scratch_dir}"
   fi
 
+  local pre_stage_ctl_display pre_stage_rollback_cmd
+  pre_stage_ctl_display="$(_resolve_migrate_ctl_display "${canon_target_home}")"
+  pre_stage_rollback_cmd="$(_format_migrate_rollback_cmd "${pre_stage_ctl_display}" "${canon_state_dir}" "${canon_target_home}" "${skip_systemctl}")"
+
   local preflight_args=(
     upgrade preflight
     --legacy "${canon_from_data_dir}"
     --target-dir "${canon_target_data_dir}"
     --bundle "${canon_bundle_dir}"
-    "${version_args[@]}"
   )
+  if [ "${#version_args[@]}" -gt 0 ]; then
+    preflight_args+=("${version_args[@]}")
+  fi
   if [ "${#scratch_args[@]}" -gt 0 ]; then
     preflight_args+=("${scratch_args[@]}")
   fi
@@ -9194,7 +11024,7 @@ migrate_from_v1() {
 
   local preflight_rc=0 preflight_out=""
   set +e
-  preflight_out="$("${v2_cpamp_bin}" "${preflight_args[@]}" 2>&1)"
+  preflight_out="$("${v2_cpamp_bin}" "${preflight_args[@]}")"
   preflight_rc=$?
   set -e
   local preflight_ready_false_re='"ready"[[:space:]]*:[[:space:]]*false'
@@ -9209,9 +11039,15 @@ migrate_from_v1() {
       rmdir "${canon_target_home}" 2>/dev/null || true
     fi
     rm -f "${manifest_path}" 2>/dev/null || true
-    if [ "${from_service_was_active}" = "true" ] && [ -n "${systemctl_bin}" ]; then
-      echo "Restarting previously active 1.x service (${from_service})..." >&2
-      "${systemctl_bin}" start "${from_service}" || echo "Warning: failed to restart ${from_service}" >&2
+    if [ -n "${systemctl_bin}" ]; then
+      if [ -n "${from_cpa_service}" ] && [ "${from_cpa_service_was_active}" = "true" ]; then
+        echo "Restarting previously active 1.x CPA service (${from_cpa_service})..." >&2
+        "${systemctl_bin}" start "${from_cpa_service}" || echo "Warning: failed to restart ${from_cpa_service}" >&2
+      fi
+      if [ "${from_service_was_active}" = "true" ]; then
+        echo "Restarting previously active 1.x service (${from_service})..." >&2
+        "${systemctl_bin}" start "${from_service}" || echo "Warning: failed to restart ${from_service}" >&2
+      fi
     fi
     exit 1
   fi
@@ -9224,8 +11060,10 @@ migrate_from_v1() {
     --legacy "${canon_from_data_dir}"
     --target "${canon_target_data_dir}"
     --bundle "${canon_bundle_dir}"
-    "${version_args[@]}"
   )
+  if [ "${#version_args[@]}" -gt 0 ]; then
+    run_args+=("${version_args[@]}")
+  fi
   if [ "${#scratch_args[@]}" -gt 0 ]; then
     run_args+=("${scratch_args[@]}")
   fi
@@ -9233,7 +11071,11 @@ migrate_from_v1() {
     run_args+=("${cpa_args[@]}")
   fi
   if ! "${v2_cpamp_bin}" "${run_args[@]}"; then
-    echo "Upgrade run failed; original 1.x files remain untouched. Run --rollback --state-dir ${canon_state_dir} to restore ${from_service}." >&2
+    if [ "${systemd_managed}" -eq 1 ]; then
+      echo "Upgrade run failed; original 1.x files remain untouched and 1.x service(s) remain stopped. Restore via: ${pre_stage_rollback_cmd}" >&2
+    else
+      echo "Upgrade run failed; original 1.x files remain untouched (service lifecycle skipped: ${lifecycle_skip_reason}). Record rollback state via: ${pre_stage_rollback_cmd}" >&2
+    fi
     exit 1
   fi
 
@@ -9245,8 +11087,10 @@ migrate_from_v1() {
     --legacy "${canon_from_data_dir}"
     --target "${canon_target_data_dir}"
     --bundle "${canon_bundle_dir}"
-    "${version_args[@]}"
   )
+  if [ "${#version_args[@]}" -gt 0 ]; then
+    reconcile_args+=("${version_args[@]}")
+  fi
   if [ "${#scratch_args[@]}" -gt 0 ]; then
     reconcile_args+=("${scratch_args[@]}")
   fi
@@ -9254,7 +11098,6 @@ migrate_from_v1() {
     reconcile_args+=("${cpa_args[@]}")
   fi
   reconcile_args+=(--json)
-
   local reconcile_code=0 reconcile_json="" reconcile_error_code=""
   local reconcile_code_re='"errorCode"[[:space:]]*:[[:space:]]*"([^"]+)"'
   local reconcile_ready_re='"ready"[[:space:]]*:[[:space:]]*true'
@@ -9271,7 +11114,11 @@ migrate_from_v1() {
     if ! [[ "${reconcile_json}" =~ ${reconcile_ready_re} ]] ||
       ! [[ "${reconcile_json}" =~ ${reconcile_recorded_true_re} ]] ||
       [ -n "${reconcile_error_code}" ]; then
-      echo "Reconcile returned exit 0 without a recorded ready report; originals remain stopped, run --rollback --state-dir ${canon_state_dir} to restore." >&2
+      if [ "${systemd_managed}" -eq 1 ]; then
+        echo "Reconcile returned exit 0 without a recorded ready report; originals remain stopped. Restore via: ${pre_stage_rollback_cmd}" >&2
+      else
+        echo "Reconcile returned exit 0 without a recorded ready report (service lifecycle skipped: ${lifecycle_skip_reason}). Record rollback state via: ${pre_stage_rollback_cmd}" >&2
+      fi
       exit 1
     fi
     _mig_phase="reconciled"
@@ -9279,10 +11126,18 @@ migrate_from_v1() {
     [ "${reconcile_error_code}" = "upgrade_reconcile_mismatch" ] &&
     [[ "${reconcile_json}" =~ ${reconcile_ready_re} ]] &&
     [[ "${reconcile_json}" =~ ${reconcile_recorded_false_re} ]]; then
-    echo "Reconciliation requires a recorded decision (upgrade_reconcile_mismatch). Opening Upgrade-only UI; no gaps have been silently accepted."
+    if [ "${systemd_managed}" -eq 1 ]; then
+      echo "Reconciliation requires a recorded decision (upgrade_reconcile_mismatch). Opening Upgrade-only UI; no gaps have been silently accepted."
+    else
+      echo "Reconciliation requires a recorded decision (upgrade_reconcile_mismatch); no gaps have been silently accepted. Service start was skipped (${lifecycle_skip_reason}); start ${v2_service_name} before opening the Upgrade UI."
+    fi
     _mig_phase="reconcile-pending"
   else
-    echo "Reconcile refused (${reconcile_error_code:-exit ${reconcile_code}}); originals remain stopped, run --rollback --state-dir ${canon_state_dir} to restore." >&2
+    if [ "${systemd_managed}" -eq 1 ]; then
+      echo "Reconcile refused (${reconcile_error_code:-exit ${reconcile_code}}); originals remain stopped. Restore via: ${pre_stage_rollback_cmd}" >&2
+    else
+      echo "Reconcile refused (${reconcile_error_code:-exit ${reconcile_code}}) (service lifecycle skipped: ${lifecycle_skip_reason}). Record rollback state via: ${pre_stage_rollback_cmd}" >&2
+    fi
     exit 1
   fi
   _write_migrate_manifest "${manifest_path}"
@@ -9300,7 +11155,9 @@ migrate_from_v1() {
     "${canon_from_data_dir}" \
     "${canon_bundle_dir}" \
     "${canon_from_cpa_dir}" \
-    "${norm_public_origin}"
+    "${norm_public_origin}" \
+    "${raw_from_cpa_version}" \
+    "${opt_http_addr}"
 
   local install_args=(
     --home "${canon_target_home}"
@@ -9310,6 +11167,9 @@ migrate_from_v1() {
   if [ "${skip_systemctl}" = "1" ]; then
     install_args+=(--no-systemctl)
   fi
+  if [ "${opt_http_addr_set}" -eq 1 ]; then
+    install_args+=(--http-addr "${opt_http_addr}")
+  fi
 
   local install_ctl_bin="${canon_target_home}/cpampctl"
   if [ -x "${install_ctl_bin}" ] && [ ! -L "${install_ctl_bin}" ]; then
@@ -9318,23 +11178,44 @@ migrate_from_v1() {
       export USAGE_DB_PATH="${canon_target_data_dir}/usage.sqlite"
       export CPAMP_RUN_DIR="${canon_target_run_dir}"
       export CPAMP_HOME="${canon_target_home}"
+      if [ "${opt_http_addr_set}" -eq 1 ]; then
+        export HTTP_ADDR="${opt_http_addr}"
+      fi
       exec "${install_ctl_bin}" install "${install_args[@]}"
     )
   else
-    USAGE_DATA_DIR="${canon_target_data_dir}" \
-    USAGE_DB_PATH="${canon_target_data_dir}/usage.sqlite" \
-    CPAMP_RUN_DIR="${canon_target_run_dir}" \
-    CPAMP_HOME="${canon_target_home}" \
-      install_service "${install_args[@]}"
+    if [ "${opt_http_addr_set}" -eq 1 ]; then
+      USAGE_DATA_DIR="${canon_target_data_dir}" \
+      USAGE_DB_PATH="${canon_target_data_dir}/usage.sqlite" \
+      CPAMP_RUN_DIR="${canon_target_run_dir}" \
+      CPAMP_HOME="${canon_target_home}" \
+      HTTP_ADDR="${opt_http_addr}" \
+        install_service "${install_args[@]}"
+    else
+      USAGE_DATA_DIR="${canon_target_data_dir}" \
+      USAGE_DB_PATH="${canon_target_data_dir}/usage.sqlite" \
+      CPAMP_RUN_DIR="${canon_target_run_dir}" \
+      CPAMP_HOME="${canon_target_home}" \
+        install_service "${install_args[@]}"
+    fi
   fi
+
+  local ctl_display
+  ctl_display="$(_resolve_migrate_ctl_display "${canon_target_home}")"
+  local q_ctl
+  q_ctl="$(_shell_quote_posix "${ctl_display}")"
+  local post_stage_rollback_cmd
+  post_stage_rollback_cmd="$(_format_migrate_rollback_cmd "${ctl_display}" "${canon_state_dir}" "${canon_target_home}" "${skip_systemctl}")"
 
   if [ -n "${systemctl_bin}" ]; then
     if [ "${from_service_was_enabled}" = "true" ]; then
       "${systemctl_bin}" disable "${from_service}" >/dev/null 2>&1 || true
     fi
-    "${systemctl_bin}" start "${v2_service_name}"
-    if ! systemctl_unit_is_active_healthy "${systemctl_bin}" "${v2_service_name}"; then
-      echo "Failed to confirm active healthy state for ${v2_service_name}; run --rollback --state-dir ${canon_state_dir} to restore ${from_service}." >&2
+    if [ -n "${from_cpa_service}" ] && [ "${from_cpa_service_was_enabled}" = "true" ]; then
+      "${systemctl_bin}" disable "${from_cpa_service}" >/dev/null 2>&1 || true
+    fi
+    if ! "${systemctl_bin}" start "${v2_service_name}" || ! systemctl_unit_is_active_healthy "${systemctl_bin}" "${v2_service_name}"; then
+      echo "Failed to start or confirm active healthy state for ${v2_service_name}; inspect logs with 'sudo journalctl -u ${v2_service_name} -n 100 --no-pager' or restore ${from_service} via: ${post_stage_rollback_cmd}" >&2
       exit 1
     fi
   fi
@@ -9342,27 +11223,256 @@ migrate_from_v1() {
   _mig_phase="deployed"
   _write_migrate_manifest "${manifest_path}"
 
-  local http_addr="${HTTP_ADDR:-${CPAMP_INGRESS_ADDR:-0.0.0.0:18317}}"
-  local http_port="${http_addr##*:}"
-  case "${http_port}" in
-    '' | *[!0-9]*) http_port="18317" ;;
-  esac
+  local http_addr="${effective_http_addr}"
+  local http_host="${effective_http_host}"
+  local http_port="${effective_http_port}"
   local ui_origin="${_mig_effective_public_origin}"
   if [ -z "${ui_origin}" ]; then
     ui_origin="http://127.0.0.1:${http_port}"
   fi
-  local ctl_display="${canon_target_home}/cpampctl"
-  [ -x "${ctl_display}" ] || ctl_display="$0"
+  local access_cmd="sudo ${q_ctl} access show"
+  if [ "${canon_target_home}" != "/opt/cpamp" ] || [ "${ctl_display}" != "${canon_target_home}/cpampctl" ]; then
+    access_cmd="${access_cmd} --home $(_shell_quote_posix "${canon_target_home}")"
+  fi
+  if [ "${v2_service_name}" != "cpamp.service" ]; then
+    access_cmd="${access_cmd} --service-name $(_shell_quote_posix "${v2_service_name}")"
+  fi
+  if [ "${unit_dir}" != "/etc/systemd/system" ]; then
+    access_cmd="${access_cmd} --unit-dir $(_shell_quote_posix "${unit_dir}")"
+  fi
 
-  echo "Migration staged and v2 service started (${v2_service_name})."
-  echo "Upgrade UI: ${ui_origin}/.well-known/cpamp-bootstrap/ui"
-  echo "Authenticate with your existing 1.x Manager admin key to complete reconciliation (if pending), choose Managed/External CPA & routing prefixes, verify, and activate v2."
-  echo "Note: 'cpamp initialize' applies only to fresh empty installs, not 1.x migrations."
-  echo "Check status: ${ctl_display} status"
-  echo "Explicit rollback: ${ctl_display} migrate-from-v1 --state-dir ${canon_state_dir} --rollback"
+  if [ "${systemd_managed}" -eq 1 ]; then
+    echo "Migration staged and v2 service started (${v2_service_name})."
+    echo "Target install home: ${canon_target_home}"
+    echo "Target data directory: ${canon_target_data_dir}"
+    echo "Target run directory: ${canon_target_run_dir}"
+    echo "Environment file: ${env_path}"
+    echo "Unit file: ${v2_unit_path}"
+    echo "Managed CPA config/auth (after Managed activation): ${resolved_runtime_root}/supervisor/destination/{config.yaml,auth/}"
+    echo "Managed CPA plugins/data: ${resolved_runtime_root}/gateway/{plugins/,data/}"
+    echo "Backup bundle: ${canon_bundle_dir}"
+    echo "Migration state: ${canon_state_dir}"
+    echo "Listen address: ${http_addr}"
+    if [ -n "${_mig_effective_public_origin}" ] && _is_wildcard_listen_host "${http_host}"; then
+      echo "Note: local reverse-proxy setups can bind loopback via --http-addr 127.0.0.1:${http_port}."
+    fi
+    echo "Upgrade UI: ${ui_origin}/.well-known/cpamp-bootstrap/ui"
+    echo "Authenticate with your existing 1.x Manager admin key to complete reconciliation (if pending), choose Managed/External CPA & routing prefixes, verify, and activate v2."
+    echo "Note: 'cpamp initialize' applies only to fresh empty installs, not 1.x migrations."
+    echo "Service lifecycle (authoritative): sudo systemctl status/restart/stop/start ${v2_service_name} (do not start another launcher via ${q_ctl} start alongside systemd)."
+    echo "Managed CPA logs: written to service logs (journalctl -u ${v2_service_name}) by default (logging-to-file: false); inspect with: sudo journalctl -u ${v2_service_name} -n 100 --no-pager"
+    echo "Note: root/service-owned runtime directories (${resolved_runtime_root}) require sudo to inspect."
+    echo "Check access routes after activation: ${access_cmd}"
+    echo "Console verification note: requests to <control-prefix> require 'Accept: text/html' (e.g., curl -sI -H 'Accept: text/html' ${ui_origin}<control-prefix>)."
+    echo "Explicit rollback: ${post_stage_rollback_cmd}"
+  else
+    echo "Migration files and systemd unit staged (${v2_service_name} at ${v2_unit_path}; ${lifecycle_skip_reason})."
+    echo "Lifecycle notice: service lifecycle (stopping 1.x services, starting ${v2_service_name}, and verifying Upgrade UI reachability) was NOT executed."
+    echo "Target install home: ${canon_target_home}"
+    echo "Target data directory: ${canon_target_data_dir}"
+    echo "Target run directory: ${canon_target_run_dir}"
+    echo "Environment file: ${env_path}"
+    echo "Unit file: ${v2_unit_path}"
+    echo "Managed CPA config/auth (after Managed activation): ${resolved_runtime_root}/supervisor/destination/{config.yaml,auth/}"
+    echo "Managed CPA plugins/data: ${resolved_runtime_root}/gateway/{plugins/,data/}"
+    echo "Backup bundle: ${canon_bundle_dir}"
+    echo "Migration state: ${canon_state_dir}"
+    echo "Listen address (configured): ${http_addr}"
+    if [ -n "${_mig_effective_public_origin}" ] && _is_wildcard_listen_host "${http_host}"; then
+      echo "Note: local reverse-proxy setups can bind loopback via --http-addr 127.0.0.1:${http_port}."
+    fi
+    echo "Next steps (required before opening the Upgrade UI):"
+    echo "  1. Ensure 1.x service(s) (${from_service}${from_cpa_service:+, ${from_cpa_service}}) are stopped and disabled if still running."
+    if _is_standard_systemd_unit_dir "${unit_dir}"; then
+      echo "  2. Load and start the staged systemd unit: sudo systemctl daemon-reload && sudo systemctl enable --now ${v2_service_name}"
+    else
+      echo "  2. Install ${v2_unit_path} into your systemd unit directory (e.g., /etc/systemd/system/${v2_service_name}) and run: sudo systemctl daemon-reload && sudo systemctl enable --now ${v2_service_name}"
+    fi
+    echo "     (The staged unit loads ${env_path} with resolved USAGE_DATA_DIR and CPAMP_RUN_DIR; do not launch bare ${q_ctl} start without those settings.)"
+    echo "  3. Once ${v2_service_name} is running and reachable, open the Upgrade UI at: ${ui_origin}/.well-known/cpamp-bootstrap/ui"
+    echo "     Authenticate with your existing 1.x Manager admin key to complete reconciliation (if pending), choose Managed/External CPA & routing prefixes, verify, and activate v2."
+    echo "Note: 'cpamp initialize' applies only to fresh empty installs, not 1.x migrations."
+    echo "If managed via systemd, use authoritative lifecycle controls: sudo systemctl status/restart/stop/start ${v2_service_name} (do not start another launcher via ${q_ctl} start alongside systemd)."
+    echo "Managed CPA logs: written to service logs (journalctl -u ${v2_service_name}) by default (logging-to-file: false); inspect with: sudo journalctl -u ${v2_service_name} -n 100 --no-pager"
+    echo "Note: root/service-owned runtime directories (${resolved_runtime_root}) require sudo to inspect."
+    echo "Check access routes after activation: ${access_cmd}"
+    echo "Console verification note: requests to <control-prefix> require 'Accept: text/html' (e.g., curl -sI -H 'Accept: text/html' ${ui_origin}<control-prefix>)."
+    echo "Explicit rollback: ${post_stage_rollback_cmd}"
+  fi
+  if [ -n "${_mig_effective_public_origin}" ]; then
+    local nginx_server_name nginx_server_name_note="" nginx_upstream
+    nginx_server_name="$(_public_origin_host "${_mig_effective_public_origin}")"
+    case "${nginx_server_name}" in
+      \[*\])
+        nginx_server_name="_"
+        nginx_server_name_note="      # IPv6 literal origin: add listen [::]:80; / listen [::]:443 ssl;
+"
+        ;;
+    esac
+    if _is_wildcard_listen_host "${http_host}"; then
+      nginx_upstream="127.0.0.1:${http_port}"
+    else
+      nginx_upstream="${http_addr}"
+    fi
+    cat <<EOF
+Nginx reference snippet (define the map block inside http {}):
+  # map \$http_upgrade \$connection_upgrade {
+  #     default upgrade;
+  #     ''      close;
+  # }
+  server {
+      listen 80;
+${nginx_server_name_note}      server_name ${nginx_server_name};
 
+      client_max_body_size 64m;
+      merge_slashes off;
+
+      location / {
+          proxy_http_version 1.1;
+          proxy_buffering off;
+          proxy_request_buffering off;
+          proxy_cache off;
+          proxy_read_timeout 3600s;
+          proxy_send_timeout 3600s;
+          proxy_set_header Host              \$http_host;
+          proxy_set_header X-Real-IP         \$remote_addr;
+          proxy_set_header X-Forwarded-For   \$proxy_add_x_forwarded_for;
+          proxy_set_header X-Forwarded-Proto \$scheme;
+          proxy_set_header Upgrade           \$http_upgrade;
+          proxy_set_header Connection        \$connection_upgrade;
+          proxy_pass http://${nginx_upstream};
+      }
+  }
+EOF
+  fi
   _cpamp_cleanup_migrate_state
   trap - EXIT
+}
+
+recover_slot() {
+  local target_home="${home_dir}" launcher="" service_name="cpamp.service" confirmed=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --confirm-stopped) confirmed=1; shift ;;
+      --home=*|--launcher=*|--service-name=*)
+        if [ -z "${1#*=}" ]; then
+          echo "Refusing slot recovery: ${1%%=*} requires a value" >&2
+          return 1
+        fi
+        case "${1%%=*}" in
+          --home) target_home="${1#*=}" ;;
+          --launcher) launcher="${1#*=}" ;;
+          --service-name) service_name="${1#*=}" ;;
+        esac
+        shift
+        ;;
+      --home|--launcher|--service-name)
+        if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+          echo "Refusing slot recovery: $1 requires a value" >&2
+          return 1
+        fi
+        case "$1" in
+          --home) target_home="$2" ;;
+          --launcher) launcher="$2" ;;
+          --service-name) service_name="$2" ;;
+        esac
+        shift 2
+        ;;
+      *) echo "Refusing slot recovery: unknown option $1" >&2; return 1 ;;
+    esac
+  done
+  if [ "${confirmed}" -ne 1 ]; then
+    echo "Refusing slot recovery: stop the service and pass --confirm-stopped; recovery never stops or starts it." >&2
+    return 1
+  fi
+  if [ ! -d "${target_home}" ] || [ -L "${target_home}" ]; then
+    echo "Refusing slot recovery: invalid installation home ${target_home}" >&2
+    return 1
+  fi
+  target_home="$(cd "${target_home}" && pwd -P)"
+  [ -n "${launcher}" ] || launcher="${target_home}/bin/cpamp-launcher"
+  case "${launcher}" in
+    /*) ;;
+    *) echo "Refusing slot recovery: launcher must be an absolute path" >&2; return 1 ;;
+  esac
+  case "${launcher}/" in
+    *//*|*/./*|*/../*) echo "Refusing slot recovery: unsafe launcher path ${launcher}" >&2; return 1 ;;
+  esac
+  # A privileged recovery must not execute a replaceable file or follow symlinks.
+  local component="" part info owner mode rest="${launcher#/}/"
+  while [ -n "${rest}" ]; do
+    part="${rest%%/*}"
+    rest="${rest#*/}"
+    [ -n "${part}" ] || continue
+    component="${component}/${part}"
+    if [ -L "${component}" ] || [ ! -e "${component}" ]; then
+      echo "Refusing slot recovery: unsafe launcher path component ${component}" >&2
+      return 1
+    fi
+    if [ "${component}" != "${launcher}" ] && [ ! -d "${component}" ]; then
+      echo "Refusing slot recovery: launcher path component is not a directory: ${component}" >&2
+      return 1
+    fi
+    if ! info="$(path_owner_and_mode "${component}")"; then
+      echo "Refusing slot recovery: cannot inspect ${component}" >&2
+      return 1
+    fi
+    owner="${info%%:*}"; info="${info#*:}"; mode="${info#*:}"
+    if [ "${owner}" != 0 ] || is_group_or_world_writable_mode "${mode}"; then
+      echo "Refusing slot recovery: launcher path must be root-owned and not group/world writable: ${component}" >&2
+      return 1
+    fi
+  done
+  if [ ! -f "${launcher}" ] || [ ! -x "${launcher}" ]; then
+    echo "Refusing slot recovery: launcher is not a regular executable: ${launcher}" >&2
+    return 1
+  fi
+  acquire_upgrade_lock "${target_home}/.upgrade.lock"
+  if [ "$(uname -s)" = Linux ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    inspect_systemd_unit_state "$(command -v systemctl)" "${service_name}"
+    if [ "${_systemd_unit_state}" != stopped ]; then
+      echo "Refusing slot recovery: ${service_name} is active or transitioning; stop it first." >&2
+      return 1
+    fi
+  fi
+  local launcher_help
+  if ! launcher_help="$("${launcher}" --help 2>&1)" || [[ "${launcher_help}" != *slot-recover* ]]; then
+    echo "Refusing slot recovery: launcher does not advertise slot-recover; use --launcher with a compatible offline binary." >&2
+    return 1
+  fi
+  echo "Slot recovery uses cpamp.env and caller environment; export any custom systemd unit or drop-in path settings before continuing." >&2
+  (
+    # Match the native wrapper's environment without sourcing shell code.
+    # Caller overrides remain authoritative, as in the upgrade path.
+    local key value
+    # Include Manager config and the original CPA name in the stop checks.
+    for key in CPAMP_CONFIG CPA_MANAGER_CONFIG CPAMP_CPA_EXECUTABLE USAGE_DB_PATH USAGE_DATA_DIR CPAMP_DATA_DIR \
+      CPAMP_RUN_DIR CPAMP_LOG_DIR CPAMP_PID_FILE CPAMP_LOG_FILE CPAMP_BIN_DIR \
+      CPAMP_NATIVE_BIN_DIR CPAMP_NATIVE_DATA_DIR CPAMP_NATIVE_RUN_DIR CPAMP_NATIVE_LOG_DIR CPAMP_NATIVE_PID_FILE CPAMP_NATIVE_LOG_FILE \
+      CPAMP_RUNTIME_DATA_DIR CPAMP_RUNTIME_JOURNAL_PATH CPAMP_RUNTIME_TOKEN_FILE \
+      HTTP_ADDR PORT CPAMP_PUBLIC_PORT CPAMP_INGRESS_ADDR CPAMP_RUNTIME_ADDR CPAMP_RUNTIME_PORT CPAMP_RUNTIME_URL \
+      CPAMP_MANAGER_ADDR CPAMP_MANAGER_PORT CPAMP_MANAGER_URL CPAMP_INGRESS_CONTROL_ADDR CPAMP_INGRESS_CONTROL_PORT \
+      CPAMP_INGRESS_CONTROL_URL CPAMP_RUNTIME_CPA_ADDR CPAMP_CPA_PORT CPAMP_GATEWAY_URL CPA_UPSTREAM_URL CPAMP_LAUNCHER_CONTROL_ADDR; do
+      if [ -z "${!key:-}" ]; then
+        value="$(_read_env_file_key "${target_home}/cpamp.env" "${key}")" || exit 1
+        if [ -n "${value}" ]; then export "${key}=${value}"; fi
+      fi
+    done
+    if [ -z "${CPAMP_GATEWAY_URL:-}" ] && [ -n "${CPA_UPSTREAM_URL:-}" ]; then
+      export CPAMP_GATEWAY_URL="${CPA_UPSTREAM_URL}"
+    fi
+    export CPAMP_NATIVE_BIN_DIR="${CPAMP_NATIVE_BIN_DIR:-${CPAMP_BIN_DIR:-${target_home}/bin}}"
+    export CPAMP_NATIVE_DATA_DIR="${CPAMP_NATIVE_DATA_DIR:-${USAGE_DATA_DIR:-${CPAMP_DATA_DIR:-${target_home}/data}}}"
+    if [ -z "${USAGE_DB_PATH:-}${USAGE_DATA_DIR:-}${CPAMP_DATA_DIR:-}${CPAMP_CONFIG:-}${CPA_MANAGER_CONFIG:-}" ]; then
+      export USAGE_DATA_DIR="${CPAMP_NATIVE_DATA_DIR}"
+    fi
+    export CPAMP_NATIVE_RUN_DIR="${CPAMP_NATIVE_RUN_DIR:-${CPAMP_RUN_DIR:-${target_home}/run}}"
+    export CPAMP_NATIVE_LOG_DIR="${CPAMP_NATIVE_LOG_DIR:-${CPAMP_LOG_DIR:-${target_home}/logs}}"
+    export CPAMP_NATIVE_PID_FILE="${CPAMP_NATIVE_PID_FILE:-${CPAMP_PID_FILE:-${CPAMP_NATIVE_RUN_DIR}/${app_name}.pid}}"
+    export CPAMP_NATIVE_LOG_FILE="${CPAMP_NATIVE_LOG_FILE:-${CPAMP_LOG_FILE:-${CPAMP_NATIVE_LOG_DIR}/${app_name}.log}}"
+    cd "${target_home}"
+    "${launcher}" slot-recover --mode=native "--home=${target_home}" --confirm-stopped
+  )
 }
 
 command="${1:-status}"
@@ -9370,12 +11480,72 @@ if [ "$#" -gt 0 ]; then
   shift
 fi
 
+_cpamp_should_dispatch_user_mode() {
+  local cmd="$1"
+  shift
+  local explicit_user_mode=0
+  local target_home="${home_dir}"
+  local arg prev_is_home=0
+  for arg in "$@"; do
+    if [ "${prev_is_home}" -eq 1 ]; then
+      target_home="${arg}"
+      prev_is_home=0
+      continue
+    fi
+    case "${arg}" in
+      --user-mode) explicit_user_mode=1 ;;
+      --home) prev_is_home=1 ;;
+      --home=*) target_home="${arg#--home=}" ;;
+    esac
+  done
+  if [ "${explicit_user_mode}" -eq 1 ]; then
+    return 0
+  fi
+  if [ "${cmd}" != "help" ] && [ "${cmd}" != "-h" ] && [ "${cmd}" != "--help" ] && [ "${cmd}" != "_check-bash-slot-state" ]; then
+    if [ -e "${target_home}/.cpamp-user-mode.json" ] || [ -L "${target_home}/.cpamp-user-mode.json" ] || \
+       [ -e "${target_home}/.cpamp-user-mode-instance" ] || [ -L "${target_home}/.cpamp-user-mode-instance" ]; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+if _cpamp_should_dispatch_user_mode "${command}" "$@"; then
+  if [ "$(id -u)" -eq 0 ]; then
+    echo "[cpamp-user-mode] ERROR: Refusing to run user-mode operation as root (uid 0 / sudo). Run as the owning non-root user account." >&2
+    exit 1
+  fi
+  _user_mode_lib=""
+  for _candidate in \
+    "${script_dir}/bin/cpamp-user-mode.sh" \
+    "${script_dir}/cpamp-user-mode.sh"; do
+    if [ -f "${_candidate}" ] && [ ! -L "${_candidate}" ]; then
+      _user_mode_lib="${_candidate}"
+      break
+    fi
+  done
+  if [ -z "${_user_mode_lib}" ]; then
+    echo "Refusing user-mode operation: missing cpamp-user-mode.sh helper module." >&2
+    exit 1
+  fi
+  # shellcheck source=/dev/null
+  . "${_user_mode_lib}"
+  cpamp_user_mode_main "${command}" "$@"
+  exit $?
+fi
+
 case "${command}" in
+  _check-bash-slot-state)
+    _check_bash_slot_state "$@"
+    ;;
   install)
     install_service "$@"
     ;;
   upgrade)
     upgrade_app "$@"
+    ;;
+  recover-slot)
+    recover_slot "$@"
     ;;
   migrate-from-v1)
     migrate_from_v1 "$@"
@@ -9391,6 +11561,9 @@ case "${command}" in
     ;;
   status)
     status_app
+    ;;
+  access)
+    access_app "$@"
     ;;
   logs)
     show_logs "$@"

@@ -3,10 +3,10 @@
 package sqlite
 
 import (
-	"fmt"
 	"errors"
-	"sync"
+	"fmt"
 	"path/filepath"
+	"sync"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -25,7 +25,66 @@ var (
 	origSQLiteOpen           sqliteOpenFunc
 	installedOpenFP          sqlite3.Tsqlite3_syscall_ptr
 	installedOpenDirectoryFP sqlite3.Tsqlite3_syscall_ptr
+	noCreatePathsMu          sync.RWMutex
+	noCreatePaths            = make(map[string]int)
 )
+
+// DisallowCreateForDatabase fences canonicalDBPath and its SQLite sidecars
+// (-wal, -shm, -journal) so safeSQLiteUnixOpen never passes O_CREAT for them
+// until release is called. It fails closed with enforced=false for empty or
+// non-absolute paths, and otherwise returns whether the Linux VFS open hook is
+// active and enforcing the fence.
+func DisallowCreateForDatabase(canonicalDBPath string) (release func(), enforced bool) {
+	if canonicalDBPath == "" || !filepath.IsAbs(canonicalDBPath) {
+		return func() {}, false
+	}
+	canon := filepath.Clean(canonicalDBPath)
+	paths := [4]string{canon, canon + "-wal", canon + "-shm", canon + "-journal"}
+	noCreatePathsMu.Lock()
+	for _, p := range paths {
+		noCreatePaths[p]++
+	}
+	noCreatePathsMu.Unlock()
+
+	var once sync.Once
+	release = func() {
+		once.Do(func() {
+			noCreatePathsMu.Lock()
+			for _, p := range paths {
+				if n := noCreatePaths[p]; n <= 1 {
+					delete(noCreatePaths, p)
+				} else {
+					noCreatePaths[p] = n - 1
+				}
+			}
+			noCreatePathsMu.Unlock()
+		})
+	}
+	return release, vfsOpenHookErr == nil
+}
+
+func isCreateDisallowed(path uintptr) bool {
+	if path == 0 {
+		return false
+	}
+	noCreatePathsMu.RLock()
+	empty := len(noCreatePaths) == 0
+	noCreatePathsMu.RUnlock()
+	if empty {
+		return false
+	}
+	raw := libc.GoString(path)
+	noCreatePathsMu.RLock()
+	_, blocked := noCreatePaths[raw]
+	if !blocked {
+		cleaned := filepath.Clean(raw)
+		if cleaned != raw {
+			_, blocked = noCreatePaths[cleaned]
+		}
+	}
+	noCreatePathsMu.RUnlock()
+	return blocked
+}
 
 func init() {
 	installProtectedRegularSafeOpen()
@@ -159,6 +218,17 @@ func safeSQLiteOpenDirectory(tls *libc.TLS, zFilename uintptr, pFd uintptr) int3
 func safeSQLiteUnixOpen(tls *libc.TLS, path uintptr, flags int32, mode int32) int32 {
 	callerFlags := flags
 	openFlags := (flags &^ unix.O_TRUNC) | unix.O_NOFOLLOW | unix.O_NONBLOCK
+	if openFlags&unix.O_CREAT != 0 && isCreateDisallowed(path) {
+		if openFlags&unix.O_EXCL != 0 {
+			setErrno(tls, unix.EACCES)
+			return -1
+		}
+		noCreateFlags := openFlags &^ unix.O_CREAT
+		if fd := origSQLiteOpen(tls, path, noCreateFlags, mode); fd >= 0 {
+			return validateOpenedSQLiteFD(tls, fd, callerFlags, path)
+		}
+		return -1
+	}
 	if openFlags&unix.O_CREAT != 0 && openFlags&unix.O_EXCL == 0 {
 		noCreateFlags := openFlags &^ unix.O_CREAT
 		const maxCreateRetries = 8

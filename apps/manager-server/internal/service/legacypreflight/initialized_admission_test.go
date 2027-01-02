@@ -7,22 +7,23 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
-	"reflect"
-	"sort"
-	"strings"
-	"testing"
-	"time"
-
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/processlock"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/upgradebackfill"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/upgrade/copyinmarker"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/testutil"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
 )
 
 type admissionPathCounters struct {
@@ -2094,6 +2095,575 @@ func TestAdmitStartupInitializedV2PerformanceComparison(t *testing.T) {
 
 		if singleFullCalls != iterations || singleVerifyCalls != iterations || twoPassFullCalls != iterations*2 || twoPassFastHits != 0 {
 			t.Fatalf("unexpected call counts: single_full=%d single_verify=%d two_pass_full=%d two_pass_fast=%d", singleFullCalls, singleVerifyCalls, twoPassFullCalls, twoPassFastHits)
+		}
+	})
+}
+
+func TestAdmitStartupWALWitnessSingleScanAndDeferredBackfill(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("single-wal-scan-across-completed-and-unfinished-owned-stores", func(t *testing.T) {
+		t.Run("upgrade-completed-wal", func(t *testing.T) {
+			paths := legacyPreflightCompletedUpgradedStore(t, false)
+			legacyPreflightAppendWAL(t, paths.Database, legacyPreflightWALStatement{
+				Query: `insert or replace into settings (key, value, updated_at_ms) values (?, ?, 2)`,
+				Args:  []string{"wal_witness_probe", "upgrade-complete"},
+			})
+			legacyPreflightCreateLock(t, paths.Database)
+			blockAdmissionTempStaging(t, filepath.Dir(paths.Database))
+			counters := installAdmissionCounters(t)
+			var walScans atomic.Int64
+			restore := sqlite.SetWALHeaderValidationObserverForTest(func() { walScans.Add(1) })
+			defer restore()
+
+			adm, err := AdmitStartup(ctx, paths, Options{
+				UpgradeAdmission: DatabaseUpgradeAdmission{DatabasePath: paths.Database, DataKeyPath: paths.DataKey},
+			})
+			if err != nil {
+				t.Fatalf("AdmitStartup upgrade-completed WAL: %v", err)
+			}
+			if walScans.Load() != 1 || counters.fullInspect != 0 || counters.fastPath != 1 {
+				_ = adm.Close()
+				t.Fatalf("walScans=%d counters=%+v, want walScans=1 full=0 fast=1", walScans.Load(), counters)
+			}
+			if adm.ValidatedWALWitness() == nil || !adm.ValidatedWALWitness().MatchesPaths(paths.Database) {
+				_ = adm.Close()
+				t.Fatal("completed Upgrade WAL admission did not expose matching ValidatedWALWitness")
+			}
+			if adm.Report.Observed.ValidatedWALWitness() != nil {
+				_ = adm.Close()
+				t.Fatal("Admission.Report.Observed leaked ValidatedWALWitness outside Admission lifecycle")
+			}
+			if err := adm.Close(); err != nil {
+				t.Fatalf("close admission: %v", err)
+			}
+			if adm.ValidatedWALWitness() != nil || adm.Report.Observed.ValidatedWALWitness() != nil {
+				t.Fatal("Admission retained ValidatedWALWitness after Close()")
+			}
+		})
+
+		t.Run("upgrade-unfinished-wal-avoids-second-wal-scan", func(t *testing.T) {
+			paths := legacyPreflightCompletedUpgradedStore(t, false)
+			db, err := sql.Open("sqlite", paths.Database)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(`update upgrade_operations set stage = ? where id = 1`, string(model.UpgradeStageReconcile)); err != nil {
+				_ = db.Close()
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			legacyPreflightCheckpointToMain(t, paths.Database)
+			legacyPreflightAppendWAL(t, paths.Database, legacyPreflightWALStatement{
+				Query: `insert or replace into settings (key, value, updated_at_ms) values (?, ?, 2)`,
+				Args:  []string{"wal_witness_probe", "upgrade-unfinished"},
+			})
+			legacyPreflightCreateLock(t, paths.Database)
+			blockAdmissionTempStaging(t, filepath.Dir(paths.Database))
+			counters := installAdmissionCounters(t)
+			var walScans atomic.Int64
+			restore := sqlite.SetWALHeaderValidationObserverForTest(func() { walScans.Add(1) })
+			defer restore()
+
+			adm, err := AdmitStartup(ctx, paths, Options{
+				UpgradeAdmission: DatabaseUpgradeAdmission{DatabasePath: paths.Database, DataKeyPath: paths.DataKey},
+			})
+			if err != nil {
+				t.Fatalf("AdmitStartup upgrade-unfinished WAL: %v", err)
+			}
+			defer adm.Close()
+			if adm.Surface() != SurfaceUpgradeOnly || adm.UpgradeStage != UpgradeStageInProgress {
+				t.Fatalf("stage=%q surface=%q, want in_progress/upgrade-only", adm.UpgradeStage, adm.Surface())
+			}
+			if walScans.Load() != 1 || counters.fullInspect != 1 || counters.fastPath != 0 {
+				t.Fatalf("walScans=%d counters=%+v, want walScans=1 full=1 fast=0", walScans.Load(), counters)
+			}
+		})
+
+		t.Run("fresh-completed-wal-exposes-reusable-witness", func(t *testing.T) {
+			paths, _ := completedFreshFixture(t, completedFreshFixtureOptions{
+				strategy:        bootstrap.ConnectExternal,
+				productComplete: true,
+				claimClosed:     true,
+				withWAL:         true,
+			})
+			blockAdmissionTempStaging(t, filepath.Dir(paths.Database))
+			counters := installAdmissionCounters(t)
+			var walScans atomic.Int64
+			restore := sqlite.SetWALHeaderValidationObserverForTest(func() { walScans.Add(1) })
+			defer restore()
+
+			adm, err := AdmitStartup(ctx, paths, Options{FreshAdmission: true})
+			if err != nil {
+				t.Fatalf("AdmitStartup fresh-completed WAL: %v", err)
+			}
+			defer adm.Close()
+			if walScans.Load() != 1 || counters.fullInspect != 0 || counters.fastPath != 1 {
+				t.Fatalf("walScans=%d counters=%+v, want walScans=1 full=0 fast=1", walScans.Load(), counters)
+			}
+			if adm.ValidatedWALWitness() == nil || !adm.ValidatedWALWitness().MatchesPaths(paths.Database) {
+				t.Fatal("completed Fresh WAL admission did not expose matching ValidatedWALWitness")
+			}
+		})
+
+		t.Run("fresh-unfinished-wal-fallback-reuses-witness", func(t *testing.T) {
+			paths, _ := completedFreshFixture(t, completedFreshFixtureOptions{
+				strategy:        bootstrap.ConnectExternal,
+				productComplete: false,
+				claimClosed:     true,
+				withWAL:         true,
+			})
+			blockAdmissionTempStaging(t, filepath.Dir(paths.Database))
+			counters := installAdmissionCounters(t)
+			var walScans atomic.Int64
+			restore := sqlite.SetWALHeaderValidationObserverForTest(func() { walScans.Add(1) })
+			defer restore()
+
+			adm, err := AdmitStartup(ctx, paths, Options{FreshAdmission: true})
+			if err != nil {
+				t.Fatalf("AdmitStartup fresh-unfinished WAL: %v", err)
+			}
+			defer adm.Close()
+			if walScans.Load() != 1 || counters.fullInspect != 1 || counters.fastPath != 0 {
+				t.Fatalf("walScans=%d counters=%+v, want walScans=1 full=1 fast=0", walScans.Load(), counters)
+			}
+			if adm.ValidatedWALWitness() == nil || !adm.ValidatedWALWitness().MatchesPaths(paths.Database) {
+				t.Fatal("unfinished Fresh WAL admission did not expose matching ValidatedWALWitness")
+			}
+		})
+	})
+
+	t.Run("deferred-historical-backfill-fast-path-and-negative-boundaries", func(t *testing.T) {
+		const validCutoff int64 = 1773360000000
+		const deferredRec = `{"historyMode":"deferred","deferredHistoryBeforeMs":1773360000000,"domains":[{"domain":"retained","applicable":true},{"domain":"pricing","applicable":false,"reason":"deferred_backfill"},{"domain":"coverage","applicable":true},{"domain":"history","applicable":false,"reason":"deferred_backfill"}]}`
+		const fullRec = `{"historyMode":"full","domains":[{"domain":"retained","applicable":true},{"domain":"pricing","applicable":true}]}`
+
+		configureDeferredStore := func(t *testing.T, managed bool, reconciliation string, seedBackfill bool, status model.UpgradeBackfillStatus, cutoff int64) sqlite.InspectionPaths {
+			t.Helper()
+			paths := legacyPreflightCompletedUpgradedStore(t, managed)
+			db, err := sql.Open("sqlite", paths.Database)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(`update upgrade_operations set reconciliation = ? where id = 1`, reconciliation); err != nil {
+				_ = db.Close()
+				t.Fatal(err)
+			}
+			if seedBackfill {
+				tx, err := db.BeginTx(ctx, nil)
+				if err != nil {
+					_ = db.Close()
+					t.Fatal(err)
+				}
+				err = upgradebackfill.New(db).InitTx(ctx, tx, model.UpgradeHistoricalBackfill{
+					Status:               model.UpgradeBackfillStatusPending,
+					SourcePath:           "/legacy/usage.sqlite",
+					SourceDBSHA256:       strings.Repeat("a", 64),
+					SourceFingerprint:    strings.Repeat("b", 64),
+					HotWindowMS:          7 * admissionUTCDayMilliseconds,
+					HotCutoffTimestampMS: cutoff,
+					SourceMinEventID:     1,
+					SourceMaxEventID:     10,
+					TotalSourceEvents:    10,
+					HotCopiedEvents:      5,
+					UpdatedAtMS:          1_000,
+				})
+				if err != nil {
+					_ = tx.Rollback()
+					_ = db.Close()
+					t.Fatal(err)
+				}
+				if status != model.UpgradeBackfillStatusPending {
+					if _, err := tx.Exec(`update upgrade_historical_backfill set status = ? where id = 1`, string(status)); err != nil {
+						_ = tx.Rollback()
+						_ = db.Close()
+						t.Fatal(err)
+					}
+				}
+				if err := tx.Commit(); err != nil {
+					_ = db.Close()
+					t.Fatal(err)
+				}
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			legacyPreflightCheckpointToMain(t, paths.Database)
+			return paths
+		}
+
+		for _, tc := range []struct {
+			name    string
+			managed bool
+			withWAL bool
+			status  model.UpgradeBackfillStatus
+		}{
+			{name: "external-cold-pending", managed: false, withWAL: false, status: model.UpgradeBackfillStatusPending},
+			{name: "external-wal-running", managed: false, withWAL: true, status: model.UpgradeBackfillStatusRunning},
+			{name: "managed-wal-paused", managed: true, withWAL: true, status: model.UpgradeBackfillStatusPaused},
+			{name: "managed-wal-completed", managed: true, withWAL: true, status: model.UpgradeBackfillStatusCompleted},
+			{name: "external-wal-failed", managed: false, withWAL: true, status: model.UpgradeBackfillStatusFailed},
+		} {
+			t.Run("positive/"+tc.name, func(t *testing.T) {
+				paths := configureDeferredStore(t, tc.managed, deferredRec, true, tc.status, validCutoff)
+				if tc.withWAL {
+					legacyPreflightAppendWAL(t, paths.Database, legacyPreflightWALStatement{
+						Query: `insert or replace into settings (key, value, updated_at_ms) values (?, ?, 2)`,
+						Args:  []string{"deferred_wal_probe", string(tc.status)},
+					})
+				}
+				legacyPreflightCreateLock(t, paths.Database)
+				dir := filepath.Dir(paths.Database)
+				dbBefore := legacyPreflightFileDigest(t, paths.Database)
+				var walBefore [32]byte
+				if tc.withWAL {
+					walBefore = legacyPreflightFileDigest(t, paths.Database+"-wal")
+					blockAdmissionTempStaging(t, dir)
+				}
+				counters := installAdmissionCounters(t)
+				var walScans atomic.Int64
+				restore := sqlite.SetWALHeaderValidationObserverForTest(func() { walScans.Add(1) })
+				defer restore()
+				adm, err := AdmitStartup(ctx, paths, Options{
+					UpgradeAdmission: DatabaseUpgradeAdmission{DatabasePath: paths.Database, DataKeyPath: paths.DataKey},
+				})
+				if err != nil {
+					t.Fatalf("AdmitStartup deferred %s: %v", tc.name, err)
+				}
+				defer adm.Close()
+				if counters.fullInspect != 0 || counters.fastPath != 1 || counters.fastKinds[0] != "upgrade-completed" {
+					t.Fatalf("deferred %s unexpected counters: %+v", tc.name, counters)
+				}
+				if adm.UpgradeStage != UpgradeStageComplete || adm.Surface() != SurfaceFull {
+					t.Fatalf("stage=%q surface=%q", adm.UpgradeStage, adm.Surface())
+				}
+				if adm.Report.Observed.History["migrations"] != "not-inspected" {
+					t.Fatalf("deferred fast path scanned legacy history: %v", adm.Report.Observed.History)
+				}
+				if tc.withWAL {
+					if walScans.Load() != 1 {
+						t.Fatalf("walScans = %d, want 1", walScans.Load())
+					}
+					legacyPreflightAssertFileDigests(t, paths.Database, dbBefore, walBefore)
+					legacyPreflightAssertNoTempStaging(t, dir)
+				} else if walScans.Load() != 0 {
+					t.Fatalf("cold walScans = %d, want 0", walScans.Load())
+				}
+			})
+		}
+
+		for _, tc := range []struct {
+			name           string
+			reconciliation string
+			seedBackfill   bool
+			status         model.UpgradeBackfillStatus
+			cutoff         int64
+		}{
+			{name: "deferred-missing-backfill-row", reconciliation: deferredRec, seedBackfill: false},
+			{name: "deferred-cutoff-mismatch", reconciliation: deferredRec, seedBackfill: true, status: model.UpgradeBackfillStatusPending, cutoff: validCutoff - admissionUTCDayMilliseconds},
+			{name: "deferred-cutoff-non-midnight", reconciliation: `{"historyMode":"deferred","deferredHistoryBeforeMs":1773360000001,"domains":[{"domain":"retained","applicable":true},{"domain":"pricing","applicable":false,"reason":"deferred_backfill"},{"domain":"coverage","applicable":true},{"domain":"history","applicable":false,"reason":"deferred_backfill"}]}`, seedBackfill: true, status: model.UpgradeBackfillStatusPending, cutoff: validCutoff + 1},
+			{name: "full-with-stray-backfill-row", reconciliation: fullRec, seedBackfill: true, status: model.UpgradeBackfillStatusPending, cutoff: validCutoff},
+		} {
+			t.Run("negative/"+tc.name, func(t *testing.T) {
+				paths := configureDeferredStore(t, false, tc.reconciliation, tc.seedBackfill, tc.status, tc.cutoff)
+				legacyPreflightAppendWAL(t, paths.Database, legacyPreflightWALStatement{
+					Query: `insert or replace into settings (key, value, updated_at_ms) values (?, ?, 2)`,
+					Args:  []string{"deferred_neg_probe", tc.name},
+				})
+				legacyPreflightCreateLock(t, paths.Database)
+				counters := installAdmissionCounters(t)
+
+				adm, err := AdmitStartup(ctx, paths, Options{
+					UpgradeAdmission: DatabaseUpgradeAdmission{DatabasePath: paths.Database, DataKeyPath: paths.DataKey},
+				})
+				if err == nil {
+					if adm != nil {
+						_ = adm.Close()
+					}
+					t.Fatalf("%s was unexpectedly admitted", tc.name)
+				}
+				if counters.fastPath != 0 {
+					t.Fatalf("%s unexpectedly entered fast path: %+v", tc.name, counters)
+				}
+			})
+		}
+
+		t.Run("negative/backfill-row-mutated-in-wal-between-phases-refused", func(t *testing.T) {
+			paths := configureDeferredStore(t, false, deferredRec, true, model.UpgradeBackfillStatusRunning, validCutoff)
+			legacyPreflightCreateLock(t, paths.Database)
+			counters := installAdmissionCounters(t)
+			prevBeforeFast := beforeInitializedV2Admission
+			beforeInitializedV2Admission = func() {
+				legacyPreflightAppendWAL(t, paths.Database, legacyPreflightWALStatement{
+					Query: `delete from upgrade_historical_backfill where id = 1`,
+				})
+			}
+			t.Cleanup(func() { beforeInitializedV2Admission = prevBeforeFast })
+
+			adm, err := AdmitStartup(ctx, paths, Options{
+				UpgradeAdmission: DatabaseUpgradeAdmission{DatabasePath: paths.Database, DataKeyPath: paths.DataKey},
+			})
+			if err == nil {
+				if adm != nil {
+					_ = adm.Close()
+				}
+				t.Fatal("backfill row deletion between upgrade verification and initialized inspection was admitted")
+			}
+			if !strings.Contains(err.Error(), "Manager source changed after Upgrade operation verification") {
+				t.Fatalf("unexpected error = %v", err)
+			}
+			if counters.fastPath != 0 {
+				t.Fatalf("expected 0 fast-path admissions on version drift, got %+v", counters)
+			}
+		})
+	})
+
+	t.Run("retained-finalized-fresh-receipt-beside-1x-legacy-wal-never-mints-witness-or-creates-shm", func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			freshMode     bool
+			withUpgradeDB bool
+		}{
+			{name: "fresh-mode", freshMode: true, withUpgradeDB: false},
+			{name: "non-fresh-mode", freshMode: false, withUpgradeDB: false},
+			{name: "non-fresh-with-upgrade-admission", freshMode: false, withUpgradeDB: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				// Create a directory holding a valid finalized Fresh receipt on .manager.lock.
+				freshPaths, _ := completedFreshFixture(t, completedFreshFixtureOptions{
+					strategy:        bootstrap.ConnectExternal,
+					productComplete: true,
+					claimClosed:     true,
+					withWAL:         false,
+				})
+				// Replace usage.sqlite + usage.sqlite-wal with a stopped-host 1.x Legacy DB + non-empty WAL.
+				legacyPaths := legacyPreflightV1Store(t)
+				legacyPreflightAppendWAL(t, legacyPaths.Database, legacyPreflightWALStatement{
+					Query: `insert into settings (key, value, updated_at_ms) values (?, ?, 1)`,
+					Args:  []string{"legacy_wal_marker", "present"},
+				})
+				legacyDBBytes, err := os.ReadFile(legacyPaths.Database)
+				if err != nil {
+					t.Fatal(err)
+				}
+				legacyWALBytes, err := os.ReadFile(legacyPaths.Database + "-wal")
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = os.Remove(freshPaths.Database + "-shm")
+				_ = os.Remove(freshPaths.Database + "-wal")
+				if err := os.WriteFile(freshPaths.Database, legacyDBBytes, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(freshPaths.Database+"-wal", legacyWALBytes, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				root := filepath.Dir(freshPaths.Database)
+				treeBefore := legacyPreflightDirectorySnapshot(t, root)
+				counters := installAdmissionCounters(t)
+
+				opts := Options{FreshAdmission: tc.freshMode}
+				if tc.withUpgradeDB {
+					opts.UpgradeAdmission = DatabaseUpgradeAdmission{
+						DatabasePath: freshPaths.Database,
+						DataKeyPath:  freshPaths.DataKey,
+					}
+				}
+				adm, err := AdmitStartup(ctx, freshPaths, opts)
+				if err == nil {
+					if adm != nil {
+						_ = adm.Close()
+					}
+					t.Fatalf("1.x Legacy DB+WAL beside retained finalized Fresh receipt (%s) was unexpectedly admitted", tc.name)
+				}
+				if counters.fastPath != 0 {
+					t.Fatalf("1.x Legacy DB+WAL beside retained Fresh receipt entered fast path: %+v", counters)
+				}
+				if _, shmErr := os.Lstat(freshPaths.Database + "-shm"); !os.IsNotExist(shmErr) {
+					t.Fatalf("1.x Legacy DB+WAL beside retained Fresh receipt created/touched -shm: err=%v", shmErr)
+				}
+				treeAfter := legacyPreflightDirectorySnapshot(t, root)
+				if !reflect.DeepEqual(treeBefore, treeAfter) {
+					t.Fatalf("1.x Legacy DB+WAL beside retained Fresh receipt mutated source tree:\nbefore=%v\nafter=%v", treeBefore, treeAfter)
+				}
+			})
+		}
+	})
+
+	snapshotSwappedTreeWhileLockHeld := func(t *testing.T, root, lockPath string, beforeTree map[string]legacyPreflightTreeEntry) (map[string]legacyPreflightTreeEntry, error) {
+		t.Helper()
+		cleanLock := filepath.Clean(lockPath)
+		snapshot := map[string]legacyPreflightTreeEntry{}
+		err := filepath.Walk(root, func(path string, info os.FileInfo, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			relative, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			entry := legacyPreflightTreeEntry{Mode: info.Mode().String(), Size: info.Size()}
+			if info.Mode().IsRegular() {
+				if filepath.Clean(path) == cleanLock {
+					prev, ok := beforeTree[relative]
+					if !ok {
+						return fmt.Errorf("held lock file %s missing from pre-admission snapshot", relative)
+					}
+					if entry.Mode != prev.Mode || entry.Size != prev.Size {
+						return fmt.Errorf("held lock file %s metadata changed during swap: before=%+v after=%+v", relative, prev, entry)
+					}
+					entry.Digest = prev.Digest
+				} else {
+					data, err := os.ReadFile(path)
+					if err != nil {
+						return err
+					}
+					entry.Digest = sha256.Sum256(data)
+				}
+			}
+			snapshot[relative] = entry
+			return nil
+		})
+		return snapshot, err
+	}
+
+	t.Run("fresh-provenance-db-wal-swapped-to-1x-before-inspect-refused-without-shm", func(t *testing.T) {
+		freshPaths, _ := completedFreshFixture(t, completedFreshFixtureOptions{
+			strategy:        bootstrap.ConnectExternal,
+			productComplete: true,
+			claimClosed:     true,
+			withWAL:         true,
+		})
+		legacyPaths := legacyPreflightV1Store(t)
+		legacyPreflightAppendWAL(t, legacyPaths.Database, legacyPreflightWALStatement{
+			Query: `insert into settings (key, value, updated_at_ms) values (?, ?, 1)`,
+			Args:  []string{"legacy_mid_swap_marker", "present"},
+		})
+		legacyDBBytes, err := os.ReadFile(legacyPaths.Database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacyWALBytes, err := os.ReadFile(legacyPaths.Database + "-wal")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		root := filepath.Dir(freshPaths.Database)
+		beforeTree := legacyPreflightDirectorySnapshot(t, root)
+		var swappedTree map[string]legacyPreflightTreeEntry
+		var swapErr error
+		var walScans atomic.Int64
+		restoreObserver := sqlite.SetWALHeaderValidationObserverForTest(func() { walScans.Add(1) })
+		defer restoreObserver()
+		counters := installAdmissionCounters(t)
+		prevBefore := beforeInitializedV2Admission
+		beforeInitializedV2Admission = func() {
+			_ = os.Remove(freshPaths.Database + "-shm")
+			if err := os.WriteFile(freshPaths.Database, legacyDBBytes, 0o600); err != nil {
+				swapErr = err
+				return
+			}
+			if err := os.WriteFile(freshPaths.Database+"-wal", legacyWALBytes, 0o600); err != nil {
+				swapErr = err
+				return
+			}
+			swappedTree, swapErr = snapshotSwappedTreeWhileLockHeld(t, root, freshPaths.Database+".manager.lock", beforeTree)
+		}
+		t.Cleanup(func() { beforeInitializedV2Admission = prevBefore })
+
+		adm, err := AdmitStartup(ctx, freshPaths, Options{FreshAdmission: true})
+		if swapErr != nil {
+			if adm != nil {
+				_ = adm.Close()
+			}
+			t.Fatalf("inject mid-admission 1.x swap: %v", swapErr)
+		}
+		if err == nil {
+			if adm != nil {
+				_ = adm.Close()
+			}
+			t.Fatal("mid-admission 1.x swap after Fresh provenance probe was unexpectedly admitted")
+		}
+		if !strings.Contains(err.Error(), "Manager source changed after Fresh ownership verification") {
+			t.Fatalf("unexpected error = %v", err)
+		}
+		if counters.fastPath != 0 || walScans.Load() != 0 {
+			t.Fatalf("mid-admission 1.x swap ran fastPath=%d walScans=%d, want 0/0", counters.fastPath, walScans.Load())
+		}
+		if _, shmErr := os.Lstat(freshPaths.Database + "-shm"); !os.IsNotExist(shmErr) {
+			t.Fatalf("mid-admission 1.x swap created -shm on replacement 1.x volume: err=%v", shmErr)
+		}
+		afterTree := legacyPreflightDirectorySnapshot(t, root)
+		if !reflect.DeepEqual(swappedTree, afterTree) {
+			t.Fatalf("mid-admission 1.x swap mutated replacement 1.x tree:\nbefore=%v\nafter=%v", swappedTree, afterTree)
+		}
+	})
+
+	t.Run("fresh-provenance-db-wal-swapped-to-1x-inside-probe-falls-back-without-shm", func(t *testing.T) {
+		freshPaths, _ := completedFreshFixture(t, completedFreshFixtureOptions{
+			strategy:        bootstrap.ConnectExternal,
+			productComplete: true,
+			claimClosed:     true,
+			withWAL:         true,
+		})
+		legacyPaths := legacyPreflightV1Store(t)
+		legacyPreflightAppendWAL(t, legacyPaths.Database, legacyPreflightWALStatement{
+			Query: `insert into settings (key, value, updated_at_ms) values (?, ?, 1)`,
+			Args:  []string{"legacy_in_probe_swap_marker", "present"},
+		})
+		legacyDBBytes, err := os.ReadFile(legacyPaths.Database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacyWALBytes, err := os.ReadFile(legacyPaths.Database + "-wal")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		root := filepath.Dir(freshPaths.Database)
+		beforeTree := legacyPreflightDirectorySnapshot(t, root)
+		var swappedTree map[string]legacyPreflightTreeEntry
+		var swapErr error
+		counters := installAdmissionCounters(t)
+		prevProbe := afterFreshProvenanceProbe
+		afterFreshProvenanceProbe = func() {
+			_ = os.Remove(freshPaths.Database + "-shm")
+			if err := os.WriteFile(freshPaths.Database, legacyDBBytes, 0o600); err != nil {
+				swapErr = err
+				return
+			}
+			if err := os.WriteFile(freshPaths.Database+"-wal", legacyWALBytes, 0o600); err != nil {
+				swapErr = err
+				return
+			}
+			swappedTree, swapErr = snapshotSwappedTreeWhileLockHeld(t, root, freshPaths.Database+".manager.lock", beforeTree)
+		}
+		t.Cleanup(func() { afterFreshProvenanceProbe = prevProbe })
+
+		adm, err := AdmitStartup(ctx, freshPaths, Options{FreshAdmission: true})
+		if swapErr != nil {
+			if adm != nil {
+				_ = adm.Close()
+			}
+			t.Fatalf("inject mid-probe 1.x swap: %v", swapErr)
+		}
+		if err == nil {
+			if adm != nil {
+				_ = adm.Close()
+			}
+			t.Fatal("mid-probe 1.x swap inside hasDurableFreshOwnershipProvenance was unexpectedly admitted")
+		}
+		if counters.fastPath != 0 {
+			t.Fatalf("mid-probe 1.x swap entered fast path: %+v", counters)
+		}
+		if _, shmErr := os.Lstat(freshPaths.Database + "-shm"); !os.IsNotExist(shmErr) {
+			t.Fatalf("mid-probe 1.x swap created -shm on replacement 1.x volume: err=%v", shmErr)
+		}
+		afterTree := legacyPreflightDirectorySnapshot(t, root)
+		if !reflect.DeepEqual(swappedTree, afterTree) {
+			t.Fatalf("mid-probe 1.x swap mutated replacement 1.x tree:\nbefore=%v\nafter=%v", swappedTree, afterTree)
 		}
 	})
 }

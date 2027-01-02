@@ -32,6 +32,7 @@ import {
   formatCompactHistoryUsd,
   formatCompactTimestamp,
   formatCompactTokens,
+  formatProviderFailureSummary,
 } from '../ProviderTable/formatters';
 import type { ProviderRow } from '../ProviderTable/rowData';
 import {
@@ -143,14 +144,19 @@ export function ProviderOverviewTab({
   const displayRate = rawRate !== null ? Math.round(rawRate * 10) / 10 : null;
   const { compact: lastSeenCompact, full: lastSeenFull } = formatCompactTimestamp(row.lastSeenMs);
   const latestFailure = row.latestFailure;
-  const failureSummaryText = latestFailure?.summary || latestFailure?.errorCode || '';
+  const failureSummaryText = formatProviderFailureSummary(
+    latestFailure?.summary || latestFailure?.errorCode
+  ).headline;
   const failureStatusPrefix =
     latestFailure?.statusCode && !failureSummaryText.includes(String(latestFailure.statusCode))
       ? `HTTP ${latestFailure.statusCode}`
       : null;
+  const failureTimeCompact = latestFailure
+    ? formatCompactTimestamp(latestFailure.timestampMs).compact
+    : null;
   const failureBannerText =
     latestFailure?.isMostRecent && (failureStatusPrefix || failureSummaryText)
-      ? [failureStatusPrefix, failureSummaryText].filter(Boolean).join(' · ')
+      ? [failureStatusPrefix, failureSummaryText, failureTimeCompact].filter(Boolean).join(' · ')
       : null;
 
   const hasActivity = hasHistoryMetrics || totalCalls > 0;

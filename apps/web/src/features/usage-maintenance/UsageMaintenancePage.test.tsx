@@ -27,16 +27,25 @@ import { MemoryRouter, useLocation } from 'react-router-dom';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import i18n from '@/i18n';
+import { DatabaseMaintenanceProvider } from '@/components/common/DatabaseMaintenanceContext';
+import { DatabaseMaintenanceContext } from '@/components/common/useDatabaseMaintenance';
 import { Select } from '@/components/ui/Select';
+import { triggerHeaderRefresh } from '@/hooks/useHeaderRefresh';
+import { RouteActivityContext } from '@/router/routeActivity';
 import enLocale from '@/i18n/locales/en.json';
 import zhCNLocale from '@/i18n/locales/zh-CN.json';
+import zhTWLocale from '@/i18n/locales/zh-TW.json';
+import ruLocale from '@/i18n/locales/ru.json';
 import {
   getUsageServiceErrorCode,
   usageServiceApi,
   type UsageArchiveRunSummary,
   type UsageMaintenanceStatus,
+  type UsageServiceStatus,
 } from '@/services/api/usageService';
 import { useAuthStore, useNotificationStore } from '@/stores';
+import { clearSwrCache } from '@/services/cache/swrCache';
+import { CredentialHistoryPanel } from './components/CredentialHistoryPanel';
 import { UsageMaintenancePage } from './UsageMaintenancePage';
 import { USAGE_MAINTENANCE_UI_STATE_STORAGE_KEY } from './usageMaintenanceUiState';
 
@@ -207,11 +216,22 @@ describe('UsageMaintenancePage', () => {
     availability.checking = false;
     availability.managerServiceAvailable = true;
     availability.managerServiceBase = 'https://manager.test';
-    useAuthStore.setState({ apiBase: 'https://cpa.test', managementKey: 'admin-secret' });
+    useAuthStore.setState({
+      apiBase: 'https://cpa.test',
+      managementKey: 'admin-secret',
+      connectionStatus: 'disconnected',
+    });
+    vi.spyOn(usageServiceApi, 'getCredentialHistory').mockResolvedValue({
+      state: 'idle',
+      revision: 0,
+      items: [],
+    });
     useNotificationStore.setState({ notifications: [] });
+    useNotificationStore.getState().hideConfirmation();
   });
 
   afterEach(async () => {
+    useNotificationStore.getState().hideConfirmation();
     vi.restoreAllMocks();
     if (renderer) {
       await act(async () => {
@@ -220,6 +240,117 @@ describe('UsageMaintenancePage', () => {
       renderer = undefined;
     }
   });
+  it('blocks archive actions and shows progress during historical backfill', async () => {
+    vi.spyOn(usageServiceApi, 'getMaintenanceStatus').mockResolvedValue(buildMaintenanceStatus());
+    vi.spyOn(usageServiceApi, 'listArchives').mockResolvedValue({ runs: [buildRun()], total: 1, status_counts: {} });
+    vi.spyOn(usageServiceApi, 'getStatus').mockResolvedValue({ historicalBackfill: { status: 'running', totalEvents: 1000, hotCopiedEvents: 100, copiedEvents: 311, skippedDuplicates: 0, percent: 31.1, hotCutoffTimestampMs: 1, updatedAtMs: 1, canRemoveSourceMount: false } });
+    const preview = vi.spyOn(usageServiceApi, 'previewArchive');
+    await act(async () => { renderer = create(<MemoryRouter initialEntries={['/usage-maintenance']}><UsageMaintenancePage /></MemoryRouter>); await flushPromises(); });
+    expect(extractText(renderer!.toJSON())).toContain('311 / 1,000 events · 31.1%');
+    expect(renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-open-create-btn' }).props.disabled).toBe(true);
+    expect(preview).not.toHaveBeenCalled();
+  });
+
+  it('reconciles the workspace snapshot and resets a confirmed preview when backfill blocks archiving', async () => {
+    const backfill = {
+      status: 'running', totalEvents: 1000, hotCopiedEvents: 100, copiedEvents: 311,
+      skippedDuplicates: 0, percent: 31.1, hotCutoffTimestampMs: 1,
+      updatedAtMs: 1, canRemoveSourceMount: false,
+    } as const;
+    const refresh = vi.fn(async () => {});
+    const tree = (status: UsageServiceStatus | null) => (
+      <DatabaseMaintenanceContext.Provider value={{ status, error: '', loading: false, refresh }}>
+        <MemoryRouter initialEntries={['/usage-maintenance']}><UsageMaintenancePage /></MemoryRouter>
+      </DatabaseMaintenanceContext.Provider>
+    );
+    vi.spyOn(usageServiceApi, 'getMaintenanceStatus').mockResolvedValue(buildMaintenanceStatus());
+    vi.spyOn(usageServiceApi, 'listArchives').mockResolvedValue({ runs: [], total: 0 });
+    vi.spyOn(usageServiceApi, 'getStatus').mockResolvedValue({ historicalBackfill: backfill });
+    const preview = vi.spyOn(usageServiceApi, 'previewArchive').mockResolvedValue({
+      cutoff_timestamp_ms: 100, target_event_id: 50, event_count: 10, estimated_bytes: 200,
+      min_timestamp_ms: 1, max_timestamp_ms: 99,
+    });
+    const createArchive = vi.spyOn(usageServiceApi, 'createArchive');
+    await act(async () => { renderer = create(tree(null)); await flushPromises(); });
+    expect(renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-open-create-btn' }).props.disabled).toBe(true);
+    const newArchiveButtons = renderer!.root.findAllByType('button').filter((button) =>
+      button.findAll((node) => node.children.includes(enLocale.usage_maintenance.new_archive)).length > 0
+    );
+    expect(newArchiveButtons).toHaveLength(2);
+    expect(newArchiveButtons.every((button) => button.props.disabled)).toBe(true);
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-refresh-btn' }).props.onClick();
+      await flushPromises();
+    });
+    expect(refresh).toHaveBeenCalledOnce();
+
+    await act(async () => { renderer!.update(tree({})); });
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-open-create-btn' }).props.onClick();
+      await flushPromises();
+    });
+    await act(async () => { renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-create-btn' }).props.onClick(); });
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'usage-maintenance-create-confirm-btn' })).not.toHaveLength(0);
+
+    await act(async () => { renderer!.update(tree({ historicalBackfill: { ...backfill, status: 'failed' } })); });
+    expect(extractText(renderer!.toJSON())).toContain(enLocale.database_maintenance.backfill_failed_hint);
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'usage-maintenance-create-confirm-btn' })).toHaveLength(0);
+    expect(renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-preview-btn' }).props.disabled).toBe(true);
+    expect(preview).toHaveBeenCalledTimes(1);
+    expect(createArchive).not.toHaveBeenCalled();
+
+    await act(async () => { renderer!.update(tree({ historicalBackfill: { ...backfill, status: 'completed' } })); await flushPromises(); });
+    expect(preview).toHaveBeenCalledTimes(2);
+    expect(renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-create-btn' }).props.disabled).toBe(false);
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'usage-maintenance-create-confirm-btn' })).toHaveLength(0);
+  });
+
+  it('keeps archiving blocked after a 409 and reports a failed status refresh until retry succeeds', async () => {
+    useAuthStore.setState({ connectionStatus: 'connected' });
+    const loadMaintenance = vi.spyOn(usageServiceApi, 'getMaintenanceStatus').mockResolvedValue(buildMaintenanceStatus());
+    vi.spyOn(usageServiceApi, 'listArchives').mockResolvedValue({ runs: [buildRun({ id: 'run-err' })], total: 1 });
+    let latestScopeError: Error | null = null;
+    vi.spyOn(usageServiceApi, 'getStatus').mockImplementation(async (_base, _key, scope) => {
+      if (scope === 'database-maintenance' && latestScopeError) throw latestScopeError;
+      return { service: 'usage' };
+    });
+    const post = vi.spyOn(axios, 'post').mockRejectedValueOnce(new AxiosError(
+      'Request failed with status code 409', 'ERR_BAD_REQUEST', undefined, undefined,
+      { status: 409, data: { code: 'historical_backfill_pending', error: 'backend message' } } as AxiosResponse
+    ));
+    await act(async () => {
+      renderer = create(
+        <DatabaseMaintenanceProvider>
+          <MemoryRouter initialEntries={['/usage-maintenance']}><UsageMaintenancePage /></MemoryRouter>
+        </DatabaseMaintenanceProvider>
+      );
+      await flushPromises();
+    });
+    const row = renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-run-row-run-err' });
+    const verify = row.findAllByType('button').find((button) =>
+      button.findAll((node) => node.children.includes(enLocale.usage_maintenance.guided_step_verify)).length > 0
+    )!;
+    latestScopeError = new Error('Scoped status request failed');
+    await act(async () => { verify.props.onClick(); await flushPromises(); });
+    expect(post).toHaveBeenCalledWith(expect.stringContaining('/archives/run-err/verify'), undefined, expect.anything());
+    const { notifications } = useNotificationStore.getState();
+    expect(notifications[notifications.length - 1]?.message).toBe(enLocale.usage_service_errors.historical_backfill_pending);
+    const newArchive = () => renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-open-create-btn' });
+    expect(newArchive().props.disabled).toBe(true);
+    await act(async () => {
+      await expect(triggerHeaderRefresh()).rejects.toThrow(enLocale.usage_service_errors.request_failed);
+    });
+    expect(extractText(renderer!.toJSON())).toContain('Scoped status request failed');
+    expect(newArchive().props.disabled).toBe(true);
+
+    latestScopeError = null;
+    loadMaintenance.mockClear();
+    await act(async () => { await triggerHeaderRefresh(); });
+    expect(loadMaintenance).toHaveBeenCalledOnce();
+    expect(extractText(renderer!.toJSON())).not.toContain('Scoped status request failed');
+    expect(newArchive().props.disabled).toBe(false);
+  });
+
 
   it('renders an unsupported empty state linking to /system when manager service is unavailable', async () => {
     availability.managerServiceAvailable = false;
@@ -576,6 +707,49 @@ describe('UsageMaintenancePage', () => {
     );
     expect(diagText).toContain(zhCNLocale.usage_maintenance.online_range_title);
     expect(diagText).toContain(zhCNLocale.usage_maintenance.advanced_retention_title);
+    expect(diagText).toContain(
+      'docker compose stop cpamp && docker compose run --rm --no-deps --user 10002:10002 --entrypoint /usr/local/bin/cpamp cpamp compact-usage --db-path /data/usage.sqlite && docker compose start cpamp'
+    );
+    expect(diagText).toContain(zhCNLocale.usage_maintenance.advanced_note_docker_compose);
+    expect(diagText).toContain(zhCNLocale.usage_maintenance.advanced_step_backup_desc);
+
+    await act(async () => {
+      renderer!.root
+        .findByProps({ id: 'usage-maintenance-compact-tabs-docker-run' })
+        .props.onClick();
+    });
+    const dockerRunDiagText = extractText(
+      renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-compact-card' })
+    );
+    expect(dockerRunDiagText).toContain('CONTAINER_NAME=cpamp');
+    expect(dockerRunDiagText).toContain('DATA_MOUNT=REPLACE_WITH_DATA_VOLUME_OR_DIR');
+    expect(dockerRunDiagText).toContain('IMAGE=REPLACE_WITH_PINNED_V2_IMAGE');
+    expect(dockerRunDiagText).toContain(
+      'docker stop "$CONTAINER_NAME" && docker run --rm --user 10002:10002 --entrypoint /usr/local/bin/cpamp -v "$DATA_MOUNT:/data" "$IMAGE" compact-usage --db-path /data/usage.sqlite && docker start "$CONTAINER_NAME"'
+    );
+    expect(dockerRunDiagText).not.toContain('cpamp-data:/data');
+    expect(dockerRunDiagText).not.toContain('seakee/cpamp:latest');
+    const dockerRunCommand = extractText(
+      renderer!.root
+        .findByProps({ 'data-testid': 'usage-maintenance-compact-card' })
+        .findByType('pre')
+    );
+    expect(dockerRunCommand).not.toContain('<');
+    expect(dockerRunCommand).not.toContain('>');
+    expect(dockerRunDiagText).toContain(zhCNLocale.usage_maintenance.advanced_note_docker_run);
+    for (const locale of [enLocale, zhCNLocale, zhTWLocale, ruLocale]) {
+      expect(locale.usage_maintenance.advanced_note_docker_compose).toContain('-f');
+      expect(locale.usage_maintenance.advanced_note_docker_compose).toContain('--project-name');
+      expect(locale.usage_maintenance.advanced_note_docker_compose).toContain('--env-file');
+      expect(locale.usage_maintenance.advanced_note_docker_compose).toContain('--entrypoint');
+      expect(locale.usage_maintenance.advanced_note_docker_run).toContain('DATA_MOUNT');
+      expect(locale.usage_maintenance.advanced_note_docker_run).toContain('IMAGE');
+      expect(locale.usage_maintenance.advanced_note_docker_run).toContain('--entrypoint');
+      expect(locale.usage_maintenance.advanced_step_backup_desc).toContain('usage.sqlite.manager.lock');
+      expect(locale.usage_maintenance.advanced_step_backup_desc).toContain('/data/runtime-secret/');
+      expect(locale.usage_maintenance.advanced_step_backup_desc).toContain('/runtime');
+      expect(locale.usage_maintenance.advanced_backup_set).not.toMatch(/complete set|完整文件集合|完整檔案集合|полного набора/i);
+    }
   });
 
   it('renders >50MB reclaim banner, phase-specific resume label, and filtered pagination total', async () => {
@@ -857,5 +1031,977 @@ describe('UsageMaintenancePage', () => {
     expect(
       extractText(renderer!.root.findByProps({ 'data-testid': 'location-search' }))
     ).toBe('');
+  });
+
+  it('ignores an in-flight response for query A after switching to fresh-cached query B', async () => {
+    clearSwrCache();
+    const runB = buildRun({ id: 'run-fresh-b0000000000000000000001', status: 'archived' });
+    const runA = buildRun({ id: 'run-stale-a0000000000000000000002', status: 'failed', has_error: true });
+    let resolveListA!: (value: {
+      runs: UsageArchiveRunSummary[];
+      total: number;
+      status_counts?: Record<string, number>;
+    }) => void;
+    const pendingListA = new Promise<{
+      runs: UsageArchiveRunSummary[];
+      total: number;
+      status_counts?: Record<string, number>;
+    }>((resolve) => {
+      resolveListA = resolve;
+    });
+
+    vi.spyOn(usageServiceApi, 'getMaintenanceStatus').mockResolvedValue(buildMaintenanceStatus());
+    vi.spyOn(usageServiceApi, 'getStatus').mockResolvedValue({ service: 'usage' });
+    const listSpy = vi.spyOn(usageServiceApi, 'listArchives').mockImplementation(async (_base, _key, params) => {
+      if (params?.status === 'failed') {
+        return pendingListA;
+      }
+      return {
+        runs: [runB],
+        total: 1,
+        status_counts: { archived: 1 },
+      };
+    });
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter initialEntries={['/usage-maintenance']}>
+          <UsageMaintenancePage />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+    expect(JSON.stringify(renderer!.toJSON())).toContain(runB.id.slice(0, 8));
+
+    const statusSelect = () =>
+      renderer!.root
+        .findAllByType(Select)
+        .find((node) => node.props.ariaLabel === enLocale.usage_maintenance.status_title)!;
+
+    await act(async () => {
+      statusSelect().props.onChange('failed');
+      await Promise.resolve();
+    });
+    expect(listSpy).toHaveBeenLastCalledWith(
+      'https://manager.test',
+      'admin-secret',
+      expect.objectContaining({ status: 'failed' })
+    );
+
+    await act(async () => {
+      statusSelect().props.onChange('all');
+      await flushPromises();
+    });
+    expect(JSON.stringify(renderer!.toJSON())).toContain(runB.id.slice(0, 8));
+
+    await act(async () => {
+      resolveListA({
+        runs: [runA],
+        total: 1,
+        status_counts: { failed: 1 },
+      });
+      await flushPromises();
+    });
+    const rendered = JSON.stringify(renderer!.toJSON());
+    expect(rendered).toContain(runB.id.slice(0, 8));
+    expect(rendered).not.toContain(runA.id.slice(0, 8));
+
+    clearSwrCache();
+  });
+
+  const buildHistoryItem = (
+    id: string,
+    state: string,
+    revision = 1
+  ) => ({
+    id,
+    provider: 'codex',
+    account: 'al***@example.com',
+    oldIndex: 'old***1',
+    newIndex: 'new***2',
+    state,
+    reason: state === 'needs_review' ? 'ambiguous_generations' : 'stable_account_match',
+    oldCalls: 4,
+    newCalls: 9,
+    oldTokens: 400,
+    newTokens: 900,
+    oldFirstMs: 1_700_000_000_000,
+    oldLastMs: 1_700_000_100_000,
+    newFirstMs: 1_700_000_200_000,
+    newLastMs: 1_700_000_300_000,
+    revision,
+  });
+
+  it('deep-links ?tab=account-links in exact tab order, shows only refresh/rescan, skips archive reads, and rescans', async () => {
+    useAuthStore.setState({ connectionStatus: 'connected' });
+    const maintSpy = vi.spyOn(usageServiceApi, 'getMaintenanceStatus');
+    const listSpy = vi.spyOn(usageServiceApi, 'listArchives');
+    const statusSpy = vi.spyOn(usageServiceApi, 'getStatus');
+    const historySpy = vi
+      .spyOn(usageServiceApi, 'getCredentialHistory')
+      .mockResolvedValue({
+        state: 'complete',
+        revision: 3,
+        items: [
+          buildHistoryItem('h-review-1', 'needs_review', 1),
+          buildHistoryItem('h-review-2', 'needs_review', 1),
+          buildHistoryItem('h-blocked-1', 'blocked', 1),
+          buildHistoryItem('h-linked-1', 'auto_linked', 1),
+        ],
+      });
+    const rescanSpy = vi
+      .spyOn(usageServiceApi, 'rescanCredentialHistory')
+      .mockResolvedValue({ ok: true });
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter initialEntries={['/usage-maintenance?tab=account-links']}>
+          <UsageMaintenancePage />
+          <LocationSearchProbe />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    const tabIds = renderer!.root
+      .findAllByProps({ role: 'tab' })
+      .map((node) => node.props.id);
+    expect(tabIds).toEqual([
+      'usage-maintenance-tabs-archives',
+      'usage-maintenance-tabs-transfer',
+      'usage-maintenance-tabs-account-links',
+      'usage-maintenance-tabs-diagnostics',
+    ]);
+    expect(
+      extractText(renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-account-links-badge' }))
+    ).toBe('2');
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': 'usage-maintenance-open-create-btn' })
+    ).toHaveLength(0);
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': 'usage-maintenance-search-input' })
+    ).toHaveLength(0);
+    expect(maintSpy).not.toHaveBeenCalled();
+    expect(listSpy).not.toHaveBeenCalled();
+    expect(statusSpy).not.toHaveBeenCalled();
+    expect(historySpy).toHaveBeenCalledTimes(1);
+    expect(historySpy).toHaveBeenCalledWith(
+      'https://manager.test',
+      'admin-secret',
+      expect.any(AbortSignal)
+    );
+
+    await act(async () => {
+      await renderer!.root
+        .findByProps({ 'data-testid': 'usage-maintenance-account-links-rescan-btn' })
+        .props.onClick();
+      await flushPromises();
+    });
+    expect(rescanSpy).toHaveBeenCalledWith(
+      'https://manager.test',
+      'admin-secret',
+      expect.any(AbortSignal)
+    );
+    expect(historySpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows pending count on non-account-links tabs, refreshes on tab switch, and isolates header/page refresh', async () => {
+    useAuthStore.setState({ connectionStatus: 'connected' });
+    const maintSpy = vi
+      .spyOn(usageServiceApi, 'getMaintenanceStatus')
+      .mockResolvedValue(buildMaintenanceStatus());
+    const listSpy = vi
+      .spyOn(usageServiceApi, 'listArchives')
+      .mockResolvedValue({ runs: [], total: 0, status_counts: {} });
+    vi.spyOn(usageServiceApi, 'getStatus').mockResolvedValue({ service: 'usage' });
+    const historySpy = vi
+      .spyOn(usageServiceApi, 'getCredentialHistory')
+      .mockResolvedValueOnce({
+        state: 'complete',
+        revision: 1,
+        items: [
+          buildHistoryItem('h-review-1', 'needs_review', 1),
+          buildHistoryItem('h-blocked-1', 'blocked', 1),
+        ],
+      })
+      .mockResolvedValue({
+        state: 'complete',
+        revision: 2,
+        items: [buildHistoryItem('h-linked-1', 'auto_linked', 2)],
+      });
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter initialEntries={['/usage-maintenance']}>
+          <UsageMaintenancePage />
+          <LocationSearchProbe />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    expect(
+      extractText(renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-account-links-badge' }))
+    ).toBe('1');
+    expect(maintSpy).toHaveBeenCalledTimes(1);
+    expect(listSpy).toHaveBeenCalledTimes(1);
+    expect(historySpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      renderer!.root.findByProps({ id: 'usage-maintenance-tabs-account-links' }).props.onClick();
+      await flushPromises();
+    });
+
+    expect(
+      extractText(renderer!.root.findByProps({ 'data-testid': 'location-search' }))
+    ).toBe('?tab=account-links');
+    expect(historySpy).toHaveBeenCalledTimes(2);
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': 'usage-maintenance-account-links-badge' })
+    ).toHaveLength(0);
+
+    await act(async () => {
+      await triggerHeaderRefresh();
+      await flushPromises();
+    });
+    expect(historySpy).toHaveBeenCalledTimes(3);
+    expect(maintSpy).toHaveBeenCalledTimes(1);
+    expect(listSpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-refresh-btn' }).props.onClick();
+      await flushPromises();
+    });
+    expect(historySpy).toHaveBeenCalledTimes(4);
+    expect(maintSpy).toHaveBeenCalledTimes(1);
+    expect(listSpy).toHaveBeenCalledTimes(1);
+    clearSwrCache();
+  });
+
+  it('defers a late archive refresh until returning from account links, even with a fresh cache', async () => {
+    clearSwrCache();
+    const maintenance = vi.spyOn(usageServiceApi, 'getMaintenanceStatus').mockResolvedValue(buildMaintenanceStatus());
+    const list = vi.spyOn(usageServiceApi, 'listArchives').mockResolvedValue({ runs: [], total: 0 });
+    const status = vi.spyOn(usageServiceApi, 'getStatus').mockResolvedValue({ service: 'usage' });
+    let finish!: (status: UsageServiceStatus) => void;
+    const refresh = vi.fn(() => new Promise<UsageServiceStatus>((resolve) => { finish = resolve; }));
+    try {
+      await act(async () => {
+        renderer = create(
+          <DatabaseMaintenanceContext.Provider value={{ status: null, error: '', loading: false, refresh }}>
+            <MemoryRouter initialEntries={['/usage-maintenance']}><UsageMaintenancePage /></MemoryRouter>
+          </DatabaseMaintenanceContext.Provider>
+        );
+        await flushPromises();
+      });
+      await act(async () => {
+        renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-refresh-btn' }).props.onClick();
+        renderer!.root.findByProps({ id: 'usage-maintenance-tabs-account-links' }).props.onClick();
+        finish({ service: 'usage' });
+        await flushPromises();
+      });
+      expect(refresh).toHaveBeenCalledTimes(1);
+      for (const read of [maintenance, list, status]) expect(read).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        renderer!.root.findByProps({ id: 'usage-maintenance-tabs-archives' }).props.onClick();
+        await flushPromises();
+      });
+      for (const read of [maintenance, list, status]) expect(read).toHaveBeenCalledTimes(2);
+    } finally {
+      clearSwrCache();
+    }
+  });
+
+  it('keeps account-links usable when archive endpoints return 404 or 500', async () => {
+    clearSwrCache();
+    useAuthStore.setState({ connectionStatus: 'connected' });
+    const err404 = new AxiosError(
+      'Not Found',
+      'ERR_BAD_REQUEST',
+      undefined,
+      undefined,
+      { status: 404, data: {} } as AxiosResponse
+    );
+    const maintSpy = vi.spyOn(usageServiceApi, 'getMaintenanceStatus').mockRejectedValueOnce(err404);
+    vi.spyOn(usageServiceApi, 'listArchives').mockResolvedValue({ runs: [], total: 0 });
+    vi.spyOn(usageServiceApi, 'getStatus').mockResolvedValue({ service: 'usage' });
+    const historySpy = vi.spyOn(usageServiceApi, 'getCredentialHistory').mockResolvedValue({
+      state: 'complete',
+      revision: 1,
+      items: [buildHistoryItem('h-review-1', 'needs_review', 1)],
+    });
+    const rescanSpy = vi
+      .spyOn(usageServiceApi, 'rescanCredentialHistory')
+      .mockResolvedValue({ ok: true });
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter initialEntries={['/usage-maintenance']}>
+          <UsageMaintenancePage />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-api-unsupported' })
+    ).toBeDefined();
+    expect(
+      extractText(renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-account-links-badge' }))
+    ).toBe('1');
+
+    await act(async () => {
+      renderer!.root.findByProps({ id: 'usage-maintenance-tabs-account-links' }).props.onClick();
+      await flushPromises();
+    });
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': 'usage-maintenance-api-unsupported' })
+    ).toHaveLength(0);
+    await act(async () => {
+      await renderer!.root
+        .findByProps({ 'data-testid': 'usage-maintenance-account-links-rescan-btn' })
+        .props.onClick();
+      await flushPromises();
+    });
+    expect(rescanSpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      renderer?.unmount();
+    });
+    renderer = undefined;
+    clearSwrCache();
+
+    const err500 = new AxiosError(
+      'Internal Server Error',
+      'ERR_BAD_RESPONSE',
+      undefined,
+      undefined,
+      { status: 500, data: { code: 'request_failed' } } as AxiosResponse
+    );
+    maintSpy.mockReset();
+    maintSpy.mockRejectedValue(err500);
+    historySpy.mockClear();
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter initialEntries={['/usage-maintenance']}>
+          <UsageMaintenancePage />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+    expect(extractText(renderer!.toJSON())).toContain(
+      enLocale.usage_maintenance.error_server_internal
+    );
+    await act(async () => {
+      renderer!.root.findByProps({ id: 'usage-maintenance-tabs-account-links' }).props.onClick();
+      await flushPromises();
+    });
+    expect(extractText(renderer!.toJSON())).not.toContain(
+      enLocale.usage_maintenance.error_server_internal
+    );
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-account-links-rescan-btn' })
+        .props.disabled
+    ).toBe(false);
+    const maintCallsBeforeRefresh = maintSpy.mock.calls.length;
+    const historyCallsBeforeRefresh = historySpy.mock.calls.length;
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-refresh-btn' }).props.onClick();
+      await flushPromises();
+    });
+    expect(historySpy).toHaveBeenCalledTimes(historyCallsBeforeRefresh + 1);
+    expect(maintSpy).toHaveBeenCalledTimes(maintCallsBeforeRefresh);
+    clearSwrCache();
+  });
+
+  it('respects disconnected auth, inactive route, and stops polling when idle/complete', async () => {
+    const historySpy = vi
+      .spyOn(usageServiceApi, 'getCredentialHistory')
+      .mockResolvedValue({ state: 'complete', revision: 1, items: [] });
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter initialEntries={['/usage-maintenance?tab=account-links']}>
+          <UsageMaintenancePage />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+    expect(historySpy).not.toHaveBeenCalled();
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-refresh-btn' }).props.disabled
+    ).toBe(true);
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-account-links-rescan-btn' })
+        .props.disabled
+    ).toBe(true);
+    expect(renderer!.root.findByType(CredentialHistoryPanel).props.unavailable).toBe(true);
+
+    await act(async () => {
+      renderer?.unmount();
+    });
+    renderer = undefined;
+
+    useAuthStore.setState({ connectionStatus: 'connected' });
+    await act(async () => {
+      renderer = create(
+        <RouteActivityContext.Provider value={false}>
+          <MemoryRouter initialEntries={['/usage-maintenance?tab=account-links']}>
+            <UsageMaintenancePage />
+          </MemoryRouter>
+        </RouteActivityContext.Provider>
+      );
+      await flushPromises();
+    });
+    expect(historySpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      renderer?.unmount();
+    });
+    renderer = undefined;
+
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        renderer = create(
+          <MemoryRouter initialEntries={['/usage-maintenance?tab=account-links']}>
+            <UsageMaintenancePage />
+          </MemoryRouter>
+        );
+        await flushPromises();
+      });
+      expect(historySpy).toHaveBeenCalledTimes(1);
+      expect(
+        renderer!.root.findAllByProps({ 'data-testid': 'usage-maintenance-account-links-badge' })
+      ).toHaveLength(0);
+      await act(async () => {
+        vi.advanceTimersByTime(60_000);
+        await flushPromises();
+      });
+      expect(historySpy).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('closes owned account-links confirmation and blocks stale callbacks after tab switch away/back while keeping fresh confirmations working', async () => {
+    clearSwrCache();
+    useAuthStore.setState({ connectionStatus: 'connected' });
+    vi.spyOn(usageServiceApi, 'getMaintenanceStatus').mockResolvedValue(buildMaintenanceStatus());
+    vi.spyOn(usageServiceApi, 'listArchives').mockResolvedValue({
+      runs: [],
+      total: 0,
+      status_counts: {},
+    });
+    vi.spyOn(usageServiceApi, 'getStatus').mockResolvedValue({ service: 'usage' });
+    vi.spyOn(usageServiceApi, 'getCredentialHistory').mockResolvedValue({
+      state: 'complete',
+      revision: 2,
+      items: [buildHistoryItem('h-review-1', 'needs_review', 2)],
+    });
+    const confirmSpy = vi
+      .spyOn(usageServiceApi, 'confirmCredentialHistory')
+      .mockResolvedValue({ ok: true });
+    const revokeSpy = vi
+      .spyOn(usageServiceApi, 'revokeCredentialHistory')
+      .mockResolvedValue({ ok: true });
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter initialEntries={['/usage-maintenance?tab=account-links']}>
+          <UsageMaintenancePage />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+
+    await act(async () => {
+      renderer!.root
+        .findByProps({ 'data-testid': 'credential-history-confirm-h-review-1' })
+        .props.onClick();
+    });
+    const opened = useNotificationStore.getState().confirmation;
+    expect(opened.isOpen).toBe(true);
+    const staleConfirm = opened.options?.onConfirm;
+    expect(staleConfirm).toBeTypeOf('function');
+
+    // Switching away closes our confirmation and invalidates the captured callback.
+    await act(async () => {
+      renderer!.root.findByProps({ id: 'usage-maintenance-tabs-archives' }).props.onClick();
+      await flushPromises();
+    });
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(false);
+    expect(useNotificationStore.getState().confirmation.options).toBeNull();
+
+    await act(async () => {
+      await staleConfirm?.();
+      await flushPromises();
+    });
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(revokeSpy).not.toHaveBeenCalled();
+
+    // Switching back to account-links must NOT re-arm the stale callback.
+    await act(async () => {
+      renderer!.root.findByProps({ id: 'usage-maintenance-tabs-account-links' }).props.onClick();
+      await flushPromises();
+    });
+    await act(async () => {
+      await staleConfirm?.();
+      await flushPromises();
+    });
+    expect(confirmSpy).not.toHaveBeenCalled();
+
+    // Opening a fresh confirmation on the active tab still submits once.
+    await act(async () => {
+      renderer!.root
+        .findByProps({ 'data-testid': 'credential-history-confirm-h-review-1' })
+        .props.onClick();
+    });
+    const freshConfirm = useNotificationStore.getState().confirmation.options?.onConfirm;
+    expect(freshConfirm).toBeTypeOf('function');
+    await act(async () => {
+      await freshConfirm?.();
+      await flushPromises();
+    });
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    expect(confirmSpy).toHaveBeenCalledWith(
+      'https://manager.test',
+      { id: 'h-review-1', revision: 2 },
+      'admin-secret',
+      expect.any(AbortSignal)
+    );
+    clearSwrCache();
+  });
+
+  it('closes owned confirmation and keeps POST at 0 across route deactivation, management connection/key changes, and unmount', async () => {
+    useAuthStore.setState({ connectionStatus: 'connected' });
+    vi.spyOn(usageServiceApi, 'getCredentialHistory').mockResolvedValue({
+      state: 'complete',
+      revision: 2,
+      items: [buildHistoryItem('h-review-1', 'needs_review', 2)],
+    });
+    const confirmSpy = vi
+      .spyOn(usageServiceApi, 'confirmCredentialHistory')
+      .mockResolvedValue({ ok: true });
+    const revokeSpy = vi
+      .spyOn(usageServiceApi, 'revokeCredentialHistory')
+      .mockResolvedValue({ ok: true });
+    const rescanSpy = vi
+      .spyOn(usageServiceApi, 'rescanCredentialHistory')
+      .mockResolvedValue({ ok: true });
+
+    const renderTree = (active: boolean) => (
+      <RouteActivityContext.Provider value={active}>
+        <MemoryRouter initialEntries={['/usage-maintenance?tab=account-links']}>
+          <UsageMaintenancePage />
+        </MemoryRouter>
+      </RouteActivityContext.Provider>
+    );
+
+    await act(async () => {
+      renderer = create(renderTree(true));
+      await flushPromises();
+    });
+
+    const openConfirmAndCapture = async () => {
+      await act(async () => {
+        renderer!.root
+          .findByProps({ 'data-testid': 'credential-history-confirm-h-review-1' })
+          .props.onClick();
+      });
+      const { confirmation } = useNotificationStore.getState();
+      expect(confirmation.isOpen).toBe(true);
+      expect(confirmation.options?.onConfirm).toBeTypeOf('function');
+      return confirmation.options!.onConfirm;
+    };
+
+    // 1) Route deactivation and reactivation
+    const staleAfterDeactivate = await openConfirmAndCapture();
+    await act(async () => {
+      renderer!.update(renderTree(false));
+      await flushPromises();
+    });
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(false);
+    await act(async () => {
+      await staleAfterDeactivate();
+      await flushPromises();
+    });
+    await act(async () => {
+      renderer!.update(renderTree(true));
+      await flushPromises();
+    });
+    await act(async () => {
+      await staleAfterDeactivate();
+      await flushPromises();
+    });
+    expect(confirmSpy).not.toHaveBeenCalled();
+
+    // 2) Management key rotation (and reverting back to the original key)
+    const staleAfterKeyChange = await openConfirmAndCapture();
+    await act(async () => {
+      useAuthStore.setState({ managementKey: 'admin-secret-rotated' });
+      await flushPromises();
+    });
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(false);
+    await act(async () => {
+      await staleAfterKeyChange();
+      await flushPromises();
+    });
+    await act(async () => {
+      useAuthStore.setState({ managementKey: 'admin-secret' });
+      await flushPromises();
+    });
+    await act(async () => {
+      await staleAfterKeyChange();
+      await flushPromises();
+    });
+    expect(confirmSpy).not.toHaveBeenCalled();
+
+    // 3) Management connection endpoint change (remounts content)
+    const staleAfterApiBaseChange = await openConfirmAndCapture();
+    await act(async () => {
+      useAuthStore.setState({ apiBase: 'https://cpa-other.test' });
+      await flushPromises();
+    });
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(false);
+    await act(async () => {
+      await staleAfterApiBaseChange();
+      await flushPromises();
+    });
+    expect(confirmSpy).not.toHaveBeenCalled();
+
+    // 4) Unmount
+    const staleAfterUnmount = await openConfirmAndCapture();
+    await act(async () => {
+      renderer?.unmount();
+      await flushPromises();
+    });
+    renderer = undefined;
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(false);
+    await act(async () => {
+      await staleAfterUnmount();
+      await flushPromises();
+    });
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(revokeSpy).not.toHaveBeenCalled();
+    expect(rescanSpy).not.toHaveBeenCalled();
+  });
+
+  it('does not close or interfere with another page confirmation dialog across lifecycle transitions', async () => {
+    clearSwrCache();
+    useAuthStore.setState({ connectionStatus: 'connected' });
+    vi.spyOn(usageServiceApi, 'getMaintenanceStatus').mockResolvedValue(buildMaintenanceStatus());
+    vi.spyOn(usageServiceApi, 'listArchives').mockResolvedValue({
+      runs: [],
+      total: 0,
+      status_counts: {},
+    });
+    vi.spyOn(usageServiceApi, 'getStatus').mockResolvedValue({ service: 'usage' });
+    vi.spyOn(usageServiceApi, 'getCredentialHistory').mockResolvedValue({
+      state: 'complete',
+      revision: 2,
+      items: [buildHistoryItem('h-review-1', 'needs_review', 2)],
+    });
+    const confirmSpy = vi
+      .spyOn(usageServiceApi, 'confirmCredentialHistory')
+      .mockResolvedValue({ ok: true });
+
+    await act(async () => {
+      renderer = create(
+        <RouteActivityContext.Provider value={true}>
+          <MemoryRouter initialEntries={['/usage-maintenance?tab=account-links']}>
+            <UsageMaintenancePage />
+          </MemoryRouter>
+        </RouteActivityContext.Provider>
+      );
+      await flushPromises();
+    });
+
+    // Open this page's dialog first, then let another page supersede it.
+    await act(async () => {
+      renderer!.root
+        .findByProps({ 'data-testid': 'credential-history-confirm-h-review-1' })
+        .props.onClick();
+    });
+    const ourStaleConfirm = useNotificationStore.getState().confirmation.options!.onConfirm;
+
+    const foreignOnConfirm = vi.fn();
+    const foreignOptions = {
+      title: 'Other Page Action',
+      message: 'Owned by another page',
+      onConfirm: foreignOnConfirm,
+    };
+    await act(async () => {
+      useNotificationStore.getState().showConfirmation(foreignOptions);
+    });
+
+    // Invoking our superseded callback must not write or dismiss the foreign dialog.
+    await act(async () => {
+      await ourStaleConfirm();
+      await flushPromises();
+    });
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(true);
+    expect(useNotificationStore.getState().confirmation.options).toBe(foreignOptions);
+
+    // Tab switch, route deactivation, key change, and unmount must leave the foreign dialog open.
+    await act(async () => {
+      renderer!.root.findByProps({ id: 'usage-maintenance-tabs-archives' }).props.onClick();
+      await flushPromises();
+    });
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(true);
+    expect(useNotificationStore.getState().confirmation.options).toBe(foreignOptions);
+
+    await act(async () => {
+      renderer!.update(
+        <RouteActivityContext.Provider value={false}>
+          <MemoryRouter initialEntries={['/usage-maintenance?tab=account-links']}>
+            <UsageMaintenancePage />
+          </MemoryRouter>
+        </RouteActivityContext.Provider>
+      );
+      await flushPromises();
+    });
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(true);
+    expect(useNotificationStore.getState().confirmation.options).toBe(foreignOptions);
+
+    await act(async () => {
+      useAuthStore.setState({ managementKey: 'admin-secret-2' });
+      await flushPromises();
+    });
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(true);
+    expect(useNotificationStore.getState().confirmation.options).toBe(foreignOptions);
+
+    await act(async () => {
+      renderer?.unmount();
+      await flushPromises();
+    });
+    renderer = undefined;
+    expect(useNotificationStore.getState().confirmation.isOpen).toBe(true);
+    expect(useNotificationStore.getState().confirmation.options).toBe(foreignOptions);
+    expect(foreignOnConfirm).not.toHaveBeenCalled();
+    expect(confirmSpy).not.toHaveBeenCalled();
+    clearSwrCache();
+  });
+
+  it('ignores mixed ?tab=account-links&run=... direct navigation and keeps active archive polling, floating progress, and detail drawer out of account-links', async () => {
+    clearSwrCache();
+    useAuthStore.setState({ connectionStatus: 'connected' });
+    const activeRun = buildRun({
+      id: 'run-active-poll',
+      status: 'archiving',
+      archived_event_count: 50,
+    });
+    const maintSpy = vi.spyOn(usageServiceApi, 'getMaintenanceStatus').mockResolvedValue(
+      buildMaintenanceStatus({
+        active_run: activeRun,
+        active_lock: {
+          run_id: activeRun.id,
+          operation: 'archive',
+          acquired_at_ms: Date.now() - 5000,
+          updated_at_ms: Date.now() - 1000,
+        },
+      })
+    );
+    const listSpy = vi.spyOn(usageServiceApi, 'listArchives').mockResolvedValue({
+      runs: [activeRun],
+      total: 1,
+      status_counts: { archiving: 1 },
+    });
+    const statusSpy = vi.spyOn(usageServiceApi, 'getStatus').mockResolvedValue({ service: 'usage' });
+    const archiveStatusSpy = vi.spyOn(usageServiceApi, 'getArchiveStatus').mockResolvedValue({
+      run: activeRun,
+      segments: [],
+    });
+    vi.spyOn(usageServiceApi, 'getCredentialHistory').mockResolvedValue({
+      state: 'complete',
+      revision: 1,
+      items: [],
+    });
+
+    vi.useFakeTimers();
+    try {
+      // 1) Direct arrival with mixed ?tab=account-links&run=... must ignore run completely.
+      await act(async () => {
+        renderer = create(
+          <MemoryRouter initialEntries={['/usage-maintenance?tab=account-links&run=run-active-poll']}>
+            <UsageMaintenancePage />
+            <LocationSearchProbe />
+          </MemoryRouter>
+        );
+        await flushPromises();
+      });
+      expect(maintSpy).not.toHaveBeenCalled();
+      expect(listSpy).not.toHaveBeenCalled();
+      expect(statusSpy).not.toHaveBeenCalled();
+      expect(archiveStatusSpy).not.toHaveBeenCalled();
+      expect(
+        renderer!.root.findAllByProps({ 'data-testid': 'usage-maintenance-detail-drawer' })
+      ).toHaveLength(0);
+      expect(
+        renderer!.root.findAllByProps({ 'data-testid': 'usage-maintenance-floating-progress' })
+      ).toHaveLength(0);
+
+      await act(async () => {
+        vi.advanceTimersByTime(6_000);
+        await flushPromises();
+      });
+      expect(maintSpy).not.toHaveBeenCalled();
+      expect(listSpy).not.toHaveBeenCalled();
+      expect(archiveStatusSpy).not.toHaveBeenCalled();
+
+      // 2) Switching to archives clears the ignored run param and enables normal archive polling + floating progress.
+      await act(async () => {
+        renderer!.root.findByProps({ id: 'usage-maintenance-tabs-archives' }).props.onClick();
+        await flushPromises();
+      });
+      expect(
+        extractText(renderer!.root.findByProps({ 'data-testid': 'location-search' }))
+      ).toBe('');
+      expect(archiveStatusSpy).not.toHaveBeenCalled();
+      expect(
+        renderer!.root.findAllByProps({ 'data-testid': 'usage-maintenance-detail-drawer' })
+      ).toHaveLength(0);
+      expect(
+        renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-floating-progress' })
+      ).toBeDefined();
+      const maintCallsOnArchives = maintSpy.mock.calls.length;
+      expect(maintCallsOnArchives).toBe(1);
+
+      await act(async () => {
+        vi.advanceTimersByTime(2_000);
+        await flushPromises();
+      });
+      expect(maintSpy.mock.calls.length).toBeGreaterThan(maintCallsOnArchives);
+
+      // 3) Switching back to account-links pauses the 2s archive poll and hides floating progress.
+      await act(async () => {
+        renderer!.root.findByProps({ id: 'usage-maintenance-tabs-account-links' }).props.onClick();
+        await flushPromises();
+      });
+      expect(
+        renderer!.root.findAllByProps({ 'data-testid': 'usage-maintenance-floating-progress' })
+      ).toHaveLength(0);
+      expect(
+        renderer!.root.findAllByProps({ 'data-testid': 'usage-maintenance-detail-drawer' })
+      ).toHaveLength(0);
+      const maintCallsPaused = maintSpy.mock.calls.length;
+      const listCallsPaused = listSpy.mock.calls.length;
+      const detailCallsPaused = archiveStatusSpy.mock.calls.length;
+
+      await act(async () => {
+        vi.advanceTimersByTime(6_000);
+        await flushPromises();
+      });
+      expect(maintSpy.mock.calls.length).toBe(maintCallsPaused);
+      expect(listSpy.mock.calls.length).toBe(listCallsPaused);
+      expect(archiveStatusSpy.mock.calls.length).toBe(detailCallsPaused);
+
+      // 4) Returning to archives restores floating progress and 2s polling.
+      await act(async () => {
+        renderer!.root.findByProps({ id: 'usage-maintenance-tabs-archives' }).props.onClick();
+        await flushPromises();
+      });
+      expect(
+        renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-floating-progress' })
+      ).toBeDefined();
+      const maintCallsResumed = maintSpy.mock.calls.length;
+      await act(async () => {
+        vi.advanceTimersByTime(2_000);
+        await flushPromises();
+      });
+      expect(maintSpy.mock.calls.length).toBeGreaterThan(maintCallsResumed);
+    } finally {
+      vi.useRealTimers();
+      clearSwrCache();
+    }
+  });
+
+  it('passes unavailable to CredentialHistoryPanel and enforces unauthorized, idle, and failed button contracts', async () => {
+    useAuthStore.setState({ connectionStatus: 'connected' });
+    const historySpy = vi
+      .spyOn(usageServiceApi, 'getCredentialHistory')
+      .mockRejectedValueOnce(Object.assign(new Error('Forbidden'), { status: 403 }));
+    const rescanSpy = vi
+      .spyOn(usageServiceApi, 'rescanCredentialHistory')
+      .mockResolvedValue({ ok: true });
+
+    // 1) Unauthorized / unsupported response marks panel unavailable and disables refresh + rescan.
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter initialEntries={['/usage-maintenance?tab=account-links']}>
+          <UsageMaintenancePage />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+    expect(renderer!.root.findByType(CredentialHistoryPanel).props.unavailable).toBe(true);
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-refresh-btn' }).props.disabled
+    ).toBe(true);
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-account-links-rescan-btn' })
+        .props.disabled
+    ).toBe(true);
+    expect(
+      renderer!.root.findAllByProps({ 'data-testid': 'usage-maintenance-account-links-badge' })
+    ).toHaveLength(0);
+    await act(async () => {
+      await triggerHeaderRefresh();
+      await flushPromises();
+    });
+    expect(historySpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      renderer?.unmount();
+    });
+    renderer = undefined;
+
+    // 2) idle disables rescan while keeping refresh enabled; failed keeps both refresh and rescan enabled.
+    historySpy
+      .mockReset()
+      .mockResolvedValueOnce({ state: 'idle', revision: 0, items: [] })
+      .mockResolvedValue({ state: 'failed', revision: 1, items: [] });
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter initialEntries={['/usage-maintenance?tab=account-links']}>
+          <UsageMaintenancePage />
+        </MemoryRouter>
+      );
+      await flushPromises();
+    });
+    expect(renderer!.root.findByType(CredentialHistoryPanel).props.unavailable).toBe(false);
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-refresh-btn' }).props.disabled
+    ).toBe(false);
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-account-links-rescan-btn' })
+        .props.disabled
+    ).toBe(true);
+
+    await act(async () => {
+      renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-refresh-btn' }).props.onClick();
+      await flushPromises();
+    });
+    expect(historySpy).toHaveBeenCalledTimes(2);
+    expect(renderer!.root.findByType(CredentialHistoryPanel).props.unavailable).toBe(false);
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-refresh-btn' }).props.disabled
+    ).toBe(false);
+    expect(
+      renderer!.root.findByProps({ 'data-testid': 'usage-maintenance-account-links-rescan-btn' })
+        .props.disabled
+    ).toBe(false);
+
+    await act(async () => {
+      await renderer!.root
+        .findByProps({ 'data-testid': 'usage-maintenance-account-links-rescan-btn' })
+        .props.onClick();
+      await flushPromises();
+    });
+    expect(rescanSpy).toHaveBeenCalledTimes(1);
+    expect(historySpy).toHaveBeenCalledTimes(3);
   });
 });

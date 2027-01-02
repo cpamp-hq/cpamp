@@ -1614,3 +1614,116 @@ func TestAdoptMultiKeyAbove128ListAddAndRevoke(t *testing.T) {
 		t.Fatal("adopted policy refused 136 keys, a retained artificial total bound")
 	}
 }
+
+func TestUpgradeManagedGetAPIKeysSurfacesPostureMismatch(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "upgraded-posture-mismatch.sqlite")
+	db, err := sqlite.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := sqlite.Migrate(db); err != nil {
+		t.Fatal(err)
+	}
+	protector, err := security.NewProtector([]byte("upgrade-posture-mismatch-key-032"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	migratedSecret := "legacy-v1-client-key-posture"
+	sum := sha256.Sum256([]byte(migratedSecret))
+	migratedHash := hex.EncodeToString(sum[:])
+	preExistingID := "11223344556677889900aabbccddeeff"
+	createdAtMS := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+	if _, err := db.ExecContext(ctx,
+		`insert into gateway_api_key_identities (id, revision, lifecycle, created_at_ms, updated_at_ms) values (?, 1, 'active', ?, ?)`,
+		preExistingID, createdAtMS, createdAtMS); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx,
+		`insert into gateway_api_key_source_bindings (api_key_id, runtime_identity, api_key_hash, observed_runtime_generation, first_seen_at_ms, last_seen_at_ms, retired_at_ms) values (?, ?, ?, 1, ?, ?, null)`,
+		preExistingID, "embedded-default", migratedHash, createdAtMS, createdAtMS+1000); err != nil {
+		t.Fatal(err)
+	}
+
+	dest := newManagedDestination(t, migratedSecret)
+	destServer := dest.serve(t)
+	seedUpgradeManagedImportDestination(
+		t, db, protector, destServer.URL, dest.management,
+		"embedded-default", 7, 1, []string{migratedSecret}, createdAtMS,
+	)
+	recordCompletedUpgradeVerdict(t, db, model.UpgradeVerification{
+		TargetMode:        model.UpgradeTargetManaged,
+		SourceFingerprint: "sha256:" + strings.Repeat("2", 64),
+		Domains:           []string{model.UpgradeDomainSourceCopy, model.UpgradeDomainCPAConfig},
+		ObservedAtMS:      createdAtMS + 2000,
+	})
+
+	runtimeToken := "supervisor-token-upgrade-posture"
+	rtServer := managedKeyRuntime(t, upgradeManagedRuntimeStatus(t), runtimeToken)
+	rtClient := runtimeservice.NewEmbeddedClient(rtServer.URL, runtimeToken)
+	usageSvc := usageapp.New(usageadapter.New(db), func() usageapp.CollectionPhase { return usageapp.PhaseStopped })
+	if err := usageSvc.MarkCollectionStart(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	handler, closeFn, err := newUpgradeAPIKeysHandler(upgradeAPIKeysConfig{
+		DB:        db,
+		Protector: protector,
+		Runtime:   rtClient,
+		Usage:     usageSvc,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeFn)
+
+	callGet := func() map[string]any {
+		req := httptest.NewRequest(http.MethodGet, currentInstallManagementAPIV2Prefix+"api-keys", nil)
+		rec := httptest.NewRecorder()
+		handler.serveHTTP(rec, req, "api-keys")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET api-keys = %d %s", rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	// Healthy Upgrade Managed omits postureMismatch and admits gateway.
+	healthy := callGet()
+	if healthy["gatewayPending"] != false {
+		t.Fatalf("healthy gatewayPending = %v, want false", healthy["gatewayPending"])
+	}
+	if _, has := healthy["postureMismatch"]; has {
+		t.Fatalf("healthy response unexpectedly emitted postureMismatch: %v", healthy["postureMismatch"])
+	}
+
+	// Core invariant drift surfaces postureMismatch {field, reason} with gatewayPending=true.
+	dest.mu.Lock()
+	dest.extraRoots = map[string]any{"server": map[string]any{"host": "0.0.0.0", "port": 9999}}
+	dest.mu.Unlock()
+	drifted := callGet()
+	if drifted["gatewayPending"] != true {
+		t.Fatalf("drifted gatewayPending = %v, want true", drifted["gatewayPending"])
+	}
+	mismatch, ok := drifted["postureMismatch"].(map[string]any)
+	if !ok || mismatch["field"] != "server.port" || mismatch["reason"] == "" {
+		t.Fatalf("drifted postureMismatch = %#v, want field=server.port", drifted["postureMismatch"])
+	}
+
+	// Restoring valid managed posture clears postureMismatch and re-admits gateway.
+	dest.mu.Lock()
+	dest.extraRoots = nil
+	dest.mu.Unlock()
+	recovered := callGet()
+	if recovered["gatewayPending"] != false {
+		t.Fatalf("recovered gatewayPending = %v, want false", recovered["gatewayPending"])
+	}
+	if _, has := recovered["postureMismatch"]; has {
+		t.Fatalf("recovered response unexpectedly emitted postureMismatch: %v", recovered["postureMismatch"])
+	}
+}

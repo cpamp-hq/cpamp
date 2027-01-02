@@ -321,9 +321,10 @@ func hasIngressControlByte(s string) bool {
 // ControlHandlerOptions configures optional authenticated control endpoints
 // mounted on the private loopback control listener.
 type ControlHandlerOptions struct {
-	DrainToken   string
-	RoutingToken string
-	OnDrain      func()
+	DrainToken              string
+	RoutingToken            string
+	RequireTokenForLoopback bool
+	OnDrain                 func()
 }
 
 // ControlHandler is mounted only on a separate private listener. It holds no
@@ -372,7 +373,7 @@ func (f *FreshRoutes) ControlHandlerWithOptions(authority func(context.Context) 
 			http.NotFound(w, r)
 			return
 		}
-		if !AuthorizeControlRoutingRequest(w, r, routingToken) {
+		if !AuthorizeControlRoutingRequestWithOptions(w, r, routingToken, opts.RequireTokenForLoopback) {
 			return
 		}
 		switch r.Method {
@@ -430,13 +431,23 @@ func (f *FreshRoutes) ControlHandlerWithOptions(authority func(context.Context) 
 // keep the unconfigured local probe contract while non-loopback peers are
 // rejected with 403.
 func AuthorizeControlRoutingRequest(w http.ResponseWriter, r *http.Request, routingToken string) bool {
+	return AuthorizeControlRoutingRequestWithOptions(w, r, routingToken, false)
+}
+
+// AuthorizeControlRoutingRequestWithOptions enforces the private control-plane
+// access boundary. When routingToken is configured (non-empty after trimming),
+// every peer (loopback and non-loopback) must present the matching Bearer token
+// (401 on missing or mismatched token). When routingToken is empty, loopback
+// peers keep the unconfigured local probe contract unless
+// requireTokenForLoopback is set; otherwise requests are rejected with 403.
+func AuthorizeControlRoutingRequestWithOptions(w http.ResponseWriter, r *http.Request, routingToken string, requireTokenForLoopback bool) bool {
 	if r == nil {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return false
 	}
 	token := strings.TrimSpace(routingToken)
 	if token == "" {
-		if isLoopbackRemoteAddr(r.RemoteAddr) {
+		if !requireTokenForLoopback && isLoopbackRemoteAddr(r.RemoteAddr) {
 			return true
 		}
 		http.Error(w, "forbidden", http.StatusForbidden)

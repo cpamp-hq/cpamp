@@ -86,6 +86,59 @@ func TestCorrectedDerivedTotalReasoningSemantics(t *testing.T) {
 			t.Fatalf("got %d, want 130 (explicit total preserved)", got)
 		}
 	})
+	t.Run("included model with NULL normalized_total_input_tokens corrects legacy raw-input double-counted reasoning", func(t *testing.T) {
+		row := cacheAccountingRow{
+			Provider:        "anthropic",
+			DisplayModel:    "claude-sonnet-4-5",
+			InputTokens:     80,
+			OutputTokens:    40,
+			ReasoningTokens: 10,
+			CacheReadTokens: 20,
+			// Pre-rev-2 row where normalized_total_input_tokens was NULL and total_tokens was raw 80 + 40 + 10 = 130.
+			TotalTokens: 130,
+		}
+		ctx := usage.CacheInputContext{Provider: "anthropic", DisplayModel: "claude-sonnet-4-5"}
+		accounting := usage.CacheAccounting{Mode: usage.CacheInputModeSeparate, TotalInputTokens: 100, UncachedInputTokens: 80, CacheReadTokens: 20}
+		if got := correctedDerivedTotal(row, ctx, validNoExplicitTotal, accounting); got != 140 {
+			t.Fatalf("got %d, want 140 (100 + 40 without double-counting reasoning 10)", got)
+		}
+	})
+	t.Run("explicit total alias colliding with NULL rawDerivedSeparate is preserved", func(t *testing.T) {
+		raw := `{"model":"claude-sonnet-4-5","tokens":{"input_tokens":80,"output_tokens":40,"reasoning_tokens":10,"cache_read_tokens":20,"total_tokens":0,"totalTokens":130}}`
+		hints := usage.RawCacheAccountingHintsFromJSON(raw)
+		row := cacheAccountingRow{
+			Provider:        "anthropic",
+			DisplayModel:    "claude-sonnet-4-5",
+			InputTokens:     80,
+			OutputTokens:    40,
+			ReasoningTokens: 10,
+			CacheReadTokens: 20,
+			TotalTokens:     130,
+		}
+		ctx := usage.CacheInputContext{Provider: "anthropic", DisplayModel: "claude-sonnet-4-5"}
+		accounting := usage.CacheAccounting{Mode: usage.CacheInputModeSeparate, TotalInputTokens: 100, UncachedInputTokens: 80, CacheReadTokens: 20}
+		if got := correctedDerivedTotal(row, ctx, hints, accounting); got != 130 {
+			t.Fatalf("got %d, want 130 (explicit totalTokens alias preserved)", got)
+		}
+	})
+	t.Run("nonpositive stored total recovers explicit alias or derives while keeping zero-token failed events at zero", func(t *testing.T) {
+		ctx := usage.CacheInputContext{Provider: "anthropic", DisplayModel: "claude-sonnet-4-5"}
+		accounting := usage.CacheAccounting{Mode: usage.CacheInputModeSeparate, TotalInputTokens: 100, UncachedInputTokens: 80, CacheReadTokens: 20}
+		hints := usage.RawCacheAccountingHintsFromJSON(`{"tokens":{"total_tokens":0,"totalTokens":155}}`)
+		row := cacheAccountingRow{InputTokens: 80, OutputTokens: 40, ReasoningTokens: 10, CacheReadTokens: 20, TotalTokens: 0}
+		if got := correctedDerivedTotal(row, ctx, hints, accounting); got != 155 {
+			t.Fatalf("explicit alias recovery got %d, want 155", got)
+		}
+		// Without raw_json provenance, stored total_tokens=0 stays 0 (matches legacy datamigration tests).
+		noRawZero := cacheAccountingRow{InputTokens: 100, CacheReadTokens: 20, TotalTokens: 0}
+		if got := correctedDerivedTotal(noRawZero, ctx, usage.RawCacheAccountingHints{}, accounting); got != 0 {
+			t.Fatalf("no-raw stored zero row got %d, want 0", got)
+		}
+		zeroFailed := cacheAccountingRow{TotalTokens: 0}
+		if got := correctedDerivedTotal(zeroFailed, ctx, validNoExplicitTotal, usage.CacheAccounting{}); got != 0 {
+			t.Fatalf("zero-token failed row got %d, want 0", got)
+		}
+	})
 }
 
 func TestUsageCacheAccountingMigrationReadsAuthTypeForDerivedTotal(t *testing.T) {

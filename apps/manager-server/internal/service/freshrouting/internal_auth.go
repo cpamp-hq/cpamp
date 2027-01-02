@@ -114,6 +114,24 @@ func RequireAuthorityAuth(w http.ResponseWriter, r *http.Request, token string) 
 	return true
 }
 
+// RequireAuthorityAuthWithControlFallback enforces the access boundary for
+// /internal/routing/fresh-authority, aligning with Ingress's token resolution:
+// CPAMP_MANAGER_INTERNAL_TOKEN takes precedence; when unset and requireToken is
+// true (for example linux-user-external or CPAMP_INGRESS_CONTROL_REQUIRE_TOKEN=1),
+// CPAMP_INGRESS_CONTROL_TOKEN / CPAMP_INGRESS_CONTROL_TOKEN_FILE is used, and
+// an unset token fails closed with 403 even for loopback peers.
+func RequireAuthorityAuthWithControlFallback(w http.ResponseWriter, r *http.Request, requireToken bool) bool {
+	tok := ManagerInternalTokenFromEnv()
+	if tok == "" && requireToken {
+		tok = IngressControlTokenFromEnv()
+		if tok == "" {
+			writeInternalAuthError(w, http.StatusForbidden, InternalEndpointForbiddenCode, authorityForbiddenDetail)
+			return false
+		}
+	}
+	return RequireAuthorityAuth(w, r, tok)
+}
+
 func writeInternalAuthError(w http.ResponseWriter, status int, code, detail string) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")

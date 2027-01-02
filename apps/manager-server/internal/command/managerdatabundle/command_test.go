@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/upgrade"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -458,5 +459,64 @@ func TestCommandRecoveryArgumentAndUncertainOutcome(t *testing.T) {
 	redacted := operationError{errors.Join(maintenancebundle.ErrPublicationUncertain, errors.New("private-fixture-secret"))}
 	if !strings.Contains(redacted.Error(), "recover-publication") || strings.Contains(redacted.Error(), "private-fixture-secret") {
 		t.Fatal("uncertain outcome is misleading or leaks input")
+	}
+}
+
+func TestCommandRejectsThinUpgradeReferenceBundle(t *testing.T) {
+	l, root := source(t)
+	v1Root := filepath.Join(root, "v1-source")
+	if err := os.MkdirAll(v1Root, 0o700); err != nil {
+		t.Fatalf("mkdir v1 source: %v", err)
+	}
+	keyBytes, err := os.ReadFile(l.DataKeyPath)
+	if err != nil {
+		t.Fatalf("read fixture data key: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(v1Root, "data.key"), keyBytes, 0o600); err != nil {
+		t.Fatalf("write v1 data.key: %v", err)
+	}
+	dbBytes, err := os.ReadFile(l.DatabasePath)
+	if err != nil {
+		t.Fatalf("read fixture db: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(v1Root, "usage.sqlite"), dbBytes, 0o600); err != nil {
+		t.Fatalf("write v1 usage.sqlite: %v", err)
+	}
+	thinBundle := filepath.Join(root, "thin-bundle")
+	ref := upgrade.ThinDatabaseRef{
+		SizeBytes:   int64(len(dbBytes)),
+		SHA256:      strings.Repeat("a", 64),
+		MinEventID:  1,
+		MaxEventID:  1,
+		TotalEvents: 1,
+		RetainedCounts: map[string]int64{
+			"usage event": 1,
+		},
+	}
+	if _, _, err := upgrade.CreateThinReferenceBackup(context.Background(), v1Root, thinBundle, ref); err != nil {
+		t.Fatalf("CreateThinReferenceBackup: %v", err)
+	}
+	dest := filepath.Join(root, "restored-from-thin")
+	for _, args := range [][]string{
+		{"verify", "--bundle", thinBundle},
+		{"restore-new", "--bundle", thinBundle, "--target", dest},
+	} {
+		var stdout, stderr bytes.Buffer
+		err := Run(context.Background(), args, &stdout, &stderr)
+		if err == nil {
+			t.Fatalf("%v unexpectedly succeeded on thin upgrade reference bundle", args)
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("%v produced stdout on failure: %s", args, stdout.String())
+		}
+		if !strings.Contains(err.Error(), "thin upgrade reference") || !strings.Contains(err.Error(), "not a standalone database restore bundle") {
+			t.Fatalf("%v error = %q, want thin upgrade reference explanation", args, err.Error())
+		}
+		if strings.Contains(err.Error(), root) {
+			t.Fatalf("%v error leaked source root path: %q", args, err.Error())
+		}
+	}
+	if _, err := os.Lstat(dest); !os.IsNotExist(err) {
+		t.Fatalf("thin bundle restore-new unexpectedly created target dir: %v", err)
 	}
 }

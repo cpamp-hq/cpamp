@@ -10,8 +10,10 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/codexquota"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/credentiallineage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	quotasnapshotrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/quotasnapshot"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
@@ -19,11 +21,12 @@ import (
 )
 
 const (
-	maxWriteEntries      = 400
-	maxQueryAccounts     = 200
-	maxModelIDs          = 200
-	maxSnapshotsPerQuery = 2000
-	maxProviderKeyLen    = 64
+	maxWriteEntries           = 400
+	maxQueryAccounts          = 200
+	maxModelIDs               = 200
+	maxSnapshotsPerQuery      = 2000
+	maxProviderKeyLen         = 64
+	maxWindowDescriptionRunes = 256
 	// Codex fixed-window reset timestamps can move by a few seconds between
 	// responses. Keep that transport jitter inside one canonical provider cycle.
 	derivedFixedBoundaryJitterMS = int64(60 * 1000)
@@ -70,6 +73,7 @@ type WindowInput struct {
 	ProviderWindowID      string        `json:"provider_window_id"`
 	ProviderWindowAliases []string      `json:"provider_window_aliases,omitempty"`
 	WindowLabel           string        `json:"window_label,omitempty"`
+	Description           string        `json:"description,omitempty"`
 	WindowKind            string        `json:"window_kind"`
 	WindowMode            string        `json:"window_mode"`
 	ModelScopeKind        string        `json:"model_scope_kind"`
@@ -82,6 +86,7 @@ type WindowInput struct {
 	CycleStartMS          *int64        `json:"cycle_start_ms,omitempty"`
 	CycleEndMS            *int64        `json:"cycle_end_ms,omitempty"`
 	DurationSeconds       *int64        `json:"duration_seconds,omitempty"`
+	ResetAfterSeconds     *int64        `json:"-"`
 	UsedPercent           *float64      `json:"used_percent,omitempty"`
 	RemainingPercent      *float64      `json:"remaining_percent,omitempty"`
 	UsedValue             *float64      `json:"used_value,omitempty"`
@@ -142,9 +147,10 @@ type QueryAccount struct {
 }
 
 type QueryRequest struct {
-	Accounts        []QueryAccount `json:"accounts"`
-	NowMS           int64          `json:"now_ms,omitempty"`
-	IncludeInactive bool           `json:"include_inactive,omitempty"`
+	Accounts                      []QueryAccount `json:"accounts"`
+	NowMS                         int64          `json:"now_ms,omitempty"`
+	IncludeInactive               bool           `json:"include_inactive,omitempty"`
+	IncludePreviousPeriodEvidence *bool          `json:"include_previous_period_evidence,omitempty"`
 }
 
 type FieldSource struct {
@@ -153,43 +159,48 @@ type FieldSource struct {
 }
 
 type Window struct {
-	ProviderWindowID      string                 `json:"provider_window_id"`
-	ProviderWindowAliases []string               `json:"provider_window_aliases,omitempty"`
-	WindowLabel           string                 `json:"window_label,omitempty"`
-	WindowKind            string                 `json:"window_kind"`
-	WindowMode            string                 `json:"window_mode"`
-	ModelScopeKind        string                 `json:"model_scope_kind"`
-	ModelScopeKey         string                 `json:"model_scope_key,omitempty"`
-	ModelIDs              []string               `json:"model_ids,omitempty"`
-	Source                string                 `json:"source"`
-	SourceObservationID   string                 `json:"source_observation_id,omitempty"`
-	ObservedAtMS          int64                  `json:"observed_at_ms"`
-	BoundaryAccuracy      string                 `json:"boundary_accuracy"`
-	CycleStartMS          *int64                 `json:"cycle_start_ms,omitempty"`
-	CycleEndMS            *int64                 `json:"cycle_end_ms,omitempty"`
-	DurationSeconds       *int64                 `json:"duration_seconds,omitempty"`
-	UsedPercent           *float64               `json:"used_percent,omitempty"`
-	RemainingPercent      *float64               `json:"remaining_percent,omitempty"`
-	UsedValue             *float64               `json:"used_value,omitempty"`
-	LimitValue            *float64               `json:"limit_value,omitempty"`
-	QuotaUnit             string                 `json:"quota_unit,omitempty"`
-	ResetCreditsAvailable *int64                 `json:"reset_credits_available,omitempty"`
-	ResetCredits          []ResetCredit          `json:"reset_credits,omitempty"`
-	PlanType              string                 `json:"plan_type,omitempty"`
-	Stale                 bool                   `json:"stale"`
-	FieldSources          map[string]FieldSource `json:"field_sources,omitempty"`
-	LogicalWindowID       int64                  `json:"logical_window_id,omitempty"`
-	ActivationGeneration  int                    `json:"activation_generation,omitempty"`
-	Availability          string                 `json:"availability,omitempty"`
-	RelationshipKind      string                 `json:"relationship_kind,omitempty"`
-	ContainerWindowID     string                 `json:"container_provider_window_id,omitempty"`
-	FirstSeenAtMS         int64                  `json:"first_seen_at_ms,omitempty"`
-	LastSeenAtMS          int64                  `json:"last_seen_at_ms,omitempty"`
-	MissingSinceMS        *int64                 `json:"missing_since_ms,omitempty"`
-	DeactivatedAtMS       *int64                 `json:"deactivated_at_ms,omitempty"`
-	CurrentCycle          *Cycle                 `json:"current_cycle,omitempty"`
-	PreviousCycle         *Cycle                 `json:"previous_cycle,omitempty"`
-	ScopeFingerprint      string                 `json:"-"`
+	ProviderWindowID      string                             `json:"provider_window_id"`
+	ProviderWindowAliases []string                           `json:"provider_window_aliases,omitempty"`
+	WindowLabel           string                             `json:"window_label,omitempty"`
+	Description           string                             `json:"description,omitempty"`
+	WindowKind            string                             `json:"window_kind"`
+	WindowMode            string                             `json:"window_mode"`
+	ModelScopeKind        string                             `json:"model_scope_kind"`
+	ModelScopeKey         string                             `json:"model_scope_key,omitempty"`
+	ModelIDs              []string                           `json:"model_ids,omitempty"`
+	Source                string                             `json:"source"`
+	SourceObservationID   string                             `json:"source_observation_id,omitempty"`
+	ObservedAtMS          int64                              `json:"observed_at_ms"`
+	BoundaryAccuracy      string                             `json:"boundary_accuracy"`
+	CycleStartMS          *int64                             `json:"cycle_start_ms,omitempty"`
+	CycleEndMS            *int64                             `json:"cycle_end_ms,omitempty"`
+	DurationSeconds       *int64                             `json:"duration_seconds,omitempty"`
+	UsedPercent           *float64                           `json:"used_percent,omitempty"`
+	RemainingPercent      *float64                           `json:"remaining_percent,omitempty"`
+	UsedValue             *float64                           `json:"used_value,omitempty"`
+	LimitValue            *float64                           `json:"limit_value,omitempty"`
+	QuotaUnit             string                             `json:"quota_unit,omitempty"`
+	ResetCreditsAvailable *int64                             `json:"reset_credits_available,omitempty"`
+	ResetCredits          []ResetCredit                      `json:"reset_credits,omitempty"`
+	PlanType              string                             `json:"plan_type,omitempty"`
+	Stale                 bool                               `json:"stale"`
+	FieldSources          map[string]FieldSource             `json:"field_sources,omitempty"`
+	LogicalWindowID       int64                              `json:"logical_window_id,omitempty"`
+	ActivationGeneration  int                                `json:"activation_generation,omitempty"`
+	Availability          string                             `json:"availability,omitempty"`
+	RelationshipKind      string                             `json:"relationship_kind,omitempty"`
+	ContainerWindowID     string                             `json:"container_provider_window_id,omitempty"`
+	FirstSeenAtMS         int64                              `json:"first_seen_at_ms,omitempty"`
+	LastSeenAtMS          int64                              `json:"last_seen_at_ms,omitempty"`
+	MissingSinceMS        *int64                             `json:"missing_since_ms,omitempty"`
+	DeactivatedAtMS       *int64                             `json:"deactivated_at_ms,omitempty"`
+	CurrentCycle          *Cycle                             `json:"current_cycle,omitempty"`
+	PreviousCycle         *Cycle                             `json:"previous_cycle,omitempty"`
+	AccountingCycle       *model.AccountQuotaAccountingCycle `json:"accounting_cycle,omitempty"`
+	ForecastSegment       *model.AccountQuotaForecastSegment `json:"forecast_segment,omitempty"`
+	ScopeFingerprint      string                             `json:"-"`
+	quotaSnapshotID       int64
+	projectionQuery       quotasnapshotrepo.QuotaProjectionQuery
 }
 
 type Cycle struct {
@@ -205,6 +216,7 @@ type Cycle struct {
 	EndReason        string `json:"end_reason,omitempty"`
 	ParentCycleID    *int64 `json:"parent_cycle_id,omitempty"`
 	ForecastEligible bool   `json:"forecast_eligible"`
+	HistoryOnly      bool   `json:"history_only,omitempty"`
 }
 
 type QueryItem struct {
@@ -450,7 +462,9 @@ func (s *Service) stabilizeNewDerivedFixedBoundaries(
 	for writeIndex := range writes {
 		for snapshotIndex := range writes[writeIndex].Snapshots {
 			snapshot := writes[writeIndex].Snapshots[snapshotIndex]
-			if !isDerivedResponseHeaderFixedBoundary(snapshot) {
+			// Lifecycle can stabilize the cycle without changing the reported
+			// boundary used by Claude and Antigravity projection proofs.
+			if !isDerivedResponseHeaderFixedBoundary(snapshot) || snapshot.Provider == "claude" || snapshot.Provider == "antigravity" {
 				continue
 			}
 			key := snapshotAccountProviderKey{
@@ -504,7 +518,15 @@ func (s *Service) Query(ctx context.Context, req QueryRequest) (QueryResponse, e
 	if nowMS <= 0 {
 		nowMS = s.now().UnixMilli()
 	}
-	items := make([]QueryItem, 0, len(req.Accounts))
+	type validatedQueryAccount struct {
+		account    QueryAccount
+		provider   string
+		accountKey string
+	}
+	validated := make([]validatedQueryAccount, 0, len(req.Accounts))
+	scopeTargets := make([]credentiallineage.ScopeTarget, 0, len(req.Accounts))
+	providers := make([]string, 0, len(req.Accounts))
+	seenProviders := make(map[string]struct{}, len(req.Accounts))
 	for _, account := range req.Accounts {
 		if strings.TrimSpace(account.RowKey) == "" {
 			return QueryResponse{}, errors.New("row_key is required")
@@ -517,6 +539,46 @@ func (s *Service) Query(ctx context.Context, req QueryRequest) (QueryResponse, e
 		if !ok {
 			return QueryResponse{}, errors.New("account identity is required")
 		}
+		validated = append(validated, validatedQueryAccount{
+			account:    account,
+			provider:   provider,
+			accountKey: accountKey,
+		})
+		scopeTargets = append(scopeTargets, credentiallineage.ScopeTarget{
+			Provider:          provider,
+			AuthIndex:         account.Account.AuthIndex,
+			FileName:          account.Account.AuthFileSnapshot,
+			AccountSnapshot:   account.Account.AccountSnapshot,
+			AccountIDSnapshot: account.Account.AuthAccountIDSnapshot,
+			ProjectIDSnapshot: account.Account.AuthProjectIDSnapshot,
+		})
+		if _, exists := seenProviders[provider]; !exists {
+			seenProviders[provider] = struct{}{}
+			providers = append(providers, provider)
+		}
+	}
+	var scopes, usageScopes []credentiallineage.CredentialHistoryScope
+	if s.store.CredentialLineage != nil {
+		graph, err := s.store.LoadActiveCredentialLineageGraph(ctx, providers...)
+		if err != nil {
+			return QueryResponse{}, err
+		}
+		if !graph.Empty() {
+			scopes = graph.ResolveScopesBatch(scopeTargets)
+			usageScopes = graph.ResolveUsageScopesBatch(scopeTargets)
+		}
+	}
+
+	items := make([]QueryItem, 0, len(validated))
+	type pendingHistory struct {
+		ancestor credentiallineage.ScopeLocator
+		cycles   []historyQuotaCyclePatch
+	}
+	var pending map[int]pendingHistory
+	for index, target := range validated {
+		account := target.account
+		provider := target.provider
+		accountKey := target.accountKey
 		candidates, err := s.store.QuotaSnapshots.ListCandidates(ctx, accountKey, provider, maxSnapshotsPerQuery)
 		if err != nil {
 			return QueryResponse{}, err
@@ -535,78 +597,147 @@ func (s *Service) Query(ctx context.Context, req QueryRequest) (QueryResponse, e
 				return QueryResponse{}, legacyErr
 			}
 		}
-		stateByID := make(map[int64]model.AccountQuotaWindowState, len(states))
-		for _, state := range states {
-			stateByID[state.ID] = state
-		}
-		explicitScopedCandidates := make(map[string]struct{})
-		for _, candidate := range candidates {
-			state, hasState := stateByID[candidate.LogicalWindowID]
-			if hasState && state.Availability == "inactive" {
-				continue
+		candidates, states = normalizeCodexForQuery(provider, candidates, states)
+		selected := selectWindows(candidates, states, nowMS)
+		if index < len(scopes) {
+			for i := range selected {
+				fenceQuotaProjection(&selected[i], scopes[index].Canonical)
 			}
-			scope := codexquota.ScopeFromFields(
-				candidate.ModelScopeKind,
-				candidate.ModelScopeKey,
-				unmarshalStringList(candidate.ModelIDsJSON),
+		}
+		var windows []Window
+		if index < len(scopes) && len(scopes[index].Ancestors) > 0 {
+			windows, err = s.bridgeLineageQuotaHistory(
+				ctx,
+				accountKey,
+				provider,
+				scopes[index],
+				selected,
+				states,
+				nowMS,
+				req.IncludeInactive,
 			)
-			if provider == "codex" && scope.Kind != "all" {
-				explicitScopedCandidates[codexQueryScopeKey(candidate.ProviderWindowID, candidate.WindowKind, scope)] = struct{}{}
+			if err != nil {
+				return QueryResponse{}, err
 			}
+		} else {
+			windows = mergeLifecycleWindows(selected, states, nowMS, req.IncludeInactive)
 		}
-		normalizedCandidates := candidates[:0]
-		for index := range candidates {
-			state, hasState := stateByID[candidates[index].LogicalWindowID]
-			if hasState && state.Availability == "inactive" {
-				normalizedCandidates = append(normalizedCandidates, candidates[index])
-				continue
-			}
-			wasLegacyScoped := normalizeCodexSnapshotForQuery(&candidates[index])
-			if wasLegacyScoped {
-				scope := codexquota.ScopeFromFields(
-					candidates[index].ModelScopeKind,
-					candidates[index].ModelScopeKey,
-					unmarshalStringList(candidates[index].ModelIDsJSON),
-				)
-				if _, exists := explicitScopedCandidates[codexQueryScopeKey(candidates[index].ProviderWindowID, candidates[index].WindowKind, scope)]; exists {
-					continue
+		if index < len(usageScopes) && len(windows) > 0 &&
+			(strings.TrimSpace(account.Account.AuthProviderSnapshot) == "" ||
+				credentiallineage.NormalizeProvider(account.Account.AuthProviderSnapshot) == provider) {
+			if anc, ok := historyOnlyQuotaAncestor(usageScopes[index], scopeTargets[index], accountKey); ok {
+				cycles, historyErr := s.historyOnlyQuotaCycles(ctx, anc, accountKey, windows, candidates, states, nowMS)
+				if historyErr != nil {
+					return QueryResponse{}, historyErr
+				}
+				if len(cycles) > 0 {
+					if pending == nil {
+						pending = make(map[int]pendingHistory)
+					}
+					pending[index] = pendingHistory{ancestor: anc, cycles: cycles}
 				}
 			}
-			normalizedCandidates = append(normalizedCandidates, candidates[index])
 		}
-		candidates = normalizedCandidates
-		explicitScopedStates := make(map[string]struct{})
-		for _, state := range states {
-			if state.Availability == "inactive" {
-				continue
-			}
-			scope := codexquota.ScopeFromFields(state.ModelScopeKind, state.ModelScopeKey, unmarshalStringList(state.ModelIDsJSON))
-			if provider == "codex" && scope.Kind != "all" {
-				explicitScopedStates[codexQueryScopeKey(state.ProviderWindowID, state.WindowKind, scope)] = struct{}{}
-			}
-		}
-		normalizedStates := states[:0]
-		for index := range states {
-			if states[index].Availability == "inactive" {
-				normalizedStates = append(normalizedStates, states[index])
-				continue
-			}
-			wasLegacyScoped := normalizeCodexWindowStateForQuery(&states[index])
-			if wasLegacyScoped {
-				scope := codexquota.ScopeFromFields(states[index].ModelScopeKind, states[index].ModelScopeKey, unmarshalStringList(states[index].ModelIDsJSON))
-				if _, exists := explicitScopedStates[codexQueryScopeKey(states[index].ProviderWindowID, states[index].WindowKind, scope)]; exists {
-					continue
-				}
-			}
-			normalizedStates = append(normalizedStates, states[index])
-		}
-		states = normalizedStates
 		items = append(items, QueryItem{
 			RowKey: account.RowKey, AccountKey: accountKey, Provider: provider,
-			Windows: mergeLifecycleWindows(selectWindows(candidates, states, nowMS), states, nowMS, req.IncludeInactive),
+			Windows: windows,
 		})
 	}
+	skipPreviousPeriodEvidence := req.IncludePreviousPeriodEvidence != nil && !*req.IncludePreviousPeriodEvidence
+	if err := s.projectQuotaWindows(ctx, items, nowMS, skipPreviousPeriodEvidence); err != nil {
+		return QueryResponse{}, err
+	}
+	if len(pending) > 0 {
+		// Recheck after all quota reads: a revoke, conflicting claim or binding
+		// change during the query must not publish history from the old graph.
+		graph, err := s.store.LoadActiveCredentialLineageGraph(ctx, providers...)
+		if err != nil {
+			return QueryResponse{}, err
+		}
+		fresh := graph.ResolveUsageScopesBatch(scopeTargets)
+		for index, patch := range pending {
+			if anc, ok := historyOnlyQuotaAncestor(fresh[index], scopeTargets[index], validated[index].accountKey); ok &&
+				sameHistoryQuotaAncestor(anc, patch.ancestor) {
+				for _, cycle := range patch.cycles {
+					items[index].Windows[cycle.index].PreviousCycle = cycle.cycle
+				}
+			}
+		}
+	}
 	return QueryResponse{GeneratedAtMS: nowMS, Items: items}, nil
+}
+
+func (s *Service) projectQuotaWindows(ctx context.Context, items []QueryItem, nowMS int64, skipPreviousPeriodEvidence bool) error {
+	queries := make([]quotasnapshotrepo.QuotaProjectionQuery, 0)
+	seen := make(map[quotasnapshotrepo.QuotaProjectionQuery]struct{})
+	for _, item := range items {
+		for _, window := range item.Windows {
+			q := window.projectionQuery
+			if q.SnapshotID == 0 {
+				continue
+			}
+			if _, ok := seen[q]; !ok {
+				seen[q] = struct{}{}
+				queries = append(queries, q)
+			}
+		}
+	}
+	if len(queries) == 0 {
+		return nil
+	}
+	projections, err := s.store.QuotaSnapshots.ProjectQuotaWindowsWithOptions(ctx, queries, quotasnapshotrepo.QuotaProjectionOptions{
+		SkipPreviousPeriodEvidence: skipPreviousPeriodEvidence,
+	})
+	if err != nil {
+		return err
+	}
+	for _, item := range items {
+		for i := range item.Windows {
+			w := &item.Windows[i]
+			p := projections[w.projectionQuery]
+			w.AccountingCycle, w.ForecastSegment = p.Accounting, p.Forecast
+			if corrected := p.CorrectedActiveCycle; corrected != nil && w.CurrentCycle != nil && corrected.ID == w.CurrentCycle.ID {
+				w.CurrentCycle.ScheduledStartMS = copyInt64Pointer(corrected.ScheduledStartMS)
+				w.CurrentCycle.ScheduledEndMS = copyInt64Pointer(corrected.ScheduledEndMS)
+				w.CurrentCycle.ActualStartMS = corrected.ActualStartMS
+				w.CurrentCycle.BoundaryAccuracy, w.BoundaryAccuracy = corrected.BoundaryAccuracy, corrected.BoundaryAccuracy
+				start := corrected.ActualStartMS
+				w.CycleStartMS, w.CycleEndMS = &start, copyInt64Pointer(corrected.ScheduledEndMS)
+				w.Stale = *w.CycleEndMS <= nowMS || w.Availability == "pending_absent" || w.Availability == "inactive"
+			}
+			// Only the service can see an already-vetted, full scheduled predecessor
+			// from a different activation. Do not share it with other rows.
+			if prev, cycle := w.PreviousCycle, w.AccountingCycle; cycle != nil && cycle.Complete && cycle.RefillCount == 0 &&
+				cycle.PreviousStartMS == nil && prev != nil && w.CurrentCycle != nil && prev.ActivationID != w.CurrentCycle.ActivationID &&
+				prev.ForecastEligible && !prev.HistoryOnly && prev.EndReason == "scheduled" && prev.ActualEndMS != nil && prev.DurationSeconds != nil &&
+				w.CurrentCycle.DurationSeconds != nil && *prev.DurationSeconds == *w.CurrentCycle.DurationSeconds &&
+				prev.ScheduledStartMS != nil && prev.ScheduledEndMS != nil && prev.ActualStartMS == *prev.ScheduledStartMS &&
+				*prev.ActualEndMS == *prev.ScheduledEndMS && *prev.ActualEndMS-prev.ActualStartMS == *prev.DurationSeconds*1000 &&
+				(normalizeProvider(item.Provider) == "codex" || *prev.ActualEndMS >= cycle.StartMS-quotasnapshotrepo.PreviousCycleOverlapJitterMS) &&
+				*prev.ActualEndMS <= cycle.StartMS+quotasnapshotrepo.PreviousCycleOverlapJitterMS {
+				copy := *cycle
+				copy.PreviousStartMS, copy.PreviousEndMS = &prev.ActualStartMS, prev.ActualEndMS
+				w.AccountingCycle = &copy
+			}
+			if cycle := w.AccountingCycle; cycle != nil && cycle.PreviousPeriod != nil {
+				previous := cycle.PreviousPeriod
+				if previous.EndMS > nowMS ||
+					(cycle.PreviousStartMS != nil && *cycle.PreviousStartMS != previous.StartMS) ||
+					(cycle.PreviousEndMS != nil && *cycle.PreviousEndMS != previous.EndMS) {
+					copy := *cycle
+					copy.PreviousPeriod = nil
+					w.AccountingCycle = &copy
+				}
+			}
+			if w.ForecastSegment != nil && w.ForecastSegment.Eligible &&
+				(w.Stale || w.ForecastSegment.ObservedAtMS > nowMS || (w.AccountingCycle != nil && w.AccountingCycle.EndMS <= nowMS)) {
+				segment := *w.ForecastSegment
+				segment.Eligible, segment.Reason = false, "inactive_or_outside_period"
+				w.ForecastSegment = &segment
+			}
+		}
+	}
+	return nil
 }
 
 type legacyCodexPreviousCycleBridgeCandidate struct {
@@ -972,12 +1103,13 @@ func normalizeWindowInput(accountKey, provider string, input WindowInput, nowMS 
 		AccountKey: accountKey, Provider: provider, ProviderWindowID: providerWindowID,
 		ProviderWindowAliases: providerWindowAliases,
 		WindowLabel:           strings.TrimSpace(input.WindowLabel),
+		Description:           normalizeWindowDescription(input.Description),
 		WindowKind:            strings.TrimSpace(input.WindowKind), WindowMode: mode,
 		ModelScopeKind: scopeKind, ModelScopeKey: scopeKey,
 		ModelIDsJSON: modelIDsJSON, ScopeFingerprint: scopeFingerprint, Source: source,
 		SourceObservationID: sourceObservationID, ObservedAtMS: observedAtMS,
 		BoundaryAccuracy: accuracy, CycleStartMS: cycleStart, CycleEndMS: cycleEnd,
-		DurationSeconds: duration, UsedPercent: input.UsedPercent,
+		DurationSeconds: duration, ResetAfterSeconds: input.ResetAfterSeconds, UsedPercent: input.UsedPercent,
 		RemainingPercent: input.RemainingPercent, UsedValue: input.UsedValue,
 		LimitValue: input.LimitValue, QuotaUnit: strings.TrimSpace(input.QuotaUnit),
 		ResetCreditsAvailable: input.ResetCreditsAvailable,
@@ -1065,41 +1197,61 @@ func selectWindows(
 		key := candidate.ProviderWindowID + "\x00" + candidate.ScopeFingerprint
 		groups[key] = append(groups[key], candidate)
 	}
-	lifecycleLastSeen := make(map[string]int64, len(states))
+	lifecycle := make(map[string]model.AccountQuotaWindowState, len(states))
 	for _, state := range states {
 		normalizeCodexWindowStateForQuery(&state)
 		key := state.ProviderWindowID + "\x00" + state.ScopeFingerprint
-		if previous, ok := lifecycleLastSeen[key]; !ok || state.LastSeenAtMS > previous {
-			lifecycleLastSeen[key] = state.LastSeenAtMS
+		if previous, ok := lifecycle[key]; !ok || state.LastSeenAtMS > previous.LastSeenAtMS {
+			lifecycle[key] = state
 		}
 	}
 	result := make([]Window, 0, len(groups))
 	for key, group := range groups {
-		lastSeenAtMS, hasLifecycleState := lifecycleLastSeen[key]
+		state, hasLifecycleState := lifecycle[key]
+		if isClaudeSharedWindow(group[0]) {
+			result = append(result, selectClaudeSharedWindow(group, state.CurrentCycle, nowMS))
+			continue
+		}
+		candidatesForSelection := filterStalePredecessorCandidates(group, state, hasLifecycleState)
+		lastSeenAtMS := state.LastSeenAtMS
 		selectionWatermarkMS := lastSeenAtMS
 		if hasLifecycleState {
-			for _, candidate := range group {
+			watermarkMatchesCandidate := false
+			for _, candidate := range candidatesForSelection {
+				if candidate.ObservedAtMS == selectionWatermarkMS {
+					watermarkMatchesCandidate = true
+				}
 				if candidate.ObservationID == 0 && candidate.ObservedAtMS > selectionWatermarkMS {
 					selectionWatermarkMS = candidate.ObservedAtMS
+					watermarkMatchesCandidate = true
+				}
+			}
+			if !watermarkMatchesCandidate {
+				selectionWatermarkMS = 0
+				for _, candidate := range candidatesForSelection {
+					if candidate.ObservedAtMS > selectionWatermarkMS {
+						selectionWatermarkMS = candidate.ObservedAtMS
+					}
 				}
 			}
 		}
-		sort.SliceStable(group, func(i, j int) bool {
-			leftCurrent := hasLifecycleState && group[i].ObservedAtMS == selectionWatermarkMS
-			rightCurrent := hasLifecycleState && group[j].ObservedAtMS == selectionWatermarkMS
+		sort.SliceStable(candidatesForSelection, func(i, j int) bool {
+			leftCurrent := hasLifecycleState && candidatesForSelection[i].ObservedAtMS == selectionWatermarkMS
+			rightCurrent := hasLifecycleState && candidatesForSelection[j].ObservedAtMS == selectionWatermarkMS
 			if leftCurrent != rightCurrent {
 				return leftCurrent
 			}
-			leftRank := candidateRank(group[i], nowMS)
-			rightRank := candidateRank(group[j], nowMS)
+			leftRank := candidateRank(candidatesForSelection[i], nowMS)
+			rightRank := candidateRank(candidatesForSelection[j], nowMS)
 			if leftRank != rightRank {
 				return leftRank > rightRank
 			}
-			if group[i].ObservedAtMS != group[j].ObservedAtMS {
-				return group[i].ObservedAtMS > group[j].ObservedAtMS
+			if candidatesForSelection[i].ObservedAtMS != candidatesForSelection[j].ObservedAtMS {
+				return candidatesForSelection[i].ObservedAtMS > candidatesForSelection[j].ObservedAtMS
 			}
-			return group[i].ID > group[j].ID
+			return candidatesForSelection[i].ID > candidatesForSelection[j].ID
 		})
+		group = candidatesForSelection
 		selected := group[0]
 		if isZeroOnlyHeaderPlaceholder(selected) {
 			continue
@@ -1184,14 +1336,124 @@ func selectWindows(
 		}
 		result = append(result, window)
 	}
-	sort.SliceStable(result, func(i, j int) bool {
-		left, right := windowSortRank(result[i]), windowSortRank(result[j])
+	sortWindows(result)
+	return result
+}
+
+func filterStalePredecessorCandidates(
+	group []model.AccountQuotaSnapshot,
+	state model.AccountQuotaWindowState,
+	hasLifecycleState bool,
+) []model.AccountQuotaSnapshot {
+	if !hasLifecycleState || state.CurrentCycle == nil || state.CurrentCycle.State != "active" ||
+		state.CurrentCycle.ScheduledEndMS == nil || state.CurrentCycle.DurationSeconds == nil {
+		return group
+	}
+	const jitterMS = int64(60 * time.Second / time.Millisecond)
+	activeEndMS := *state.CurrentCycle.ScheduledEndMS
+	activeDuration := *state.CurrentCycle.DurationSeconds
+	filtered := make([]model.AccountQuotaSnapshot, 0, len(group))
+	for _, candidate := range group {
+		if candidate.CycleID == 0 &&
+			candidate.Provider == "codex" &&
+			candidate.Source == "response_header" &&
+			candidate.CycleEndMS != nil && candidate.DurationSeconds != nil &&
+			*candidate.DurationSeconds == activeDuration &&
+			*candidate.CycleEndMS < activeEndMS-jitterMS {
+			continue
+		}
+		filtered = append(filtered, candidate)
+	}
+	if len(filtered) == 0 {
+		return group
+	}
+	return filtered
+}
+
+func isClaudeSharedWindow(snapshot model.AccountQuotaSnapshot) bool {
+	return snapshot.Provider == "claude" && snapshot.ModelScopeKind == "all" &&
+		(snapshot.ProviderWindowID == "five-hour" || snapshot.ProviderWindowID == "seven-day")
+}
+
+func selectClaudeSharedWindow(group []model.AccountQuotaSnapshot, cycle *model.AccountQuotaCycle, nowMS int64) Window {
+	sort.SliceStable(group, func(i, j int) bool {
+		left, right := group[i], group[j]
+		if left.ObservedAtMS != right.ObservedAtMS {
+			return left.ObservedAtMS > right.ObservedAtMS
+		}
+		if (left.Source == "api_query") != (right.Source == "api_query") {
+			return left.Source == "api_query"
+		}
+		return left.ID > right.ID
+	})
+	selected := group[0]
+	window := snapshotWindow(selected, isStale(selected, nowMS))
+	window.FieldSources = make(map[string]FieldSource, 2)
+	window.UsedPercent, window.RemainingPercent, window.UsedValue, window.LimitValue, window.QuotaUnit = nil, nil, nil, nil, ""
+	window.quotaSnapshotID = 0
+	window.CycleStartMS, window.CycleEndMS, window.BoundaryAccuracy = nil, nil, "unknown"
+	var bestBoundary *model.AccountQuotaSnapshot
+	boundaryRank := func(s model.AccountQuotaSnapshot) int {
+		rank := 0
+		if s.BoundaryAccuracy == "exact" {
+			rank += 4
+		} else if s.BoundaryAccuracy == "derived" {
+			rank += 2
+		}
+		if s.Source == "api_query" {
+			rank += 1
+		}
+		return rank
+	}
+	for i := range group {
+		candidate := group[i]
+		if cycle != nil && candidate.CycleID != cycle.ID && candidate.ID != selected.ID {
+			continue // Never mix an earlier cycle's quota into the current cycle.
+		}
+		if _, set := window.FieldSources["quota"]; !set && (candidate.UsedPercent != nil || candidate.RemainingPercent != nil || candidate.UsedValue != nil || candidate.LimitValue != nil) {
+			window.UsedPercent, window.RemainingPercent = candidate.UsedPercent, candidate.RemainingPercent
+			window.UsedValue, window.LimitValue, window.QuotaUnit = candidate.UsedValue, candidate.LimitValue, candidate.QuotaUnit
+			window.FieldSources["quota"] = FieldSource{Source: candidate.Source, ObservedAtMS: candidate.ObservedAtMS}
+			window.quotaSnapshotID = candidate.ID
+		}
+		if candidate.CycleStartMS != nil && candidate.CycleEndMS != nil {
+			cycleMatches := cycle == nil
+			if !cycleMatches && cycle.ScheduledEndMS != nil {
+				diff := *cycle.ScheduledEndMS - *candidate.CycleEndMS
+				if diff < 0 {
+					diff = -diff
+				}
+				cycleMatches = diff <= int64(60*time.Second/time.Millisecond)
+			}
+			if cycleMatches {
+				if bestBoundary == nil ||
+					boundaryRank(candidate) > boundaryRank(*bestBoundary) ||
+					(boundaryRank(candidate) == boundaryRank(*bestBoundary) &&
+						(candidate.ObservedAtMS > bestBoundary.ObservedAtMS ||
+							(candidate.ObservedAtMS == bestBoundary.ObservedAtMS && candidate.ID > bestBoundary.ID))) {
+					c := candidate
+					bestBoundary = &c
+				}
+			}
+		}
+	}
+	if bestBoundary != nil {
+		window.WindowMode, window.BoundaryAccuracy = bestBoundary.WindowMode, bestBoundary.BoundaryAccuracy
+		window.CycleStartMS, window.CycleEndMS, window.DurationSeconds = bestBoundary.CycleStartMS, bestBoundary.CycleEndMS, bestBoundary.DurationSeconds
+		window.FieldSources["boundary"] = FieldSource{Source: bestBoundary.Source, ObservedAtMS: bestBoundary.ObservedAtMS}
+	}
+	window.Stale = window.CycleEndMS != nil && *window.CycleEndMS <= nowMS
+	return window
+}
+
+func sortWindows(windows []Window) {
+	sort.SliceStable(windows, func(i, j int) bool {
+		left, right := windowSortRank(windows[i]), windowSortRank(windows[j])
 		if left != right {
 			return left < right
 		}
-		return result[i].ProviderWindowID < result[j].ProviderWindowID
+		return windows[i].ProviderWindowID < windows[j].ProviderWindowID
 	})
-	return result
 }
 
 func mergeLifecycleWindows(
@@ -1237,15 +1499,44 @@ func mergeLifecycleWindows(
 		window.CurrentCycle = quotaCycleResponse(state.CurrentCycle, true)
 		window.PreviousCycle = quotaCycleResponse(state.PreviousCycle, false)
 		if state.CurrentCycle != nil {
-			start := state.CurrentCycle.ActualStartMS
-			window.CycleStartMS = &start
-			window.CycleEndMS = copyInt64Pointer(state.CurrentCycle.ScheduledEndMS)
-			window.DurationSeconds = copyInt64Pointer(state.CurrentCycle.DurationSeconds)
-			window.BoundaryAccuracy = state.CurrentCycle.BoundaryAccuracy
-			window.Stale = state.CurrentCycle.ScheduledEndMS != nil && *state.CurrentCycle.ScheduledEndMS <= nowMS
+			preserveSelectedClaudeBoundary := false
+			if state.Provider == "claude" &&
+				state.ModelScopeKind == "all" &&
+				(window.ProviderWindowID == "five-hour" || window.ProviderWindowID == "seven-day") &&
+				window.FieldSources["boundary"].Source == "api_query" &&
+				window.CycleStartMS != nil && window.CycleEndMS != nil &&
+				state.CurrentCycle.ScheduledEndMS != nil {
+				diff := *state.CurrentCycle.ScheduledEndMS - *window.CycleEndMS
+				if diff < 0 {
+					diff = -diff
+				}
+				preserveSelectedClaudeBoundary = diff <= int64(60*time.Second/time.Millisecond)
+			}
+			if preserveSelectedClaudeBoundary {
+				window.Stale = *window.CycleEndMS <= nowMS
+				if window.CurrentCycle != nil {
+					window.CurrentCycle.ScheduledStartMS = copyInt64Pointer(window.CycleStartMS)
+					window.CurrentCycle.ScheduledEndMS = copyInt64Pointer(window.CycleEndMS)
+					window.CurrentCycle.BoundaryAccuracy = window.BoundaryAccuracy
+				}
+			} else {
+				start := state.CurrentCycle.ActualStartMS
+				window.CycleStartMS = &start
+				window.CycleEndMS = copyInt64Pointer(state.CurrentCycle.ScheduledEndMS)
+				window.DurationSeconds = copyInt64Pointer(state.CurrentCycle.DurationSeconds)
+				window.BoundaryAccuracy = state.CurrentCycle.BoundaryAccuracy
+				window.Stale = state.CurrentCycle.ScheduledEndMS != nil && *state.CurrentCycle.ScheduledEndMS <= nowMS
+			}
 		}
 		if state.Availability == "pending_absent" || state.Availability == "inactive" {
 			window.Stale = true
+		}
+		if window.quotaSnapshotID != 0 && (state.WindowMode == "fixed" || state.WindowMode == "calendar") {
+			q := &window.projectionQuery
+			q.SnapshotID, q.WindowID, q.ActivationID = window.quotaSnapshotID, state.ID, state.ActivationID
+			if state.CurrentCycle != nil && state.CurrentCycle.State == "active" && window.CycleEndMS != nil {
+				q.CurrentCycleID, q.CurrentEndMS = state.CurrentCycle.ID, *window.CycleEndMS
+			}
 		}
 		result = append(result, window)
 	}
@@ -1258,6 +1549,7 @@ func quotaCycleResponse(cycle *model.AccountQuotaCycle, current bool) *Cycle {
 	}
 	reliableBoundary := cycle.BoundaryAccuracy == "exact" || cycle.BoundaryAccuracy == "derived"
 	forecastEligible := reliableBoundary &&
+		!cycle.CounterDiscontinuous &&
 		((current && cycle.State == "active" && cycle.ScheduledEndMS != nil) ||
 			(!current && cycle.EndReason == "scheduled"))
 	return &Cycle{
@@ -1450,6 +1742,7 @@ func snapshotWindow(snapshot model.AccountQuotaSnapshot, stale bool) Window {
 		ProviderWindowID:      snapshot.ProviderWindowID,
 		ProviderWindowAliases: providerWindowAliases,
 		WindowLabel:           snapshot.WindowLabel,
+		Description:           snapshot.Description,
 		WindowKind:            snapshot.WindowKind,
 		WindowMode:            snapshot.WindowMode,
 		ModelScopeKind:        modelScopeKind,
@@ -1464,6 +1757,7 @@ func snapshotWindow(snapshot model.AccountQuotaSnapshot, stale bool) Window {
 		ResetCreditsAvailable: snapshot.ResetCreditsAvailable,
 		ResetCredits:          unmarshalResetCredits(snapshot.ResetCreditsJSON), PlanType: snapshot.PlanType,
 		Stale: stale, ScopeFingerprint: snapshot.ScopeFingerprint,
+		quotaSnapshotID: snapshot.ID,
 	}
 }
 
@@ -1564,6 +1858,32 @@ func normalizeObservationID(value string) (string, error) {
 	return trimmed, nil
 }
 
+func isDescriptionTrimSpace(r rune) bool {
+	return unicode.IsSpace(r) || r == '\uFEFF'
+}
+
+func normalizeWindowDescription(value string) string {
+	var builder strings.Builder
+	runeCount := 0
+	for _, r := range value {
+		switch {
+		case r == '\r' || r == '\n' || r == '\t':
+			r = ' '
+		case unicode.IsControl(r):
+			continue
+		}
+		if runeCount == 0 && isDescriptionTrimSpace(r) {
+			continue
+		}
+		if runeCount >= maxWindowDescriptionRunes {
+			break
+		}
+		builder.WriteRune(r)
+		runeCount++
+	}
+	return strings.TrimFunc(builder.String(), isDescriptionTrimSpace)
+}
+
 func rollingWindowExpiryMS(observedAtMS, durationSeconds int64) (int64, bool) {
 	if observedAtMS <= 0 || durationSeconds <= 0 || durationSeconds > math.MaxInt64/1000 {
 		return 0, false
@@ -1632,60 +1952,7 @@ func marshalAllowlist(value any) string {
 }
 
 func snapshotContentHash(snapshot model.AccountQuotaSnapshot) string {
-	payload, _ := json.Marshal(struct {
-		ProviderWindowID      string
-		WindowKind            string
-		WindowMode            string
-		ModelScopeKind        string
-		ModelScopeKey         string
-		ModelIDsJSON          string
-		ScopeFingerprint      string
-		InventoryScopeKey     string
-		RelationshipKind      string
-		ContainerWindowID     string
-		Source                string
-		SourceObservationID   string
-		BoundaryAccuracy      string
-		CycleStartMS          *int64
-		CycleEndMS            *int64
-		DurationSeconds       *int64
-		UsedPercent           *float64
-		RemainingPercent      *float64
-		UsedValue             *float64
-		LimitValue            *float64
-		QuotaUnit             string
-		ResetCreditsAvailable *int64
-		ResetCreditsJSON      string
-		PlanType              string
-		WindowLabel           string `json:"WindowLabel,omitempty"`
-	}{
-		ProviderWindowID:      snapshot.ProviderWindowID,
-		WindowKind:            snapshot.WindowKind,
-		WindowMode:            snapshot.WindowMode,
-		ModelScopeKind:        snapshot.ModelScopeKind,
-		ModelScopeKey:         snapshot.ModelScopeKey,
-		ModelIDsJSON:          snapshot.ModelIDsJSON,
-		ScopeFingerprint:      snapshot.ScopeFingerprint,
-		InventoryScopeKey:     snapshot.InventoryScopeKey,
-		RelationshipKind:      snapshot.RelationshipKind,
-		ContainerWindowID:     snapshot.ContainerWindowID,
-		Source:                snapshot.Source,
-		SourceObservationID:   snapshot.SourceObservationID,
-		BoundaryAccuracy:      snapshot.BoundaryAccuracy,
-		CycleStartMS:          snapshot.CycleStartMS,
-		CycleEndMS:            snapshot.CycleEndMS,
-		DurationSeconds:       snapshot.DurationSeconds,
-		UsedPercent:           snapshot.UsedPercent,
-		RemainingPercent:      snapshot.RemainingPercent,
-		UsedValue:             snapshot.UsedValue,
-		LimitValue:            snapshot.LimitValue,
-		QuotaUnit:             snapshot.QuotaUnit,
-		ResetCreditsAvailable: snapshot.ResetCreditsAvailable,
-		ResetCreditsJSON:      snapshot.ResetCreditsJSON,
-		PlanType:              snapshot.PlanType,
-		WindowLabel:           snapshot.WindowLabel,
-	})
-	return fmt.Sprintf("%x", sha256.Sum256(payload))
+	return model.QuotaSnapshotContentHash(snapshot)
 }
 
 func observationHash(write model.AccountQuotaObservationWrite) string {

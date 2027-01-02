@@ -42,6 +42,7 @@ const GATEWAY_CONFIG_ERROR_CODES: Record<string, true> = {
   invalid_source_yaml: true,
   protected_source_path: true,
   source_no_changes: true,
+  plugin_switch_requires_managed_install: true,
 };
 
 // The completion refusals an adoption's operator can act on. A code outside this

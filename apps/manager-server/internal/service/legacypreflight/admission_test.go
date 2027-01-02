@@ -12,6 +12,7 @@ import (
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/upgradebackfill"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeyapply"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshstrategy"
@@ -1463,4 +1464,207 @@ func TestCopyInAdmissionRejectsOlderAndUnknownMarkerContracts(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCompleteAdmissionValidatesDeferredReconciliation(t *testing.T) {
+	protector, err := security.NewProtector([]byte("0123456789abcdef0123456789abcdef"))
+	if err != nil {
+		t.Fatalf("new protector: %v", err)
+	}
+	sealedKey, err := protector.ProtectString(fixtureManagementKey)
+	if err != nil {
+		t.Fatalf("seal key: %v", err)
+	}
+	base := upgradeRecord{
+		Stage:                   model.UpgradeStageComplete,
+		SourceKind:              SourceKindUpgradedLegacy,
+		SourceFingerprintBefore: "source-fingerprint",
+		SourceFingerprintAfter:  "source-fingerprint",
+		BackupManifestSHA256:    strings.Repeat("a", 64),
+		DomainsDone:             `["source_copy","retained_projection","coverage","cpa_config","identity"]`,
+		Verification: `{"targetMode":"external","sourceFingerprint":"source-fingerprint",` +
+			`"domains":["source_copy","retained_projection","coverage","cpa_config","identity"],` +
+			`"bindingIdentity":"https://cpa.example","bindingGeneration":"https://cpa.example",` +
+			`"bindingObservedAtMs":1700000000000,"observedAtMs":1700000000001}`,
+		Binding: upgradeRecordBinding{
+			Found:         true,
+			BaseURL:       "https://cpa.example",
+			Identity:      "https://cpa.example",
+			Generation:    "https://cpa.example",
+			ObservedAtMS:  1_700_000_000_000,
+			ManagementKey: sealedKey,
+		},
+	}
+	const validCutoff int64 = 1773360000000
+	validDeferred := base
+	validDeferred.Reconciliation = `{"historyMode":"deferred","deferredHistoryBeforeMs":1773360000000,"domains":[{"domain":"retained","applicable":true},{"domain":"pricing","applicable":false,"reason":"deferred_backfill"},{"domain":"coverage","applicable":true},{"domain":"history","applicable":false,"reason":"deferred_backfill"}]}`
+	validDeferred.HasBackfill = true
+	validDeferred.Backfill = model.UpgradeHistoricalBackfill{
+		Status:               model.UpgradeBackfillStatusPending,
+		HotCutoffTimestampMS: validCutoff,
+	}
+	if err := requireCompleteEvidence(validDeferred); err != nil {
+		t.Fatalf("valid deferred complete record rejected: %v", err)
+	}
+
+	invalidCases := []struct {
+		name           string
+		reconciliation string
+		hasBackfill    bool
+		backfillCutoff int64
+	}{
+		{
+			name:           "deferred-reason-in-full-mode",
+			reconciliation: `{"historyMode":"full","domains":[{"domain":"pricing","applicable":false,"reason":"deferred_backfill"}]}`,
+		},
+		{
+			name:           "deferred-reason-without-history-mode",
+			reconciliation: `{"domains":[{"domain":"history","applicable":false,"reason":"deferred_backfill"}]}`,
+		},
+		{
+			name:           "deferred-mode-zero-cutoff",
+			reconciliation: `{"historyMode":"deferred","deferredHistoryBeforeMs":0,"domains":[{"domain":"pricing","applicable":false,"reason":"deferred_backfill"}]}`,
+			hasBackfill:    true,
+			backfillCutoff: validCutoff,
+		},
+		{
+			name:           "deferred-mode-non-midnight-cutoff",
+			reconciliation: `{"historyMode":"deferred","deferredHistoryBeforeMs":1773363600000,"domains":[{"domain":"pricing","applicable":false,"reason":"deferred_backfill"}]}`,
+			hasBackfill:    true,
+			backfillCutoff: 1773363600000,
+		},
+		{
+			name:           "deferred-reason-on-retained",
+			reconciliation: `{"historyMode":"deferred","deferredHistoryBeforeMs":1773360000000,"domains":[{"domain":"retained","applicable":false,"reason":"deferred_backfill"}]}`,
+			hasBackfill:    true,
+			backfillCutoff: validCutoff,
+		},
+		{
+			name:           "deferred-reconciliation-without-backfill-row",
+			reconciliation: validDeferred.Reconciliation,
+			hasBackfill:    false,
+		},
+		{
+			name:           "deferred-reconciliation-mismatched-backfill-cutoff",
+			reconciliation: validDeferred.Reconciliation,
+			hasBackfill:    true,
+			backfillCutoff: validCutoff - admissionUTCDayMilliseconds,
+		},
+		{
+			name:           "full-reconciliation-with-backfill-row",
+			reconciliation: `{"historyMode":"full","domains":[{"domain":"retained","applicable":true},{"domain":"pricing","applicable":true}]}`,
+			hasBackfill:    true,
+			backfillCutoff: validCutoff,
+		},
+		{
+			name:           "implicit-full-reconciliation-with-backfill-row",
+			reconciliation: `{"domains":[{"domain":"retained","applicable":true}]}`,
+			hasBackfill:    true,
+			backfillCutoff: validCutoff,
+		},
+		{
+			name:           "empty-reconciliation-with-backfill-row",
+			reconciliation: "",
+			hasBackfill:    true,
+			backfillCutoff: validCutoff,
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := base
+			rec.Reconciliation = tc.reconciliation
+			rec.HasBackfill = tc.hasBackfill
+			if tc.hasBackfill {
+				rec.Backfill = model.UpgradeHistoricalBackfill{
+					Status:               model.UpgradeBackfillStatusPending,
+					HotCutoffTimestampMS: tc.backfillCutoff,
+				}
+			}
+			if err := requireCompleteEvidence(rec); err == nil {
+				t.Fatalf("expected %s to be rejected by requireCompleteEvidence", tc.name)
+			}
+		})
+	}
+}
+
+func TestDatabaseUpgradeAdmissionCrossChecksBackfillRow(t *testing.T) {
+	ctx := context.Background()
+	const validCutoff int64 = 1773360000000
+	const deferredRec = `{"historyMode":"deferred","deferredHistoryBeforeMs":1773360000000,"domains":[{"domain":"retained","applicable":true},{"domain":"pricing","applicable":false,"reason":"deferred_backfill"},{"domain":"coverage","applicable":true},{"domain":"history","applicable":false,"reason":"deferred_backfill"}]}`
+	const fullRec = `{"historyMode":"full","domains":[{"domain":"retained","applicable":true},{"domain":"pricing","applicable":true}]}`
+
+	seedBackfillRow := func(t *testing.T, dbPath string, cutoff int64) {
+		t.Helper()
+		db, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("begin tx: %v", err)
+		}
+		err = upgradebackfill.New(db).InitTx(ctx, tx, model.UpgradeHistoricalBackfill{
+			Status:               model.UpgradeBackfillStatusPending,
+			SourcePath:           "/legacy/usage.sqlite",
+			SourceDBSHA256:       strings.Repeat("a", 64),
+			SourceFingerprint:    strings.Repeat("b", 64),
+			HotWindowMS:          7 * admissionUTCDayMilliseconds,
+			HotCutoffTimestampMS: cutoff,
+			SourceMinEventID:     1,
+			SourceMaxEventID:     10,
+			TotalSourceEvents:    10,
+			HotCopiedEvents:      5,
+			UpdatedAtMS:          1_000,
+		})
+		if err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("InitTx backfill: %v", err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("commit backfill: %v", err)
+		}
+	}
+
+	setReconciliation := func(t *testing.T, dbPath, raw string) {
+		t.Helper()
+		db, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		defer func() { _ = db.Close() }()
+		if _, err := db.Exec(`update upgrade_operations set reconciliation = ? where id = 1`, raw); err != nil {
+			t.Fatalf("update reconciliation: %v", err)
+		}
+	}
+
+	t.Run("valid deferred reconciliation with matching backfill row admitted", func(t *testing.T) {
+		fixture := newCompletedOperationFixture(t)
+		fixture.record(t)
+		setReconciliation(t, fixture.paths.Database, deferredRec)
+		seedBackfillRow(t, fixture.paths.Database, validCutoff)
+		stage, err := (DatabaseUpgradeAdmission{DatabasePath: fixture.paths.Database}).Admitted(ctx)
+		if err != nil || stage != UpgradeStageComplete {
+			t.Fatalf("Admitted = (%q, %v), want (complete, nil)", stage, err)
+		}
+	})
+
+	t.Run("deferred reconciliation without backfill row rejected", func(t *testing.T) {
+		fixture := newCompletedOperationFixture(t)
+		fixture.record(t)
+		setReconciliation(t, fixture.paths.Database, deferredRec)
+		if stage, err := (DatabaseUpgradeAdmission{DatabasePath: fixture.paths.Database}).Admitted(ctx); err == nil {
+			t.Fatalf("Admitted accepted deferred reconciliation without backfill row as %q", stage)
+		}
+	})
+
+	t.Run("full reconciliation on store holding backfill row rejected", func(t *testing.T) {
+		fixture := newCompletedOperationFixture(t)
+		fixture.record(t)
+		setReconciliation(t, fixture.paths.Database, fullRec)
+		seedBackfillRow(t, fixture.paths.Database, validCutoff)
+		if stage, err := (DatabaseUpgradeAdmission{DatabasePath: fixture.paths.Database}).Admitted(ctx); err == nil {
+			t.Fatalf("Admitted accepted full reconciliation on store holding backfill row as %q", stage)
+		}
+	})
 }

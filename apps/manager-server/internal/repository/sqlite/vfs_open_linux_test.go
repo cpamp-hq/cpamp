@@ -467,3 +467,116 @@ func TestSafeSQLiteUnixOpenRefusesHardlinkedAndNonRegularFilesWithoutMutatingTar
 		}
 	})
 }
+
+func TestDisallowCreateForDatabasePreventsSidecarCreationOnStoppedWAL(t *testing.T) {
+	if vfsOpenHookErr != nil {
+		t.Fatalf("VFS safe open hook failed to install: %v", vfsOpenHookErr)
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("eval temp dir: %v", err)
+	}
+	dbPath := filepath.Join(dir, "stopped.sqlite")
+
+	writer, err := sql.Open("sqlite", dataSourceName(dbPath))
+	if err != nil {
+		t.Fatalf("open writer: %v", err)
+	}
+	writer.SetMaxOpenConns(1)
+	if _, err := writer.Exec(`PRAGMA journal_mode=WAL; CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t (v) VALUES ('one');`); err != nil {
+		_ = writer.Close()
+		t.Fatalf("seed WAL database: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close writer: %v", err)
+	}
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if _, err := os.Lstat(dbPath + suffix); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected stopped DB sidecar %s to be absent, err=%v", suffix, err)
+		}
+	}
+
+	release1, enforced1 := DisallowCreateForDatabase(dbPath)
+	if !enforced1 {
+		t.Fatal("expected DisallowCreateForDatabase to report enforced=true on Linux")
+	}
+	release2, enforced2 := DisallowCreateForDatabase(dbPath)
+	if !enforced2 {
+		t.Fatal("expected overlapping DisallowCreateForDatabase to report enforced=true on Linux")
+	}
+	// Calling release1 twice must be idempotent and leave release2 active.
+	release1()
+	release1()
+
+	roDB, err := sql.Open("sqlite", "file:"+filepath.ToSlash(dbPath)+"?mode=ro")
+	if err != nil {
+		release2()
+		t.Fatalf("sql.Open mode=ro: %v", err)
+	}
+	roDB.SetMaxOpenConns(1)
+	var count int
+	queryErr := roDB.QueryRow(`SELECT COUNT(*) FROM t`).Scan(&count)
+	_ = roDB.Close()
+	if queryErr == nil {
+		release2()
+		t.Fatalf("expected mode=ro query on stopped WAL DB under DisallowCreateForDatabase to fail, got count=%d", count)
+	}
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if _, err := os.Lstat(dbPath + suffix); !errors.Is(err, os.ErrNotExist) {
+			release2()
+			t.Fatalf("sidecar %s was created despite DisallowCreateForDatabase: err=%v", suffix, err)
+		}
+	}
+
+	tls := libc.NewTLS()
+	defer tls.Close()
+	cWal, err := libc.CString(dbPath + "-wal")
+	if err != nil {
+		release2()
+		t.Fatalf("allocate CString: %v", err)
+	}
+	defer libc.Xfree(tls, cWal)
+	if fd := safeSQLiteUnixOpen(tls, cWal, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL, 0o600); fd >= 0 {
+		_ = unix.Close(int(fd))
+		release2()
+		t.Fatalf("expected O_CREAT|O_EXCL on fenced sidecar to fail, got fd=%d", fd)
+	}
+	if _, err := os.Lstat(dbPath + "-wal"); !errors.Is(err, os.ErrNotExist) {
+		release2()
+		t.Fatalf("expected -wal to remain absent after O_CREAT|O_EXCL refusal, err=%v", err)
+	}
+
+	release2()
+	// After all releases, normal creation works again.
+	fd := safeSQLiteUnixOpen(tls, cWal, unix.O_RDWR|unix.O_CREAT, 0o600)
+	if fd < 0 {
+		t.Fatalf("expected open with O_CREAT to succeed after fence release, errno=%d", readErrno(tls))
+	}
+	_ = unix.Close(int(fd))
+}
+
+func TestDisallowCreateForDatabaseRejectsEmptyAndRelativePaths(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "empty", path: ""},
+		{name: "relative", path: "relative/usage.sqlite"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			release, enforced := DisallowCreateForDatabase(tc.path)
+			if enforced {
+				release()
+				t.Fatalf("DisallowCreateForDatabase(%q) enforced = true, want false", tc.path)
+			}
+			release()
+			release()
+		})
+	}
+	noCreatePathsMu.RLock()
+	leaked := len(noCreatePaths)
+	noCreatePathsMu.RUnlock()
+	if leaked != 0 {
+		t.Fatalf("noCreatePaths count = %d after rejected calls, want 0", leaked)
+	}
+}

@@ -1,7 +1,7 @@
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { MemoryRouter } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
-import { buildApiKeyDisplayMap, resolveApiKeyDisplayName } from '@/features/monitoring/model/apiKeys';
+import { buildApiKeyDisplayMap, resolveApiKeyDisplayName } from '@/entities/monitoring';
 import { buildSourceInfoMap } from '@/utils/sourceResolver';
 import { HealthAlertsCard } from './HealthAlertsCard';
 

@@ -12,6 +12,7 @@ import (
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/processlock"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/maintenancebundle"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/upgrade"
 )
 
 const usage = `Usage: cpamp manager-data-bundle <create|recover-create|verify|restore-new|recover-publication> [flags]
@@ -37,11 +38,16 @@ type summary struct {
 	UpgradeAuthorized bool   `json:"upgradeAuthorized"`
 }
 
+var errThinUpgradeReferenceBundle = errors.New("thin upgrade reference bundle is tied to the v1 source volume and is not a standalone database restore bundle")
+
 type operationError struct{ cause error }
 
 func (e operationError) Error() string {
 	if errors.Is(e.cause, maintenancebundle.ErrPublicationUncertain) {
 		return "Manager bundle publication outcome requires recover-publication; no upgrade authority was granted"
+	}
+	if errors.Is(e.cause, errThinUpgradeReferenceBundle) {
+		return "Manager bundle is a thin upgrade reference tied to the v1 source volume and is not a standalone database restore bundle; no upgrade authority was granted"
 	}
 	return "Manager bundle operation failed; no upgrade authority was granted"
 }
@@ -103,6 +109,9 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return operationError{err}
+	}
+	if upgrade.IsThinReferenceBundle(*bundle) {
+		return operationError{errThinUpgradeReferenceBundle}
 	}
 	var m maintenancebundle.Manifest
 	var err error

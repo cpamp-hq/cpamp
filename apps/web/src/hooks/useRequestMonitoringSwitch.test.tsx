@@ -2,6 +2,7 @@ import { useEffect } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ManagerConfig, ManagerConfigResponse } from '@/services/api/usageService';
+import { buildSwrScopeKey, clearSwrCache, readSwrSnapshot } from '@/services/cache/swrCache';
 import { useRequestMonitoringSwitch, type RequestMonitoringSwitch } from './useRequestMonitoringSwitch';
 
 const mocks = vi.hoisted(() => ({
@@ -11,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   >(),
   refreshPanelFeatureAvailability: vi.fn(),
   managerServiceBase: '/console/api/v2/cpamp',
+  apiBase: 'https://cpa-a.test',
   managementKey: 'admin-key',
 }));
 
@@ -30,8 +32,8 @@ vi.mock('@/hooks/usePanelFeatureAvailability', () => ({
 }));
 
 vi.mock('@/stores', () => ({
-  useAuthStore: (selector: (state: { managementKey: string }) => unknown) =>
-    selector({ managementKey: mocks.managementKey }),
+  useAuthStore: (selector: (state: { apiBase: string; managementKey: string }) => unknown) =>
+    selector({ apiBase: mocks.apiBase, managementKey: mocks.managementKey }),
 }));
 
 const stored: ManagerConfig = {
@@ -73,6 +75,10 @@ async function mount() {
 }
 
 beforeEach(() => {
+  clearSwrCache();
+  mocks.apiBase = 'https://cpa-a.test';
+  mocks.managementKey = 'admin-key';
+  mocks.managerServiceBase = '/console/api/v2/cpamp';
   current = undefined;
   mocks.getManagerConfig.mockReset();
   mocks.setRequestMonitoring.mockReset();
@@ -175,6 +181,92 @@ describe('useRequestMonitoringSwitch', () => {
       await Promise.resolve();
     });
 
+    expect(current?.enabled).toBe(true);
+  });
+
+  it('hydrates synchronously from SWR on warm revisit and isolates scopes', async () => {
+    await mount();
+    expect(current?.loaded).toBe(true);
+    expect(current?.enabled).toBe(true);
+
+    await act(async () => {
+      await current!.setEnabled(false);
+    });
+    expect(current?.enabled).toBe(false);
+
+    await act(async () => {
+      renderer?.unmount();
+    });
+    mocks.getManagerConfig.mockReturnValueOnce(new Promise<ManagerConfigResponse>(() => {}));
+    await act(async () => {
+      renderer = create(<Probe />);
+    });
+    expect(current?.loaded).toBe(true);
+    expect(current?.enabled).toBe(false);
+
+    mocks.managementKey = 'other-key';
+    mocks.getManagerConfig.mockReturnValueOnce(new Promise<ManagerConfigResponse>(() => {}));
+    await act(async () => {
+      renderer?.update(<Probe />);
+    });
+    expect(current?.loaded).toBe(false);
+    expect(current?.enabled).toBe(false);
+    mocks.managementKey = 'admin-key';
+  });
+
+  it('drops a deferred PATCH result after an apiBase scope switch without blocking the new scope GET', async () => {
+    let resolvePatchA!: (value: ManagerConfigResponse) => void;
+    let resolveGetB!: (value: ManagerConfigResponse) => void;
+    mocks.setRequestMonitoring.mockImplementationOnce(
+      () =>
+        new Promise<ManagerConfigResponse>((resolve) => {
+          resolvePatchA = resolve;
+        })
+    );
+
+    await mount();
+    expect(current?.loaded).toBe(true);
+    expect(current?.enabled).toBe(true);
+
+    let patchPromise!: Promise<void>;
+    await act(async () => {
+      patchPromise = current!.setEnabled(false);
+      await Promise.resolve();
+    });
+
+    mocks.apiBase = 'https://cpa-b.test';
+    mocks.getManagerConfig.mockImplementationOnce(
+      () =>
+        new Promise<ManagerConfigResponse>((resolve) => {
+          resolveGetB = resolve;
+        })
+    );
+    await act(async () => {
+      renderer?.update(<Probe />);
+      await Promise.resolve();
+    });
+    expect(current?.loaded).toBe(false);
+
+    await act(async () => {
+      resolvePatchA(response({ ...stored, collector: { ...stored.collector, enabled: false } }));
+      await patchPromise;
+      await Promise.resolve();
+    });
+
+    expect(current?.loaded).toBe(false);
+    expect(mocks.refreshPanelFeatureAvailability).not.toHaveBeenCalled();
+    expect(
+      readSwrSnapshot<boolean>(
+        buildSwrScopeKey(['https://cpa-a.test', '/console/api/v2/cpamp', 'admin-key']),
+        ['request-monitoring-switch', '/console/api/v2/cpamp']
+      )?.data
+    ).toBe(true);
+
+    await act(async () => {
+      resolveGetB(response({ ...stored, collector: { ...stored.collector, enabled: true } }));
+      await Promise.resolve();
+    });
+    expect(current?.loaded).toBe(true);
     expect(current?.enabled).toBe(true);
   });
 });

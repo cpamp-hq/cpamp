@@ -1382,6 +1382,8 @@ elif args[0] == "copy":
     else:
         sys.stderr.write(f"unexpected non-digest recovery copy source: {src}\\n")
         sys.exit(1)
+    if os.environ.get("FAKE_CORRUPT_DST") == dst:
+        payload = '{"corrupted":true}'
     state[dst] = payload
     open(state_path, "w", encoding="utf-8").write(json.dumps(state))
     sys.exit(0)
@@ -1397,8 +1399,12 @@ url = sys.argv[-1]
 with open(os.environ["FAKE_CURL_LOG"], "a", encoding="utf-8") as f:
     f.write(url + "\\n")
 if "update-index-v2.json" in url:
-    active = os.environ.get("FAKE_ACTIVE_BETA", "v2.0.0-beta.5")
-    sys.stdout.write(json.dumps({"channels": {"beta": {"version": active}}}))
+    active_beta = os.environ.get("FAKE_ACTIVE_BETA", "v2.0.0-beta.5")
+    active_stable = os.environ.get("FAKE_ACTIVE_STABLE", "")
+    channels = {"beta": {"version": active_beta}}
+    if active_stable:
+        channels["stable"] = {"version": active_stable}
+    sys.stdout.write(json.dumps({"channels": channels}))
 elif "releases/tags/v2.0.0-beta.5" in url:
     sys.stdout.write(json.dumps({
         "tag_name": "v2.0.0-beta.5",
@@ -1412,8 +1418,24 @@ elif "releases/tags/v2.0.0-beta.5" in url:
             "digest": os.environ["FAKE_PAIRING_DIGEST"],
         }],
     }))
+elif "releases/tags/v2.0.0" in url or "releases/tags/v2.1.3" in url:
+    tag = url.rsplit("/", 1)[-1]
+    sys.stdout.write(json.dumps({
+        "tag_name": tag,
+        "draft": False,
+        "prerelease": os.environ.get("FAKE_STABLE_PRERELEASE", "false") == "true",
+        "published_at": "2026-12-22T00:00:00Z",
+        "assets": [{
+            "name": "embedded-release-pairing.json",
+            "state": "uploaded",
+            "id": 202,
+            "digest": os.environ["FAKE_STABLE_PAIRING_DIGEST"],
+        }],
+    }))
 elif "releases/assets/201" in url:
     sys.stdout.write(pathlib.Path(os.environ["FAKE_PAIRING_PATH"]).read_text(encoding="utf-8"))
+elif "releases/assets/202" in url:
+    sys.stdout.write(pathlib.Path(os.environ["FAKE_STABLE_PAIRING_PATH"]).read_text(encoding="utf-8"))
 else:
     sys.exit(1)
 `,
@@ -1704,9 +1726,190 @@ else:
           stdio: 'pipe',
         })
       ).toThrow();
+      // 5h) GA-02 v2 Stable exact tags & --reconcile-stable-aliases:
+      //     reconciles exact digests to latest/slim/2/2.x/full on cpamp repos ONLY,
+      //     never touches cpa-manager-plus, rejects non-Stable upfront before API calls,
+      //     and fails closed on missing exact tags, prerelease=true, or partial alias mismatch.
+      const stablePairing = structuredClone(testPairing);
+      stablePairing.version = '2.0.0';
+      const stablePairingJson = JSON.stringify(stablePairing);
+      const stablePairingPath = join(workDir, 'published-stable-pairing.json');
+      const stablePairingSha = 'sha256:' + createHash('sha256').update(stablePairingJson).digest('hex');
+      writeFileSync(stablePairingPath, stablePairingJson);
+      writeFileSync(pairingPath, stablePairingJson);
+      const stableEnv = {
+        ...baseEnv,
+        RELEASE_TAG: 'v2.0.0',
+        VERSION_TAG: '2.0.0',
+        FAKE_STABLE_PAIRING_PATH: stablePairingPath,
+        FAKE_STABLE_PAIRING_DIGEST: stablePairingSha,
+        FAKE_ACTIVE_STABLE: 'v2.0.0',
+      };
+
+      // --reconcile-beta-aliases still refuses v2.0.0 upfront before any API call.
+      writeFileSync(logFile, '');
+      const apiBeforeBetaRefusal = readApiCalls().length;
+      let betaRefusalErr = '';
+      try {
+        execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh', '--reconcile-beta-aliases'], {
+          cwd: new URL('..', import.meta.url),
+          env: { ...stableEnv, REGISTRY_OPERATION: '', FAKE_ACTIVE_BETA: 'v2.0.0-beta.7' },
+          stdio: 'pipe',
+        });
+      } catch (err) {
+        betaRefusalErr = String(err.stderr ?? err.message);
+      }
+      expect(betaRefusalErr).toContain(
+        'STOP: Beta-only OCI alias reconciliation refuses non-Beta version: 2.0.0'
+      );
+      expect(readApiCalls().length).toBe(apiBeforeBetaRefusal);
+      expect(readCopyCalls()).toHaveLength(0);
+
+      // --reconcile-stable-aliases refuses Beta and RC upfront before any API call.
+      for (const nonStableEnv of [baseEnv, rcEnv]) {
+        writeFileSync(logFile, '');
+        const apiBeforeStableRefusal = readApiCalls().length;
+        let stableRefusalErr = '';
+        try {
+          execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh', '--reconcile-stable-aliases'], {
+            cwd: new URL('..', import.meta.url),
+            env: { ...nonStableEnv, REGISTRY_OPERATION: '', FAKE_ACTIVE_STABLE: 'v2.0.0' },
+            stdio: 'pipe',
+          });
+        } catch (err) {
+          stableRefusalErr = String(err.stderr ?? err.message);
+        }
+        expect(stableRefusalErr).toContain(
+          `STOP: Stable-only OCI alias reconciliation refuses non-Stable version: ${nonStableEnv.VERSION_TAG}`
+        );
+        expect(readApiCalls().length).toBe(apiBeforeStableRefusal);
+        expect(readCopyCalls()).toHaveLength(0);
+      }
+
+      // probe-absent and recover work cleanly for canonical v2.0.0 exact tags.
+      resetState({});
+      execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...stableEnv, REGISTRY_OPERATION: 'probe-absent' },
+        stdio: 'pipe',
+      });
+      resetState({
+        'ghcr.io/cpamp-hq/cpamp:2.0.0': slimIndex,
+        'ghcr.io/cpamp-hq/cpamp:2.0.0-full': fullIndex,
+      });
+      execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh'], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...stableEnv, REGISTRY_OPERATION: 'recover' },
+        stdio: 'pipe',
+      });
+      expect(readFileSync(statusFile, 'utf8').trim()).toBe('recovered_by_digest');
+      expect(readCopyCalls()).toHaveLength(4);
+
+      // --reconcile-stable-aliases leaves aliases unchanged when a newer stable is active in update-index-v2.json.
+      writeFileSync(logFile, '');
+      execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh', '--reconcile-stable-aliases'], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...stableEnv, REGISTRY_OPERATION: '', FAKE_ACTIVE_STABLE: 'v2.0.1' },
+        stdio: 'pipe',
+      });
+      expect(readCopyCalls()).toHaveLength(0);
+
+      // --reconcile-stable-aliases fails closed when update-index-v2.json has non-Stable channels.stable.
+      writeFileSync(logFile, '');
+      expect(() =>
+        execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh', '--reconcile-stable-aliases'], {
+          cwd: new URL('..', import.meta.url),
+          env: { ...stableEnv, REGISTRY_OPERATION: '', FAKE_ACTIVE_STABLE: 'v2.0.0-rc.1' },
+          stdio: 'pipe',
+        })
+      ).toThrow();
+      expect(readCopyCalls()).toHaveLength(0);
+
+      // --reconcile-stable-aliases fails closed if GitHub Release for v2.0.0 is still marked prerelease=true.
+      writeFileSync(logFile, '');
+      expect(() =>
+        execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh', '--reconcile-stable-aliases'], {
+          cwd: new URL('..', import.meta.url),
+          env: { ...stableEnv, REGISTRY_OPERATION: '', FAKE_STABLE_PRERELEASE: 'true' },
+          stdio: 'pipe',
+        })
+      ).toThrow();
+      expect(readCopyCalls()).toHaveLength(0);
+
+      // --reconcile-stable-aliases fails closed BEFORE any write if an exact tag is missing on seakee/cpamp.
+      resetState({
+        'ghcr.io/cpamp-hq/cpamp:2.0.0': slimIndex,
+        'ghcr.io/cpamp-hq/cpamp:2.0.0-full': fullIndex,
+        'docker.io/seakee/cpamp:2.0.0': slimIndex,
+      });
+      expect(() =>
+        execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh', '--reconcile-stable-aliases'], {
+          cwd: new URL('..', import.meta.url),
+          env: { ...stableEnv, REGISTRY_OPERATION: '' },
+          stdio: 'pipe',
+        })
+      ).toThrow();
+      expect(readCopyCalls()).toHaveLength(0);
+
+      // --reconcile-stable-aliases succeeds when all exact tags match, writing exact 10 aliases on cpamp repos ONLY (never cpa-manager-plus).
+      resetState({
+        'ghcr.io/cpamp-hq/cpamp:2.0.0': slimIndex,
+        'ghcr.io/cpamp-hq/cpamp:2.0.0-full': fullIndex,
+        'docker.io/seakee/cpamp:2.0.0': slimIndex,
+        'docker.io/seakee/cpamp:2.0.0-full': fullIndex,
+      });
+      execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh', '--reconcile-stable-aliases'], {
+        cwd: new URL('..', import.meta.url),
+        env: { ...stableEnv, REGISTRY_OPERATION: '' },
+        stdio: 'pipe',
+      });
+      const stableCopies = readCopyCalls();
+      expect(stableCopies).toHaveLength(10);
+      const writtenDestinations = stableCopies.map((call) => call.at(-1).replace('docker://', '')).sort();
+      expect(writtenDestinations).toEqual([
+        'docker.io/seakee/cpamp:2',
+        'docker.io/seakee/cpamp:2.0',
+        'docker.io/seakee/cpamp:full',
+        'docker.io/seakee/cpamp:latest',
+        'docker.io/seakee/cpamp:slim',
+        'ghcr.io/cpamp-hq/cpamp:2',
+        'ghcr.io/cpamp-hq/cpamp:2.0',
+        'ghcr.io/cpamp-hq/cpamp:full',
+        'ghcr.io/cpamp-hq/cpamp:latest',
+        'ghcr.io/cpamp-hq/cpamp:slim',
+      ]);
+      expect(writtenDestinations.some((dest) => dest.includes('cpa-manager-plus'))).toBe(false);
+      for (const call of stableCopies) {
+        const src = call.at(-2);
+        const dst = call.at(-1);
+        expect(src).toBe(
+          dst.endsWith(':full')
+            ? `docker://ghcr.io/cpamp-hq/cpamp@${fullDigest}`
+            : `docker://ghcr.io/cpamp-hq/cpamp@${slimDigest}`
+        );
+      }
+
+      // Partial alias mismatch fails closed during post-write digest verification.
+      resetState({
+        'ghcr.io/cpamp-hq/cpamp:2.0.0': slimIndex,
+        'ghcr.io/cpamp-hq/cpamp:2.0.0-full': fullIndex,
+        'docker.io/seakee/cpamp:2.0.0': slimIndex,
+        'docker.io/seakee/cpamp:2.0.0-full': fullIndex,
+      });
+      expect(() =>
+        execFileSync('bash', ['bin/release/publish-v2-oci-tags.sh', '--reconcile-stable-aliases'], {
+          cwd: new URL('..', import.meta.url),
+          env: {
+            ...stableEnv,
+            REGISTRY_OPERATION: '',
+            FAKE_CORRUPT_DST: 'docker.io/seakee/cpamp:full',
+          },
+          stdio: 'pipe',
+        })
+      ).toThrow();
+
       // Restore the Beta pairing for any later checks in this test.
       writeFileSync(pairingPath, pairingJson);
-
       // 6) T03: probe-absent rejects when ANY exact tag exists, and succeeds only when all 6 are absent.
       resetState({
         'ghcr.io/cpamp-hq/cpamp:2.0.0-beta.5': slimIndex,

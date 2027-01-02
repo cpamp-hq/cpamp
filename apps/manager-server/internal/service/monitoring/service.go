@@ -2,6 +2,7 @@ package monitoring
 
 import (
 	"context"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/codexquota"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/credentiallineage"
 	usageeventrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageevent"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/pricing"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/usagehourly"
@@ -45,8 +47,12 @@ type Service struct {
 	store            *store.Store
 	hourlyReader     *usagehourly.Reader
 	monitoringReader *monitoringrollup.Reader
-}
+	wrappedCache     *wrappedCache
 
+	firstStoredMu sync.Mutex
+	firstStoredMS *int64
+	firstStoredAt time.Time
+}
 type analyticsQueryGroup struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -113,6 +119,7 @@ func New(store *store.Store, hourlyRollupEnabled ...bool) *Service {
 		store:            store,
 		hourlyReader:     usagehourly.New(store, enabled, "monitoring-rollup"),
 		monitoringReader: monitoringrollup.New(store),
+		wrappedCache:     newWrappedCache(),
 	}
 }
 
@@ -142,6 +149,10 @@ type Filters struct {
 	HeaderErrorCodes []string `json:"header_error_codes"`
 	HeaderQuotaPlans []string `json:"header_quota_plans"`
 	HeaderTraceIDs   []string `json:"header_trace_ids"`
+	ClientCategory   string   `json:"client_category"`
+	ClientCategories []string `json:"client_categories"`
+	FailCode         string   `json:"fail_code"`
+	FailCodes        []string `json:"fail_codes"`
 	IncludeFailed    *bool    `json:"include_failed"`
 	FailedOnly       bool     `json:"failed_only"`
 	MinLatencyMS     int64    `json:"min_latency_ms"`
@@ -189,30 +200,32 @@ type DrilldownPreview struct {
 }
 
 type Response struct {
-	GeneratedAtMS      int64                     `json:"generated_at_ms"`
-	Granularity        string                    `json:"granularity"`
-	Coverage           *AnalyticsCoverage        `json:"coverage,omitempty"`
-	Summary            *Summary                  `json:"summary,omitempty"`
-	SummaryComparison  *SummaryComparison        `json:"summary_comparison,omitempty"`
-	Timeline           []TimelinePoint           `json:"timeline,omitempty"`
-	HourlyDistribution []HourlyPoint             `json:"hourly_distribution,omitempty"`
-	Heatmap            []HeatmapPoint            `json:"heatmap,omitempty"`
-	AnomalyPoints      []AnomalyPoint            `json:"anomaly_points,omitempty"`
-	ModelShare         []ModelShareRow           `json:"model_share,omitempty"`
-	ModelStats         []ModelStat               `json:"model_stats,omitempty"`
-	ChannelShare       []ChannelShareRow         `json:"channel_share,omitempty"`
-	ProviderStats      []ProviderStatRow         `json:"provider_stats,omitempty"`
-	FailureSources     []FailureSourceRow        `json:"failure_sources,omitempty"`
-	AccountStats       []AccountStatRow          `json:"account_stats,omitempty"`
-	CredentialStats    []CredentialStatRow       `json:"credential_stats,omitempty"`
-	CredentialTimeline []CredentialTimelinePoint `json:"credential_timeline,omitempty"`
-	APIKeyTimeline     []APIKeyTimelinePoint     `json:"api_key_timeline,omitempty"`
-	APIKeyStats        []APIKeyStatRow           `json:"api_key_stats,omitempty"`
-	FilterOptions      *FilterOptions            `json:"filter_options,omitempty"`
-	TaskBuckets        []TaskBucketRow           `json:"task_buckets,omitempty"`
-	RecentFailures     []RecentFailure           `json:"recent_failures,omitempty"`
-	Events             *EventsResponse           `json:"events,omitempty"`
-	DrilldownPreview   *EventsResponse           `json:"drilldown_preview,omitempty"`
+	GeneratedAtMS       int64                     `json:"generated_at_ms"`
+	Granularity         string                    `json:"granularity"`
+	FirstStoredMS       *int64                    `json:"first_stored_ms,omitempty"`
+	Coverage            *AnalyticsCoverage        `json:"coverage,omitempty"`
+	Summary             *Summary                  `json:"summary,omitempty"`
+	SummaryComparison   *SummaryComparison        `json:"summary_comparison,omitempty"`
+	Timeline            []TimelinePoint           `json:"timeline,omitempty"`
+	HourlyDistribution  []HourlyPoint             `json:"hourly_distribution,omitempty"`
+	Heatmap             []HeatmapPoint            `json:"heatmap,omitempty"`
+	AnomalyPoints       []AnomalyPoint            `json:"anomaly_points,omitempty"`
+	ModelShare          []ModelShareRow           `json:"model_share,omitempty"`
+	ModelStats          []ModelStat               `json:"model_stats,omitempty"`
+	ChannelShare        []ChannelShareRow         `json:"channel_share,omitempty"`
+	ProviderStats       []ProviderStatRow         `json:"provider_stats,omitempty"`
+	FailureSources      []FailureSourceRow        `json:"failure_sources,omitempty"`
+	AccountStats        []AccountStatRow          `json:"account_stats,omitempty"`
+	CredentialStats     []CredentialStatRow       `json:"credential_stats,omitempty"`
+	CredentialTimeline  []CredentialTimelinePoint `json:"credential_timeline,omitempty"`
+	APIKeyTimeline      []APIKeyTimelinePoint     `json:"api_key_timeline,omitempty"`
+	APIKeyStats         []APIKeyStatRow           `json:"api_key_stats,omitempty"`
+	FilterOptions       *FilterOptions            `json:"filter_options,omitempty"`
+	TaskBuckets         []TaskBucketRow           `json:"task_buckets,omitempty"`
+	RecentFailures      []RecentFailure           `json:"recent_failures,omitempty"`
+	Events              *EventsResponse           `json:"events,omitempty"`
+	DrilldownPreview    *EventsResponse           `json:"drilldown_preview,omitempty"`
+	LineageScopeAliases *LineageScopeAliases      `json:"lineage_scope_aliases,omitempty"`
 }
 
 type AnalyticsCoverage struct {
@@ -448,24 +461,25 @@ type AccountWindowUsageResponse struct {
 }
 
 type AccountWindowUsageItem struct {
-	RequestKey        string   `json:"request_key"`
-	RowKey            string   `json:"row_key"`
-	WindowKey         string   `json:"window_key,omitempty"`
-	ProviderWindowID  string   `json:"provider_window_id"`
-	Period            string   `json:"period"`
-	FromMS            int64    `json:"from_ms"`
-	ToMS              int64    `json:"to_ms"`
-	Matched           bool     `json:"matched"`
-	TotalRequests     int64    `json:"total_requests"`
-	SuccessCalls      int64    `json:"success_calls"`
-	FailureCalls      int64    `json:"failure_calls"`
-	TotalTokens       int64    `json:"total_tokens"`
-	TotalCost         float64  `json:"total_cost"`
-	SuccessRate       *float64 `json:"success_rate"`
-	LastSeenMS        *int64   `json:"last_seen_ms"`
-	SyncStatus        string   `json:"sync_status"`
-	ScopeMatchStatus  string   `json:"scope_match_status"`
-	UnmatchedRequests int64    `json:"unmatched_requests"`
+	RequestKey         string   `json:"request_key"`
+	RowKey             string   `json:"row_key"`
+	WindowKey          string   `json:"window_key,omitempty"`
+	ProviderWindowID   string   `json:"provider_window_id"`
+	Period             string   `json:"period"`
+	FromMS             int64    `json:"from_ms"`
+	ToMS               int64    `json:"to_ms"`
+	Matched            bool     `json:"matched"`
+	TotalRequests      int64    `json:"total_requests"`
+	SuccessCalls       int64    `json:"success_calls"`
+	FailureCalls       int64    `json:"failure_calls"`
+	TotalTokens        int64    `json:"total_tokens"`
+	TotalCost          float64  `json:"total_cost"`
+	SuccessRate        *float64 `json:"success_rate"`
+	LastSeenMS         *int64   `json:"last_seen_ms"`
+	SyncStatus         string   `json:"sync_status"`
+	ScopeMatchStatus   string   `json:"scope_match_status"`
+	CoverageIncomplete bool     `json:"coverage_incomplete,omitempty"`
+	UnmatchedRequests  int64    `json:"unmatched_requests"`
 }
 
 type Summary struct {
@@ -947,6 +961,7 @@ type EventRow struct {
 	ClientIP               string                        `json:"client_ip,omitempty"`
 	XForwardedFor          string                        `json:"x_forwarded_for,omitempty"`
 	UserAgent              string                        `json:"user_agent,omitempty"`
+	ClientCategory         string                        `json:"client_category,omitempty"`
 	AuthType               string                        `json:"auth_type,omitempty"`
 	AuthIndex              string                        `json:"auth_index"`
 	Source                 string                        `json:"source"`
@@ -973,6 +988,7 @@ type EventRow struct {
 	Failed                 bool                          `json:"failed"`
 	FailStatusCode         *int64                        `json:"fail_status_code,omitempty"`
 	FailSummary            string                        `json:"fail_summary,omitempty"`
+	FailCode               string                        `json:"fail_code,omitempty"`
 	ResponseMetadata       *usage.ResponseHeaderMetadata `json:"response_metadata,omitempty"`
 	HeaderQuotaRecoverAtMS *int64                        `json:"header_quota_recover_at_ms,omitempty"`
 	HeaderQuotaUsedPercent *float64                      `json:"header_quota_used_percent,omitempty"`
@@ -1005,7 +1021,10 @@ func (s *Service) analytics(ctx context.Context, req Request) (Response, error) 
 	if err != nil {
 		return Response{}, err
 	}
-	filter := buildFilter(req)
+	filter, lineageAliases, err := s.buildAnalyticsFilter(ctx, buildFilter(req))
+	if err != nil {
+		return Response{}, err
+	}
 	compactSummary := req.Include.Summary && req.Include.SummaryProfile == "compact"
 	rawCoverage, err := s.store.UsageArchives.RawCoverage(ctx, req.FromMS, req.ToMS)
 	if err != nil {
@@ -1091,8 +1110,9 @@ func (s *Service) analytics(ctx context.Context, req Request) (Response, error) 
 	var prices map[string]store.ModelPrice
 
 	response := Response{
-		GeneratedAtMS: time.Now().UnixMilli(),
-		Granularity:   granularity,
+		GeneratedAtMS:       time.Now().UnixMilli(),
+		Granularity:         granularity,
+		LineageScopeAliases: lineageAliases,
 	}
 
 	// summaryTotalCalls caches the count(*) computed for the summary so the
@@ -1532,6 +1552,11 @@ func (s *Service) analytics(ctx context.Context, req Request) (Response, error) 
 	}
 	if req.Include.Heatmap {
 		response.Heatmap = buildHeatmap(heatmapPoints, prices)
+		firstStoredMS, err := s.earliestStoredTimestampMS(ctx)
+		if err != nil {
+			return Response{}, err
+		}
+		response.FirstStoredMS = firstStoredMS
 	}
 	if req.Include.ModelShare {
 		response.ModelShare = buildModelShare(modelStats, prices)
@@ -1956,6 +1981,18 @@ func summaryComparisonRange(req Request) (int64, int64, bool) {
 }
 
 func (s *Service) deletedHourlyEdges(ctx context.Context, fromMS, toMS int64, hasDeletedRaw bool) (usagehourly.DeletedEdges, error) {
+	return s.deletedHourlyEdgesWith(fromMS, toMS, hasDeletedRaw, func(startMS, endMS int64) (bool, error) {
+		return s.store.UsageArchives.HasDeletedRaw(ctx, startMS, endMS)
+	})
+}
+
+func (s *Service) deletedHourlyEdgesTx(ctx context.Context, tx *sql.Tx, fromMS, toMS int64, hasDeletedRaw bool) (usagehourly.DeletedEdges, error) {
+	return s.deletedHourlyEdgesWith(fromMS, toMS, hasDeletedRaw, func(startMS, endMS int64) (bool, error) {
+		return s.store.UsageArchives.HasDeletedRawTx(ctx, tx, startMS, endMS)
+	})
+}
+
+func (s *Service) deletedHourlyEdgesWith(fromMS, toMS int64, hasDeletedRaw bool, check func(startMS, endMS int64) (bool, error)) (usagehourly.DeletedEdges, error) {
 	edges := usagehourly.DeletedEdges{}
 	if !hasDeletedRaw {
 		return edges, nil
@@ -1968,13 +2005,13 @@ func (s *Service) deletedHourlyEdges(ctx context.Context, fromMS, toMS int64, ha
 	}
 	var err error
 	if fromMS < fullStartMS {
-		edges.Left, err = s.store.UsageArchives.HasDeletedRaw(ctx, fromMS, fullStartMS)
+		edges.Left, err = check(fromMS, fullStartMS)
 		if err != nil {
 			return edges, err
 		}
 	}
 	if fullEndMS < toMS {
-		edges.Right, err = s.store.UsageArchives.HasDeletedRaw(ctx, fullEndMS, toMS)
+		edges.Right, err = check(fullEndMS, toMS)
 	}
 	return edges, err
 }
@@ -2033,6 +2070,7 @@ func (s *Service) accountHistory(ctx context.Context, req AccountHistoryRequest)
 	targetKeys := make([]string, len(req.Accounts))
 	validTargets := make([]bool, len(req.Accounts))
 	latestRequestTargets := make([]store.LatestAccountRequestQuery, 0, len(req.Accounts))
+	scopeTargets := make([]credentiallineage.ScopeTarget, len(req.Accounts))
 	for index, account := range req.Accounts {
 		key, valid := accountHistoryTargetKey(account)
 		targetKeys[index] = key
@@ -2041,6 +2079,7 @@ func (s *Service) accountHistory(ctx context.Context, req AccountHistoryRequest)
 			keys = append(keys, key)
 			stableKeys = append(stableKeys, key)
 			identityFields := accountHistoryIdentityFields(account)
+			scopeTargets[index] = lineageTarget(identityFields, accountHistoryAuthFileSnapshot(account))
 			legacyKey, allowed, err := s.store.UsageEvents.ResolveCodexLegacyAccountKey(ctx, identityFields)
 			if err != nil {
 				return AccountHistoryResponse{}, err
@@ -2061,16 +2100,67 @@ func (s *Service) accountHistory(ctx context.Context, req AccountHistoryRequest)
 				Fields:       identityFields,
 			})
 		}
-		if latestAccountRequestTargetValid(account) {
-			latestRequestTargets = append(latestRequestTargets, store.LatestAccountRequestQuery{
-				RequestIndex:          index,
-				AuthFileSnapshot:      accountHistoryAuthFileSnapshot(account),
-				AuthIndex:             account.AuthIndex,
-				Provider:              account.AuthProviderSnapshot,
-				AuthAccountIDSnapshot: account.AuthAccountIDSnapshot,
-				AuthProjectIDSnapshot: account.AuthProjectIDSnapshot,
-				AccountSnapshot:       account.AccountSnapshot,
-			})
+	}
+	scopes, err := s.resolveAccountLineageScopes(ctx, scopeTargets)
+	if err != nil {
+		return AccountHistoryResponse{}, err
+	}
+	lineageAliases, err := s.historyLineageAliases(ctx, targetKeys, validTargets, scopes, legacyAliases, legacyConflicts)
+	if err != nil {
+		return AccountHistoryResponse{}, err
+	}
+	for ancestorKey, alias := range lineageAliases {
+		keys = append(keys, ancestorKey)
+		if !alias.legacy {
+			stableKeys = append(stableKeys, ancestorKey)
+		}
+		delete(legacyAliases, ancestorKey)
+	}
+	for index, account := range req.Accounts {
+		if !latestAccountRequestTargetValid(account) {
+			continue
+		}
+		file, authIndex := accountHistoryAuthFileSnapshot(account), strings.TrimSpace(account.AuthIndex)
+		requireAuthIndex := false
+		if file != "" && index < len(scopes) {
+			if scopes[index].Ambiguous && authIndex != "" {
+				requireAuthIndex = true
+			} else {
+				for _, anc := range scopes[index].Ancestors {
+					if anc.ExactProvider == "" && strings.EqualFold(file, anc.FileName) && !strings.EqualFold(authIndex, anc.AuthIndex) {
+						requireAuthIndex = true
+						break
+					}
+				}
+			}
+		}
+		latestRequestTargets = append(latestRequestTargets, store.LatestAccountRequestQuery{
+			RequestIndex:          index,
+			AuthFileSnapshot:      file,
+			AuthIndex:             account.AuthIndex,
+			Provider:              account.AuthProviderSnapshot,
+			AuthAccountIDSnapshot: account.AuthAccountIDSnapshot,
+			AuthProjectIDSnapshot: account.AuthProjectIDSnapshot,
+			AccountSnapshot:       account.AccountSnapshot,
+			RequireAuthIndex:      requireAuthIndex,
+		})
+	}
+	for index, scope := range scopes {
+		for _, anc := range scope.Ancestors {
+			target := store.LatestAccountRequestQuery{
+				RequestIndex: index, AuthFileSnapshot: anc.FileName, AuthIndex: anc.AuthIndex,
+				Provider: anc.Provider, AuthAccountIDSnapshot: anc.AccountIDSnapshot,
+				AuthProjectIDSnapshot: anc.IdentityFields().AuthProjectIDSnapshot, AccountSnapshot: anc.AccountSnapshot,
+				MinTimestampMS: anc.ValidFromMS, MaxTimestampMS: anc.ValidUntilMS, MatchProvider: true,
+				RequireAuthIndex: true,
+			}
+			if anc.ExactProvider != "" {
+				if scope.Ambiguous {
+					continue
+				}
+				target.Provider, target.HistoryKey = anc.ExactProvider, anc.LineageKey
+			}
+			latestRequestTargets = append(latestRequestTargets, target)
 		}
 	}
 	if len(apiKeyTargets) > 0 {
@@ -2081,7 +2171,7 @@ func (s *Service) accountHistory(ctx context.Context, req AccountHistoryRequest)
 		for _, target := range apiKeyTargets {
 			key := targetKeys[target.RequestIndex]
 			for _, resolvedKey := range resolvedAPIKeyMap[target.RequestIndex] {
-				if resolvedKey == "" || resolvedKey == key {
+				if resolvedKey == "" || resolvedKey == key || lineageAliases[resolvedKey].owner != "" {
 					continue
 				}
 				keys = append(keys, resolvedKey)
@@ -2100,33 +2190,37 @@ func (s *Service) accountHistory(ctx context.Context, req AccountHistoryRequest)
 	}
 	keys = uniqueAccountHistoryKeys(keys)
 	stableKeys = uniqueAccountHistoryKeys(stableKeys)
-	loadTotals := func(readKeys []string) (map[string]*accountHistoryTotal, error) {
-		pricingSnapshot, err := s.store.LoadUsagePricingAccountSnapshot(ctx, readKeys)
+	loadTotals := func(readKeys []string, includeLegacy bool) (map[string]*accountHistoryTotal, map[string]bool, error) {
+		snapshot, err := s.store.LoadUsagePricingAccountSnapshot(ctx, readKeys)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		totals := buildPricingAccountHistoryTotals(pricingSnapshot.Rows, pricingSnapshot.Prices)
-		if len(pricingSnapshot.PricingIncompleteAccountKeys) == 0 {
-			return totals, nil
-		}
-		unpricedRows := make([]store.AccountHistoryRollupRow, 0, len(pricingSnapshot.CoreRows))
-		for _, row := range pricingSnapshot.CoreRows {
-			if _, incomplete := pricingSnapshot.PricingIncompleteAccountKeys[row.AccountKey]; incomplete {
-				unpricedRows = append(unpricedRows, row)
+		totals := buildPricingAccountHistoryTotals(snapshot.Rows, snapshot.Prices)
+		core := buildUnpricedAccountHistoryTotals(snapshot.CoreRows)
+		for key := range snapshot.PricingIncompleteAccountKeys {
+			if total := core[key]; total != nil {
+				totals[key] = total
 			}
 		}
-		for key, total := range buildUnpricedAccountHistoryTotals(unpricedRows) {
-			totals[key] = total
+		if includeLegacy {
+			mergeAliasedAccountHistoryTotals(totals, legacyAliases)
 		}
-		return totals, nil
+		mergeAliasedAccountHistoryTotals(totals, apiKeyAliases)
+		partial, err := s.foldLineageHistoryTotals(ctx, totals, core, snapshot.Prices, lineageAliases, includeLegacy, latestID <= checkpoint.LastEventID)
+		if err == nil {
+			var allowedLegacy map[string]string
+			if includeLegacy {
+				allowedLegacy = legacyAliases
+			}
+			err = s.foldHistoryEvidenceTotals(ctx, totals, snapshot.Prices, targetKeys, scopes, allowedLegacy, apiKeyAliases)
+		}
+		return totals, partial, err
 	}
-	totals, err := loadTotals(keys)
+	totals, partial, err := loadTotals(keys, true)
 	if err != nil {
 		return AccountHistoryResponse{}, err
 	}
-	mergeAliasedAccountHistoryTotals(totals, legacyAliases)
-	mergeAliasedAccountHistoryTotals(totals, apiKeyAliases)
-	if len(legacyAliases) > 0 {
+	if len(keys) > len(stableKeys) || len(legacyAliases) > 0 {
 		fencedLatestID, fenceErr := s.store.LatestUsageEventID(ctx)
 		if fenceErr != nil {
 			return AccountHistoryResponse{}, fenceErr
@@ -2136,12 +2230,10 @@ func (s *Service) accountHistory(ctx context.Context, req AccountHistoryRequest)
 			// conflicting legacy bucket from the old snapshot; stable events are
 			// still safe and the next refresh will pick up the new tail.
 			latestID = fencedLatestID
-			legacyAliases = nil
-			totals, err = loadTotals(stableKeys)
+			totals, partial, err = loadTotals(stableKeys, false)
 			if err != nil {
 				return AccountHistoryResponse{}, err
 			}
-			mergeAliasedAccountHistoryTotals(totals, apiKeyAliases)
 		}
 	}
 	recentRequests, err := s.store.RecentAccountRequests(
@@ -2191,6 +2283,12 @@ func (s *Service) accountHistory(ctx context.Context, req AccountHistoryRequest)
 	items := make([]AccountHistoryItem, 0, len(req.Accounts))
 	for index := range req.Accounts {
 		key := targetKeys[index]
+		syncStatus := func(matched bool) string {
+			if partial[key] {
+				return "partial"
+			}
+			return accountHistorySyncStatus(matched, pending)
+		}
 		targetRecentRequests := recentRequestsByTargetIndex[index]
 		var latestRequest *AccountLatestRequest
 		if len(targetRecentRequests) > 0 {
@@ -2218,7 +2316,7 @@ func (s *Service) accountHistory(ctx context.Context, req AccountHistoryRequest)
 				LatestRequest:  latestRequest,
 				RecentRequests: targetRecentRequests,
 				RecentBuckets:  targetRecentBuckets,
-				SyncStatus:     accountHistorySyncStatus(false, pending),
+				SyncStatus:     syncStatus(false),
 			})
 			continue
 		}
@@ -2245,7 +2343,7 @@ func (s *Service) accountHistory(ctx context.Context, req AccountHistoryRequest)
 			LatestRequest:  latestRequest,
 			RecentRequests: targetRecentRequests,
 			RecentBuckets:  targetRecentBuckets,
-			SyncStatus:     accountHistorySyncStatus(true, pending),
+			SyncStatus:     syncStatus(true),
 		})
 	}
 
@@ -2279,6 +2377,9 @@ func (s *Service) accountWindowUsage(ctx context.Context, req AccountWindowUsage
 		return AccountWindowUsageResponse{}, fmt.Errorf("windows must be less than or equal to %d", maxAccountWindowUsageItems)
 	}
 
+	// Normalize request-local targets without mutating the caller's slice.
+	req.Windows = append([]AccountWindowUsageTarget(nil), req.Windows...)
+	scopeTargets := make([]credentiallineage.ScopeTarget, len(req.Windows))
 	queries := make([]store.AccountWindowUsageQuery, 0, len(req.Windows))
 	for index := range req.Windows {
 		window := &req.Windows[index]
@@ -2336,6 +2437,48 @@ func (s *Service) accountWindowUsage(ctx context.Context, req AccountWindowUsage
 			Source:                window.Source,
 			AuthIndex:             window.AuthIndex,
 		})
+		scopeTargets[index] = lineageTarget(usageidentity.Fields{
+			AuthProviderSnapshot: window.AuthProviderSnapshot, AuthIndex: window.AuthIndex,
+			AccountSnapshot: window.AccountSnapshot, AuthAccountIDSnapshot: window.AuthAccountIDSnapshot,
+			AuthProjectIDSnapshot: window.AuthProjectIDSnapshot,
+		}, window.AuthFileSnapshot)
+	}
+	scopes, err := s.resolveAccountLineageScopes(ctx, scopeTargets)
+	if err != nil {
+		return AccountWindowUsageResponse{}, err
+	}
+	for index, scope := range scopes {
+		canonical := queries[index]
+		if len(scope.Ancestors) == 0 {
+			continue
+		}
+		for _, anc := range scope.Ancestors {
+			fromMS, toMS, intersects := anc.IntersectsRange(canonical.FromMS, canonical.ToMS)
+			if !intersects {
+				continue
+			}
+			if anc.ExactProvider != "" {
+				if scope.Ambiguous {
+					continue
+				}
+				loc := historyEvidenceScope(anc)
+				queries = append(queries, store.AccountWindowUsageQuery{RequestIndex: index, FromMS: fromMS, ToMS: toMS, HistoryScope: &loc})
+				continue
+			}
+			key, valid := anc.AccountKey()
+			if !valid {
+				continue
+			}
+			// Keep every clipped locator until the read snapshot resolves legacy
+			// ownership and coalesces intervals by the resulting account keys.
+			fields := anc.IdentityFields()
+			queries = append(queries, store.AccountWindowUsageQuery{
+				RequestIndex: index, FromMS: fromMS, ToMS: toMS, AccountKey: key, Lineage: true,
+				AuthFileSnapshot: fields.AuthFileSnapshot, AuthIndex: fields.AuthIndex,
+				AuthProviderSnapshot: fields.AuthProviderSnapshot, AuthAccountIDSnapshot: fields.AuthAccountIDSnapshot,
+				AuthProjectIDSnapshot: fields.AuthProjectIDSnapshot, AccountSnapshot: fields.AccountSnapshot,
+			})
+		}
 	}
 
 	stats, available := s.monitoringReader.AccountWindowStats(ctx, queries)
@@ -2351,6 +2494,8 @@ func (s *Service) accountWindowUsage(ctx context.Context, req AccountWindowUsage
 		return AccountWindowUsageResponse{}, err
 	}
 
+	incomplete := s.accountWindowCoverage(ctx, req.Windows, available, queries)
+
 	totals, scopeResults := buildScopedAccountWindowUsageTotals(stats, req.Windows, prices)
 	items := make([]AccountWindowUsageItem, 0, len(req.Windows))
 	for index, window := range req.Windows {
@@ -2361,8 +2506,9 @@ func (s *Service) accountWindowUsage(ctx context.Context, req AccountWindowUsage
 				WindowKey: window.WindowKey, ProviderWindowID: window.ProviderWindowID,
 				Period: window.Period, FromMS: window.FromMS, ToMS: window.ToMS,
 				Matched: false, SyncStatus: "empty",
-				ScopeMatchStatus:  scopeResults[index].status,
-				UnmatchedRequests: scopeResults[index].unmatchedRequests,
+				ScopeMatchStatus:   scopeResults[index].status,
+				CoverageIncomplete: incomplete[index],
+				UnmatchedRequests:  scopeResults[index].unmatchedRequests,
 			})
 			continue
 		}
@@ -2372,24 +2518,25 @@ func (s *Service) accountWindowUsage(ctx context.Context, req AccountWindowUsage
 			successRate = &value
 		}
 		items = append(items, AccountWindowUsageItem{
-			RequestKey:        window.RequestKey,
-			RowKey:            window.RowKey,
-			WindowKey:         window.WindowKey,
-			ProviderWindowID:  window.ProviderWindowID,
-			Period:            window.Period,
-			FromMS:            window.FromMS,
-			ToMS:              window.ToMS,
-			Matched:           true,
-			TotalRequests:     total.requests,
-			SuccessCalls:      total.successCalls,
-			FailureCalls:      total.failureCalls,
-			TotalTokens:       total.totalTokens,
-			TotalCost:         total.cost,
-			SuccessRate:       successRate,
-			LastSeenMS:        nullableMSPointer(total.lastSeenMS),
-			SyncStatus:        "ready",
-			ScopeMatchStatus:  scopeResults[index].status,
-			UnmatchedRequests: scopeResults[index].unmatchedRequests,
+			RequestKey:         window.RequestKey,
+			RowKey:             window.RowKey,
+			WindowKey:          window.WindowKey,
+			ProviderWindowID:   window.ProviderWindowID,
+			Period:             window.Period,
+			FromMS:             window.FromMS,
+			ToMS:               window.ToMS,
+			Matched:            true,
+			TotalRequests:      total.requests,
+			SuccessCalls:       total.successCalls,
+			FailureCalls:       total.failureCalls,
+			TotalTokens:        total.totalTokens,
+			TotalCost:          total.cost,
+			SuccessRate:        successRate,
+			LastSeenMS:         nullableMSPointer(total.lastSeenMS),
+			SyncStatus:         "ready",
+			ScopeMatchStatus:   scopeResults[index].status,
+			CoverageIncomplete: incomplete[index],
+			UnmatchedRequests:  scopeResults[index].unmatchedRequests,
 		})
 	}
 
@@ -2397,6 +2544,98 @@ func (s *Service) accountWindowUsage(ctx context.Context, req AccountWindowUsage
 		GeneratedAtMS: time.Now().UnixMilli(),
 		Items:         items,
 	}, nil
+}
+
+// The union, upgrade marks and any interior probes must see one archive snapshot.
+func (s *Service) accountWindowCoverage(ctx context.Context, windows []AccountWindowUsageTarget, projected bool, queries []store.AccountWindowUsageQuery) []bool {
+	fromMS, toMS := windows[0].FromMS, windows[0].ToMS
+	for i := 1; i < len(windows); i++ {
+		fromMS = min(fromMS, windows[i].FromMS)
+		toMS = max(toMS, windows[i].ToMS)
+	}
+	tx, err := s.store.SQLDB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return allWindowsIncomplete(len(windows))
+	}
+	defer func() { _ = tx.Rollback() }()
+	archives := s.store.UsageArchives
+	coverage, err := archives.RawCoverageBoundsTx(ctx, tx, fromMS, toMS)
+	if err != nil {
+		return allWindowsIncomplete(len(windows))
+	}
+	incomplete := accountWindowCoverageIncomplete(windows, coverage, projected, queries, func(from, to int64) (bool, error) {
+		return archives.HasDeletedRawTx(ctx, tx, from, to)
+	})
+	if err := tx.Commit(); err != nil {
+		return allWindowsIncomplete(len(windows))
+	}
+	return incomplete
+}
+
+func allWindowsIncomplete(n int) []bool {
+	flags := make([]bool, n)
+	for i := range flags {
+		flags[i] = true
+	}
+	return flags
+}
+
+func accountWindowCoverageIncomplete(windows []AccountWindowUsageTarget, coverage store.UsageArchiveRawCoverage, projected bool, queries []store.AccountWindowUsageQuery, hasDeleted func(int64, int64) (bool, error)) []bool {
+	incomplete := make([]bool, len(windows))
+	for _, day := range coverage.IncompleteDays {
+		start, err := time.Parse("2006-01-02", day.Day)
+		if err != nil {
+			return allWindowsIncomplete(len(windows))
+		}
+		from, to := start.UnixMilli(), start.AddDate(0, 0, 1).UnixMilli()
+		for i := range windows {
+			if windows[i].FromMS < to && windows[i].ToMS > from {
+				incomplete[i] = true
+			}
+		}
+	}
+	if coverage.RawDeletedEventCount == 0 {
+		return incomplete
+	}
+
+	// Both extrema are actual deletions. Only a half-open range strictly
+	// between them needs a lookup; deletion evidence is global, not per account.
+	first, last := coverage.MinDeletedTimestampMS, coverage.MaxDeletedTimestampMS
+	if first <= 0 || last < first {
+		return allWindowsIncomplete(len(windows))
+	}
+	checked := make(map[[2]int64]bool)
+	check := func(index int, from, to int64) {
+		if incomplete[index] || to <= first || from > last {
+			return
+		}
+		if from <= first || to > last {
+			incomplete[index] = true
+			return
+		}
+		key := [2]int64{from, to}
+		missing, ok := checked[key]
+		if !ok {
+			deleted, err := hasDeleted(from, to)
+			missing = err != nil || deleted
+			checked[key] = missing
+		}
+		incomplete[index] = missing
+	}
+	if projected {
+		// History-only slices still read raw events even with a projection.
+		for i := range queries {
+			q := &queries[i]
+			if q.HistoryScope != nil {
+				check(q.RequestIndex, q.FromMS, q.ToMS)
+			}
+		}
+	} else {
+		for i := range windows {
+			check(i, windows[i].FromMS, windows[i].ToMS)
+		}
+	}
+	return incomplete
 }
 
 func (s *Service) HeaderSnapshots(ctx context.Context, req HeaderSnapshotsRequest) (HeaderSnapshotsResponse, error) {
@@ -2416,13 +2655,13 @@ func (s *Service) HeaderSnapshots(ctx context.Context, req HeaderSnapshotsReques
 	}
 	nowMS := time.Now().UnixMilli()
 	fromMS := nowMS - int64(days)*24*60*60*1000
-	items, available := s.monitoringReader.HeaderSnapshots(ctx, fromMS, limit)
-	if !available {
-		var err error
-		items, err = s.store.LatestHeaderSnapshots(ctx, fromMS, limit)
-		if err != nil {
-			return HeaderSnapshotsResponse{}, err
-		}
+	graph, err := s.store.LoadActiveCredentialLineageGraph(ctx)
+	if err != nil {
+		return HeaderSnapshotsResponse{}, err
+	}
+	items, err := s.lineageHeaderSnapshots(ctx, graph, fromMS, limit)
+	if err != nil {
+		return HeaderSnapshotsResponse{}, err
 	}
 	return HeaderSnapshotsResponse{
 		GeneratedAtMS: nowMS,
@@ -2456,6 +2695,8 @@ func buildFilter(req Request) store.AnalyticsFilter {
 		HeaderErrorCodes: req.Filters.HeaderErrorCodes,
 		HeaderQuotaPlans: req.Filters.HeaderQuotaPlans,
 		HeaderTraceIDs:   req.Filters.HeaderTraceIDs,
+		ClientCategories: mergeFilterValue(req.Filters.ClientCategory, req.Filters.ClientCategories),
+		FailCodes:        mergeFilterValue(req.Filters.FailCode, req.Filters.FailCodes),
 		IncludeFailed:    includeFailed,
 		FailedOnly:       req.Filters.FailedOnly,
 		MinLatencyMS:     req.Filters.MinLatencyMS,
@@ -2463,8 +2704,19 @@ func buildFilter(req Request) store.AnalyticsFilter {
 	}
 }
 
+func mergeFilterValue(single string, many []string) []string {
+	trimmed := strings.TrimSpace(single)
+	if trimmed == "" {
+		return many
+	}
+	out := make([]string, 0, len(many)+1)
+	out = append(out, trimmed)
+	out = append(out, many...)
+	return out
+}
+
 func analyticsHourlyRollupEligible(filter store.AnalyticsFilter) bool {
-	return usagehourly.SupportsAnalyticsFilter(filter)
+	return len(filter.CredentialScopes) == 0 && usagehourly.SupportsAnalyticsFilter(filter)
 }
 
 type filterOptionStats struct {
@@ -2562,6 +2814,7 @@ func filterOptionsMatchMainScope(filter store.AnalyticsFilter) bool {
 		len(filter.CredentialIDs) == 0 &&
 		len(filter.AuthFiles) == 0 &&
 		len(filter.AuthIndices) == 0 &&
+		len(filter.CredentialScopes) == 0 &&
 		len(filter.APIKeyHashes) == 0 &&
 		len(filter.SourceHashes) == 0 &&
 		len(filter.ProjectIDs) == 0 &&
@@ -2570,6 +2823,8 @@ func filterOptionsMatchMainScope(filter store.AnalyticsFilter) bool {
 		len(filter.HeaderErrorCodes) == 0 &&
 		len(filter.HeaderQuotaPlans) == 0 &&
 		len(filter.HeaderTraceIDs) == 0 &&
+		len(filter.ClientCategories) == 0 &&
+		len(filter.FailCodes) == 0 &&
 		filter.IncludeFailed &&
 		!filter.FailedOnly &&
 		filter.MinLatencyMS == 0 &&
@@ -3106,6 +3361,7 @@ func filterOptionsBaseFilter(filter store.AnalyticsFilter) store.AnalyticsFilter
 	optionFilter.CredentialIDs = nil
 	optionFilter.AuthFiles = nil
 	optionFilter.AuthIndices = nil
+	optionFilter.CredentialScopes = nil
 	optionFilter.APIKeyHashes = nil
 	optionFilter.SourceHashes = nil
 	optionFilter.ProjectIDs = nil
@@ -3114,6 +3370,8 @@ func filterOptionsBaseFilter(filter store.AnalyticsFilter) store.AnalyticsFilter
 	optionFilter.HeaderErrorCodes = nil
 	optionFilter.HeaderQuotaPlans = nil
 	optionFilter.HeaderTraceIDs = nil
+	optionFilter.ClientCategories = nil
+	optionFilter.FailCodes = nil
 	optionFilter.IncludeFailed = true
 	optionFilter.FailedOnly = false
 	optionFilter.MinLatencyMS = 0
@@ -4670,7 +4928,8 @@ func buildEvents(page store.EventsPage, totalCount int64) *EventsResponse {
 			Path:                   item.Path,
 			ClientIP:               item.ClientIP,
 			XForwardedFor:          item.XForwardedFor,
-			UserAgent:              item.UserAgent,
+			UserAgent:              usage.RedactUserAgentForOutput(item.UserAgent),
+			ClientCategory:         item.ClientCategory,
 			AuthType:               item.AuthType,
 			AuthIndex:              item.AuthIndex,
 			Source:                 item.Source,
@@ -4697,6 +4956,7 @@ func buildEvents(page store.EventsPage, totalCount int64) *EventsResponse {
 			Failed:                 item.Failed,
 			FailStatusCode:         nullableInt(item.FailStatusCode.Valid, item.FailStatusCode.Int64),
 			FailSummary:            item.FailSummary,
+			FailCode:               item.FailCode,
 			ResponseMetadata:       item.ResponseMetadata,
 			HeaderQuotaRecoverAtMS: nullableInt(item.HeaderQuotaRecoverAtMS.Valid, item.HeaderQuotaRecoverAtMS.Int64),
 			HeaderQuotaUsedPercent: nullableFloat(item.HeaderQuotaUsedPercent.Valid, item.HeaderQuotaUsedPercent.Float64),
@@ -4980,26 +5240,27 @@ func mergeAliasedAccountHistoryTotals(totals map[string]*accountHistoryTotal, al
 		if legacy == nil {
 			continue
 		}
-		primary := totals[primaryKey]
-		if primary == nil {
-			totals[primaryKey] = legacy
-			delete(totals, legacyKey)
-			continue
-		}
-		primary.requests += legacy.requests
-		primary.successCalls += legacy.successCalls
-		primary.failureCalls += legacy.failureCalls
-		primary.totalTokens += legacy.totalTokens
-		primary.cost += legacy.cost
-		primary.costAvailable = primary.costAvailable && legacy.costAvailable
-		if primary.firstSeenMS == 0 || (legacy.firstSeenMS > 0 && legacy.firstSeenMS < primary.firstSeenMS) {
-			primary.firstSeenMS = legacy.firstSeenMS
-		}
-		if legacy.lastSeenMS > primary.lastSeenMS {
-			primary.lastSeenMS = legacy.lastSeenMS
-		}
+		mergeAccountHistoryTotal(totals, primaryKey, legacy)
 		delete(totals, legacyKey)
 	}
+}
+
+func mergeAccountHistoryTotal(totals map[string]*accountHistoryTotal, key string, addition *accountHistoryTotal) {
+	primary := totals[key]
+	if primary == nil {
+		totals[key] = addition
+		return
+	}
+	primary.requests += addition.requests
+	primary.successCalls += addition.successCalls
+	primary.failureCalls += addition.failureCalls
+	primary.totalTokens += addition.totalTokens
+	primary.cost += addition.cost
+	primary.costAvailable = primary.costAvailable && addition.costAvailable
+	if primary.firstSeenMS == 0 || (addition.firstSeenMS > 0 && addition.firstSeenMS < primary.firstSeenMS) {
+		primary.firstSeenMS = addition.firstSeenMS
+	}
+	primary.lastSeenMS = max(primary.lastSeenMS, addition.lastSeenMS)
 }
 
 func accountHistoryCostPointer(total *accountHistoryTotal) *float64 {
@@ -5273,6 +5534,9 @@ func buildAccountWindowUsageTotals(rows []store.AccountWindowModelStat, prices m
 			},
 			prices,
 		)
+		if total.firstSeenMS == 0 || (row.FirstSeenMS > 0 && row.FirstSeenMS < total.firstSeenMS) {
+			total.firstSeenMS = row.FirstSeenMS
+		}
 		if row.LastSeenMS > total.lastSeenMS {
 			total.lastSeenMS = row.LastSeenMS
 		}

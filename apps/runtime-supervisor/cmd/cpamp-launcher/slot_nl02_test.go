@@ -173,7 +173,7 @@ func TestArbitrateColdStartProtectsUnfinishedTrialUnderBaseGteSlot(t *testing.T)
 				t.Fatalf("expected error to name trial_id %s, got: %s", tc.trialID, errMsg)
 			}
 			if tc.withSnap {
-				wantCmd := formatRestorePreMigrateCommand(fx.SnapshotDir)
+				wantCmd := slotRecoveryUsage
 				if !strings.Contains(errMsg, wantCmd) {
 					t.Fatalf("expected error to include restore guidance %q, got: %s", wantCmd, errMsg)
 				}
@@ -268,18 +268,19 @@ func TestArbitrateColdStartProtectsRecoveryRequiredWhenBaseReplaced(t *testing.T
 
 			var logBuf bytes.Buffer
 			plan, err := ArbitrateColdStart(ColdStartArbitrationInput{
-				Base:        fx.BaseInfo,
-				Store:       fx.Store,
-				DataDir:     fx.DataDir,
-				SelfExePath: fx.BaseLauncher,
-				Args:        []string{fx.BaseLauncher, "--mode=native", "--home=" + fx.InstallRoot},
-				LogOut:      &logBuf,
+				Base:          fx.BaseInfo,
+				Store:         fx.Store,
+				DataDir:       fx.DataDir,
+				SelfExePath:   fx.BaseLauncher,
+				Args:          []string{fx.BaseLauncher, "--mode=native", "--home=" + fx.InstallRoot},
+				LogOut:        &logBuf,
+				RecoveryCheck: func(SlotState) error { return nil },
 			})
 			if err == nil || plan != nil {
 				t.Fatalf("expected fail-closed error for recovery_required with replaced base, got plan=%+v err=%v", plan, err)
 			}
 			errMsg := err.Error()
-			wantRestoreCmd := formatRestorePreMigrateCommand(fx.SnapshotDir)
+			wantRestoreCmd := slotRecoveryUsage
 			for _, want := range append(tc.wantErrSubstrings, wantRestoreCmd) {
 				if !strings.Contains(errMsg, want) {
 					t.Fatalf("expected error to contain %q, got: %s", want, errMsg)
@@ -362,13 +363,14 @@ func TestArbitrateColdStartRecoveryRequiredWithPreviousSlotSucceedsThenAdoptsBas
 	// writes rolled_back (ActiveSlot = v2.0.0-beta.2), and transitions to prevLauncher.
 	var logBuf1 bytes.Buffer
 	plan1, err := ArbitrateColdStart(ColdStartArbitrationInput{
-		Base:        baseInfo,
-		Store:       store,
-		DataDir:     fx.DataDir,
-		ManagerUID:  os.Geteuid(),
-		SelfExePath: baseInfo.LauncherExecutable,
-		Args:        []string{baseInfo.LauncherExecutable, "--mode=native", "--home=" + fx.HomeDir},
-		LogOut:      &logBuf1,
+		Base:          baseInfo,
+		Store:         store,
+		DataDir:       fx.DataDir,
+		ManagerUID:    os.Geteuid(),
+		SelfExePath:   baseInfo.LauncherExecutable,
+		Args:          []string{baseInfo.LauncherExecutable, "--mode=native", "--home=" + fx.HomeDir},
+		LogOut:        &logBuf1,
+		RecoveryCheck: func(SlotState) error { return nil },
 	})
 	if err != nil {
 		t.Fatalf("pass 1 ArbitrateColdStart failed: %v (log=%s)", err, logBuf1.String())
@@ -483,13 +485,14 @@ func TestArbitrateColdStartRecoveryRequiredWithPreviousSlotInvalidSnapshotFailsC
 
 	var logBuf bytes.Buffer
 	plan, err := ArbitrateColdStart(ColdStartArbitrationInput{
-		Base:        baseInfo,
-		Store:       store,
-		DataDir:     fx.DataDir,
-		ManagerUID:  os.Geteuid(),
-		SelfExePath: baseInfo.LauncherExecutable,
-		Args:        []string{baseInfo.LauncherExecutable, "--mode=native", "--home=" + fx.HomeDir},
-		LogOut:      &logBuf,
+		Base:          baseInfo,
+		Store:         store,
+		DataDir:       fx.DataDir,
+		ManagerUID:    os.Geteuid(),
+		SelfExePath:   baseInfo.LauncherExecutable,
+		Args:          []string{baseInfo.LauncherExecutable, "--mode=native", "--home=" + fx.HomeDir},
+		LogOut:        &logBuf,
+		RecoveryCheck: func(SlotState) error { return nil },
 	})
 	if err == nil || plan != nil {
 		t.Fatalf("expected fail-closed error for invalid snapshot under recovery_required, got plan=%+v err=%v", plan, err)
@@ -587,18 +590,19 @@ func TestArbitrateColdStartProtectsTrialRollbackWhenBaseReplaced(t *testing.T) {
 
 			var logBuf bytes.Buffer
 			plan, err := ArbitrateColdStart(ColdStartArbitrationInput{
-				Base:        baseInfo,
-				Store:       store,
-				DataDir:     fx.DataDir,
-				ManagerUID:  os.Geteuid(),
-				SelfExePath: baseInfo.LauncherExecutable,
-				Args:        []string{baseInfo.LauncherExecutable, "--mode=native", "--home=" + fx.HomeDir},
-				LogOut:      &logBuf,
+				Base:          baseInfo,
+				Store:         store,
+				DataDir:       fx.DataDir,
+				ManagerUID:    os.Geteuid(),
+				SelfExePath:   baseInfo.LauncherExecutable,
+				Args:          []string{baseInfo.LauncherExecutable, "--mode=native", "--home=" + fx.HomeDir},
+				LogOut:        &logBuf,
+				RecoveryCheck: func(SlotState) error { return nil },
 			})
 			if err == nil || plan != nil {
 				t.Fatalf("expected fail-closed error when trial rollback targets replaced base, got plan=%+v err=%v", plan, err)
 			}
-			wantRestore := formatRestorePreMigrateCommand(snapDir)
+			wantRestore := slotRecoveryUsage
 			for _, want := range append(tc.wantSubstrings, wantRestore) {
 				if !strings.Contains(err.Error(), want) {
 					t.Fatalf("expected error to contain %q, got: %v", want, err)
@@ -1000,7 +1004,7 @@ func TestExecuteTrialRollbackEnforcesBaseCompatibilityOnFirstBoot(t *testing.T) 
 					t.Fatalf("expected error to contain %q, got: %s", sub, err.Error())
 				}
 			}
-			wantCmd := formatRestorePreMigrateCommand(fx.SnapshotDir)
+			wantCmd := slotRecoveryUsage
 			if !strings.Contains(err.Error(), wantCmd) {
 				t.Fatalf("expected error to contain recovery command %q, got: %s", wantCmd, err.Error())
 			}
@@ -1048,7 +1052,7 @@ func replaceEnvVarForTest(env []string, key, value string) []string {
 	return out
 }
 
-func TestSupervisorPostRenameCommitFailureWithReplacedBasePersistsRecoveryRequired(t *testing.T) {
+func TestSupervisorCommitDecisionSurvivesSyncFailureWithReplacedBase(t *testing.T) {
 	cases := []struct {
 		name                string
 		baseVersion         string
@@ -1090,7 +1094,7 @@ func TestSupervisorPostRenameCommitFailureWithReplacedBasePersistsRecoveryRequir
 
 			const wantAttempt = "attempt-post-rename-replaced-base"
 			if err := store.WriteSlotState(SlotState{
-				SchemaVersion:            1,
+				SchemaVersion:            2,
 				State:                    SlotStateTrial,
 				ActiveSlot:               tc.activeSlot,
 				PreviousSlot:             "",
@@ -1111,7 +1115,7 @@ func TestSupervisorPostRenameCommitFailureWithReplacedBasePersistsRecoveryRequir
 			store.afterRenameSyncHook = func() error {
 				if failedOnce.CompareAndSwap(false, true) {
 					onDisk, exists, rErr := store.ReadSlotStateIfExists()
-					if rErr == nil && exists && onDisk.State == SlotStateCommitted && onDisk.SnapshotDir == "" {
+					if rErr == nil && exists && onDisk.State == SlotStateDecided && onDisk.Outcome == slotOutcomeCommit && onDisk.SnapshotDir == "" {
 						sawRenamedEmptySnapshot.Store(true)
 					}
 					return errors.New("simulated cpamp directory fsync EIO after rename")
@@ -1134,25 +1138,24 @@ func TestSupervisorPostRenameCommitFailureWithReplacedBasePersistsRecoveryRequir
 			defer cancel()
 			tr, err := RunSupervisorWithSlotTransition(ctx, cfg)
 			if err == nil || tr != nil {
-				t.Fatalf("expected fail-closed recovery_required error on post-rename commit failure with replaced base, got tr=%+v err=%v\nlogs:\n%s", tr, err, logs.String())
+				t.Fatalf("expected fail-closed error on decision sync failure with replaced base, got tr=%+v err=%v\nlogs:\n%s", tr, err, logs.String())
 			}
 			if !sawRenamedEmptySnapshot.Load() {
-				t.Fatal("expected afterRenameSyncHook to observe renamed committed slot-state with empty SnapshotDir")
+				t.Fatal("expected sync hook to observe renamed decision with no replay data")
 			}
 
-			// 1. Verify slot-state.json is durably persisted as recovery_required (NOT committed!)
-			// with original SnapshotDir and BaseVersionAtSwitch preserved.
+			// The decision preserves the commit projection and contains no replay data.
 			finalSt, exists, readErr := store.ReadSlotStateIfExists()
 			if readErr != nil || !exists {
 				t.Fatalf("read final slot-state: exists=%v err=%v", exists, readErr)
 			}
-			if finalSt.State != SlotStateRecoveryRequired ||
+			if finalSt.SchemaVersion != 2 || finalSt.State != SlotStateDecided || finalSt.Outcome != slotOutcomeCommit ||
 				finalSt.ActiveSlot != tc.activeSlot ||
-				finalSt.SnapshotDir != snapDir ||
+				finalSt.SnapshotDir != "" ||
 				finalSt.BaseVersionAtSwitch != tc.baseVersionAtSwitch ||
-				finalSt.LastFailureCode != FailureCodeRollbackTargetInvalid ||
+				finalSt.LastFailureCode != "" ||
 				finalSt.LastAttemptID != wantAttempt {
-				t.Fatalf("expected durable recovery_required preserving snapshot and base_version_at_switch, got %+v", finalSt)
+				t.Fatalf("expected commit decision preserving original base version and attempt, got %+v", finalSt)
 			}
 
 			// 2. Verify Manager DB and key were NOT restored against the wrong Base.
@@ -1163,8 +1166,7 @@ func TestSupervisorPostRenameCommitFailureWithReplacedBasePersistsRecoveryRequir
 				t.Fatalf("expected secret.bin untouched (not restored onto replaced base), got %q err=%v", string(gotKey), err)
 			}
 
-			// 3. Second cold-start arbitration against that persisted state must fail closed
-			// with restore-pre-migrate guidance without resetting or pruning!
+			// Restart must re-persist the same decision before publishing the terminal.
 			baseInfo, err := ResolveBaseInstallation(
 				LauncherCLIOptions{Mode: LauncherModeNative, HomeDir: fx.HomeDir},
 				os.Geteuid(),
@@ -1175,24 +1177,21 @@ func TestSupervisorPostRenameCommitFailureWithReplacedBasePersistsRecoveryRequir
 			}
 			var arbLog bytes.Buffer
 			plan, arbErr := ArbitrateColdStart(ColdStartArbitrationInput{
-				Base:        baseInfo,
-				Store:       store,
-				DataDir:     fx.DataDir,
-				ManagerUID:  os.Geteuid(),
-				SelfExePath: baseInfo.LauncherExecutable,
-				Args:        []string{baseInfo.LauncherExecutable, "--mode=native", "--home=" + fx.HomeDir},
-				LogOut:      &arbLog,
+				Base:          baseInfo,
+				Store:         store,
+				DataDir:       fx.DataDir,
+				ManagerUID:    os.Geteuid(),
+				SelfExePath:   baseInfo.LauncherExecutable,
+				Args:          []string{baseInfo.LauncherExecutable, "--mode=native", "--home=" + fx.HomeDir},
+				LogOut:        &arbLog,
+				RecoveryCheck: func(SlotState) error { return nil },
 			})
-			if arbErr == nil || plan != nil {
-				t.Fatalf("expected second ArbitrateColdStart to fail closed on recovery_required, got plan=%+v err=%v", plan, arbErr)
-			}
-			wantRestoreCmd := formatRestorePreMigrateCommand(snapDir)
-			if !strings.Contains(arbErr.Error(), wantRestoreCmd) {
-				t.Fatalf("expected second cold-start error to include %q, got: %s", wantRestoreCmd, arbErr.Error())
+			if arbErr != nil || plan == nil || plan.ExecTarget == nil || plan.ActiveSlot != tc.activeSlot || plan.TrialHold {
+				t.Fatalf("expected cold start to finish commit and exec the verified slot, got plan=%+v err=%v", plan, arbErr)
 			}
 			afterSt, exists, readErr := store.ReadSlotStateIfExists()
-			if readErr != nil || !exists || afterSt.State != SlotStateRecoveryRequired || afterSt.SnapshotDir != snapDir {
-				t.Fatalf("expected recovery_required preserved after second cold-start refusal, got exists=%v state=%+v err=%v", exists, afterSt, readErr)
+			if readErr != nil || !exists || afterSt.SchemaVersion != 1 || afterSt.State != SlotStateCommitted || afterSt.Outcome != "" || afterSt.LastAttemptID != wantAttempt {
+				t.Fatalf("expected published commit, got exists=%v state=%+v err=%v", exists, afterSt, readErr)
 			}
 			remainingSlots, listErr := store.ListStagedSlots()
 			if listErr != nil {
@@ -1227,7 +1226,7 @@ func TestSupervisorPreReleaseChildFailureWithReplacedBasePreservesTrial(t *testi
 	}
 
 	if err := store.WriteSlotState(SlotState{
-		SchemaVersion:            1,
+		SchemaVersion:            2,
 		State:                    SlotStateTrial,
 		ActiveSlot:               activeSlot,
 		PreviousSlot:             "",

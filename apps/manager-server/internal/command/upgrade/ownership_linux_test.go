@@ -472,3 +472,57 @@ func canonicalTestRoot(t *testing.T) string {
 	}
 	return resolved
 }
+
+func TestCPAImportOwnershipGuardIgnoresOptionalInventory(t *testing.T) {
+	setOwnershipGuardUID(t, func() int { return 0 })
+	setManagerIdentityEnv(t, "10002", "10002")
+	for _, kind := range []string{"symlink", "directory", "hard link"} {
+		t.Run(kind, func(t *testing.T) {
+			root := canonicalTestRoot(t)
+			db := filepath.Join(root, upgradeservice.SourceDatabaseName)
+			if err := os.WriteFile(db, []byte("fixture"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// Root's guard has to arm for these stores, rather than returning early.
+			if os.Geteuid() == 0 {
+				if err := os.Chown(db, 10002, 10002); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chown(root, 10002, 10002); err != nil {
+					t.Fatal(err)
+				}
+			}
+			decoy := filepath.Join(t.TempDir(), "decoy.json")
+			if err := os.WriteFile(decoy, []byte("untouched"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(root, "upgrade-source-inventory.json")
+			var err error
+			switch kind {
+			case "symlink":
+				err = os.Symlink(decoy, path)
+			case "directory":
+				err = os.Mkdir(path, 0o700)
+			case "hard link":
+				err = os.Link(decoy, path)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			guard, err := preserveTargetOwnershipOnExit(root)
+			if err != nil {
+				t.Fatalf("optional capture prevented arming cpa-import ownership repair: %v", err)
+			}
+			if os.Geteuid() == 0 {
+				beforeUID, beforeGID, _ := statOwnership(t, path)
+				if err := guard(); err != nil {
+					t.Fatal(err)
+				}
+				afterUID, afterGID, _ := statOwnership(t, path)
+				if beforeUID != afterUID || beforeGID != afterGID {
+					t.Fatal("repair changed optional inventory ownership")
+				}
+			}
+		})
+	}
+}

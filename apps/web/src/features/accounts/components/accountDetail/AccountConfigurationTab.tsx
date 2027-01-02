@@ -4,7 +4,6 @@ import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { SegmentedTabs } from '@/components/ui/SegmentedTabs';
 import { Select } from '@/components/ui/Select';
-import { SelectionCheckbox } from '@/components/ui/SelectionCheckbox';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
 import { CoolingPolicySelect } from '@/components/providers/CoolingPolicySelect';
 import {
@@ -23,11 +22,13 @@ import {
   IconCode,
   IconCopy,
   IconModelCluster,
+  IconPlus,
   IconRefreshCw,
   IconSatellite,
   IconScrollText,
   IconShield,
   IconSlidersHorizontal,
+  IconX,
 } from '@/components/ui/icons';
 import type { AccountRow } from '@/features/accounts/model/accountRows';
 import { getAccountModelExclusionPriority } from '@/features/accounts/model/accountModelRules';
@@ -69,6 +70,31 @@ function ModelAliasEditor({
   const { t } = useTranslation();
   return (
     <>
+      <div className={styles.configurationModelAliasHeader}>
+        <div className={styles.configurationModelAliasHeaderText}>
+          <div className={styles.configurationModelAliasTitleRow}>
+            <h4 className={styles.configurationModelAliasTitle}>
+              {t('auth_files.model_aliases_label')}
+            </h4>
+            {entries.length > 0 ? (
+              <span className={styles.configurationModelAliasCount}>
+                {t('oauth_model_alias.model_count', { count: entries.length })}
+              </span>
+            ) : null}
+          </div>
+          <div className="hint">{t('accounts.config_model_aliases_hint')}</div>
+        </div>
+        <Button
+          variant="secondary"
+          size="sm"
+          onClick={onAdd}
+          disabled={disabled}
+          aria-label={t('accounts.config_model_alias_add')}
+        >
+          <IconPlus size={14} />
+          {t('accounts.config_model_alias_add')}
+        </Button>
+      </div>
       {entries.length > 0 ? (
         <div className={styles.configurationModelAliasList}>
           {entries.map((entry, index) => (
@@ -77,23 +103,42 @@ function ModelAliasEditor({
               className={styles.configurationModelAliasRow}
               data-model-alias-row={index}
             >
-              <div className={styles.configurationModelAliasInputs}>
+              <div className={styles.configurationModelAliasCore}>
                 <Input
                   label={t('accounts.config_model_alias_name_label')}
+                  className={styles.configurationModelAliasMono}
                   value={entry.name}
                   placeholder={t('accounts.config_model_alias_name_placeholder')}
                   aria-label={`${t('accounts.config_model_alias_name_label')} ${index + 1}`}
                   disabled={disabled}
                   onChange={(event) => onChange(index, 'name', event.target.value)}
                 />
+                <span className={styles.configurationModelAliasArrow} aria-hidden="true">
+                  →
+                </span>
                 <Input
                   label={t('accounts.config_model_alias_alias_label')}
+                  className={styles.configurationModelAliasMono}
                   value={entry.alias}
                   placeholder={t('accounts.config_model_alias_alias_placeholder')}
                   aria-label={`${t('accounts.config_model_alias_alias_label')} ${index + 1}`}
                   disabled={disabled}
                   onChange={(event) => onChange(index, 'alias', event.target.value)}
                 />
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className={styles.configurationModelAliasRemove}
+                  onClick={() => onRemove(index)}
+                  disabled={disabled}
+                  title={t('auth_files.model_alias_remove')}
+                  aria-label={`${t('auth_files.model_alias_remove')} ${index + 1}`}
+                >
+                  <IconX size={14} />
+                  {t('auth_files.model_alias_remove')}
+                </Button>
+              </div>
+              <div className={styles.configurationModelAliasMeta}>
                 <Input
                   label={t('accounts.config_model_alias_display_name_label')}
                   value={entry.displayName}
@@ -104,47 +149,29 @@ function ModelAliasEditor({
                 />
               </div>
               <div className={styles.configurationModelAliasOptions}>
-                <SelectionCheckbox
+                <ToggleSwitch
+                  size="sm"
                   checked={entry.fork}
                   disabled={disabled}
                   label={t('accounts.config_model_alias_fork_label')}
                   ariaLabel={`${t('accounts.config_model_alias_fork_label')} ${index + 1}`}
                   onChange={(checked) => onChange(index, 'fork', checked)}
                 />
-                <SelectionCheckbox
+                <ToggleSwitch
+                  size="sm"
                   checked={entry.forceMapping}
                   disabled={disabled}
                   label={t('accounts.config_model_alias_force_mapping_label')}
                   ariaLabel={`${t('accounts.config_model_alias_force_mapping_label')} ${index + 1}`}
                   onChange={(checked) => onChange(index, 'forceMapping', checked)}
                 />
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => onRemove(index)}
-                  disabled={disabled}
-                  aria-label={`${t('auth_files.model_alias_remove')} ${index + 1}`}
-                >
-                  {t('auth_files.model_alias_remove')}
-                </Button>
               </div>
             </div>
           ))}
         </div>
       ) : (
-        <div className="hint">{t('accounts.config_model_aliases_empty')}</div>
+        <DrawerEmptyBox>{t('accounts.config_model_aliases_empty')}</DrawerEmptyBox>
       )}
-      <div>
-        <Button
-          variant="secondary"
-          size="sm"
-          onClick={onAdd}
-          disabled={disabled}
-          aria-label={t('accounts.config_model_alias_add')}
-        >
-          {t('accounts.config_model_alias_add')}
-        </Button>
-      </div>
     </>
   );
 }
@@ -590,9 +617,7 @@ export function AccountConfigurationTab({
             </div>
           ) : null}
         </div>
-        <div className="form-group">
-          <label>{t('auth_files.model_aliases_label')}</label>
-          <div className="hint">{t('accounts.config_model_aliases_hint')}</div>
+        <div className={styles.configurationModelAliasesSection}>
           <ModelAliasEditor
             entries={draft.modelAliases ?? []}
             disabled={disabled}

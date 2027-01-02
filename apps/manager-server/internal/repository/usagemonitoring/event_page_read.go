@@ -200,6 +200,8 @@ func loadEventPageItemsByCandidates(ctx context.Context, tx *sql.Tx, candidates 
 		coalesce(access_token_sha256, ''),
 		generate,
 		stream
+		, coalesce(client_category, ''),
+		coalesce(fail_code, '')
 	from usage_events
 	where id in (select value from json_each(?))
 	order by timestamp_ms desc, id desc`, string(encoded))
@@ -267,6 +269,8 @@ func loadEventPageItemsByCandidates(ctx context.Context, tx *sql.Tx, candidates 
 			&accessTokenSHA256,
 			&generateVal,
 			&streamVal,
+			&item.ClientCategory,
+			&item.FailCode,
 		); err != nil {
 			return nil, err
 		}

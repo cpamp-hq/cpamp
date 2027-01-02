@@ -10,6 +10,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/artifact"
 	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/journal"
 	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/lifecycle"
+	runtimeupdate "github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/update"
 )
 
 type destinationFake struct {
@@ -41,6 +42,23 @@ func TestDestinationProtocolReportsGatewayAuthRefusalForNewManaged(t *testing.T)
 	h.ServeHTTP(recorder, request)
 	if recorder.Code != 409 || !strings.Contains(recorder.Body.String(), `"gateway_auth_present"`) || strings.Contains(recorder.Body.String(), r.ManagementKey) || fake.calls != 1 {
 		t.Fatalf("gateway auth refusal status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestDestinationProtocolReportsUnsupportedPlatform(t *testing.T) {
+	fake := &destinationFake{err: &lifecycle.ArtifactError{Code: lifecycle.ArtifactCodeUnsupportedPlatform, Err: runtimeupdate.ErrUnsupportedPlatform}}
+	h, err := NewHandler(Config{RuntimeIdentity: "runtime-01", RuntimeGeneration: 1, Token: "test-runtime-token", Destination: fake})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := lifecycle.DestinationRequest{OperationID: "fresh:adopt-destination", ExpectedRuntimeIdentity: "runtime-01", ExpectedRuntimeGeneration: 1, ExpectedActiveArtifactID: artifact.ID("sha256:" + strings.Repeat("a", 64)), SourceIdentity: "external:sha256:" + strings.Repeat("b", 64), SourceClass: lifecycle.SourceClassAdoptNetwork, APIKeys: []string{"test-client-secret"}, ManagementKey: strings.Repeat("c", 64)}
+	body, _ := json.Marshal(r)
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest("POST", destinationPath, strings.NewReader(string(body)))
+	request.Header.Set("Authorization", "Bearer test-runtime-token")
+	h.ServeHTTP(recorder, request)
+	if recorder.Code != 409 || !strings.Contains(recorder.Body.String(), `"unsupported_platform"`) || strings.Contains(recorder.Body.String(), r.ManagementKey) || fake.calls != 1 {
+		t.Fatalf("unsupported platform status=%d body=%s calls=%d", recorder.Code, recorder.Body.String(), fake.calls)
 	}
 }
 

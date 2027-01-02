@@ -59,7 +59,12 @@ type slotSubprocessBehavior struct {
 	CrashManagerExitZero          bool `json:"crash_manager_exit_zero,omitempty"`
 	FailUpgradeWorkerCheck        bool `json:"fail_upgrade_worker_check,omitempty"`
 	FailUpgradeWorkerDaemon       bool `json:"fail_upgrade_worker_daemon,omitempty"`
+	RestrictSupervisorFDs         bool `json:"restrict_supervisor_fds,omitempty"`
 }
+
+// Filled by the Linux fixture only.
+var restrictSimulatedSupervisorFDs func() error
+var assertSimulatedSupervisorFDsRestricted func(*testing.T, string)
 
 // maybeRunSlotSubprocessFromTestMain intercepts invocations when the compiled test binary
 // is placed inside a simulated Native/Slot bin/ directory and executed as cpamp-launcher,
@@ -117,7 +122,21 @@ func runSimulatedSupervisorProcess() {
 	if addr == "" {
 		addr = DefaultRuntimeAddr
 	}
-	ln, err := net.Listen("tcp", addr)
+	var ln net.Listener
+	var err error
+	if fd := os.Getenv(runtimeListenFDEnv); fd != "" {
+		if fd != "3" {
+			fmt.Fprintln(os.Stderr, "simulated supervisor: invalid listener FD marker")
+			os.Exit(1)
+		}
+		syscall.CloseOnExec(3)
+		f := os.NewFile(3, "runtime-listener")
+		ln, err = net.FileListener(f)
+		_ = f.Close()
+		_ = os.Unsetenv(runtimeListenFDEnv)
+	} else {
+		ln, err = net.Listen("tcp", addr)
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "simulated supervisor listen %s: %v\n", addr, err)
 		os.Exit(1)
@@ -125,6 +144,14 @@ func runSimulatedSupervisorProcess() {
 	defer func() { _ = ln.Close() }()
 
 	mux := http.NewServeMux()
+	mux.HandleFunc(runtimeHandshakeProbePath, func(w http.ResponseWriter, r *http.Request) {
+		token := os.Getenv("CPAMP_RUNTIME_TOKEN")
+		if token == "" || r.Header.Get("Authorization") != "Bearer "+token {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
 	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
@@ -135,10 +162,34 @@ func runSimulatedSupervisorProcess() {
 		})
 	})
 	srv := &http.Server{Handler: mux}
-	go func() { _ = srv.Serve(ln) }()
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	if readyFile := os.Getenv("CPAMP_TEST_NATIVE_SUPERVISOR_READY_FILE"); readyFile != "" {
+		deadline := time.NewTimer(10 * time.Second)
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer deadline.Stop()
+		defer ticker.Stop()
+		for {
+			if _, err := os.Stat(readyFile); err == nil {
+				break
+			}
+			select {
+			case <-sigCh:
+				os.Exit(0)
+			case <-deadline.C:
+				os.Exit(1)
+			case <-ticker.C:
+			}
+		}
+	}
+	if restrictSimulatedSupervisorFDs != nil && loadSimulatedSlotBehavior().RestrictSupervisorFDs {
+		if err := restrictSimulatedSupervisorFDs(); err != nil {
+			fmt.Fprintf(os.Stderr, "simulated supervisor restrict proc fd visibility: %v\n", err)
+			os.Exit(1)
+		}
+	}
+	go func() { _ = srv.Serve(ln) }()
 	<-sigCh
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	_ = srv.Shutdown(ctx)
@@ -201,17 +252,28 @@ func runSimulatedIngressProcess() {
 	os.Exit(0)
 }
 
-func runSimulatedManagerProcess() {
-	args := os.Args[1:]
+func simulatedSlotExecutable() string {
 	selfExe, _ := os.Executable()
 	if resolved, err := filepath.EvalSymlinks(selfExe); err == nil {
 		selfExe = resolved
 	}
+	return selfExe
+}
+
+func loadSimulatedSlotBehavior() slotSubprocessBehavior {
+	selfExe := simulatedSlotExecutable()
 	var beh slotSubprocessBehavior
 	behaviorPath := filepath.Join(filepath.Dir(filepath.Dir(selfExe)), "share", "cpamp", "test-behavior.json")
 	if raw, err := os.ReadFile(behaviorPath); err == nil {
 		_ = json.Unmarshal(raw, &beh)
 	}
+	return beh
+}
+
+func runSimulatedManagerProcess() {
+	args := os.Args[1:]
+	selfExe := simulatedSlotExecutable()
+	beh := loadSimulatedSlotBehavior()
 
 	if len(args) >= 2 && args[0] == "upgrade" && args[1] == "worker" {
 		markerFile := strings.TrimSpace(os.Getenv("CPAMP_TEST_UPGRADE_REQUIRED_MARKER"))
@@ -2048,7 +2110,9 @@ func TestSubprocessUnixExecForwardTransitionAndOnlineRollback(t *testing.T) {
 	launcherToken := strings.TrimSpace(string(rawToken))
 
 	// Stage an extra older slot (v2.0.0-beta.10? let's stage v2.0.0-beta.3 too to verify trial commit pruning!)
-	slotBeta2Archive, slotBeta2SHA := buildRealBinarySlotArchive(t, fx.TestSelfExe, "v2.0.0-beta.2", slotSubprocessBehavior{})
+	slotBeta2Archive, slotBeta2SHA := buildRealBinarySlotArchive(t, fx.TestSelfExe, "v2.0.0-beta.2", slotSubprocessBehavior{
+		RestrictSupervisorFDs: restrictSimulatedSupervisorFDs != nil,
+	})
 	slotBeta3Archive, slotBeta3SHA := buildRealBinarySlotArchive(t, fx.TestSelfExe, "v2.0.0-beta.3", slotSubprocessBehavior{})
 
 	uploadSlot := func(ver string, data []byte, sha string) {
@@ -2116,6 +2180,11 @@ func TestSubprocessUnixExecForwardTransitionAndOnlineRollback(t *testing.T) {
 		health = h
 		return true
 	})
+	if assertSimulatedSupervisorFDsRestricted != nil {
+		t.Run("commits_with_unreadable_supervisor_fds", func(t *testing.T) {
+			assertSimulatedSupervisorFDsRestricted(t, fx.RunDir)
+		})
+	}
 
 	// 1. Launcher PID MUST be preserved across unix.Exec!
 	if int(health["launcher_pid"].(float64)) != initialLauncherPID {
@@ -2660,6 +2729,78 @@ func TestForwardOnlyVersionChecksAndSchemaDowngradeGuard(t *testing.T) {
 	}
 }
 
+func TestColdStartAwaitsOldSupervisorGroupBeforeRestoring(t *testing.T) {
+	fx := setupSubprocessNativeFixture(t, "v2.0.0-beta.1")
+	store := NewSlotStoreWithOwner(fx.CPAMPRoot, fx.SlotsDir, fx.SlotStatePath, 1, os.Geteuid(), false)
+	base, err := ResolveBaseInstallation(LauncherCLIOptions{Mode: LauncherModeNative, HomeDir: fx.HomeDir}, os.Geteuid(), func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := writeVerifiedSnapshotDir(t, fx.DataDir, "pre-commit-stop", []byte("clean"), []byte("key"))
+	db := filepath.Join(fx.DataDir, "manager.db")
+	if err := os.WriteFile(db, []byte("dirty"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const attempt = "attempt-0123456789abcdef"
+	const candidate = "v2.0.0-beta.2"
+	if err := WriteSwitchSlotState(store, base.BaseVersion, "", SlotSwitchAction{
+		Kind: SlotSwitchActivate, AttemptID: attempt, TargetVersion: candidate,
+		SnapshotDir: snap, TargetSchemaGeneration: 1, PreviousSchemaGeneration: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	initial, exists, err := store.ReadSlotStateIfExists()
+	if err != nil || !exists {
+		t.Fatalf("missing trial: %v", err)
+	}
+	cfg := TrialWatchdogConfig{Store: store, ActiveSlot: candidate, BaseVersion: base.BaseVersion}
+	child := exec.Command("sleep", "60")
+	child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if child.ProcessState == nil {
+			_ = child.Process.Kill()
+			_ = child.Wait()
+		}
+	}()
+	stopErr := &pendingSupervisorGroup{pgid: child.Process.Pid}
+	tr, _, err := rollbackAfterShutdown(cfg, initial, FailureCodeSupervisorStartupFailed, io.Discard, stopErr)
+	if tr != nil || !errors.Is(err, stopErr) {
+		t.Fatalf("unexpected transition %v or error %v", tr, err)
+	}
+	state, _, err := store.ReadSlotStateIfExists()
+	if err != nil || state.State != SlotStateAwaitingGroupExit || state.PendingSupervisorPGID != child.Process.Pid || state.SnapshotDir != snap || state.LastAttemptID != attempt || state.ActiveSlot != candidate {
+		t.Fatalf("lost recovery information: %+v, %v", state, err)
+	}
+	if got, err := os.ReadFile(db); err != nil || string(got) != "dirty" {
+		t.Fatalf("snapshot restored while group still running: %q, %v", got, err)
+	}
+	in := ColdStartArbitrationInput{
+		Base: base, Store: store, DataDir: fx.DataDir, ManagerUID: os.Geteuid(),
+		SelfExePath: base.LauncherExecutable, Args: []string{base.LauncherExecutable, "--mode=native", "--home=" + fx.HomeDir}, LogOut: io.Discard,
+		RecoveryCheck: func(SlotState) error { return nil },
+	}
+	if blocked, err := ArbitrateColdStart(in); err == nil || blocked != nil {
+		t.Fatalf("started while old group still running: %+v, %v", blocked, err)
+	}
+	if got, err := os.ReadFile(db); err != nil || string(got) != "dirty" {
+		t.Fatalf("cold start restored too early: %q, %v", got, err)
+	}
+	if err := child.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = child.Wait()
+	plan, err := ArbitrateColdStart(in)
+	if err != nil || plan.State.State != SlotStateRolledBack || plan.ActiveSlot != "" || plan.ExecTarget != nil {
+		t.Fatalf("unexpected cold start: %+v, %v", plan, err)
+	}
+	if got, err := os.ReadFile(db); err != nil || string(got) != "clean" {
+		t.Fatalf("cold start did not restore original data: %q, %v", got, err)
+	}
+}
+
 func TestColdStartTrialBootCountAndRecoveryRequiredStateMachine(t *testing.T) {
 	fx := setupSubprocessNativeFixture(t, "v2.0.0-beta.1")
 	store := NewSlotStoreWithOwner(fx.CPAMPRoot, fx.SlotsDir, fx.SlotStatePath, 1, os.Geteuid(), false)
@@ -2721,16 +2862,17 @@ func TestColdStartTrialBootCountAndRecoveryRequiredStateMachine(t *testing.T) {
 	}
 
 	_, err = ArbitrateColdStart(ColdStartArbitrationInput{
-		Base:        baseInfo,
-		Store:       store,
-		DataDir:     fx.DataDir,
-		ManagerUID:  os.Geteuid(),
-		SelfExePath: slotLauncherExe,
-		Args:        []string{slotLauncherExe, "--mode=native", "--home=" + fx.HomeDir},
-		Environ:     []string{"CPAMP_ACTIVE_SLOT=v2.0.0-beta.2"},
-		LogOut:      &logBuf,
+		Base:          baseInfo,
+		Store:         store,
+		DataDir:       fx.DataDir,
+		ManagerUID:    os.Geteuid(),
+		SelfExePath:   slotLauncherExe,
+		Args:          []string{slotLauncherExe, "--mode=native", "--home=" + fx.HomeDir},
+		Environ:       []string{"CPAMP_ACTIVE_SLOT=v2.0.0-beta.2"},
+		LogOut:        &logBuf,
+		RecoveryCheck: func(SlotState) error { return nil },
 	})
-	wantSnapRestoreCmd := "cpamp restore-pre-migrate --snapshot-dir " + snapDir + " --confirm"
+	wantSnapRestoreCmd := slotRecoveryUsage
 	if err == nil || !strings.Contains(err.Error(), wantSnapRestoreCmd) {
 		t.Fatalf("expected fail-closed error naming %q, got %v", wantSnapRestoreCmd, err)
 	}
@@ -2739,10 +2881,10 @@ func TestColdStartTrialBootCountAndRecoveryRequiredStateMachine(t *testing.T) {
 	if err != nil || !exists {
 		t.Fatalf("read recovery_required state: exists=%v err=%v", exists, err)
 	}
-	if recState.State != SlotStateRecoveryRequired ||
+	if recState.SchemaVersion != 2 || recState.State != SlotStateRecoveryRequired ||
 		recState.SnapshotDir != snapDir ||
 		recState.ActiveSlot != "v2.0.0-beta.2" ||
-		recState.ActiveAttemptID != "" ||
+		recState.ActiveAttemptID != "attempt-0123456789abcdef" ||
 		recState.LastAttemptID != "attempt-0123456789abcdef" ||
 		recState.LastFailureCode != FailureCodeSnapshotRestoreFailed {
 		t.Fatalf("unexpected recovery_required slot-state: %+v", recState)
@@ -2750,14 +2892,15 @@ func TestColdStartTrialBootCountAndRecoveryRequiredStateMachine(t *testing.T) {
 
 	// 3. Subsequent cold start while restore still fails retries once and STILL fails closed (never booting Manager over mutated-db!).
 	_, err = ArbitrateColdStart(ColdStartArbitrationInput{
-		Base:        baseInfo,
-		Store:       store,
-		DataDir:     fx.DataDir,
-		ManagerUID:  os.Geteuid(),
-		SelfExePath: baseInfo.LauncherExecutable,
-		Args:        []string{baseInfo.LauncherExecutable, "--mode=native", "--home=" + fx.HomeDir},
-		Environ:     []string{},
-		LogOut:      &logBuf,
+		Base:          baseInfo,
+		Store:         store,
+		DataDir:       fx.DataDir,
+		ManagerUID:    os.Geteuid(),
+		SelfExePath:   baseInfo.LauncherExecutable,
+		Args:          []string{baseInfo.LauncherExecutable, "--mode=native", "--home=" + fx.HomeDir},
+		Environ:       []string{},
+		LogOut:        &logBuf,
+		RecoveryCheck: func(SlotState) error { return nil },
 	})
 	if err == nil || !strings.Contains(err.Error(), wantSnapRestoreCmd) {
 		t.Fatalf("expected recovery_required cold start to fail closed naming %q, got %v", wantSnapRestoreCmd, err)
@@ -2769,14 +2912,15 @@ func TestColdStartTrialBootCountAndRecoveryRequiredStateMachine(t *testing.T) {
 	// 4. Remove persistent restore failure: next cold start retries verification + restore once, restores clean DB, and transitions to rolled_back!
 	_ = os.Remove(failAlwaysFlag)
 	recoveredPlan, err := ArbitrateColdStart(ColdStartArbitrationInput{
-		Base:        baseInfo,
-		Store:       store,
-		DataDir:     fx.DataDir,
-		ManagerUID:  os.Geteuid(),
-		SelfExePath: baseInfo.LauncherExecutable,
-		Args:        []string{baseInfo.LauncherExecutable, "--mode=native", "--home=" + fx.HomeDir},
-		Environ:     []string{},
-		LogOut:      &logBuf,
+		Base:          baseInfo,
+		Store:         store,
+		DataDir:       fx.DataDir,
+		ManagerUID:    os.Geteuid(),
+		SelfExePath:   baseInfo.LauncherExecutable,
+		Args:          []string{baseInfo.LauncherExecutable, "--mode=native", "--home=" + fx.HomeDir},
+		Environ:       []string{},
+		LogOut:        &logBuf,
+		RecoveryCheck: func(SlotState) error { return nil },
 	})
 	if err != nil {
 		t.Fatalf("expected cold-start recovery_required retry to succeed once restore is healthy: %v", err)
@@ -2811,14 +2955,15 @@ func TestColdStartTrialBootCountAndRecoveryRequiredStateMachine(t *testing.T) {
 		t.Fatal(err)
 	}
 	loopPlan, err := ArbitrateColdStart(ColdStartArbitrationInput{
-		Base:        baseInfo,
-		Store:       store,
-		DataDir:     fx.DataDir,
-		ManagerUID:  os.Geteuid(),
-		SelfExePath: baseInfo.LauncherExecutable,
-		Args:        []string{baseInfo.LauncherExecutable, "--mode=native", "--home=" + fx.HomeDir},
-		Environ:     []string{},
-		LogOut:      &logBuf,
+		Base:          baseInfo,
+		Store:         store,
+		DataDir:       fx.DataDir,
+		ManagerUID:    os.Geteuid(),
+		SelfExePath:   baseInfo.LauncherExecutable,
+		Args:          []string{baseInfo.LauncherExecutable, "--mode=native", "--home=" + fx.HomeDir},
+		Environ:       []string{},
+		LogOut:        &logBuf,
+		RecoveryCheck: func(SlotState) error { return nil },
 	})
 	if err != nil {
 		t.Fatalf("trial_boot_loop rollback failed: %v", err)
@@ -3444,13 +3589,20 @@ func TestSubprocessSoakDiscovery503AndPreSupervisionRollback(t *testing.T) {
 	}, "snap-soak-exit")
 	waitRollback("v2.0.0-beta.3", FailureCodeManagerStartupFailed)
 
-	// Case 3: Pre-supervision step (configureUpgradeWorker) fails during trial -> rolls back via ExecuteTrialRollback + unix.Exec!
-	uploadAndActivate("v2.0.0-beta.4", slotSubprocessBehavior{FailUpgradeWorkerCheck: true}, "snap-presup-fail")
+	// A supervised worker failure still drains the group and rolls back.
+	uploadAndActivate("v2.0.0-beta.4", slotSubprocessBehavior{FailUpgradeWorkerDaemon: true}, "snap-upgsvc-fail")
 	waitRollback("v2.0.0-beta.4", FailureCodeManagerStartupFailed)
 
-	// Case 4: upgradeSvc fails readiness during trial -> triggers trial rollback instead of continuing degraded!
-	uploadAndActivate("v2.0.0-beta.5", slotSubprocessBehavior{FailUpgradeWorkerDaemon: true}, "snap-upgsvc-fail")
-	waitRollback("v2.0.0-beta.5", FailureCodeManagerStartupFailed)
+	// This independent process has no trusted service domain. A failure
+	// before supervision cannot authorize restoring the database.
+	uploadAndActivate("v2.0.0-beta.5", slotSubprocessBehavior{FailUpgradeWorkerCheck: true}, "snap-presup-fail")
+	waitForConditionMsg(t, 12*time.Second, func() bool {
+		return strings.Contains(launcherLogs.String(), "rollback deferred")
+	}, launcherLogs.String)
+	st, ok, err := newTestNativeSlotStore(fx).ReadSlotStateIfExists()
+	if err != nil || !ok || st.State != SlotStateTrial || st.SchemaVersion != 2 || st.TrialBootCount != 1 || st.ActiveSlot != "v2.0.0-beta.5" {
+		t.Fatalf("pre-supervision failure did not preserve protected trial: %+v %v", st, err)
+	}
 }
 
 func TestSlotStageGzipTrailerCRC32AndSingleStreamMeter(t *testing.T) {
@@ -3647,80 +3799,7 @@ func TestArbitrateColdStartBundledVsSlimCPAArtifactManifestAndRestoreFlags(t *te
 	}
 }
 
-func TestProcPIDListensOnTCPAddrAndNativePortPreflight(t *testing.T) {
-	encodeV4 := func(ip string, port uint16) string {
-		addr := netip.MustParseAddr(ip).As4()
-		v := uint32(addr[0]) | uint32(addr[1])<<8 | uint32(addr[2])<<16 | uint32(addr[3])<<24
-		return fmt.Sprintf("%08X:%04X", v, port)
-	}
-	encodeV6 := func(ip string, port uint16) string {
-		addr := netip.MustParseAddr(ip).As16()
-		var b strings.Builder
-		for i := range 4 {
-			off := i * 4
-			v := uint32(addr[off]) | uint32(addr[off+1])<<8 | uint32(addr[off+2])<<16 | uint32(addr[off+3])<<24
-			_, _ = fmt.Fprintf(&b, "%08X", v)
-		}
-		_, _ = fmt.Fprintf(&b, ":%04X", port)
-		return b.String()
-	}
-
-	procRoot := t.TempDir()
-	const pid = 4242
-	fdDir := filepath.Join(procRoot, strconv.Itoa(pid), "fd")
-	netDir := filepath.Join(procRoot, "net")
-	if err := os.MkdirAll(fdDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(netDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("socket:[55001]", filepath.Join(fdDir, "3")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("socket:[55002]", filepath.Join(fdDir, "4")); err != nil {
-		t.Fatal(err)
-	}
-
-	tcpTable := strings.Join([]string{
-		"  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
-		"   0: " + encodeV4("127.0.0.1", 18318) + " 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 55001 1 0000000000000000 100 0 0 10 0",
-		"   1: " + encodeV4("127.0.0.1", 18318) + " " + encodeV4("127.0.0.1", 51234) + " 01 00000000:00000000 00:00000000 00000000     0        0 99991 1 0000000000000000 20 0 0 10 0",
-		"   2: " + encodeV4("127.0.0.1", 18319) + " 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 88888 1 0000000000000000 100 0 0 10 0",
-	}, "\n") + "\n"
-	tcp6Table := strings.Join([]string{
-		"  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
-		"   0: " + encodeV6("::1", 18328) + " 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 55002 1 0000000000000000 100 0 0 10 0",
-	}, "\n") + "\n"
-	if err := os.WriteFile(filepath.Join(netDir, "tcp"), []byte(tcpTable), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(netDir, "tcp6"), []byte(tcp6Table), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	if !procPIDListensOnTCPAddr(procRoot, pid, "127.0.0.1:18318") {
-		t.Fatal("expected pid to own TCP_LISTEN socket on 127.0.0.1:18318")
-	}
-	if !procPIDListensOnTCPAddr(procRoot, pid, "[::1]:18328") {
-		t.Fatal("expected pid to own TCP_LISTEN socket on [::1]:18328")
-	}
-	if procPIDListensOnTCPAddr(procRoot, pid, "127.0.0.1:18319") {
-		t.Fatal("expected unowned listener on 127.0.0.1:18319 to fail closed")
-	}
-	if procPIDListensOnTCPAddr(procRoot, pid, "127.0.0.1:19999") {
-		t.Fatal("expected absent listener on 127.0.0.1:19999 to return false")
-	}
-
-	// Foreign dual-stack wildcard listener on [::]:18318 must fail closed even if pid owns 127.0.0.1:18318!
-	tcp6ForeignWildcard := tcp6Table + "   1: " + encodeV6("::", 18318) + " 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 77777 1 0000000000000000 100 0 0 10 0\n"
-	if err := os.WriteFile(filepath.Join(netDir, "tcp6"), []byte(tcp6ForeignWildcard), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if procPIDListensOnTCPAddr(procRoot, pid, "127.0.0.1:18318") {
-		t.Fatal("expected foreign [::]:18318 listener alongside child 127.0.0.1:18318 to fail closed")
-	}
-
+func TestNativePortPreflightAndLegacyHTTPProbe(t *testing.T) {
 	// Native preflight port check rejects pre-existing listener and passes once closed.
 	occupiedLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -3745,55 +3824,78 @@ func TestProcPIDListensOnTCPAddrAndNativePortPreflight(t *testing.T) {
 		t.Fatalf("expected checkNativePortsAvailable to pass once listener closed, got %v", preflightErr)
 	}
 
-	// Runtime supervisor HTTP readiness probe checks Bearer auth on /v1/runtime/status and /health fallback on 404.
 	const wantToken = "rt-secret-token-0123456789abcdef"
-	var mode atomic.Int32 // 0 = 200 status, 1 = 404 status + 200 health, 2 = 401 status
-	var healthSawAuth atomic.Bool
-	supSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/v1/runtime/status":
-			if r.Header.Get("Authorization") != "Bearer "+wantToken {
-				w.WriteHeader(http.StatusUnauthorized)
-				return
+	for _, tc := range []struct {
+		name                      string
+		handshake, status, health int
+		wantPath, wantCategory    string
+		wantHTTPStatus            int
+	}{
+		{name: "handshake_ok", handshake: 200},
+		{name: "handshake_unauthorized", handshake: 401, wantPath: runtimeHandshakeProbePath, wantCategory: "auth_rejected", wantHTTPStatus: 401},
+		{name: "handshake_unavailable", handshake: 503, wantPath: runtimeHandshakeProbePath, wantCategory: "http_status", wantHTTPStatus: 503},
+		{name: "status_fallback", handshake: 404, status: 200},
+		{name: "status_forbidden", handshake: 404, status: 403, wantPath: runtimeStatusProbePath, wantCategory: "auth_rejected", wantHTTPStatus: 403},
+		{name: "status_unavailable", handshake: 404, status: 503, wantPath: runtimeStatusProbePath, wantCategory: "http_status", wantHTTPStatus: 503},
+		{name: "unauthenticated_health_fallback", handshake: 404, status: 404, health: 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var handshakes, statuses, healths atomic.Int32
+			supSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				code := 0
+				switch r.URL.Path {
+				case runtimeHandshakeProbePath:
+					handshakes.Add(1)
+					code = tc.handshake
+				case runtimeStatusProbePath:
+					statuses.Add(1)
+					code = tc.status
+					if r.Header.Get("X-CPAMP-Runtime-Features") != "active-gateway-artifact-v1" {
+						t.Error("missing status fallback feature header")
+					}
+				case healthProbePath:
+					healths.Add(1)
+					code = tc.health
+				}
+				wantAuth := "Bearer " + wantToken
+				if r.URL.Path == healthProbePath {
+					wantAuth = ""
+				}
+				if r.Header.Get("Authorization") != wantAuth {
+					t.Errorf("incorrect authorization for %s", r.URL.Path)
+				}
+				if code == 0 {
+					t.Errorf("unexpected fallback to %s", r.URL.Path)
+					code = http.StatusInternalServerError
+				}
+				w.WriteHeader(code)
+				// Flush headers but stall the body. A hard status must neither
+				// become a timeout nor be delayed by an irrelevant body drain.
+				if code == tc.wantHTTPStatus {
+					w.(http.Flusher).Flush()
+					<-r.Context().Done()
+				}
+			}))
+			defer supSrv.Close()
+			probeClient := newLoopbackNoProxyHTTPClient(time.Second)
+			err := probeRuntimeSupervisorHTTPReadyErr(t.Context(), probeClient, strings.TrimPrefix(supSrv.URL, "http://"), wantToken)
+			if tc.wantCategory == "" {
+				if err != nil {
+					t.Fatalf("expected successful liveness probe, got %v", err)
+				}
+			} else {
+				var detail *probeError
+				if !errors.As(err, &detail) || detail.Category != tc.wantCategory || detail.Path != tc.wantPath || detail.StatusCode != tc.wantHTTPStatus || isProbeTimeout(err) {
+					t.Fatalf("probe detail: %+v, want %s %s %d", detail, tc.wantCategory, tc.wantPath, tc.wantHTTPStatus)
+				}
 			}
-			switch mode.Load() {
-			case 0:
-				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write([]byte(`{"state":"running"}`))
-			case 1:
-				w.WriteHeader(http.StatusNotFound)
-			default:
-				w.WriteHeader(http.StatusServiceUnavailable)
+			if handshakes.Load() != 1 || (statuses.Load() == 1) != (tc.status != 0) || (healths.Load() == 1) != (tc.health != 0) {
+				t.Fatalf("unexpected path sequence counts: handshake=%d status=%d health=%d", handshakes.Load(), statuses.Load(), healths.Load())
 			}
-		case "/health":
-			if r.Header.Get("Authorization") != "" {
-				healthSawAuth.Store(true)
+			if gotBool := probeRuntimeSupervisorHTTPReady(t.Context(), probeClient, strings.TrimPrefix(supSrv.URL, "http://"), wantToken); gotBool != (tc.wantCategory == "") {
+				t.Fatalf("probeRuntimeSupervisorHTTPReady = %t, want %t", gotBool, tc.wantCategory == "")
 			}
-			w.WriteHeader(http.StatusOK)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer supSrv.Close()
-	supAddr := strings.TrimPrefix(supSrv.URL, "http://")
-	probeClient := newLoopbackNoProxyHTTPClient(time.Second)
-
-	if !probeRuntimeSupervisorHTTPReady(context.Background(), probeClient, supAddr, wantToken) {
-		t.Fatal("expected /v1/runtime/status 200 with valid Bearer token to succeed")
-	}
-	if probeRuntimeSupervisorHTTPReady(context.Background(), probeClient, supAddr, "wrong-token") {
-		t.Fatal("expected wrong Bearer token to fail readiness")
-	}
-	mode.Store(1)
-	if !probeRuntimeSupervisorHTTPReady(context.Background(), probeClient, supAddr, wantToken) {
-		t.Fatal("expected 404 on /v1/runtime/status to fall back to /health 200")
-	}
-	if healthSawAuth.Load() {
-		t.Fatal("expected /health fallback probe not to forward Authorization bearer token")
-	}
-	mode.Store(2)
-	if probeRuntimeSupervisorHTTPReady(context.Background(), probeClient, supAddr, wantToken) {
-		t.Fatal("expected 503 on /v1/runtime/status to fail readiness")
+		})
 	}
 }
 
@@ -4069,7 +4171,7 @@ func buildTrialSupervisorTestConfig(
 	}
 }
 
-func TestTrialCommitDirSyncFailureAfterRenameRestoresOriginalSnapshotAndKeepsHold(t *testing.T) {
+func TestTrialCommitPublicationSyncFailureDoesNotRestoreOrRelease(t *testing.T) {
 	fx := setupSubprocessNativeFixture(t, "v2.0.0-beta.1")
 	store := newTestNativeSlotStore(fx)
 
@@ -4089,7 +4191,7 @@ func TestTrialCommitDirSyncFailureAfterRenameRestoresOriginalSnapshotAndKeepsHol
 
 	const wantAttempt = "attempt-feedfacecafebeef"
 	if err := store.WriteSlotState(SlotState{
-		SchemaVersion:            1,
+		SchemaVersion:            2,
 		State:                    SlotStateTrial,
 		ActiveSlot:               "v2.0.0-beta.2",
 		PreviousSlot:             "",
@@ -4105,56 +4207,150 @@ func TestTrialCommitDirSyncFailureAfterRenameRestoresOriginalSnapshotAndKeepsHol
 		t.Fatal(err)
 	}
 
-	var failedOnce atomic.Bool
-	var sawRenamedEmptySnapshot atomic.Bool
+	var sawPublication bool
+	var srv *SlotControlServer
 	store.afterRenameSyncHook = func() error {
-		if failedOnce.CompareAndSwap(false, true) {
-			// Verify os.Rename ALREADY replaced slot-state.json on disk with state="committed" and snapshot_dir="".
-			onDisk, exists, rErr := store.ReadSlotStateIfExists()
-			if rErr == nil && exists && onDisk.State == SlotStateCommitted && onDisk.SnapshotDir == "" {
-				sawRenamedEmptySnapshot.Store(true)
-			}
-			return errors.New("simulated cpamp directory fsync EIO after rename")
+		onDisk, _, rErr := store.ReadSlotStateIfExists()
+		if rErr != nil || onDisk.State != SlotStateCommitted {
+			return rErr
 		}
-		return nil
+		sawPublication = true
+		status, err := srv.buildStatusResponse()
+		if err != nil || status.State != SlotStateTrial || status.ActiveAttemptID != wantAttempt {
+			t.Errorf("status exposed unsynced publication: %+v, %v", status, err)
+		}
+		if err := srv.tryAcquireBusy(); err == nil {
+			t.Error("accepted concurrent slot operation during publication")
+		}
+		return syscall.EIO
 	}
 
 	holdLogFile := filepath.Join(t.TempDir(), "mgr-hold.log")
 	logs := &lockedBufferWriter{buf: &bytes.Buffer{}}
 	cfg := buildTrialSupervisorTestConfig(t, fx, store, "v2.0.0-beta.2", holdLogFile, logs)
+	var err error
+	srv, err = StartSlotControlServer(SlotControlConfig{
+		ListenAddr: "127.0.0.1:0", LauncherToken: cfg.Trial.LauncherToken, Store: store,
+		RunningSlot: cfg.ActiveSlot, TrialHold: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Shutdown(t.Context())
+	cfg.SlotControl = srv
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	tr, err := RunSupervisorWithSlotTransition(ctx, cfg)
-	if err != nil {
-		t.Fatalf("expected rollback ExecTransition on commit dir-sync failure, got err=%v\nlogs:\n%s", err, logs.String())
-	}
-	if tr == nil || !strings.HasSuffix(tr.Path, filepath.Join("bin", "cpamp-launcher")) {
-		t.Fatalf("expected rollback transition to base launcher, got %+v", tr)
-	}
-	if !sawRenamedEmptySnapshot.Load() {
-		t.Fatal("expected afterRenameSyncHook to run after os.Rename wrote committed state with empty SnapshotDir")
+	var decisionErr *slotDecisionError
+	var uncertain *slotStateRenameUncertainError
+	if tr != nil || !errors.As(err, &decisionErr) || !errors.As(err, &uncertain) || !sawPublication {
+		t.Fatalf("expected fail-closed uncertain publication, tr=%+v err=%v\nlogs:\n%s", tr, err, logs.String())
 	}
 
 	gotDB, err := os.ReadFile(dbPath)
-	if err != nil || string(gotDB) != "clean-pre-trial-db" {
-		t.Fatalf("expected rollback to recover initialTrialState.SnapshotDir and restore manager.db, got %q err=%v", string(gotDB), err)
+	if err != nil || string(gotDB) != "mutated-during-migration-db" {
+		t.Fatalf("publication error must not restore manager.db, got %q err=%v", gotDB, err)
 	}
 	gotKey, err := os.ReadFile(keyPath)
-	if err != nil || string(gotKey) != "clean-pre-trial-key" {
-		t.Fatalf("expected rollback to restore secret.bin, got %q err=%v", string(gotKey), err)
+	if err != nil || string(gotKey) != "mutated-during-migration-key" {
+		t.Fatalf("publication error must not restore secret.bin, got %q err=%v", gotKey, err)
 	}
 
 	finalSt, exists, err := store.ReadSlotStateIfExists()
 	if err != nil || !exists {
 		t.Fatalf("read final slot-state: exists=%t err=%v", exists, err)
 	}
-	if finalSt.State != SlotStateRolledBack ||
-		finalSt.LastFailureCode != SlotCodeInternalError ||
-		finalSt.LastAttemptID != wantAttempt ||
-		finalSt.SchemaGeneration != 1 ||
-		finalSt.ActiveSlot != "" {
-		t.Fatalf("unexpected final rolled_back state after commit fsync failure: %+v", finalSt)
+	if finalSt.SchemaVersion != 1 || finalSt.State != SlotStateCommitted || finalSt.LastAttemptID != wantAttempt || finalSt.SnapshotDir != "" {
+		t.Fatalf("unexpected visible terminal after publication rename error: %+v", finalSt)
+	}
+
+	holdLogRaw, err := os.ReadFile(holdLogFile)
+	if err != nil || len(strings.TrimSpace(string(holdLogRaw))) == 0 {
+		t.Fatalf("expected manager hold log entries, got %q err=%v", string(holdLogRaw), err)
+	}
+	for line := range strings.SplitSeq(strings.TrimSpace(string(holdLogRaw)), "\n") {
+		if !strings.HasSuffix(line, "hold=1") {
+			t.Fatalf("expected every manager child launch to keep CPAMP_TRIAL_HOLD=1, got %q", line)
+		}
+	}
+}
+
+func TestTrialCommitDecisionSyncFailureWithConcurrentCancelDoesNotRollback(t *testing.T) {
+	fx := setupSubprocessNativeFixture(t, "v2.0.0-beta.1")
+	store := newTestNativeSlotStore(fx)
+
+	slotArchive, slotDigest := buildRealBinarySlotArchive(t, fx.TestSelfExe, "v2.0.0-beta.2", slotSubprocessBehavior{})
+	if _, _, err := store.StageSlotArchive(bytes.NewReader(slotArchive), "v2.0.0-beta.2", slotDigest, int64(len(slotArchive)), nil); err != nil {
+		t.Fatalf("StageSlotArchive failed: %v", err)
+	}
+
+	dbPath := filepath.Join(fx.DataDir, "manager.db")
+	keyPath := filepath.Join(fx.DataDir, "secret.bin")
+	if err := os.WriteFile(dbPath, []byte("mutated-trial-db"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, []byte("mutated-trial-key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snapDir := writeVerifiedSnapshotDir(t, fx.DataDir, "pre-slot-sync-fail-cancel", []byte("clean-pre-trial-db"), []byte("clean-pre-trial-key"))
+
+	const wantAttempt = "attempt-feedfacecafecafe"
+	if err := store.WriteSlotState(SlotState{
+		SchemaVersion:            2,
+		State:                    SlotStateTrial,
+		ActiveSlot:               "v2.0.0-beta.2",
+		PreviousSlot:             "",
+		BaseVersionAtSwitch:      "v2.0.0-beta.1",
+		TrialID:                  "trial-sync-fail-cancel",
+		TrialBootCount:           1,
+		ActiveAttemptID:          wantAttempt,
+		LastAttemptID:            wantAttempt,
+		SnapshotDir:              snapDir,
+		SchemaGeneration:         2,
+		PreviousSchemaGeneration: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	var sawRenamedDecision bool
+	store.afterRenameSyncHook = func() error {
+		onDisk, _, rErr := store.ReadSlotStateIfExists()
+		if rErr == nil && onDisk.State == SlotStateDecided && onDisk.Outcome == slotOutcomeCommit && onDisk.SnapshotDir == "" {
+			sawRenamedDecision = true
+			cancel()
+			return syscall.EIO
+		}
+		return rErr
+	}
+
+	holdLogFile := filepath.Join(t.TempDir(), "mgr-hold.log")
+	logs := &lockedBufferWriter{buf: &bytes.Buffer{}}
+	cfg := buildTrialSupervisorTestConfig(t, fx, store, "v2.0.0-beta.2", holdLogFile, logs)
+
+	tr, err := RunSupervisorWithSlotTransition(ctx, cfg)
+	if tr != nil || !errors.Is(err, syscall.EIO) || !sawRenamedDecision {
+		t.Fatalf("expected fail-closed error after decision rename and cancel, tr=%+v err=%v\nlogs:\n%s", tr, err, logs.String())
+	}
+
+	gotDB, err := os.ReadFile(dbPath)
+	if err != nil || string(gotDB) != "mutated-trial-db" {
+		t.Fatalf("decision error must not restore manager.db, got %q err=%v", gotDB, err)
+	}
+	gotKey, err := os.ReadFile(keyPath)
+	if err != nil || string(gotKey) != "mutated-trial-key" {
+		t.Fatalf("decision error must not restore secret.bin, got %q err=%v", gotKey, err)
+	}
+
+	finalSt, exists, err := store.ReadSlotStateIfExists()
+	if err != nil || !exists {
+		t.Fatalf("read final slot-state: exists=%t err=%v", exists, err)
+	}
+	if finalSt.SchemaVersion != 2 || finalSt.State != SlotStateDecided || finalSt.Outcome != slotOutcomeCommit ||
+		finalSt.LastAttemptID != wantAttempt || finalSt.SchemaGeneration != 2 || finalSt.ActiveSlot != cfg.ActiveSlot {
+		t.Fatalf("decision must survive error and cancellation: %+v", finalSt)
 	}
 
 	holdLogRaw, err := os.ReadFile(holdLogFile)
@@ -4753,7 +4949,7 @@ func TestSlotControlTrialDeadlineAtExposedDuringTrialAndCleared(t *testing.T) {
 	if st.TrialDeadlineAt != "2026-12-01T02:20:30.123456Z" {
 		t.Fatalf("TrialDeadlineAt with sub-second precision = %q, want 2026-12-01T02:20:30.123456Z", st.TrialDeadlineAt)
 	}
-	// When state transitions out of trial, trial_deadline_at is omitted even before ClearTrialDeadline.
+	// A visible rename alone must not advertise a committed transaction.
 	if err := store.WriteSlotState(SlotState{
 		SchemaVersion:       1,
 		State:               SlotStateCommitted,
@@ -4763,6 +4959,11 @@ func TestSlotControlTrialDeadlineAtExposedDuringTrialAndCleared(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	st, _ = fetchStatus()
+	if st.State != SlotStateTrial || st.ActiveAttemptID != "attempt-0000000000000009" || st.TrialDeadlineAt == "" {
+		t.Fatalf("unpublished commit leaked through status: %+v", st)
+	}
+	srv.setTrialPublicationPending(false)
 	st, rawMap = fetchStatus()
 	if st.TrialDeadlineAt != "" {
 		t.Fatalf("expected empty TrialDeadlineAt when committed, got %q", st.TrialDeadlineAt)

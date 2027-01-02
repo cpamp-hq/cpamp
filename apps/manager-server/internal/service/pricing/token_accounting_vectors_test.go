@@ -137,4 +137,73 @@ func TestTokenAccountingConversionVectors162Parity(t *testing.T) {
 			t.Fatalf("TA-C10 new rate costMicros = %d, want 484", got)
 		}
 	})
+
+	// v2 compatibility projection of TA-C03 (prior to TA-3 unknown-vs-zero split): omitted reasoning defaults to 0 while uniform output rate bills all 40 output tokens.
+	t.Run("TA-C03 v2 compatibility projection bills uniform output rate (242 micros)", func(t *testing.T) {
+		raw := `{
+			"model": "gpt-5",
+			"provider": "openai",
+			"tokens": {
+				"input_tokens": 100,
+				"output_tokens": 40,
+				"cache_read_tokens": 20,
+				"cache_creation_tokens": 0
+			}
+		}`
+		ev, err := usage.NormalizeRaw([]byte(raw))
+		if err != nil {
+			t.Fatalf("NormalizeRaw TA-C03: %v", err)
+		}
+		if ev.NormalizedTotalInputTokens != 100 || ev.OutputTokens != 40 || ev.ReasoningTokens != 0 || ev.TotalTokens != 140 {
+			t.Fatalf("TA-C03 normalized = (I=%d O=%d Q=%d T=%d), want (100, 40, 0, 140)",
+				ev.NormalizedTotalInputTokens, ev.OutputTokens, ev.ReasoningTokens, ev.TotalTokens)
+		}
+		hitNum, hitDen := usage.CacheHitTotals(ev.Model, ev.NormalizedTotalInputTokens, 0, ev.NormalizedCacheReadTokens, ev.NormalizedCacheCreationTokens)
+		if hitNum != 20 || hitDen != 100 {
+			t.Fatalf("TA-C03 hit = [%d, %d], want [20, 100]", hitNum, hitDen)
+		}
+		cost := CostForModel(ev.Model, ModelTokens{
+			InputTokens:         ev.NormalizedTotalInputTokens,
+			OutputTokens:        ev.OutputTokens,
+			ReasoningTokens:     ev.ReasoningTokens,
+			CacheReadTokens:     ev.NormalizedCacheReadTokens,
+			CacheCreationTokens: ev.NormalizedCacheCreationTokens,
+		}, map[string]model.ModelPrice{"gpt-5": fixturePrice})
+		if gotMicros := int64(math.Round(cost * 1_000_000)); gotMicros != 242 {
+			t.Fatalf("TA-C03 costMicros = %d, want 242", gotMicros)
+		}
+	})
+
+	// v2 compatibility projection of TA-C15 (prior to TA-3 unknown-vs-zero split): reported total-only preserves total=123 without fabricating billable input or cost.
+	t.Run("TA-C15 v2 compatibility projection preserves reported total without fabricating cost", func(t *testing.T) {
+		raw := `{
+			"model": "gpt-5",
+			"provider": "openai",
+			"tokens": {
+				"total_tokens": 123
+			}
+		}`
+		ev, err := usage.NormalizeRaw([]byte(raw))
+		if err != nil {
+			t.Fatalf("NormalizeRaw TA-C15: %v", err)
+		}
+		if ev.TotalTokens != 123 || ev.NormalizedTotalInputTokens != 0 || ev.NormalizedUncachedInputTokens != 0 || ev.OutputTokens != 0 {
+			t.Fatalf("TA-C15 normalized = (T=%d I=%d U=%d O=%d), want (123, 0, 0, 0)",
+				ev.TotalTokens, ev.NormalizedTotalInputTokens, ev.NormalizedUncachedInputTokens, ev.OutputTokens)
+		}
+		hitNum, hitDen := usage.CacheHitTotals(ev.Model, ev.NormalizedTotalInputTokens, 0, ev.NormalizedCacheReadTokens, ev.NormalizedCacheCreationTokens)
+		if hitNum != 0 || hitDen != 0 {
+			t.Fatalf("TA-C15 hit = [%d, %d], want [0, 0]", hitNum, hitDen)
+		}
+		cost := CostForModel(ev.Model, ModelTokens{
+			InputTokens:         ev.NormalizedTotalInputTokens,
+			OutputTokens:        ev.OutputTokens,
+			ReasoningTokens:     ev.ReasoningTokens,
+			CacheReadTokens:     ev.NormalizedCacheReadTokens,
+			CacheCreationTokens: ev.NormalizedCacheCreationTokens,
+		}, map[string]model.ModelPrice{"gpt-5": fixturePrice})
+		if cost != 0 {
+			t.Fatalf("TA-C15 cost = %f, want 0", cost)
+		}
+	})
 }

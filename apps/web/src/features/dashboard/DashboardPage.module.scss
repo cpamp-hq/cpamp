@@ -1,6 +1,72 @@
 @use '@/styles/variables' as v;
 @use '@/styles/mixins' as m;
 
+.floatingAlertStack {
+  position: fixed;
+  right: var(--app-gap);
+  bottom: calc(var(--app-gap) + var(--page-floating-dock-height, 0px) + env(safe-area-inset-bottom));
+  z-index: 1550;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: v.$spacing-sm;
+  width: min(560px, calc(100vw - 2 * var(--app-gap)));
+  pointer-events: none;
+}
+
+.floatingAlert,
+.floatingAlertSecondary {
+  position: fixed;
+  right: var(--app-gap);
+  bottom: calc(var(--app-gap) + var(--page-floating-dock-height, 0px) + env(safe-area-inset-bottom));
+  z-index: 1550;
+  box-sizing: border-box;
+  width: min(560px, calc(100vw - 2 * var(--app-gap)));
+  margin: 0;
+  padding: 10px 14px;
+  border: 1px solid var(--data-badge-danger-border);
+  border-radius: var(--app-radius-md);
+  background:
+    linear-gradient(var(--data-badge-danger-bg), var(--data-badge-danger-bg)),
+    var(--app-surface-strong);
+  backdrop-filter: var(--glass-backdrop-filter);
+  color: var(--data-badge-danger-text);
+  font-size: 12px;
+  line-height: 1.5;
+  /* floating layer: elevation allowed */
+  box-shadow: var(--floating-shadow-lg);
+  pointer-events: auto;
+}
+
+.floatingAlert:global(.error-box),
+.floatingAlertSecondary:global(.error-box) {
+  padding: 10px 14px;
+  border: 1px solid var(--data-badge-danger-border);
+  border-radius: var(--app-radius-md);
+  background:
+    linear-gradient(var(--data-badge-danger-bg), var(--data-badge-danger-bg)),
+    var(--app-surface-strong);
+  backdrop-filter: var(--glass-backdrop-filter);
+  color: var(--data-badge-danger-text);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.floatingAlertSecondary {
+  bottom: calc(
+    var(--app-gap) + var(--page-floating-dock-height, 0px) + env(safe-area-inset-bottom) + 84px
+  );
+}
+
+.floatingAlertStack > .floatingAlert,
+.floatingAlertStack > .floatingAlertSecondary {
+  position: static;
+  right: auto;
+  bottom: auto;
+  z-index: auto;
+  width: 100%;
+}
+
 .headerBar {
   min-width: 0;
 }

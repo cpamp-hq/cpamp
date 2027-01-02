@@ -199,6 +199,8 @@ describe('plugin API normalizers', () => {
           platforms: [{ goos: 'linux', goarch: 'amd64' }],
           installed: true,
           installedVersion: '1.0.0',
+          installed_source_id: 'official',
+          install_source_status: 'DIFFERENT',
           effectiveEnabled: true,
           updateAvailable: true,
           tags: ['tool', null, ''],
@@ -226,6 +228,8 @@ describe('plugin API normalizers', () => {
       id: 'demo',
       installed: true,
       installedVersion: '1.0.0',
+      installedSourceId: 'official',
+      installSourceStatus: 'different',
       effectiveEnabled: true,
       updateAvailable: true,
       tags: ['tool'],
@@ -1160,6 +1164,28 @@ describe('CPAMP Plugins Store projections', () => {
     expect(normalizePluginStoreSourceStatus({ mode: '' })).toBeNull();
     expect(normalizePluginStoreSourceStatus(null)).toBeNull();
   });
+
+  it('normalizes plugin store logo_token to a strict 32-hex logoToken and ignores malformed values', () => {
+    const validToken = '0123456789abcdef0123456789abcdef';
+    const store = normalizePluginStoreList({
+      plugins: [
+        { id: 'snake', logo_token: `  ${validToken.toUpperCase()}  ` },
+        { id: 'camel', logoToken: validToken },
+        { id: 'short', logo_token: 'abc123' },
+        { id: 'long', logo_token: `${validToken}0` },
+        { id: 'nonhex', logo_token: 'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz' },
+        { id: 'object', logo_token: { value: validToken } },
+        { id: 'missing' },
+        { id: 'blank', logo_token: '   ' },
+      ],
+    });
+
+    expect(store.plugins[0]?.logoToken).toBe(validToken);
+    expect(store.plugins[1]?.logoToken).toBe(validToken);
+    for (const entry of store.plugins.slice(2)) {
+      expect(entry.logoToken).toBeUndefined();
+    }
+  });
 });
 
 describe('pluginStoreApi CPAMP store source control', () => {
@@ -1425,6 +1451,256 @@ describe('pluginStoreApi CPAMP store source control', () => {
         { sessionMode: 'manager_embedded' }
       )
     ).rejects.toThrow();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('pluginStoreApi store logo proxy', () => {
+  const TOKEN = '0123456789abcdef0123456789abcdef';
+
+  const imageResponse = (bytes: Uint8Array | string, contentType: string, status = 200) =>
+    new Response(
+      typeof bytes === 'string' ? bytes : new Blob([bytes.buffer as ArrayBuffer]),
+      {
+        status,
+        headers: { 'content-type': contentType },
+      }
+    );
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('derives the canonical store-logo URL only for manager_embedded with a valid token and namespace', () => {
+    expect(
+      pluginStoreApi.resolveStoreLogoUrl(
+        TOKEN,
+        { apiBase: '/console/api/v2/cpamp', managementKey: 'k' },
+        'manager_embedded'
+      )
+    ).toBe(`/console/api/v2/plugins/store-logo/${TOKEN}`);
+    expect(
+      pluginStoreApi.resolveStoreLogoUrl(
+        TOKEN,
+        { apiBase: 'http://host/api/v2/cpamp', managementKey: 'k' },
+        'manager_embedded'
+      )
+    ).toBe(`http://host/api/v2/plugins/store-logo/${TOKEN}`);
+    expect(
+      pluginStoreApi.resolveStoreLogoUrl(
+        TOKEN,
+        { apiBase: 'http://host/api/v2/CPAMP/', managementKey: 'k' },
+        'manager_embedded'
+      )
+    ).toBe(`http://host/api/v2/plugins/store-logo/${TOKEN}`);
+    // Non-canonical apiBase yields no URL even in a manager_embedded session.
+    expect(
+      pluginStoreApi.resolveStoreLogoUrl(
+        TOKEN,
+        { apiBase: 'https://cpa.test', managementKey: 'k' },
+        'manager_embedded'
+      )
+    ).toBe('');
+    expect(
+      pluginStoreApi.resolveStoreLogoUrl(
+        TOKEN,
+        { apiBase: '', managementKey: 'k' },
+        'manager_embedded'
+      )
+    ).toBe('');
+    // Malformed tokens yield no URL regardless of session.
+    expect(
+      pluginStoreApi.resolveStoreLogoUrl(
+        'not-a-token',
+        { apiBase: '/console/api/v2/cpamp', managementKey: 'k' },
+        'manager_embedded'
+      )
+    ).toBe('');
+    expect(
+      pluginStoreApi.resolveStoreLogoUrl(
+        TOKEN.toUpperCase(),
+        { apiBase: '/console/api/v2/cpamp', managementKey: 'k' },
+        'manager_embedded'
+      )
+    ).toBe('');
+    // Any other session mode never derives the Full Web URL.
+    expect(
+      pluginStoreApi.resolveStoreLogoUrl(
+        TOKEN,
+        { apiBase: '/console/api/v2/cpamp', managementKey: 'k' },
+        'external_panel'
+      )
+    ).toBe('');
+    expect(
+      pluginStoreApi.resolveStoreLogoUrl(
+        TOKEN,
+        { apiBase: 'https://cpa.test', managementKey: 'k' },
+        'direct'
+      )
+    ).toBe('');
+    expect(
+      pluginStoreApi.resolveStoreLogoUrl(
+        TOKEN,
+        { apiBase: '/console/api/v2/cpamp', managementKey: 'k' },
+        ''
+      )
+    ).toBe('');
+  });
+
+  it('returns null without a network request when the URL cannot be derived', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(
+      pluginStoreApi.fetchStoreLogoDataUrl(
+        TOKEN,
+        { apiBase: 'https://cpa.test', managementKey: 'key' },
+        { sessionMode: 'manager_embedded' }
+      )
+    ).resolves.toBeNull();
+    await expect(
+      pluginStoreApi.fetchStoreLogoDataUrl(
+        TOKEN,
+        { apiBase: '/console/api/v2/cpamp', managementKey: 'key' },
+        { sessionMode: 'external_panel' }
+      )
+    ).resolves.toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('fetches a verified SVG logo with bearer auth and returns a base64 data URL', async () => {
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg"><circle r="4"/></svg>';
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(imageResponse(svg, 'image/svg+xml; charset=utf-8'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const scope = { apiBase: '/console/api/v2/cpamp', managementKey: 'secret' };
+    const dataUrl = await pluginStoreApi.fetchStoreLogoDataUrl(TOKEN, scope, {
+      sessionMode: 'manager_embedded',
+    });
+    expect(dataUrl).toBe(`data:image/svg+xml;base64,${btoa(svg)}`);
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      `/console/api/v2/plugins/store-logo/${TOKEN}`
+    );
+    expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({
+      method: 'GET',
+      credentials: 'same-origin',
+      cache: 'default',
+      redirect: 'error',
+      headers: {
+        Authorization: 'Bearer secret',
+      },
+    });
+  });
+
+  it('returns a PNG data URL for allowed binary image responses', async () => {
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const fetchMock = vi.fn().mockResolvedValue(imageResponse(png, 'image/png'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const dataUrl = await pluginStoreApi.fetchStoreLogoDataUrl(
+      TOKEN,
+      { apiBase: '/console/api/v2/cpamp', managementKey: 'secret' },
+      { sessionMode: 'manager_embedded' }
+    );
+    expect(dataUrl).toBe(`data:image/png;base64,${btoa(String.fromCharCode(...png))}`);
+  });
+
+  it('rejects disallowed content types', async () => {
+    for (const contentType of ['text/html', 'application/json', 'image/bmp', '']) {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValue(imageResponse('<html>nope</html>', contentType));
+      vi.stubGlobal('fetch', fetchMock);
+      await expect(
+        pluginStoreApi.fetchStoreLogoDataUrl(
+          TOKEN,
+          { apiBase: '/console/api/v2/cpamp', managementKey: 'secret' },
+          { sessionMode: 'manager_embedded' }
+        )
+      ).resolves.toBeNull();
+    }
+  });
+
+  it('rejects oversized payloads declared by content-length and by the streamed body', async () => {
+    const oversized = new Uint8Array(256 * 1024 + 1);
+    const declaredFetch = vi.fn().mockResolvedValue(
+      new Response(oversized, {
+        status: 200,
+        headers: { 'content-type': 'image/png', 'content-length': String(oversized.byteLength) },
+      })
+    );
+    vi.stubGlobal('fetch', declaredFetch);
+    await expect(
+      pluginStoreApi.fetchStoreLogoDataUrl(
+        TOKEN,
+        { apiBase: '/console/api/v2/cpamp', managementKey: 'secret' },
+        { sessionMode: 'manager_embedded' }
+      )
+    ).resolves.toBeNull();
+
+    const streamedFetch = vi.fn().mockResolvedValue(
+      new Response(oversized, {
+        status: 200,
+        headers: { 'content-type': 'image/png' },
+      })
+    );
+    vi.stubGlobal('fetch', streamedFetch);
+    await expect(
+      pluginStoreApi.fetchStoreLogoDataUrl(
+        TOKEN,
+        { apiBase: '/console/api/v2/cpamp', managementKey: 'secret' },
+        { sessionMode: 'manager_embedded' }
+      )
+    ).resolves.toBeNull();
+  });
+
+  it('rejects an empty body, non-OK status, redirect, and invalid credentials', async () => {
+    const scope = { apiBase: '/console/api/v2/cpamp', managementKey: 'secret' };
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(imageResponse('', 'image/png'))
+    );
+    await expect(
+      pluginStoreApi.fetchStoreLogoDataUrl(TOKEN, scope, { sessionMode: 'manager_embedded' })
+    ).resolves.toBeNull();
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(imageResponse('x', 'image/png', 404))
+    );
+    await expect(
+      pluginStoreApi.fetchStoreLogoDataUrl(TOKEN, scope, { sessionMode: 'manager_embedded' })
+    ).resolves.toBeNull();
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(null, { status: 302, headers: { location: 'https://evil.test/x.png' } })
+      )
+    );
+    await expect(
+      pluginStoreApi.fetchStoreLogoDataUrl(TOKEN, scope, { sessionMode: 'manager_embedded' })
+    ).resolves.toBeNull();
+
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(
+      pluginStoreApi.fetchStoreLogoDataUrl(
+        TOKEN,
+        { apiBase: '/console/api/v2/cpamp', managementKey: 'bad\u0000key' },
+        { sessionMode: 'manager_embedded' }
+      )
+    ).resolves.toBeNull();
+    await expect(
+      pluginStoreApi.fetchStoreLogoDataUrl(
+        TOKEN,
+        { apiBase: '/console/api/v2/cpamp', managementKey: '' },
+        { sessionMode: 'manager_embedded' }
+      )
+    ).resolves.toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });

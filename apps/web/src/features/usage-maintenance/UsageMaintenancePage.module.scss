@@ -9,12 +9,44 @@
   color: var(--text-primary);
 }
 
+.paginationFooterSlot {
+  min-height: 57px;
+  box-sizing: border-box;
+}
+
 .leadingRow {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 10px;
   min-width: 0;
+}
+
+.tabLabelWithBadge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tabCountBadge {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid var(--data-badge-warning-border);
+  border-radius: var(--app-radius-pill);
+  background: var(--data-badge-warning-bg);
+  color: var(--data-badge-warning-text);
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  white-space: nowrap;
 }
 
 .controlBarActions {
@@ -120,7 +152,7 @@
 
 .searchIcon {
   position: absolute;
-  left: 10px;
+  right: 10px;
   color: var(--text-tertiary);
   pointer-events: none;
 }
@@ -129,14 +161,16 @@
   width: 100%;
   height: var(--control-height-sm);
   min-height: var(--control-height-sm);
-  padding: 0 28px 0 30px;
+  padding: 0 30px 0 11px;
   border: 1px solid var(--app-input-border);
   border-radius: var(--app-radius-sm);
   background: var(--app-input-bg);
   color: var(--text-primary);
   font-size: 12.5px;
   font-family: inherit;
-  transition: border-color 150ms ease, background-color 150ms ease;
+  transition:
+    border-color 150ms ease,
+    background-color 150ms ease;
 
   &::placeholder {
     color: var(--text-tertiary);
@@ -170,6 +204,18 @@
   }
 }
 
+.controlBarActions .accountDisplayModeButtonActive.accountDisplayModeButtonActive {
+  border-color: color-mix(in srgb, var(--primary-color) 42%, var(--border-primary));
+  background: var(--primary-subtle);
+  color: var(--primary-text);
+
+  &:hover:not(:disabled) {
+    border-color: color-mix(in srgb, var(--primary-color) 56%, var(--border-primary));
+    background: color-mix(in srgb, var(--primary-subtle) 82%, var(--primary-color) 18%);
+    color: var(--primary-text);
+  }
+}
+
 .customDateField {
   display: flex;
   flex-direction: column;
@@ -194,7 +240,9 @@
   font-size: 13px;
   line-height: 1.4;
   font-family: inherit;
-  transition: border-color 150ms ease, background-color 150ms ease;
+  transition:
+    border-color 150ms ease,
+    background-color 150ms ease;
 
   &:focus {
     outline: none;
@@ -684,7 +732,9 @@
   background: var(--surface-subtle);
   color: var(--text-secondary);
   cursor: pointer;
-  transition: border-color 150ms ease, background-color 150ms ease;
+  transition:
+    border-color 150ms ease,
+    background-color 150ms ease;
 
   &:hover,
   &:focus-visible {
@@ -858,7 +908,9 @@
   background: var(--surface-subtle);
   text-align: left;
   cursor: pointer;
-  transition: border-color 150ms ease, background-color 150ms ease;
+  transition:
+    border-color 150ms ease,
+    background-color 150ms ease;
 
   strong {
     font-size: 13px;

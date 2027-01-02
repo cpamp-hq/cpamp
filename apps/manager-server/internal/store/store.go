@@ -7,17 +7,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
 	adaptersqliteidentityprojection "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/sqlite/identityprojection"
 	adaptersqliteidentity "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/sqlite/identitystore"
+	credentiallineagedomain "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/credentiallineage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	identityprojectionports "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/identityprojection"
 	identitystoreports "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/identitystore"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/accountaction"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/apikeyalias"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/codexinspection"
+	credentiallineagerepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/credentiallineage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/datamigration"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/deadletter"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
@@ -28,6 +31,7 @@ import (
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageaggregate"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagearchive"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagecube"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageevent"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagemonitoring"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagepricing"
@@ -49,6 +53,8 @@ type ManagerExternalUsageServiceConfig = model.ManagerExternalUsageServiceConfig
 type ManagerRetentionConfig = model.ManagerRetentionConfig
 type ManagerCollectorPatch = model.ManagerCollectorPatch
 type ManagerRetentionPatch = model.ManagerRetentionPatch
+type ManagerCodexInspectionPatch = model.ManagerCodexInspectionPatch
+type ManagerCodexInspectionSchedulePatch = model.ManagerCodexInspectionSchedulePatch
 type EmbeddedRuntimeDesiredLifecycle = model.EmbeddedRuntimeDesiredLifecycle
 type EmbeddedRuntimeDesiredState = model.EmbeddedRuntimeDesiredState
 type CodexInspectionRun = model.CodexInspectionRun
@@ -129,6 +135,13 @@ type UsagePricingCatchUpResult = usagepricing.CatchUpResult
 type UsagePricingHourlyFilter = usagepricing.HourlyFilter
 type UsagePricingHourlyRow = usagepricing.HourlyRow
 type UsagePricingAccountRow = usagepricing.AccountRow
+type UsageAnalyticsCubeState = usagecube.State
+type UsageAnalyticsCubeCatchUpResult = usagecube.CatchUpResult
+type UsageAnalyticsCubeFilter = usagecube.Filter
+type UsageAnalyticsCubeRow = usagecube.Row
+type UsageAnalyticsCubeCoverage = usagecube.Coverage
+type UsageAnalyticsCubeRangeResult = usagecube.RangeResult
+type UsageClassificationBackfillResult = usageevent.ClassificationBackfillResult
 type UsageMonitoringState = usagemonitoring.State
 type UsageMonitoringCatchUpResult = usagemonitoring.CatchUpResult
 type UsageArchivePreview = usagearchive.Preview
@@ -172,6 +185,7 @@ type Store struct {
 	derivedMaintenanceStopped      bool
 	derivedMaintenanceWGs          []func()
 	derivedMaintenanceInitialDelay time.Duration
+	derivedMaintenanceWritePress   func() bool
 
 	Settings            setting.Repository
 	UsageEvents         usageevent.Repository
@@ -180,11 +194,13 @@ type Store struct {
 	APIKeyAliases       apikeyalias.Repository
 	AccountActions      accountaction.Repository
 	CodexInspections    codexinspection.Repository
+	CredentialLineage   *credentiallineagerepo.Repository
 	DataMigrations      datamigration.Repository
 	QuotaCooldowns      quotacooldown.Repository
 	QuotaSnapshots      quotasnapshot.Repository
 	UsageAggregates     usageaggregate.Repository
 	UsagePricing        usagepricing.Repository
+	UsageCube           usagecube.Repository
 	UsageMonitoring     usagemonitoring.Repository
 	UsageRollups        usagerollup.Repository
 	Identities          identitystoreports.Repository
@@ -216,17 +232,24 @@ func New(db *sql.DB, protector ...*security.Protector) *Store {
 		APIKeyAliases:       apikeyalias.New(db),
 		AccountActions:      accountaction.New(db),
 		CodexInspections:    codexinspection.New(db),
+		CredentialLineage:   credentiallineagerepo.New(db),
 		DataMigrations:      datamigration.New(db),
 		QuotaCooldowns:      quotacooldown.New(db),
 		QuotaSnapshots:      quotasnapshot.New(db),
 		UsageAggregates:     usageaggregate.New(db),
 		UsagePricing:        usagepricing.New(db),
+		UsageCube:           usagecube.New(db),
 		UsageMonitoring:     usagemonitoring.New(db),
 		UsageRollups:        usagerollup.New(db),
 		Identities:          adaptersqliteidentity.New(db),
 		IdentityProjections: adaptersqliteidentityprojection.New(db),
 		UsageArchives:       usagearchive.New(db),
 	}
+}
+
+// LoadActiveCredentialLineageGraph reads the store's active lineage snapshot.
+func (s *Store) LoadActiveCredentialLineageGraph(ctx context.Context, providers ...string) (*credentiallineagedomain.ActiveLineageGraph, error) {
+	return s.CredentialLineage.LoadActiveLineageGraph(ctx, providers...)
 }
 
 func (s *Store) Close() error {
@@ -248,6 +271,15 @@ func (s *Store) SetDerivedMaintenanceInitialDelay(d time.Duration) {
 	s.derivedMaintenanceMu.Unlock()
 }
 
+func (s *Store) SetDerivedMaintenanceWritePressureFunc(fn func() bool) {
+	if s == nil {
+		return
+	}
+	s.derivedMaintenanceMu.Lock()
+	s.derivedMaintenanceWritePress = fn
+	s.derivedMaintenanceMu.Unlock()
+}
+
 func (s *Store) StartDerivedMaintenance(ctx context.Context) {
 	if s == nil || s.db == nil || ctx == nil || ctx.Err() != nil {
 		return
@@ -257,7 +289,10 @@ func (s *Store) StartDerivedMaintenance(ctx context.Context) {
 		s.derivedMaintenanceMu.Unlock()
 		return
 	}
-	wait := sqliterepo.StartDerivedMaintenanceTrackedWithInitialDelay(ctx, s.db, s.derivedMaintenanceInitialDelay)
+	wait := sqliterepo.StartDerivedMaintenanceTrackedWithOptions(ctx, s.db, sqliterepo.DerivedMaintenanceOptions{
+		InitialDelay:  s.derivedMaintenanceInitialDelay,
+		WritePressure: s.derivedMaintenanceWritePress,
+	})
 	s.derivedMaintenanceWGs = append(s.derivedMaintenanceWGs, wait)
 	s.derivedMaintenanceMu.Unlock()
 }
@@ -343,6 +378,10 @@ func (s *Store) PatchManagerRetentionConfig(ctx context.Context, patch ManagerRe
 	return s.Settings.PatchManagerRetentionConfig(ctx, patch)
 }
 
+func (s *Store) PatchManagerCodexInspectionConfig(ctx context.Context, patch ManagerCodexInspectionPatch) (bool, error) {
+	return s.Settings.PatchManagerCodexInspectionConfig(ctx, patch)
+}
+
 func (s *Store) SetEmbeddedRuntimeDesiredLifecycle(ctx context.Context, desired EmbeddedRuntimeDesiredLifecycle) (EmbeddedRuntimeDesiredState, error) {
 	return s.Settings.SetEmbeddedRuntimeDesiredLifecycle(ctx, desired)
 }
@@ -401,10 +440,28 @@ func (s *Store) SaveModelPrices(ctx context.Context, prices map[string]ModelPric
 	return s.ModelPrices.ReplaceAll(ctx, prices)
 }
 
+func (s *Store) SaveModelPricesWithRevision(ctx context.Context, prices map[string]ModelPrice, expectedRevision string) error {
+	s.modelPricesMu.Lock()
+	defer s.modelPricesMu.Unlock()
+	return s.ModelPrices.ReplaceAllWithRevision(ctx, prices, expectedRevision)
+}
+
+func (s *Store) UpdateModelPriceAssociation(ctx context.Context, modelID string, price ModelPrice, expected *ModelPrice) error {
+	s.modelPricesMu.Lock()
+	defer s.modelPricesMu.Unlock()
+	return s.ModelPrices.UpdateAssociation(ctx, modelID, price, expected)
+}
+
 func (s *Store) UpsertSyncedModelPrices(ctx context.Context, prices map[string]ModelPrice) (ModelPriceSyncResult, error) {
 	s.modelPricesMu.Lock()
 	defer s.modelPricesMu.Unlock()
 	return s.ModelPrices.UpsertSynced(ctx, prices)
+}
+
+func (s *Store) UpsertSyncedModelPricesWithWitness(ctx context.Context, prices map[string]ModelPrice, expectedBefore map[string]ModelPrice) (ModelPriceSyncResult, error) {
+	s.modelPricesMu.Lock()
+	defer s.modelPricesMu.Unlock()
+	return s.ModelPrices.UpsertSyncedWithWitness(ctx, prices, expectedBefore)
 }
 
 // WithModelPriceSnapshot prevents model-price mutations while a service reads
@@ -672,6 +729,28 @@ func (s *Store) CatchUpUsagePricing(ctx context.Context, limit int, nowMS int64)
 
 func (s *Store) RecordUsagePricingFailure(ctx context.Context, rollupErr error, nowMS int64) error {
 	return s.UsagePricing.RecordFailure(ctx, rollupErr, nowMS)
+}
+func (s *Store) CatchUpUsageAnalyticsCube(ctx context.Context, limit int, nowMS int64) (UsageAnalyticsCubeCatchUpResult, error) {
+	ready, err := s.UsageCacheAccountingMigrationReady(ctx)
+	if err != nil {
+		return UsageAnalyticsCubeCatchUpResult{}, err
+	}
+	if !ready {
+		return UsageAnalyticsCubeCatchUpResult{Pending: true}, nil
+	}
+	return s.UsageCube.CatchUp(ctx, limit, nowMS)
+}
+
+func (s *Store) RecordUsageAnalyticsCubeFailure(ctx context.Context, cubeErr error, nowMS int64) error {
+	return s.UsageCube.RecordFailure(ctx, cubeErr, nowMS)
+}
+
+func (s *Store) UsageAnalyticsCubeState(ctx context.Context) (UsageAnalyticsCubeState, error) {
+	return s.UsageCube.State(ctx)
+}
+
+func (s *Store) QueryUsageAnalyticsCubeRange(ctx context.Context, filter UsageAnalyticsCubeFilter) (UsageAnalyticsCubeRangeResult, error) {
+	return s.UsageCube.QueryRange(ctx, filter)
 }
 
 func (s *Store) CatchUpIdentityProjection(ctx context.Context, limit int, nowMS int64) (identityprojectionports.CatchUpResult, error) {
@@ -946,6 +1025,183 @@ func (s *Store) LoadUsagePricingAccountSnapshot(ctx context.Context, accountKeys
 	}, nil
 }
 
+type HistoryEvidenceRollupQuery struct {
+	QueryIndex          int
+	AccountKey          string
+	AuthFile            string
+	AuthIndex           string
+	ExactProvider       string
+	HistoryKey          string
+	OldFirstMS          int64
+	OldLastMS           int64
+	ExcludedAccountKeys []string
+}
+
+type HistoryEvidenceRollupResult struct {
+	RowsByQueryIndex map[int][]UsagePricingAccountRow
+	FallbackIndices  []int
+}
+
+// LoadHistoryEvidencePricingRows serves full-era history-link totals from
+// pre-aggregated pricing rollups only when the same read snapshot proves exact
+// row-set equality R == H:
+//   - no deleted archives exist (so rollups, projection, and live usage_events cover identical rows),
+//   - account_history rollup, pricing rollup, and monitoring projection are caught up to latestEventID,
+//   - |R| == coreCalls == oldCalls == |H| (from the active revision-fenced link),
+//   - |R ∩ H| == oldCalls via ExactHistoryEventMatchSQL over usage_monitoring_event_projection_v1
+//     for account_key = q.AccountKey within [OldFirstMS, OldLastMS].
+//
+// Since R and H are finite sets with |R| = |H| = |R ∩ H|, R == H is exact.
+// Any query that cannot prove R == H falls back to the raw MergeHistoryAccountWindowStats path.
+func (s *Store) LoadHistoryEvidencePricingRows(
+	ctx context.Context,
+	queries []HistoryEvidenceRollupQuery,
+) (HistoryEvidenceRollupResult, error) {
+	result := HistoryEvidenceRollupResult{
+		RowsByQueryIndex: make(map[int][]UsagePricingAccountRow, len(queries)),
+	}
+	if len(queries) == 0 {
+		return result, nil
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return HistoryEvidenceRollupResult{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var checkpointLastID, latestEventID int64
+	if err := tx.QueryRowContext(ctx,
+		`select coalesce((select last_event_id from usage_rollup_checkpoints where name = 'account_history'), 0),
+			coalesce((select max(id) from usage_events), 0)`).Scan(&checkpointLastID, &latestEventID); err != nil {
+		return HistoryEvidenceRollupResult{}, err
+	}
+	rollupCaughtUp := checkpointLastID >= latestEventID
+
+	var projStatus string
+	var projCoverageID int64
+	projErr := tx.QueryRowContext(ctx,
+		`select status, coverage_event_id from usage_monitoring_rollup_state where rollup_name = ?`,
+		usagemonitoring.ProjectionRollupName,
+	).Scan(&projStatus, &projCoverageID)
+	projectionCaughtUp := projErr == nil && projStatus == "ready" && projCoverageID >= latestEventID
+	if projErr != nil && !errors.Is(projErr, sql.ErrNoRows) {
+		return HistoryEvidenceRollupResult{}, projErr
+	}
+
+	var hasDeletedArchive int
+	if err := tx.QueryRowContext(ctx, `with recursive runs(run_id) as (
+		select min(run_id) from usage_archive_event_refs
+		union all
+		select (select min(run_id) from usage_archive_event_refs where run_id > runs.run_id)
+		from runs
+		where run_id is not null
+	)
+	select exists (
+		select 1 from runs
+		where run_id is not null
+			and exists (
+				select 1 from usage_archive_event_refs archived
+				where archived.run_id = runs.run_id
+					and archived.raw_deleted_at_ms is not null
+			)
+	)`).Scan(&hasDeletedArchive); err != nil {
+		return HistoryEvidenceRollupResult{}, err
+	}
+
+	exactProjMatchSQL := `select count(*)
+		from usage_monitoring_event_projection_v1 p
+		where p.account_key = ?
+			and p.timestamp_ms >= ? and p.timestamp_ms <= ?
+			and ` + usageevent.ExactHistoryEventMatchSQL("p.", "?", "?", "?")
+
+	const fileIndexPrefix = "usage-account-history:3:file-index:"
+	for _, q := range queries {
+		var oldCalls, oldTokens int64
+		fenceErr := tx.QueryRowContext(ctx, `select c.old_calls, c.old_tokens
+			from upgrade_credential_history_links l
+			join upgrade_credential_autolink_candidates c on c.id = l.candidate_id
+			join upgrade_credential_autolink_runs r on r.file collate binary = ?
+			where c.pair_key = ? and c.old_first_ms = ? and c.old_last_ms = ?
+				and l.status = 'active' and json_extract(c.evidence, '$.Version') = 1
+				and json_extract(c.evidence, '$.UsageRevision') = r.usage_revision
+				and json_extract(c.evidence, '$.BindingRevision') = r.binding_revision
+			limit 1`,
+			q.AuthFile, q.HistoryKey, q.OldFirstMS, q.OldLastMS,
+		).Scan(&oldCalls, &oldTokens)
+		if errors.Is(fenceErr, sql.ErrNoRows) {
+			// Link is revoked or revision-stale in this snapshot: zero rows, no fallback.
+			result.RowsByQueryIndex[q.QueryIndex] = nil
+			continue
+		}
+		if fenceErr != nil {
+			return HistoryEvidenceRollupResult{}, fenceErr
+		}
+
+		excluded := false
+		for _, key := range q.ExcludedAccountKeys {
+			if key == q.AccountKey {
+				excluded = true
+				break
+			}
+		}
+		if !rollupCaughtUp || !projectionCaughtUp || hasDeletedArchive != 0 ||
+			oldCalls <= 0 || excluded || q.ExactProvider == "" ||
+			!strings.HasPrefix(q.AccountKey, fileIndexPrefix) {
+			result.FallbackIndices = append(result.FallbackIndices, q.QueryIndex)
+			continue
+		}
+
+		coreRows, err := s.UsageRollups.AccountHistoryRowsTx(ctx, tx, []string{q.AccountKey})
+		if err != nil {
+			return HistoryEvidenceRollupResult{}, err
+		}
+		var coreCalls, coreTokens, coreFirstMS, coreLastMS int64
+		for _, row := range coreRows {
+			coreCalls += row.Calls
+			coreTokens += row.TotalTokens
+			if coreFirstMS == 0 || (row.FirstSeenMS > 0 && row.FirstSeenMS < coreFirstMS) {
+				coreFirstMS = row.FirstSeenMS
+			}
+			if row.LastSeenMS > coreLastMS {
+				coreLastMS = row.LastSeenMS
+			}
+		}
+		if coreCalls != oldCalls || coreTokens != oldTokens ||
+			coreFirstMS != q.OldFirstMS || coreLastMS != q.OldLastMS {
+			result.FallbackIndices = append(result.FallbackIndices, q.QueryIndex)
+			continue
+		}
+
+		pricingRows, _, pricingAvailable, err := s.UsagePricing.LoadAccountRowsTx(ctx, tx, []string{q.AccountKey})
+		if err != nil {
+			return HistoryEvidenceRollupResult{}, err
+		}
+		if !pricingAvailable || len(accountPricingCoverageIncompleteKeys(coreRows, pricingRows)) > 0 {
+			result.FallbackIndices = append(result.FallbackIndices, q.QueryIndex)
+			continue
+		}
+
+		var matchedInR int64
+		if err := tx.QueryRowContext(ctx, exactProjMatchSQL,
+			q.AccountKey, q.OldFirstMS, q.OldLastMS,
+			q.AuthFile, strings.ToLower(strings.TrimSpace(q.AuthIndex)), q.ExactProvider,
+		).Scan(&matchedInR); err != nil {
+			return HistoryEvidenceRollupResult{}, err
+		}
+		if matchedInR != oldCalls {
+			result.FallbackIndices = append(result.FallbackIndices, q.QueryIndex)
+			continue
+		}
+
+		result.RowsByQueryIndex[q.QueryIndex] = pricingRows
+	}
+
+	if err := tx.Commit(); err != nil {
+		return HistoryEvidenceRollupResult{}, err
+	}
+	return result, nil
+}
+
 func (s *Store) CatchUpAccountHistoryRollups(ctx context.Context, limit int, nowMS int64) (UsageRollupCatchUpResult, error) {
 	ready, err := s.UsageCacheAccountingMigrationReady(ctx)
 	if err != nil {
@@ -1080,6 +1336,9 @@ func (s *Store) BackfillUsageResponseMetadata(ctx context.Context, batchLimit in
 
 func (s *Store) UsageResponseMetadataBackfillPending(ctx context.Context) (bool, error) {
 	return s.UsageEvents.ResponseMetadataBackfillPending(ctx)
+}
+func (s *Store) BackfillUsageClassification(ctx context.Context, batchLimit int) (UsageClassificationBackfillResult, error) {
+	return s.UsageEvents.BackfillClassification(ctx, batchLimit)
 }
 
 func (s *Store) Counts(ctx context.Context) (events int64, deadLetters int64, err error) {

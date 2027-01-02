@@ -37,7 +37,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "Runtime Supervisor boundary failed:", err)
 		os.Exit(1)
 	}
-	fmt.Println("Runtime Supervisor boundary passed: no Manager-owned storage/config dependencies")
+	fmt.Println("Runtime Supervisor boundary passed: Manager references limited to deployment paths in the recovery adapter")
 }
 
 func checkBoundary(root string) error {
@@ -119,11 +119,24 @@ func checkBoundary(root string) error {
 			if err != nil {
 				return fmt.Errorf("%s: %w", files.Position(pos), err)
 			}
-			if isManagerOwnedReference(value) {
+			if isManagerOwnedReference(value) && !isRecoveryPathHint(root, name, value) {
 				return fmt.Errorf("%s: Manager-owned storage/config reference %q", files.Position(pos), value)
 			}
 		}
 	})
+}
+
+// Only the launcher's read-only deployment adapter resolves legacy path hints.
+// Config contents, credentials and other storage names remain out of scope.
+func isRecoveryPathHint(root, name, value string) bool {
+	if name != filepath.Join(root, "cmd", "cpamp-launcher", "recovery_paths.go") {
+		return false
+	}
+	switch value {
+	case "USAGE_DB_PATH", "USAGE_DATA_DIR", "CPAMP_CONFIG", "CPA_MANAGER_CONFIG", "usage.sqlite":
+		return true
+	}
+	return false
 }
 
 func isManagerOwnedReference(value string) bool {

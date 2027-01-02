@@ -408,7 +408,7 @@ describe('Fresh client key persistence UI', () => {
     await click(t('keysDismiss'));
     expect(view()).not.toContain(secret);
     expect(view()).not.toContain(t('keysCopied'));
-    expect(view()).toContain(key.maskedPreview);
+    expect(view()).toContain('cpamp_sk_****cccc');
     expect(localStorage.setItem).not.toHaveBeenCalled();
     expect(sessionStorage.setItem).not.toHaveBeenCalled();
   });
@@ -633,6 +633,158 @@ describe('Fresh client key persistence UI', () => {
     expect(view()).not.toContain(k('unavailableHelp'));
   });
 
+  it('surfaces postureMismatch warning when gatewayPending is true and keeps normal pending fallback otherwise', async () => {
+    await mount(
+      vi.fn<typeof fetch>().mockResolvedValue(
+        Response.json({
+          keys: [key],
+          gatewayPending: true,
+          revocationAvailable: false,
+          postureMismatch: {
+            field: 'server.port',
+            reason: 'expected 8317 but observed 9000',
+          },
+        })
+      )
+    );
+    const alert = renderer.root.findByProps({ 'data-testid': 'key-posture-mismatch' });
+    expect(alert.props.role).toBe('alert');
+    expect(readText(alert)).toContain(k('postureMismatchTitle'));
+    expect(readText(alert)).toContain(k('postureMismatchHelp'));
+    expect(readText(alert)).toContain('server.port');
+    expect(readText(alert)).toContain('expected 8317 but observed 9000');
+    expect(view()).not.toContain(k('unavailable'));
+
+    // Without postureMismatch, the standard gatewayPending banner remains unchanged.
+    await mount(
+      vi.fn<typeof fetch>().mockResolvedValue(
+        Response.json({
+          keys: [key],
+          gatewayPending: true,
+          revocationAvailable: false,
+        })
+      )
+    );
+    expect(renderer.root.findAllByProps({ 'data-testid': 'key-posture-mismatch' })).toHaveLength(0);
+    expect(view()).toContain(k('unavailable'));
+    expect(view()).toContain(k('unavailableHelp'));
+
+    // Malformed postureMismatch is ignored safely without breaking the key workspace.
+    await mount(
+      vi.fn<typeof fetch>().mockResolvedValue(
+        Response.json({
+          keys: [key],
+          gatewayPending: true,
+          revocationAvailable: false,
+          postureMismatch: { field: '', reason: 'missing field' },
+        })
+      )
+    );
+    expect(renderer.root.findAllByProps({ 'data-testid': 'key-posture-mismatch' })).toHaveLength(0);
+    expect(view()).toContain(key.id);
+    expect(view()).toContain(k('unavailable'));
+
+    // When gatewayPending is false, neither banner is shown even if postureMismatch is present.
+    await mount(
+      vi.fn<typeof fetch>().mockResolvedValue(
+        Response.json({
+          keys: [key],
+          gatewayPending: false,
+          revocationAvailable: true,
+          postureMismatch: {
+            field: 'server.port',
+            reason: 'stale mismatch',
+          },
+        })
+      )
+    );
+    expect(renderer.root.findAllByProps({ 'data-testid': 'key-posture-mismatch' })).toHaveLength(0);
+    expect(view()).not.toContain(k('unavailable'));
+  });
+
+  it('clears stale postureMismatch on reloadToken rebind and keeps it absent on subsequent failure or External blocker', async () => {
+    const context = { basePath: '/console', apiBase: '/console/api/v2', revision: 1 };
+    let keyReads = 0;
+    let resolvePendingRead!: (response: Response) => void;
+    const fetchMock = vi.fn<typeof fetch>((input) => {
+      const url = String(input);
+      if (url.endsWith('/api-keys')) {
+        keyReads += 1;
+        if (keyReads === 1) {
+          return Promise.resolve(
+            Response.json({
+              keys: [key],
+              gatewayPending: true,
+              revocationAvailable: false,
+              postureMismatch: {
+                field: 'server.port',
+                reason: 'expected 8317 but observed 9000',
+              },
+            })
+          );
+        }
+        if (keyReads === 2) {
+          return new Promise<Response>((resolve) => {
+            resolvePendingRead = resolve;
+          });
+        }
+        return Promise.resolve(
+          Response.json({ code: 'external_management_key_rejected' }, { status: 409 })
+        );
+      }
+      if (url.endsWith('/api-keys/usage-summary')) {
+        return Promise.resolve(
+          Response.json({
+            fromMs: 1,
+            toMs: 2,
+            coverage: { state: 'known', reason: 'observed' },
+            items: [],
+          })
+        );
+      }
+      return Promise.reject(new Error('unexpected url: ' + url));
+    });
+    const client = createPublicApiClient(() => context, fetchMock);
+    const page = (reloadToken: number) => (
+      <FreshApiKeys
+        client={client}
+        credential="admin-test-only"
+        onUnauthorized={unauthorized}
+        onCreationPending={vi.fn()}
+        reloadToken={reloadToken}
+      />
+    );
+    await act(async () => {
+      renderer = create(page(0));
+    });
+    expect(renderer.root.findByProps({ 'data-testid': 'key-posture-mismatch' })).toBeDefined();
+
+    // Immediately disappears on reloadToken rebind while the new read is still pending.
+    await act(async () => {
+      renderer.update(page(1));
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'key-posture-mismatch' })).toHaveLength(0);
+
+    // Stays absent when the post-rebind read fails with 503.
+    await act(async () => {
+      resolvePendingRead(new Response('', { status: 503 }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'key-posture-mismatch' })).toHaveLength(0);
+
+    // Stays absent when the post-rebind read returns a typed External blocker.
+    await act(async () => {
+      renderer.update(page(2));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'key-posture-mismatch' })).toHaveLength(0);
+    expect(
+      renderer.root.findByProps({ 'data-testid': 'external-blocker-key_rejected' })
+    ).toBeDefined();
+  });
+
   it('creates a named key atomically via POST api-keys { requestId, name } without a second PUT and validates control chars', async () => {
     const pending = vi.fn();
     const named = { ...key, name: 'Prod CLI', nameRevision: 1, runtimeState: 'effective_observed' as const };
@@ -821,7 +973,7 @@ describe('Fresh client key persistence UI', () => {
         .onClick()
     );
     const targetCard = renderer.root.findByProps({ 'data-testid': 'key-regenerate-target-card' });
-    expect(targetCard.findByType('code').props.children).toBe(activeA.maskedPreview);
+    expect(targetCard.findByType('code').props.children).toBe('cpamp_sk_****cccc');
     expect(renderer.root.findByProps({ 'data-testid': 'confirm-regenerate-key' })).toBeTruthy();
   });
   it('renders the usage column with lower-bound and unknown states instead of fake zeroes', async () => {
@@ -866,7 +1018,7 @@ describe('Fresh client key persistence UI', () => {
       items: [{ keyId: key.id, calls: 0, lastUsedAtMs: null, coverage: { state: 'unavailable', reason: 'binding_missing' } }],
     });
     renderer.root.findByProps({ 'data-testid': 'key-usage-' + key.id });
-    expect(view()).toContain('—');
+    expect(view()).toContain('--');
     expect(view()).not.toContain(k('usageStateUnavailable'));
     expect(
       renderer.root.findByProps({ 'data-testid': 'open-key-usage-' + key.id }).props.title
@@ -923,10 +1075,10 @@ describe('Fresh client key persistence UI', () => {
     });
     const completeZeroCell = renderer.root.findByProps({ 'data-testid': 'key-usage-' + completeZeroKey.id });
     const partialZeroCell = renderer.root.findByProps({ 'data-testid': 'key-usage-' + partialZeroKey.id });
-    expect(readText(completeZeroCell)).toContain('-');
+    expect(readText(completeZeroCell)).toContain('--');
     expect(readText(completeZeroCell)).not.toContain('—');
-    expect(readText(partialZeroCell)).toContain('—');
-    expect(readText(partialZeroCell)).not.toContain('-');
+    expect(readText(partialZeroCell)).toContain('--');
+    expect(readText(partialZeroCell)).not.toContain('—');
     expect(readText(partialZeroCell)).not.toContain(k('usageStatePartial'));
     const partialZeroTrigger = renderer.root.findByProps({ 'data-testid': 'open-key-usage-' + partialZeroKey.id });
     expect(partialZeroTrigger.props.title).toBe(k('usageReasonWindowPartial'));
@@ -1107,7 +1259,7 @@ describe('Fresh client key persistence UI', () => {
       renderer.root.findByProps({ 'data-testid': 'key-usage-' + key.id })
     );
     expect(usageCellText).not.toContain(k('usageStateUnknown'));
-    expect(usageCellText).toContain('—');
+    expect(usageCellText).toContain('--');
     expect(
       renderer.root.findByProps({ 'data-testid': 'open-key-usage-' + key.id }).props.title
     ).toBe(k('usageStateUnknown'));
@@ -3986,7 +4138,7 @@ describe('Fresh client key persistence UI', () => {
     // Before dismiss, newly created key is in list without new usage entry yet.
     expect(
       readText(renderer.root.findByProps({ 'data-testid': `key-usage-${created.id}` }))
-    ).toContain('—');
+    ).toContain('--');
 
     // Dismissing created secret modal triggers silent usage-summary refresh without clearing keys.
     await act(async () => {
@@ -4001,7 +4153,7 @@ describe('Fresh client key persistence UI', () => {
     const createdUsageCell = renderer.root.findByProps({
       'data-testid': `key-usage-${created.id}`,
     });
-    expect(readText(createdUsageCell)).toBe('----');
+    expect(readText(createdUsageCell)).toBe('--------');
     expect(
       createdUsageCell.findAll(
         (node) =>
@@ -5409,7 +5561,7 @@ describe('Fresh client key persistence UI', () => {
       renderer.root.findByProps({ 'data-testid': 'key-usage-' + adoptedKey.id })
     );
     expect(initialUsageText).not.toContain(k('usageStateUnknown'));
-    expect(initialUsageText).toContain('—');
+    expect(initialUsageText).toContain('--');
     expect(
       renderer.root.findByProps({ 'data-testid': 'open-key-usage-' + adoptedKey.id }).props.title
     ).toBe(k('usageReasonCollectionStarting'));
@@ -5421,7 +5573,7 @@ describe('Fresh client key persistence UI', () => {
     expect(summaryCalls).toBe(2);
     expect(
       readText(renderer.root.findByProps({ 'data-testid': 'key-usage-' + adoptedKey.id }))
-    ).toContain('—');
+    ).toContain('--');
     expect(
       renderer.root.findByProps({ 'data-testid': 'open-key-usage-' + adoptedKey.id }).props.title
     ).toBe(k('usageReasonProjectionCatchingUp'));
@@ -5955,13 +6107,13 @@ describe('Fresh client key persistence UI', () => {
       renderer.root.findByProps({ 'data-testid': `key-last-used-${partialZeroKey.id}` })
     );
     expect(partialZeroLastUsedText).not.toContain(k('neverUsedShort'));
-    expect(partialZeroLastUsedText).toBe(`${k('timeActiveShort')}—`);
+    expect(partialZeroLastUsedText).toBe(`${k('timeActiveShort')}--`);
     const partialUsedLastUsedText = readText(
       renderer.root.findByProps({ 'data-testid': `key-last-used-${partialUsedKey.id}` })
     );
     expect(partialUsedLastUsedText).toContain(k('timeActiveShort'));
     expect(partialUsedLastUsedText).not.toContain(k('neverUsedShort'));
-    expect(partialUsedLastUsedText).not.toContain('—');
+    expect(partialUsedLastUsedText).not.toContain('--');
 
     await act(async () =>
       renderer.root.findByProps({ 'data-testid': 'key-view-cards' }).props.onClick()
@@ -5993,7 +6145,7 @@ describe('Fresh client key persistence UI', () => {
     await act(async () => {
       partialSlot.props.onPointerEnter({ pointerType: 'mouse' });
     });
-    expect(readText(partialCard.findByProps({ className: 'key-status-tooltip-stats' }))).toBe('—');
+    expect(readText(partialCard.findByProps({ className: 'key-status-tooltip-stats' }))).toBe('--');
   });
 
   it('keeps random mode payload unchanged and supports creating, validating, toggling, and rejecting custom client keys', async () => {

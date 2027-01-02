@@ -732,6 +732,8 @@ var windowsBaseOSEnvKeys = [...]string{
 	"PROCESSOR_ARCHITECTURE",
 	"NUMBER_OF_PROCESSORS",
 	"TZ",
+	"SSL_CERT_FILE",
+	"SSL_CERT_DIR",
 }
 
 func lookupWindowsEnvEntry(envMap map[string]string, target string) (string, string, bool) {
@@ -888,14 +890,15 @@ func buildWindowsSupervisorEnv(cfg windowsSupervisorConfig) []string {
 	deleteWindowsEnv(env, "CPAMP_INGRESS_CONTROL_TOKEN")
 	deleteWindowsEnv(env, "CPAMP_INGRESS_CONTROL_TOKEN_FILE")
 	deleteWindowsEnv(env, "CPAMP_MANAGER_INTERNAL_TOKEN")
+	stripLauncherOnlyEnvVars(env)
 	return formatEnvMap(env)
 }
 
 func buildWindowsManagerEnv(cfg windowsSupervisorConfig) []string {
-	env := make(map[string]string, len(cfg.EnvMap)+14)
+	env := make(map[string]string, len(cfg.EnvMap)+16)
 	keys := make([]string, 0, len(cfg.EnvMap))
 	for k := range cfg.EnvMap {
-		if k != "" {
+		if k != "" && !strings.EqualFold(k, runtimeListenFDEnv) {
 			keys = append(keys, k)
 		}
 	}
@@ -926,6 +929,7 @@ func buildWindowsManagerEnv(cfg windowsSupervisorConfig) []string {
 		env[item.key] = item.val
 	}
 	deleteWindowsEnvPrefix(env, "CPAMP_LAUNCHER_")
+	deleteWindowsEnvPrefix(env, "CPAMP_BACKFILL_")
 	for _, key := range []string{
 		"CPAMP_LAUNCHER_CONTROL_URL",
 		"CPAMP_LAUNCHER_TOKEN_FILE",
@@ -943,6 +947,11 @@ func buildWindowsManagerEnv(cfg windowsSupervisorConfig) []string {
 	setWindowsEnv(env, "HTTP_ADDR", cfg.Paths.ManagerAddr)
 	setWindowsEnv(env, "CPAMP_RUNTIME_URL", "http://"+cfg.Paths.RuntimeAddr)
 	setWindowsEnv(env, "CPAMP_RUNTIME_TOKEN_FILE", cfg.Paths.TokenFile)
+	gatewayAddr := strings.TrimSpace(cfg.Paths.RuntimeCPAAddr)
+	if gatewayAddr == "" {
+		gatewayAddr = DefaultRuntimeCPAAddr
+	}
+	setWindowsEnv(env, "CPAMP_GATEWAY_URL", "http://"+NormalizeTCPProbeAddr(gatewayAddr))
 	setWindowsEnv(env, "CPAMP_INGRESS_CONTROL_URL", "http://"+cfg.Paths.IngressControlAddr)
 	setWindowsEnv(env, "CPAMP_INGRESS_PUBLIC_URL", "http://"+NormalizeTCPProbeAddr(cfg.Paths.IngressPublicAddr))
 	setWindowsEnv(env, "CPAMP_BASE_VERSION", Version)
@@ -992,6 +1001,8 @@ func buildWindowsIngressEnv(cfg windowsSupervisorConfig) []string {
 	} else {
 		deleteWindowsEnv(env, "CPAMP_MANAGER_INTERNAL_TOKEN")
 	}
+	deleteWindowsEnv(env, "CPAMP_RUNTIME_TOKEN")
+	stripLauncherOnlyEnvVars(env)
 	if stateDir, _ := lookupWindowsEnv(env, "CPAMP_INGRESS_STATE_DIR"); strings.TrimSpace(stateDir) != "" {
 		setWindowsEnv(env, "CPAMP_INGRESS_STATE_DIR", filepath.Clean(strings.TrimSpace(stateDir)))
 	} else {

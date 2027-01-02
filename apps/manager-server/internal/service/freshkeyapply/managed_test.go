@@ -53,9 +53,9 @@ func (m *managedCPA) config() []byte {
 	for _, k := range m.keys {
 		keys = append(keys, k)
 	}
-	usage := true
+	allowRemote := true
 	if m.dirtyConfig {
-		usage = false
+		allowRemote = false
 	}
 	authDir := m.authDir
 	if authDir == "" {
@@ -68,16 +68,15 @@ func (m *managedCPA) config() []byte {
 	body := map[string]any{
 		"config-version": 8,
 		"server":         map[string]any{"host": "0.0.0.0", "port": 8317},
-		"management": map[string]any{"allow-remote": true, "secret-key": managedBcryptSecret,
+		"management": map[string]any{"allow-remote": allowRemote, "secret-key": managedBcryptSecret,
 			"disable-control-panel": true, "disable-auto-update-panel": true},
 		"access": map[string]any{"api-keys": keys},
 		"oauth":  map[string]any{"auth-dir": authDir},
-		// The Supervisor template always publishes both the switch and its own
 		// plugin root: the root is a sibling of the destination directory so an
 		// installed plugin survives a re-stage, and only this exact closed shape
 		// is the managed posture.
 		"plugins":       map[string]any{"enabled": false, "dir": pluginDir},
-		"observability": map[string]any{"logs": map[string]any{"logging-to-file": m.fileLoggingOn}, "usage": map[string]any{"usage-statistics-enabled": usage}},
+		"observability": map[string]any{"logs": map[string]any{"logging-to-file": m.fileLoggingOn}, "usage": map[string]any{"usage-statistics-enabled": true}},
 	}
 	if m.pluginsOn {
 		body["plugins"] = map[string]any{"enabled": true, "dir": pluginDir, "configs": map[string]any{"sample": map[string]any{"enabled": true}}}
@@ -486,14 +485,24 @@ func TestManagedAuthoritySurvivesSupervisorRestartUpdateAndOperatorEdits(t *test
 // The destination posture is part of the proof: a CPA that keeps the credential
 // but drops client authentication or remote management is not admitted.
 func TestDefaultInstallCPAAuthorityProvenRejectsDestinationPostureDrift(t *testing.T) {
-	for _, scenario := range []string{"dirty", "forged-management", "untrusted-auth-suffix", "untrusted-plugin-suffix", "gateway-destination-auth"} {
-		t.Run(scenario, func(t *testing.T) {
+	for _, tc := range []struct {
+		scenario  string
+		wantField string
+	}{
+		{scenario: "dirty", wantField: "management.allow-remote"},
+		{scenario: "forged-management", wantField: ""},
+		{scenario: "untrusted-auth-suffix", wantField: "oauth.auth-dir"},
+		{scenario: "untrusted-plugin-suffix", wantField: "plugins.dir"},
+		{scenario: "gateway-destination-auth", wantField: "oauth.auth-dir"},
+		{scenario: "kv-store-path", wantField: "server.kv-store.path"},
+	} {
+		t.Run(tc.scenario, func(t *testing.T) {
 			s, cpa, _, installedID := managedFixture(t)
 			if _, err := s.Apply(t.Context(), installedID, 9); err != nil {
 				t.Fatal(err)
 			}
 			cpa.mu.Lock()
-			switch scenario {
+			switch tc.scenario {
 			case "dirty":
 				cpa.dirtyConfig = true
 			case "forged-management":
@@ -504,10 +513,22 @@ func TestDefaultInstallCPAAuthorityProvenRejectsDestinationPostureDrift(t *testi
 				cpa.pluginDir = "/tmp/foreign/supervisor/plugins"
 			case "gateway-destination-auth":
 				cpa.authDir = "/runtime/gateway/destination/auth"
+			case "kv-store-path":
+				cpa.extraRoots = map[string]any{
+					"server": map[string]any{"host": "0.0.0.0", "port": 8317, "kv-store": map[string]any{"path": "/tmp/kv.db"}},
+				}
 			}
 			cpa.mu.Unlock()
-			if s.DefaultInstallCPAAuthorityProven(t.Context()) {
-				t.Fatalf("%s destination proven", scenario)
+			proven, _, mismatch := s.DefaultInstallCPAAuthorityProvenDetails(t.Context())
+			if proven {
+				t.Fatalf("%s destination proven", tc.scenario)
+			}
+			if tc.wantField == "" {
+				if mismatch != nil {
+					t.Fatalf("%s expected nil postureMismatch, got %+v", tc.scenario, mismatch)
+				}
+			} else if mismatch == nil || mismatch.Field != tc.wantField || mismatch.Reason == "" {
+				t.Fatalf("%s postureMismatch = %+v, want field %q", tc.scenario, mismatch, tc.wantField)
 			}
 		})
 	}

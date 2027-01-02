@@ -1,10 +1,21 @@
 import axios, { type AxiosRequestConfig } from 'axios';
-import type { UsagePayload } from '@/features/monitoring/hooks/useUsageData';
+import type { UsagePayload } from '@/entities/monitoring';
 import type { QuotaModelScope } from '@/types';
+import { clearSwrCache } from '@/services/cache/swrCache';
 import { normalizeApiBase } from '@/utils/connection';
 import { isProxyRedirectFailure, withSameOriginEdgeAuthAxiosConfig } from '@/utils/edgeAuthCookies';
 import { isValidHeaderCredentialValue } from '@/utils/headerCredential';
 import type { ModelPrice } from '@/utils/usage';
+import type { AnalyticsTelemetryDimension, AnalyticsTpsMode } from './usageServiceIdentity';
+import type { UsageServiceHistoricalBackfillStatus } from './historicalBackfill';
+import {
+  isValidCredentialHistoryActionRequest,
+  normalizeCredentialHistoryActionResponse,
+  normalizeCredentialHistoryStatus,
+  type CredentialHistoryActionRequest,
+  type CredentialHistoryActionResponse,
+  type CredentialHistoryStatus,
+} from './credentialHistory';
 
 const USAGE_SERVICE_ERROR_CODES = new Set([
   'request_failed',
@@ -29,6 +40,8 @@ const USAGE_SERVICE_ERROR_CODES = new Set([
   'api_key_alias_duplicate',
   'model_price_sync_failed',
   'model_price_structure_locked_by_usage_archive',
+  'model_price_association_conflict',
+  'model_price_candidate_stale',
   'management_rejected',
   'target_moved',
   'external_management_key_rejected',
@@ -44,6 +57,7 @@ const USAGE_SERVICE_ERROR_CODES = new Set([
   'usage_import_session_quota_exceeded',
   'usage_import_session_limit_exceeded',
   'usage_import_session_unavailable',
+  'historical_backfill_pending',
   'usage_archive_invalid_id',
   'usage_archive_invalid_request',
   'usage_archive_request_too_large',
@@ -57,6 +71,16 @@ const USAGE_SERVICE_ERROR_CODES = new Set([
   'usage_archive_delete_unavailable',
   'usage_archive_not_found',
   'usage_archive_unavailable',
+  'database_maintenance_active',
+  'self_update_active',
+  'archive_active',
+  'historical_backfill_active',
+  'subscribe_gap_ack_required',
+  'offline_maintenance_required',
+  'insufficient_disk_space',
+  'startup_write_freeze',
+  'operation_mismatch',
+  'history_stale',
 ]);
 
 export interface UsageServiceApiError extends Error {
@@ -121,6 +145,73 @@ export type UsageServiceDatabaseMaintenanceReason =
   | 'legacy_index_replacement'
   | string;
 
+export type UsageServiceDatabaseMaintenanceExecutionState =
+  | 'idle'
+  | 'auto_pending'
+  | 'running'
+  | 'pausing'
+  | 'completed'
+  | 'failed'
+  | 'offline_only';
+
+export type UsageServiceDatabaseMaintenanceMode = '' | 'auto' | 'manual';
+
+export type UsageServiceDatabaseMaintenanceEligibility =
+  | 'auto'
+  | 'manual_recommended'
+  | 'offline_only';
+
+export type UsageServiceDatabaseMaintenanceStepKind = 'query_index' | 'draining_queue' | string;
+
+export type UsageServiceDatabaseMaintenanceBlockedReasonCode =
+  | ''
+  | 'self_update_active'
+  | 'archive_active'
+  | 'historical_backfill_active'
+  | 'insufficient_disk_space'
+  | 'subscribe_mode'
+  | 'retention_unverified'
+  | 'retention_budget_too_short'
+  | 'startup_write_freeze'
+  | 'offline_only_items'
+  | 'pending_receipts'
+  | string;
+
+export type UsageServiceDatabaseMaintenanceErrorCode =
+  | ''
+  | 'disk_full'
+  | 'sqlite_busy'
+  | 'step_failed'
+  | 'quiesce_timeout'
+  | 'collector_backlog_deferred'
+  | 'preempted_by_self_update'
+  | 'cancelled'
+  | string;
+
+export interface UsageServiceDatabaseMaintenanceExecution {
+  operationId: string;
+  state: UsageServiceDatabaseMaintenanceExecutionState;
+  mode?: UsageServiceDatabaseMaintenanceMode;
+  eligibility: UsageServiceDatabaseMaintenanceEligibility;
+  onlineEligibleCount: number;
+  offlineOnlyCount: number;
+  dbSizeBytes: number;
+  walSizeBytes: number;
+  diskSpaceOk: boolean;
+  subscribeGapWarning: boolean;
+  totalSteps: number;
+  completedSteps: number;
+  currentStepKind?: UsageServiceDatabaseMaintenanceStepKind;
+  canStart: boolean;
+  canCancel: boolean;
+  cancelRequested: boolean;
+  blockedReasonCode: UsageServiceDatabaseMaintenanceBlockedReasonCode;
+  lastErrorCode: UsageServiceDatabaseMaintenanceErrorCode;
+  startedAtMs: number;
+  updatedAtMs: number;
+  finishedAtMs: number;
+}
+
 export interface UsageServiceDatabaseMaintenanceStatus {
   required: boolean;
   performanceDegraded: boolean;
@@ -128,6 +219,15 @@ export interface UsageServiceDatabaseMaintenanceStatus {
   offlineJobs: number;
   reasons: UsageServiceDatabaseMaintenanceReason[];
   command?: string;
+  execution?: UsageServiceDatabaseMaintenanceExecution;
+}
+
+export interface UsageServiceDatabaseMaintenanceRunOptions {
+  acknowledgeSubscribeGap?: boolean;
+}
+
+export interface UsageServiceDatabaseMaintenanceActionResponse {
+  databaseMaintenance: UsageServiceDatabaseMaintenanceStatus;
 }
 
 export interface UsageServiceDataMigrationStatus {
@@ -151,6 +251,7 @@ export interface UsageServiceStatus {
   collector?: UsageServiceCollectorStatus;
   database?: UsageServiceDatabaseStatus;
   databaseMaintenance?: UsageServiceDatabaseMaintenanceStatus;
+  historicalBackfill?: UsageServiceHistoricalBackfillStatus;
   dataMigration?: UsageServiceDataMigrationStatus;
 }
 
@@ -203,25 +304,36 @@ export interface QuotaCooldownsResponse {
   items: QuotaCooldownInfo[];
 }
 
-export type QuotaCooldownRecoveryRequest = {
-  cooldownId: number;
-  updatedAtMs: number;
-  authFileName: string;
-  authIndex: string;
-  provider: 'codex';
-} & (
+export type QuotaCooldownRecoveryRequest =
+  | ({
+      cooldownId: number;
+      updatedAtMs: number;
+      authFileName: string;
+      authIndex: string;
+      provider: 'codex';
+    } & (
+      | {
+          mode?: never;
+        }
+      | {
+          mode: 'conditional';
+          expectedAccountId?: string;
+          expectedAccountSnapshot?: string;
+        }
+    ))
   | {
-      mode?: never;
-    }
-  | {
+      cooldownId: number;
+      updatedAtMs: number;
+      authFileName: string;
+      authIndex: string;
+      provider: 'claude';
       mode: 'conditional';
-      expectedAccountId?: string;
       expectedAccountSnapshot?: string;
-    }
-);
+    };
 
 export interface QuotaCooldownRecoveryResponse {
   recovered: boolean;
+  reason?: string;
 }
 
 export interface UsageServiceSetupRequest {
@@ -268,7 +380,6 @@ export interface ManagerRetentionConfig {
   enabledEnvLocked?: boolean;
   retentionDaysEnvLocked?: boolean;
 }
-
 
 export type ManagerCodexInspectionScheduleMode = 'interval' | 'time_points';
 export type ManagerCodexInspectionAutoActionMode = 'none' | 'enable' | 'disable' | 'delete';
@@ -454,7 +565,6 @@ export interface UsageMaintenanceStatus {
   compact_requires_stopped_server: boolean;
 }
 
-
 export interface CodexInspectionRun {
   id: number;
   triggerType: string;
@@ -567,6 +677,7 @@ export interface CodexInspectionActionOverride {
 
 export interface ModelPricesResponse {
   prices: Record<string, ModelPrice>;
+  revision?: string;
 }
 
 export interface ModelPriceUsageStat {
@@ -936,6 +1047,8 @@ export interface MonitoringAnalyticsFilters {
   source_hashes?: string[];
   project_ids?: string[];
   request_types?: string[];
+  client_category?: string;
+  fail_code?: string;
   header_error_kinds?: string[];
   header_error_codes?: string[];
   header_quota_plans?: string[];
@@ -1113,6 +1226,7 @@ export interface MonitoringAccountWindowUsageItem {
   sync_status: 'ready' | 'empty' | string;
   scope_match_status?: 'complete' | 'partial' | 'unmatched' | string;
   unmatched_requests?: number;
+  coverage_incomplete?: boolean;
 }
 
 export interface MonitoringAccountWindowUsageResponse {
@@ -1170,6 +1284,7 @@ export interface AccountQuotaSnapshotWindowInput {
   provider_window_id: string;
   provider_window_aliases?: string[];
   window_label?: string;
+  description?: string;
   window_kind: string;
   window_mode: AccountQuotaSnapshotWindowMode;
   model_scope_kind: MonitoringAccountWindowModelScope['kind'];
@@ -1226,6 +1341,52 @@ export interface AccountQuotaSnapshotCycle {
   end_reason?: string;
   parent_cycle_id?: number;
   forecast_eligible: boolean;
+  history_only?: boolean;
+}
+
+export type AccountQuotaSnapshotForecastTransitionKind =
+  | 'scheduled'
+  | 'early_reset'
+  | 'quota_refill'
+  | 'counter_discontinuity'
+  | 'counter_correction'
+  | 'provisional';
+
+export type AccountQuotaSnapshotPreviousPeriodEndReason =
+  | 'scheduled'
+  | 'early_reset'
+  | 'provider_reset';
+
+export interface AccountQuotaSnapshotAccountingPreviousPeriod {
+  start_ms: number;
+  end_ms: number;
+  scheduled_start_ms?: number;
+  scheduled_end_ms?: number;
+  end_reason: AccountQuotaSnapshotPreviousPeriodEndReason;
+  boundary_accuracy: Extract<AccountQuotaSnapshotBoundaryAccuracy, 'exact' | 'derived'>;
+  refill_count: number;
+}
+
+export interface AccountQuotaSnapshotAccountingCycle {
+  start_ms: number;
+  end_ms: number;
+  refill_count: number;
+  complete: boolean;
+  last_refill_at_ms?: number;
+  previous_start_ms?: number;
+  previous_end_ms?: number;
+  previous_period?: AccountQuotaSnapshotAccountingPreviousPeriod;
+}
+
+export interface AccountQuotaSnapshotForecastSegment {
+  start_ms: number;
+  baseline_observed_at_ms: number;
+  baseline_used_percent: number;
+  observed_at_ms: number;
+  used_percent: number;
+  transition_kind: AccountQuotaSnapshotForecastTransitionKind;
+  eligible: boolean;
+  reason?: string;
 }
 
 export interface AccountQuotaSnapshotWindow extends AccountQuotaSnapshotWindowInput {
@@ -1240,6 +1401,8 @@ export interface AccountQuotaSnapshotWindow extends AccountQuotaSnapshotWindowIn
   deactivated_at_ms?: number;
   current_cycle?: AccountQuotaSnapshotCycle;
   previous_cycle?: AccountQuotaSnapshotCycle;
+  accounting_cycle?: AccountQuotaSnapshotAccountingCycle;
+  forecast_segment?: AccountQuotaSnapshotForecastSegment;
 }
 
 export interface AccountQuotaSnapshotQueryAccount {
@@ -1349,6 +1512,7 @@ export interface MonitoringAnalyticsHeatmapPoint {
   tokens: number;
   cost: number;
   failure_rate: number;
+  priced_calls?: number;
   model_contributors?: MonitoringAnalyticsHeatmapContributor[];
   api_key_contributors?: MonitoringAnalyticsHeatmapContributor[];
   provider_contributors?: MonitoringAnalyticsHeatmapContributor[];
@@ -1697,6 +1861,7 @@ export interface ResponseHeaderErrorMetadata {
 export interface ResponseHeaderTraceMetadata {
   primary_trace_id?: string;
   openai_request_id?: string;
+  anthropic_request_id?: string;
   request_id?: string;
   oneapi_request_id?: string;
   cf_ray?: string;
@@ -1768,8 +1933,28 @@ export interface ProviderUsageMetadata {
   source?: string;
 }
 
+export interface ClaudeResponseHeaderQuotaWindow {
+  used_percent?: number;
+  reset_at_ms?: number;
+  status?: string;
+}
+
+export interface ClaudeResponseHeaderQuotaMetadata {
+  five_hour?: ClaudeResponseHeaderQuotaWindow;
+  seven_day?: ClaudeResponseHeaderQuotaWindow;
+  unified_status?: string;
+  unified_reset_at_ms?: number;
+  representative_claim?: string;
+  overage_status?: string;
+  overage_disabled_reason?: string;
+  overage_reset_at_ms?: number;
+  seven_day_oi_status?: string;
+  seven_day_oi_reset_at_ms?: number;
+}
+
 export interface ResponseHeaderMetadata {
   quota?: ResponseHeaderQuotaMetadata;
+  claude_quota?: ClaudeResponseHeaderQuotaMetadata;
   errors?: ResponseHeaderErrorMetadata;
   trace?: ResponseHeaderTraceMetadata;
   routing?: ResponseHeaderRoutingMetadata;
@@ -1847,6 +2032,8 @@ export interface MonitoringAnalyticsEventRow {
   endpoint: string;
   method: string;
   path: string;
+  client_category?: string;
+  fail_code?: string;
   client_ip?: string;
   x_forwarded_for?: string;
   user_agent?: string;
@@ -1944,10 +2131,18 @@ export interface MonitoringAnalyticsCoverage {
   comparison_affected_to_ms?: number;
 }
 
+export interface MonitoringLineageScopeAliases {
+  auth_indices?: string[];
+  auth_files?: string[];
+  revision?: string;
+}
+
 export interface MonitoringAnalyticsResponse {
   generated_at_ms: number;
   granularity: 'hour' | 'day' | string;
+  first_stored_ms?: number | null;
   coverage?: MonitoringAnalyticsCoverage;
+  lineage_scope_aliases?: MonitoringLineageScopeAliases;
   summary?: MonitoringAnalyticsSummary;
   summary_comparison?: MonitoringAnalyticsSummaryComparison;
   timeline?: MonitoringAnalyticsTimelinePoint[];
@@ -1971,11 +2166,271 @@ export interface MonitoringAnalyticsResponse {
   drilldown_preview?: MonitoringAnalyticsEventsResponse;
 }
 
+export type AnalyticsCubeGranularity = 'auto' | 'hour' | 'day' | 'week';
+
+export type AnalyticsCubeCompareMode =
+  | 'previous_span'
+  | 'same_time_previous_day'
+  | 'same_time_previous_week';
+
+export interface AnalyticsCubeRequest {
+  from_ms: number;
+  to_ms: number;
+  timezone?: string;
+  granularity?: AnalyticsCubeGranularity;
+  compare_mode?: AnalyticsCubeCompareMode;
+  include_comparison?: boolean;
+  search_query?: string;
+  search_api_key_hash?: string;
+  filters?: MonitoringAnalyticsFilters;
+}
+
+export type AnalyticsComparisonKind = 'normal' | 'new' | 'noise' | 'unavailable';
+
+export interface AnalyticsComparisonMetric {
+  current: number;
+  previous: number;
+  baseline: number;
+  delta: number;
+  delta_pct: number | null;
+  kind: AnalyticsComparisonKind;
+}
+
+export interface AnalyticsCubeWindow {
+  from_ms: number;
+  to_ms: number;
+  timezone: string;
+  requested_granularity: AnalyticsCubeGranularity;
+  granularity: 'hour' | 'day' | 'week';
+  coarsened: boolean;
+  first_stored_ms?: number | null;
+}
+
+export interface AnalyticsCubePricing {
+  pricing_unavailable: boolean;
+  priced_requests: number;
+  total_requests: number;
+  priced_ratio: number;
+  historical_banding_partial: boolean;
+  degraded_reason?: string;
+}
+
+export interface AnalyticsCubeComparisonSeriesPoint {
+  offset_index: number;
+  bucket_ms: number;
+  calls: number;
+  total_tokens: number;
+  cost_usd: number;
+  priced_calls?: number;
+  avg_latency_ms: number | null;
+}
+
+export interface AnalyticsCubeComparison {
+  compare_mode?: AnalyticsCubeCompareMode;
+  window: AnalyticsCubeWindow;
+  coverage: MonitoringAnalyticsCoverage;
+  pricing: AnalyticsCubePricing;
+  baseline_mode: 'robust' | 'raw' | 'unavailable';
+  active_buckets: number;
+  metrics: {
+    cost_usd: AnalyticsComparisonMetric;
+    total_tokens: AnalyticsComparisonMetric;
+    calls: AnalyticsComparisonMetric;
+    avg_latency_ms: AnalyticsComparisonMetric;
+  };
+  series: AnalyticsCubeComparisonSeriesPoint[];
+}
+
+export interface AnalyticsCubeResponse {
+  generated_at_ms: number;
+  source: 'cube' | 'raw';
+  window: AnalyticsCubeWindow;
+  coverage: MonitoringAnalyticsCoverage;
+  pricing: AnalyticsCubePricing;
+  dims: {
+    models: string[];
+    providers: string[];
+    api_keys: string[];
+    credentials: string[];
+  };
+  columns: readonly string[];
+  rows: number[][];
+  comparison?: AnalyticsCubeComparison | null;
+}
+
+export interface AnalyticsClientsRequest {
+  from_ms: number;
+  to_ms: number;
+  search_query?: string;
+  search_api_key_hash?: string;
+  filters?: MonitoringAnalyticsFilters;
+}
+
+export interface AnalyticsClientCategoryRow {
+  category: string;
+  calls: number;
+  failed_calls: number;
+  success_rate: number;
+  total_tokens: number;
+  avg_latency_ms: number | null;
+  share_pct: number;
+  raw_prefixes?: string[];
+}
+
+export interface AnalyticsClientsResponse {
+  generated_at_ms: number;
+  coverage: {
+    fact_requests: number;
+    retained_requests: number;
+    retention_start_ms: number | null;
+    is_truncated_by_retention: boolean;
+    analytics_coverage?: MonitoringAnalyticsCoverage;
+  };
+  categories: AnalyticsClientCategoryRow[];
+}
+
+export interface AnalyticsTelemetryRequest {
+  from_ms: number;
+  to_ms: number;
+  timezone?: string;
+  granularity?: 'auto' | 'hour' | 'day';
+  tps_mode?: AnalyticsTpsMode;
+  dimension?: AnalyticsTelemetryDimension;
+  search_query?: string;
+  search_api_key_hash?: string;
+  filters?: MonitoringAnalyticsFilters;
+}
+
+export interface AnalyticsDistributionStats {
+  samples: number;
+  sampled: boolean;
+  avg: number | null;
+  p50: number | null;
+  p95: number | null;
+}
+
+export interface AnalyticsTelemetryBucket {
+  bucket_ms: number;
+  calls: number;
+  failed_calls: number;
+  latency_p50_ms: number | null;
+  latency_p95_ms: number | null;
+  ttft_p50_ms: number | null;
+  ttft_p95_ms: number | null;
+  tps_p50: number | null;
+  tps_p95: number | null;
+  rate_limit_429: number;
+  upstream_5xx: number;
+  stream_truncated: number;
+  force_cooldown: number;
+  other_failed: number;
+  client_canceled_499?: number;
+}
+
+export interface AnalyticsTelemetryDimensionRow {
+  key: string;
+  secondary_key?: string;
+  calls: number;
+  failed_calls: number;
+  success_rate: number;
+  latency: AnalyticsDistributionStats;
+  ttft: AnalyticsDistributionStats;
+  tps: AnalyticsDistributionStats;
+}
+
+export interface AnalyticsTelemetryScatterPoint {
+  timestamp_ms: number;
+  ttft_ms: number;
+  latency_ms: number;
+  tps: number | null;
+  model: string;
+  provider: string;
+  failed: boolean;
+}
+
+export interface AnalyticsTelemetryMover {
+  key: string;
+  dimension: AnalyticsTelemetryDimension;
+  current_calls: number;
+  previous_calls: number;
+  baseline_calls: number;
+  delta_calls: number;
+  delta_pct: number | null;
+  z_score: number | null;
+  direction: 'riser' | 'faller';
+  kind: 'normal' | 'new' | 'silent';
+}
+
+export interface AnalyticsFailureGroup {
+  model: string;
+  provider: string;
+  credential: string;
+  calls: number;
+  share_pct: number;
+  latest_timestamp_ms: number;
+  status_code_counts: Record<string, number>;
+  fail_code_counts: Record<string, number>;
+  sample_summary?: string;
+}
+
+export interface AnalyticsSubstitutionPair {
+  requested_model: string;
+  response_model: string;
+  resolved_model: string;
+  calls: number;
+  share_pct: number;
+  matches_resolved: boolean;
+  is_variant_suffix?: boolean;
+}
+
+export interface AnalyticsTelemetryResponse {
+  generated_at_ms: number;
+  tps_mode: AnalyticsTpsMode;
+  dimension: AnalyticsTelemetryDimension;
+  window: AnalyticsCubeWindow;
+  coverage: {
+    fact_requests: number;
+    retained_requests: number;
+    retention_start_ms: number | null;
+    is_truncated_by_retention: boolean;
+    missing_response_model_calls: number;
+    analytics_coverage?: MonitoringAnalyticsCoverage;
+  };
+  summary: {
+    total_calls: number;
+    failed_calls: number;
+    success_rate: number;
+    latency: AnalyticsDistributionStats;
+    ttft: AnalyticsDistributionStats;
+    tps: AnalyticsDistributionStats;
+  };
+  buckets: AnalyticsTelemetryBucket[];
+  by_dimension: AnalyticsTelemetryDimensionRow[];
+  model_provider_matrix: AnalyticsTelemetryDimensionRow[];
+  scatter: AnalyticsTelemetryScatterPoint[];
+  movers: {
+    risers: AnalyticsTelemetryMover[];
+    fallers: AnalyticsTelemetryMover[];
+    baseline_mode: 'robust' | 'raw' | 'unavailable';
+  };
+  failure_groups: AnalyticsFailureGroup[];
+  substitution_pairs: AnalyticsSubstitutionPair[];
+}
+
 const USAGE_SERVICE_TIMEOUT_MS = 30 * 1000;
+const WRAPPED_SERVICE_TIMEOUT_MS = 60 * 1000;
 const USAGE_SERVICE_TRANSFER_TIMEOUT_MS = 60 * 1000;
 const USAGE_IMPORT_CHUNK_TIMEOUT_MS = 5 * 60 * 1000;
 const CODEX_INSPECTION_RUN_TIMEOUT_MS = 10 * 60 * 1000;
 export {
+  ANALYTICS_CUBE_COLUMNS,
+  ANALYTICS_TELEMETRY_DIMENSIONS,
+  ANALYTICS_TELEMETRY_FAILURE_LANES,
+  ANALYTICS_TPS_MODES,
+  type AnalyticsCubeColumn,
+  type AnalyticsTelemetryDimension,
+  type AnalyticsTelemetryFailureLane,
+  type AnalyticsTpsMode,
   LEGACY_USAGE_SERVICE_ID,
   LEGACY_USAGE_SERVICE_IDS,
   LEGACY_USAGE_SERVICE_LAST_CPA_BASE_KEY,
@@ -2042,9 +2497,7 @@ const normalizeApiKeyAliasesResponse = (raw: unknown): ApiKeyAliasesResponse => 
     return { items: [] };
   }
   return {
-    items: raw.items
-      .map(normalizeApiKeyAlias)
-      .filter((item): item is ApiKeyAlias => item !== null),
+    items: raw.items.map(normalizeApiKeyAlias).filter((item): item is ApiKeyAlias => item !== null),
   };
 };
 
@@ -2136,12 +2589,16 @@ const readUsageServiceErrorMessage = (value: unknown): string => {
 const toUsageServiceApiError = (error: unknown): UsageServiceApiError => {
   if (axios.isAxiosError(error)) {
     const data = error.response?.data;
+    const extractedCode = getUsageServiceErrorCode(error);
     const message =
-      readUsageServiceErrorMessage(data) || error.message || 'Manager Server request failed';
+      readUsageServiceErrorMessage(data) ||
+      (error.response?.status === 503 && extractedCode === 'database_maintenance_active'
+        ? 'Database index optimization is in progress. Please try again shortly (AI inference is unaffected).'
+        : error.message || 'Manager Server request failed');
     const apiError = new Error(message) as UsageServiceApiError;
     apiError.name = 'UsageServiceApiError';
     apiError.status = error.response?.status;
-    apiError.code = getUsageServiceErrorCode(error) || error.code;
+    apiError.code = extractedCode || error.code;
     apiError.details = data;
     apiError.data = data;
     if (isProxyRedirectFailure(error)) {
@@ -2194,26 +2651,111 @@ const parseContentDispositionFilename = (value: string): string => {
   return plainMatch?.[1]?.trim() || '';
 };
 
+const runUsageAxiosRequest = async <T>(
+  operation: () => Promise<T>,
+  options?: { clearCacheOnUnauthorized?: boolean }
+): Promise<T> => {
+  try {
+    return await operation();
+  } catch (error) {
+    if (
+      options?.clearCacheOnUnauthorized !== false &&
+      axios.isAxiosError(error) &&
+      error.response?.status === 401
+    ) {
+      clearSwrCache();
+    }
+    throw error;
+  }
+};
+
 const usageAxios = {
-  get: <T = unknown>(url: string, config?: AxiosRequestConfig) =>
-    axios.get<T>(url, withSameOriginEdgeAuthAxiosConfig(url, config)),
-  post: <T = unknown>(url: string, data?: unknown, config?: AxiosRequestConfig) =>
-    axios.post<T>(url, data, withSameOriginEdgeAuthAxiosConfig(url, config)),
+  get: <T = unknown>(
+    url: string,
+    config?: AxiosRequestConfig,
+    options?: { clearCacheOnUnauthorized?: boolean }
+  ) =>
+    runUsageAxiosRequest(
+      () => axios.get<T>(url, withSameOriginEdgeAuthAxiosConfig(url, config)),
+      options
+    ),
+  post: <T = unknown>(
+    url: string,
+    data?: unknown,
+    config?: AxiosRequestConfig,
+    options?: { clearCacheOnUnauthorized?: boolean }
+  ) =>
+    runUsageAxiosRequest(
+      () => axios.post<T>(url, data, withSameOriginEdgeAuthAxiosConfig(url, config)),
+      options
+    ),
   put: <T = unknown>(url: string, data?: unknown, config?: AxiosRequestConfig) =>
-    axios.put<T>(url, data, withSameOriginEdgeAuthAxiosConfig(url, config)),
+    runUsageAxiosRequest(() =>
+      axios.put<T>(url, data, withSameOriginEdgeAuthAxiosConfig(url, config))
+    ),
   patch: <T = unknown>(url: string, data?: unknown, config?: AxiosRequestConfig) =>
-    axios.patch<T>(url, data, withSameOriginEdgeAuthAxiosConfig(url, config)),
+    runUsageAxiosRequest(() =>
+      axios.patch<T>(url, data, withSameOriginEdgeAuthAxiosConfig(url, config))
+    ),
   delete: <T = unknown>(url: string, config?: AxiosRequestConfig) =>
-    axios.delete<T>(url, withSameOriginEdgeAuthAxiosConfig(url, config)),
+    runUsageAxiosRequest(() =>
+      axios.delete<T>(url, withSameOriginEdgeAuthAxiosConfig(url, config))
+    ),
+};
+
+const createCredentialHistoryApiError = (message: string, status: number): UsageServiceApiError => {
+  const apiError = new Error(message) as UsageServiceApiError;
+  apiError.name = 'UsageServiceApiError';
+  apiError.status = status;
+  apiError.code = 'request_failed';
+  return apiError;
+};
+
+const buildCredentialHistoryUrl = (base: string, path: string): string => {
+  const normalized = normalizeUsageServiceBase(base).replace(/\/+$/, '');
+  if (!normalized || normalized.includes('?') || normalized.includes('#')) {
+    throw createCredentialHistoryApiError('Invalid manager service base URL', 400);
+  }
+  return `${normalized}${path}`;
+};
+
+const postCredentialHistoryAction = async (
+  base: string,
+  path: string,
+  payload: Record<string, unknown>,
+  managementKey?: string,
+  signal?: AbortSignal
+): Promise<CredentialHistoryActionResponse> => {
+  const response = await usageAxios.post<unknown>(
+    buildCredentialHistoryUrl(base, path),
+    payload,
+    {
+      timeout: USAGE_SERVICE_TIMEOUT_MS,
+      headers: authHeaders(managementKey),
+      signal,
+    },
+    { clearCacheOnUnauthorized: false }
+  );
+  const normalized = normalizeCredentialHistoryActionResponse(response.data);
+  if (!normalized) {
+    throw createCredentialHistoryApiError(
+      'Invalid credential history action response',
+      response.status
+    );
+  }
+  return normalized;
 };
 
 export const usageServiceApi = {
   getInfo: async (base: string, managementKey?: string): Promise<UsageServiceInfo> => {
     return withUsageServiceError(async () => {
-      const response = await usageAxios.get<UsageServiceInfo>(buildUrl(base, '/usage-service/info'), {
-        timeout: USAGE_SERVICE_TIMEOUT_MS,
-        headers: authHeaders(managementKey),
-      });
+      const response = await usageAxios.get<UsageServiceInfo>(
+        buildUrl(base, '/usage-service/info'),
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+        }
+      );
       return response.data;
     });
   },
@@ -2268,8 +2810,9 @@ export const usageServiceApi = {
   /**
    * `PATCH /usage-service/config` accepts one narrow action per request:
    * the request-monitoring switch (`{ enabled }`), collector tuning
-   * (`{ collector }`), or archive retention (`{ retention }`). Combining
-   * actions or passing nested `collector.enabled` is rejected with 400.
+   * (`{ collector }`), archive retention (`{ retention }`), or codex
+   * inspection (`{ codexInspection }`). Combining actions or passing nested
+   * `collector.enabled` is rejected with 400.
    */
   setRequestMonitoring: async (
     base: string,
@@ -2293,13 +2836,38 @@ export const usageServiceApi = {
     base: string,
     patch:
       | { collector: Partial<Omit<ManagerCollectorConfig, 'enabled'>> }
-      | { retention: Partial<Omit<ManagerRetentionConfig, 'envLocked' | 'enabledEnvLocked' | 'retentionDaysEnvLocked'>> },
+      | {
+          retention: Partial<
+            Omit<
+              ManagerRetentionConfig,
+              'envLocked' | 'enabledEnvLocked' | 'retentionDaysEnvLocked'
+            >
+          >;
+        },
     managementKey?: string
   ): Promise<ManagerConfigResponse> => {
     return withUsageServiceError(async () => {
       const response = await usageAxios.patch<ManagerConfigResponse>(
         buildUrl(base, '/usage-service/config'),
         patch,
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+        }
+      );
+      return response.data;
+    });
+  },
+
+  patchManagerCodexInspection: async (
+    base: string,
+    codexInspection: ManagerCodexInspectionConfig,
+    managementKey?: string
+  ): Promise<ManagerConfigResponse> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.patch<ManagerConfigResponse>(
+        buildUrl(base, '/usage-service/config'),
+        { codexInspection },
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
           headers: authHeaders(managementKey),
@@ -2599,6 +3167,42 @@ export const usageServiceApi = {
     });
   },
 
+  runDatabaseMaintenance: async (
+    base: string,
+    managementKey?: string,
+    options?: UsageServiceDatabaseMaintenanceRunOptions
+  ): Promise<UsageServiceDatabaseMaintenanceActionResponse> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.post<UsageServiceDatabaseMaintenanceActionResponse>(
+        buildUrl(base, '/usage-service/database-maintenance/run'),
+        { acknowledgeSubscribeGap: Boolean(options?.acknowledgeSubscribeGap) },
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+        }
+      );
+      return response.data;
+    });
+  },
+
+  cancelDatabaseMaintenance: async (
+    base: string,
+    managementKey: string | undefined,
+    operationId: string
+  ): Promise<UsageServiceDatabaseMaintenanceActionResponse> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.post<UsageServiceDatabaseMaintenanceActionResponse>(
+        buildUrl(base, '/usage-service/database-maintenance/cancel'),
+        { operationId },
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+        }
+      );
+      return response.data;
+    });
+  },
+
   getAccountProcessingPolicy: async (
     base: string,
     managementKey?: string
@@ -2677,6 +3281,22 @@ export const usageServiceApi = {
     });
   },
 
+  lookupModelPriceCandidates: async (
+    base: string,
+    model: string,
+    query: string,
+    managementKey?: string,
+    signal?: AbortSignal
+  ): Promise<ModelPriceSyncCandidateSet> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.get<ModelPriceSyncCandidateSet>(
+        buildUrl(base, '/v0/management/model-prices/candidates'),
+        { params: { model, q: query }, headers: authHeaders(managementKey), signal }
+      );
+      return response.data;
+    });
+  },
+
   getModelPrices: async (base: string, managementKey?: string): Promise<ModelPricesResponse> => {
     return withUsageServiceError(async () => {
       const response = await usageAxios.get<ModelPricesResponse>(
@@ -2729,12 +3349,34 @@ export const usageServiceApi = {
   saveModelPrices: async (
     base: string,
     prices: Record<string, ModelPrice>,
+    managementKey?: string,
+    expectedRevision?: string
+  ): Promise<ModelPricesResponse> => {
+    return withUsageServiceError(async () => {
+      const payload = expectedRevision ? { prices, expectedRevision } : { prices };
+      const response = await usageAxios.put<ModelPricesResponse>(
+        buildUrl(base, '/v0/management/model-prices'),
+        payload,
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+        }
+      );
+      return response.data;
+    });
+  },
+
+  updateModelPriceAssociation: async (
+    base: string,
+    model: string,
+    price: ModelPrice,
+    expected: ModelPrice,
     managementKey?: string
   ): Promise<ModelPricesResponse> => {
     return withUsageServiceError(async () => {
       const response = await usageAxios.put<ModelPricesResponse>(
-        buildUrl(base, '/v0/management/model-prices'),
-        { prices },
+        buildUrl(base, '/v0/management/model-prices/association'),
+        { model, price, expected },
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
           headers: authHeaders(managementKey),
@@ -3114,6 +3756,93 @@ export const usageServiceApi = {
       return response.data;
     });
   },
+
+  getCredentialHistory: async (
+    base: string,
+    managementKey?: string,
+    signal?: AbortSignal,
+    options?: { displayMode?: 'masked' | 'full' }
+  ): Promise<CredentialHistoryStatus> => {
+    return withUsageServiceError(async () => {
+      const endpoint =
+        options?.displayMode === 'full'
+          ? '/usage-service/credential-history?display=full'
+          : '/usage-service/credential-history';
+      const response = await usageAxios.get<unknown>(
+        buildCredentialHistoryUrl(base, endpoint),
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+          signal,
+        },
+        { clearCacheOnUnauthorized: false }
+      );
+      const normalized = normalizeCredentialHistoryStatus(response.data);
+      if (!normalized) {
+        throw createCredentialHistoryApiError(
+          'Invalid credential history response',
+          response.status
+        );
+      }
+      return normalized;
+    });
+  },
+
+  confirmCredentialHistory: async (
+    base: string,
+    request: CredentialHistoryActionRequest,
+    managementKey?: string,
+    signal?: AbortSignal
+  ): Promise<CredentialHistoryActionResponse> => {
+    return withUsageServiceError(async () => {
+      if (!isValidCredentialHistoryActionRequest(request)) {
+        throw createCredentialHistoryApiError('Invalid credential history action request', 400);
+      }
+      return postCredentialHistoryAction(
+        base,
+        '/usage-service/credential-history/confirm',
+        { id: request.id.trim(), revision: request.revision },
+        managementKey,
+        signal
+      );
+    });
+  },
+
+  revokeCredentialHistory: async (
+    base: string,
+    request: CredentialHistoryActionRequest,
+    managementKey?: string,
+    signal?: AbortSignal
+  ): Promise<CredentialHistoryActionResponse> => {
+    return withUsageServiceError(async () => {
+      if (!isValidCredentialHistoryActionRequest(request)) {
+        throw createCredentialHistoryApiError('Invalid credential history action request', 400);
+      }
+      return postCredentialHistoryAction(
+        base,
+        '/usage-service/credential-history/revoke',
+        { id: request.id.trim(), revision: request.revision },
+        managementKey,
+        signal
+      );
+    });
+  },
+
+  rescanCredentialHistory: async (
+    base: string,
+    managementKey?: string,
+    signal?: AbortSignal
+  ): Promise<CredentialHistoryActionResponse> => {
+    return withUsageServiceError(async () =>
+      postCredentialHistoryAction(
+        base,
+        '/usage-service/credential-history/rescan',
+        {},
+        managementKey,
+        signal
+      )
+    );
+  },
 };
 
 export const dashboardApi = {
@@ -3220,8 +3949,409 @@ export const monitoringAnalyticsApi = {
       return response.data;
     });
   },
+  getAnalyticsCube: async (
+    base: string,
+    managementKey: string | undefined,
+    request: AnalyticsCubeRequest,
+    signal?: AbortSignal
+  ): Promise<AnalyticsCubeResponse> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.post<AnalyticsCubeResponse>(
+        buildUrl(base, '/v0/management/monitoring/analytics/cube'),
+        request,
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+          signal,
+        }
+      );
+      return response.data;
+    });
+  },
+  getAnalyticsClients: async (
+    base: string,
+    managementKey: string | undefined,
+    request: AnalyticsClientsRequest,
+    signal?: AbortSignal
+  ): Promise<AnalyticsClientsResponse> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.post<AnalyticsClientsResponse>(
+        buildUrl(base, '/v0/management/monitoring/analytics/clients'),
+        request,
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+          signal,
+        }
+      );
+      return response.data;
+    });
+  },
+  getAnalyticsTelemetry: async (
+    base: string,
+    managementKey: string | undefined,
+    request: AnalyticsTelemetryRequest,
+    signal?: AbortSignal
+  ): Promise<AnalyticsTelemetryResponse> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.post<AnalyticsTelemetryResponse>(
+        buildUrl(base, '/v0/management/monitoring/analytics/telemetry'),
+        request,
+        {
+          timeout: USAGE_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+          signal,
+        }
+      );
+      const data = response.data;
+      return {
+        ...data,
+        buckets: Array.isArray(data.buckets)
+          ? data.buckets.map((bucket) => ({
+              ...bucket,
+              client_canceled_499:
+                typeof bucket.client_canceled_499 === 'number' &&
+                Number.isFinite(bucket.client_canceled_499)
+                  ? bucket.client_canceled_499
+                  : 0,
+            }))
+          : [],
+        substitution_pairs: Array.isArray(data.substitution_pairs)
+          ? data.substitution_pairs.map((pair) => ({
+              ...pair,
+              is_variant_suffix: Boolean(pair.is_variant_suffix),
+            }))
+          : [],
+      };
+    });
+  },
+  getAnalyticsWrappedSummary: async (
+    base: string,
+    managementKey: string | undefined,
+    request: AnalyticsWrappedRequest,
+    signal?: AbortSignal
+  ): Promise<AnalyticsWrappedSummaryResponse> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.post<AnalyticsWrappedSummaryResponse>(
+        buildUrl(base, '/v0/management/monitoring/analytics/wrapped/summary'),
+        request,
+        {
+          timeout: WRAPPED_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+          signal,
+        }
+      );
+      return response.data;
+    });
+  },
+  getAnalyticsWrappedHighlights: async (
+    base: string,
+    managementKey: string | undefined,
+    request: AnalyticsWrappedRequest,
+    signal?: AbortSignal
+  ): Promise<AnalyticsWrappedHighlightsResponse> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.post<AnalyticsWrappedHighlightsResponse>(
+        buildUrl(base, '/v0/management/monitoring/analytics/wrapped/highlights'),
+        request,
+        {
+          timeout: WRAPPED_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+          signal,
+        }
+      );
+      return response.data;
+    });
+  },
+  getAnalyticsWrappedStory: async (
+    base: string,
+    managementKey: string | undefined,
+    request: AnalyticsWrappedRequest,
+    signal?: AbortSignal
+  ): Promise<AnalyticsWrappedStoryResponse> => {
+    return withUsageServiceError(async () => {
+      const response = await usageAxios.post<AnalyticsWrappedStoryResponse>(
+        buildUrl(base, '/v0/management/monitoring/analytics/wrapped/story'),
+        request,
+        {
+          timeout: WRAPPED_SERVICE_TIMEOUT_MS,
+          headers: authHeaders(managementKey),
+          signal,
+        }
+      );
+      return response.data;
+    });
+  },
 };
 
+export type AnalyticsWrappedMode = 'calendar_year' | 'trailing_365d' | 'custom';
+export type AnalyticsWrappedScopeKind = 'instance' | 'api_key';
+
+export interface AnalyticsWrappedRequest {
+  mode?: AnalyticsWrappedMode;
+  year?: number;
+  from_ms?: number;
+  to_ms?: number;
+  timezone?: string;
+  scope?: {
+    kind?: AnalyticsWrappedScopeKind;
+    api_key_hash?: string;
+  };
+}
+
+export interface AnalyticsWrappedSnapshotMeta {
+  generated_at_ms: number;
+  cube_watermark_event_id?: number;
+  cube_structure_revision?: string;
+  pricing_revision?: string;
+  mode: AnalyticsWrappedMode;
+  year?: number;
+  from_ms: number;
+  to_ms: number;
+  from_date: string;
+  to_date: string;
+  timezone: string;
+  timezone_subhour_approximated: boolean;
+  scope_kind: AnalyticsWrappedScopeKind;
+  scope_label: string;
+}
+
+export interface AnalyticsWrappedSummaryCoverage {
+  source: string;
+  cube_ready: boolean;
+  pre_cube_deleted_history: boolean;
+  historical_banding_partial: boolean;
+  raw_deleted_event_count: number;
+  incomplete: boolean;
+  incomplete_days?: Array<{ day: string; reason?: string }>;
+  first_stored_ms?: number | null;
+  is_partial_year: boolean;
+  window_days: number;
+  active_span_days: number;
+  limitations?: string[];
+}
+
+export interface AnalyticsWrappedPricingTruth {
+  basis: string;
+  pricing_unavailable: boolean;
+  priced_requests: number;
+  total_requests: number;
+  priced_ratio: number;
+  unpriced_requests: number;
+  historical_banding_partial: boolean;
+  degraded_reason?: string;
+}
+
+export interface AnalyticsWrappedTotals {
+  requests: number;
+  success_requests: number;
+  failed_requests: number;
+  success_rate_pct: number;
+  total_tokens: number;
+  uncached_input_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+  regular_output_tokens: number;
+  reasoning_tokens: number;
+  long_context_input_tokens: number;
+  long_context_ratio: number;
+  active_days: number;
+  longest_streak_days: number;
+  longest_streak_from?: string;
+  longest_streak_to?: string;
+  peak_day_date?: string;
+  peak_day_tokens: number;
+  peak_hour: number;
+  night_share_pct: number;
+  weekend_share_pct: number;
+  estimated_cost_usd: number | null;
+  estimated_cache_net_saving_usd: number | null;
+  cache_hit_ratio: number;
+  avg_latency_ms: number | null;
+  avg_ttft_ms: number | null;
+  avg_stream_tps: number | null;
+}
+
+export interface AnalyticsWrappedDailyPoint {
+  day_idx: number;
+  date: string;
+  tokens: number;
+  calls: number;
+  dominant_model_idx: number;
+  by_model?: number[];
+}
+
+export interface AnalyticsWrappedMonthSummary {
+  month: string;
+  tokens: number;
+  calls: number;
+  estimated_cost_usd: number | null;
+  unpriced_requests: number;
+}
+
+export interface AnalyticsWrappedModelSummary {
+  name: string;
+  tokens: number;
+  calls: number;
+  share_pct: number;
+  estimated_cost_usd: number | null;
+  unpriced_requests: number;
+  first_day?: string;
+  last_day?: string;
+  long_context_tokens: number;
+}
+
+export interface AnalyticsWrappedModelReign {
+  model_idx: number;
+  model_name: string;
+  start_day: number;
+  end_day: number;
+  start_date: string;
+  end_date: string;
+  share_pct: number;
+}
+
+export interface AnalyticsWrappedProviderSummary {
+  name: string;
+  tokens: number;
+  calls: number;
+  share_pct: number;
+  success_rate_pct: number;
+  avg_ttft_ms: number | null;
+  avg_stream_tps: number | null;
+}
+
+export interface AnalyticsWrappedGatewayShield {
+  distinct_providers: number;
+  distinct_credentials: number;
+  distinct_api_keys: number;
+  success_rate_pct: number;
+  avg_ttft_ms: number | null;
+  avg_stream_tps: number | null;
+}
+
+export interface AnalyticsWrappedSummaryResponse {
+  snapshot: AnalyticsWrappedSnapshotMeta;
+  coverage: AnalyticsWrappedSummaryCoverage;
+  pricing_truth: AnalyticsWrappedPricingTruth;
+  totals: AnalyticsWrappedTotals;
+  hourly_activity: Array<[number, number, number, number, number]>;
+  daily_series: AnalyticsWrappedDailyPoint[];
+  hourly_distribution: number[];
+  hourly_tokens: number[];
+  months: AnalyticsWrappedMonthSummary[];
+  models: AnalyticsWrappedModelSummary[];
+  reigns: AnalyticsWrappedModelReign[];
+  providers: AnalyticsWrappedProviderSummary[];
+  gateway_shield: AnalyticsWrappedGatewayShield;
+  available_years: number[];
+}
+
+export interface AnalyticsWrappedHighlightsCoverage {
+  mode: string;
+  fact_requests: number | null;
+  retained_requests: number;
+  retention_start_ms: number | null;
+  is_truncated_by_retention: boolean;
+  truncated_by_work_limit: boolean;
+  incomplete: boolean;
+  incomplete_days?: Array<{ day: string; reason?: string }>;
+  limitations?: string[];
+}
+
+export interface AnalyticsWrappedHighlightsResponse {
+  snapshot: AnalyticsWrappedSnapshotMeta;
+  coverage: AnalyticsWrappedHighlightsCoverage;
+  clients: AnalyticsClientCategoryRow[];
+  concurrency: {
+    peak: number;
+    peak_at_ms: number;
+    basis: string;
+    sampled_requests: number;
+  } | null;
+  peak_minute_burst?: {
+    window_start_ms: number;
+    window_end_ms: number;
+    peak_at_ms: number;
+    peak_count: number;
+    total_in_window: number;
+    window_started_count?: number;
+    window_overlapping_count?: number;
+    sampled?: boolean;
+    truncated_by_work_limit?: boolean;
+    traces: Array<{
+      offset_ms: number;
+      duration_ms: number;
+      ttft_ms: number;
+      model: string;
+      output_tokens: number;
+      failed: boolean;
+      continues_before?: boolean;
+      continues_after?: boolean;
+      active_at_peak?: boolean;
+    }>;
+  } | null;
+  peak_day_clues?: {
+    date: string;
+    top_client?: string;
+    top_models?: string[];
+    peak_window_start: number;
+    peak_window_end: number;
+    calls: number;
+  } | null;
+  longest_request: {
+    latency_ms: number;
+    ttft_ms: number;
+    model: string;
+    output_tokens: number;
+    reasoning_tokens: number;
+    at_ms: number;
+  } | null;
+  first_request?: {
+    at_ms: number;
+    model: string;
+    input_tokens: number;
+    output_tokens: number;
+    total_tokens: number;
+  } | null;
+  latest_night_request?: {
+    at_ms: number;
+    model: string;
+    input_tokens: number;
+    output_tokens: number;
+    total_tokens: number;
+  } | null;
+  biggest_request?: {
+    at_ms: number;
+    model: string;
+    input_tokens: number;
+    output_tokens: number;
+    total_tokens: number;
+  } | null;
+  effort: {
+    observed_requests: number;
+    total_success_requests: number;
+    top_effort_requests: number;
+    top_effort_share_pct: number;
+    top_effort_tokens: number;
+    top_effort_token_share_pct: number;
+  } | null;
+  substitutions: {
+    total_substituted_calls: number;
+    top_pairs: Array<{
+      requested_model: string;
+      actual_model: string;
+      calls: number;
+    }>;
+  };
+}
+
+export interface AnalyticsWrappedStoryResponse {
+  snapshot_id: string;
+  generated_at_ms: number;
+  summary: AnalyticsWrappedSummaryResponse;
+  highlights: AnalyticsWrappedHighlightsResponse;
+}
 export const accountQuotaSnapshotApi = {
   write: async (
     base: string,
@@ -3246,17 +4376,30 @@ export const accountQuotaSnapshotApi = {
     base: string,
     managementKey: string | undefined,
     accounts: AccountQuotaSnapshotQueryAccount[],
-    options: { nowMs?: number; includeInactive?: boolean } = {},
+    options: {
+      nowMs?: number;
+      includeInactive?: boolean;
+      includePreviousPeriodEvidence?: boolean;
+    } = {},
     signal?: AbortSignal
   ): Promise<AccountQuotaSnapshotQueryResponse> => {
     return withUsageServiceError(async () => {
+      const payload: {
+        accounts: AccountQuotaSnapshotQueryAccount[];
+        now_ms?: number;
+        include_inactive?: boolean;
+        include_previous_period_evidence?: boolean;
+      } = {
+        accounts,
+        now_ms: options.nowMs,
+        include_inactive: options.includeInactive,
+      };
+      if (options.includePreviousPeriodEvidence !== undefined) {
+        payload.include_previous_period_evidence = options.includePreviousPeriodEvidence;
+      }
       const response = await usageAxios.post<AccountQuotaSnapshotQueryResponse>(
         buildUrl(base, '/v0/management/quota-snapshots/query'),
-        {
-          accounts,
-          now_ms: options.nowMs,
-          include_inactive: options.includeInactive,
-        },
+        payload,
         {
           timeout: USAGE_SERVICE_TIMEOUT_MS,
           headers: authHeaders(managementKey),

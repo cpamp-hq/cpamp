@@ -27,6 +27,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/processlock"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/upgradebackfill"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshstrategy"
@@ -225,12 +226,12 @@ func (a DatabaseUpgradeAdmission) Admitted(ctx context.Context) (UpgradeStage, e
 // shared source-file policy first: a linked, special or multi-linked member,
 // an unreadable sidecar or a non-empty rollback journal fails closed. When a
 // non-empty WAL is pending and the caller holds a valid process lock with
-// existing persisted v2 ownership evidence (FreshReceipt or durable
-// upgraded-legacy copy-in provenance in the main DB file), SQLite opens the
-// database in place with mode=ro + query_only(1) after ValidateWALHeader so
-// large databases avoid full-file temp copies while still evaluating WAL-aware
-// current state. Sources without persisted v2 ownership evidence keep the
-// private-copy path and never touch the source tree.
+// existing durable upgraded-legacy copy-in provenance in the main DB file,
+// SQLite opens the database in place with mode=ro + query_only(1) after
+// ValidateWALHeaderWithWitness so large databases avoid full-file temp copies
+// while still evaluating WAL-aware current state. Sources without durable
+// upgraded-legacy provenance keep the private-copy path and never touch the
+// source tree.
 type upgradeReadEvidence struct {
 	inPlaceOwned  bool
 	walWitness    *sqlite.ValidatedWALWitness
@@ -373,7 +374,7 @@ func readRecordedUpgradeWithOptions(ctx context.Context, a DatabaseUpgradeAdmiss
 	}
 	var (
 		stage                                                           string
-		domainsDone, verification                                       sql.NullString
+		domainsDone, reconciliation, verification                       sql.NullString
 		sourceKind, fingerprintBefore, fingerprintAfter, backupManifest sql.NullString
 	)
 	selected := []string{"stage"}
@@ -389,6 +390,7 @@ func readRecordedUpgradeWithOptions(ctx context.Context, a DatabaseUpgradeAdmiss
 	addColumn("source_fingerprint_after", &fingerprintAfter)
 	addColumn("backup_manifest_sha256", &backupManifest)
 	addColumn("domains_done", &domainsDone)
+	addColumn("reconciliation", &reconciliation)
 	addColumn("verification", &verification)
 	err = db.QueryRowContext(ctx, `select `+strings.Join(selected, ", ")+
 		` from upgrade_operations where id = 1`).Scan(destinations...)
@@ -423,6 +425,7 @@ func readRecordedUpgradeWithOptions(ctx context.Context, a DatabaseUpgradeAdmiss
 		SourceFingerprintAfter:  fingerprintAfter.String,
 		BackupManifestSHA256:    backupManifest.String,
 		DomainsDone:             domainsDone.String,
+		Reconciliation:          reconciliation.String,
 		Verification:            verification.String,
 	}
 	if record.Stage == model.UpgradeStageComplete {
@@ -431,6 +434,12 @@ func readRecordedUpgradeWithOptions(ctx context.Context, a DatabaseUpgradeAdmiss
 			return upgradeRecord{}, false, upgradeReadEvidence{inPlaceOwned: useInPlaceWAL}, err
 		}
 		record.Binding = binding
+		backfill, hasBackfill, err := upgradebackfill.GetTx(ctx, db)
+		if err != nil {
+			return upgradeRecord{}, false, upgradeReadEvidence{inPlaceOwned: useInPlaceWAL}, fmt.Errorf("read the Upgrade historical backfill state: %w", err)
+		}
+		record.HasBackfill = hasBackfill
+		record.Backfill = backfill
 		// The verification the gate writes names a binding, but it never carries
 		// the credential that binding proved. That credential is the sealed
 		// secret on the row, and a completed store is admitted only when this
@@ -486,10 +495,11 @@ func readRecordedUpgradeWithOptions(ctx context.Context, a DatabaseUpgradeAdmiss
 // allowInPlaceWALReadForUpgrade decides Tier-1 permission ONLY: whether SQLite
 // may open a locked WAL database in place with mode=ro + query_only(1) (which
 // creates/maintains -shm while keeping database and -wal byte-for-byte
-// untouched). It requires a valid held process lock plus existing persisted v2
-// ownership evidence (FreshReceipt or durable upgraded-legacy provenance in
-// the main database file). It never grants Manager run authority and never
-// substitutes main-DB state for WAL-aware state.
+// untouched). It requires a valid held process lock plus durable
+// upgraded-legacy provenance in the main database file. A Fresh receipt on
+// .manager.lock alone never authorizes in-place WAL opens on the Upgrade path.
+// It never grants Manager run authority and never substitutes main-DB state
+// for WAL-aware state.
 func allowInPlaceWALReadForUpgrade(ctx context.Context, path string, baseline operationEvidenceState, lock *processlock.Lock) (bool, bool, error) {
 	if !lockMatchesDatabasePath(lock, path) {
 		return false, false, nil
@@ -497,13 +507,9 @@ func allowInPlaceWALReadForUpgrade(ctx context.Context, path string, baseline op
 	if err := lock.Validate(); err != nil {
 		return false, false, err
 	}
-	if hasValidFreshReceipt(lock) {
-		return true, false, nil
-	}
 	proven, err := hasDurableUpgradedLegacyProvenance(ctx, path, baseline)
 	return proven, proven, err
 }
-
 func lockMatchesDatabasePath(lock *processlock.Lock, path string) bool {
 	if lock == nil {
 		return false
@@ -531,14 +537,6 @@ func canonicalAdmissionDatabasePath(path string) (string, error) {
 		return "", err
 	}
 	return cleaned, nil
-}
-
-func hasValidFreshReceipt(lock *processlock.Lock) bool {
-	if lock == nil {
-		return false
-	}
-	id, err := lock.FreshIdentity()
-	return err == nil && id != nil && id.Valid()
 }
 
 // hasDurableUpgradedLegacyProvenance probes the main database file with an
@@ -777,6 +775,8 @@ type upgradeRecord struct {
 	// completion gate's evidence is checked against it, so an unreadable or
 	// shortened list is a refusal instead of an empty set.
 	DomainsDone string
+	// Reconciliation is the recorded reconciliation JSON when present.
+	Reconciliation string
 	// Verification is the recorded verification block. It stays empty when the
 	// store predates the column, which is exactly the state a build without the
 	// completion gate wrote: there is no evidence such a row could carry.
@@ -785,6 +785,10 @@ type upgradeRecord struct {
 	// names the binding it observed, so a complete row is only admissible with
 	// the same binding on disk.
 	Binding upgradeRecordBinding
+	// HasBackfill and Backfill record the persisted upgrade_historical_backfill
+	// row (if any) cross-checked against complete reconciliation evidence.
+	HasBackfill bool
+	Backfill    model.UpgradeHistoricalBackfill
 }
 
 // upgradeRecordBinding is the External connect row a completed External
@@ -857,6 +861,9 @@ func requireCompleteEvidence(record upgradeRecord) error {
 	if strings.TrimSpace(evidence.SourceFingerprint) != strings.TrimSpace(record.SourceFingerprintAfter) {
 		return errors.New("a complete Upgrade record's verification names a different source volume than the recorded copy-in")
 	}
+	if err := validateCompleteReconciliation(record.Reconciliation, record.HasBackfill, record.Backfill); err != nil {
+		return err
+	}
 	recorded, err := decodeRecordedDomains(record.DomainsDone)
 	if err != nil {
 		return fmt.Errorf("a complete Upgrade record must carry its completed domains: %w", err)
@@ -913,6 +920,66 @@ func requireCompleteEvidence(record upgradeRecord) error {
 		// key is not known to be the one that worked, so a restart could meet 401
 		// against a CPA this operation called complete.
 		return errors.New("a complete Upgrade record's External binding carries no sealed management secret, so the credential the Manager would present was never proved")
+	}
+	return nil
+}
+
+const (
+	reasonDeferredBackfill      = "deferred_backfill"
+	admissionUTCDayMilliseconds = int64(24 * 60 * 60 * 1000)
+)
+
+func validateCompleteReconciliation(raw string, hasBackfill bool, backfill model.UpgradeHistoricalBackfill) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		if hasBackfill {
+			return errors.New("a complete Upgrade record with a deferred historical backfill row must carry deferred reconciliation evidence")
+		}
+		return nil
+	}
+	var doc struct {
+		HistoryMode             string `json:"historyMode"`
+		DeferredHistoryBeforeMS int64  `json:"deferredHistoryBeforeMs"`
+		Domains                 []struct {
+			Domain     string `json:"domain"`
+			Applicable bool   `json:"applicable"`
+			Reason     string `json:"reason"`
+		} `json:"domains"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &doc); err != nil {
+		return fmt.Errorf("a complete Upgrade record carries unreadable reconciliation evidence: %w", err)
+	}
+	historyMode := strings.TrimSpace(doc.HistoryMode)
+	isDeferred := historyMode == string(model.UpgradeHistoryModeDeferred)
+	switch historyMode {
+	case "", string(model.UpgradeHistoryModeFull):
+		if doc.DeferredHistoryBeforeMS != 0 {
+			return errors.New("a complete non-deferred Upgrade record must not set deferredHistoryBeforeMs")
+		}
+		if hasBackfill {
+			return errors.New("a complete non-deferred Upgrade record must not carry an upgrade_historical_backfill row")
+		}
+	case string(model.UpgradeHistoryModeDeferred):
+		if doc.DeferredHistoryBeforeMS <= 0 || doc.DeferredHistoryBeforeMS%admissionUTCDayMilliseconds != 0 {
+			return errors.New("a complete deferred Upgrade record must carry a positive UTC-midnight deferredHistoryBeforeMs")
+		}
+		if !hasBackfill {
+			return errors.New("a complete deferred Upgrade record requires a persisted upgrade_historical_backfill row")
+		}
+		if backfill.HotCutoffTimestampMS != doc.DeferredHistoryBeforeMS {
+			return errors.New("a complete deferred Upgrade record's deferredHistoryBeforeMs does not match upgrade_historical_backfill")
+		}
+	default:
+		return fmt.Errorf("a complete Upgrade record names an unsupported reconciliation historyMode %q", historyMode)
+	}
+	for _, domain := range doc.Domains {
+		if strings.TrimSpace(domain.Reason) == reasonDeferredBackfill {
+			derived := domain.Domain == "pricing" || domain.Domain == "history"
+			if domain.Applicable || !isDeferred || doc.DeferredHistoryBeforeMS <= 0 || !derived {
+				return fmt.Errorf("a complete Upgrade record uses %q on domain %q outside a valid deferred cutover",
+					reasonDeferredBackfill, domain.Domain)
+			}
+		}
 	}
 	return nil
 }

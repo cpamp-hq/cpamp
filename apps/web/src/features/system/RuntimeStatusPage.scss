@@ -89,15 +89,31 @@
 
 /* Conditional Layer: Anomaly Banner & Operation Status */
 .runtime-status-anomaly {
+  position: fixed;
+  right: var(--app-gap);
+  bottom: calc(var(--app-gap) + var(--page-floating-dock-height, 0px) + env(safe-area-inset-bottom));
+  z-index: 1550;
+  box-sizing: border-box;
+  width: min(560px, calc(100vw - 2 * var(--app-gap)));
+  max-height: min(70vh, 480px);
+  margin: 0;
+  overflow-y: auto;
+  /* floating layer: elevation allowed */
+  box-shadow: var(--floating-shadow-lg);
   display: flex;
   flex-direction: column;
   gap: 14px;
   border-color: var(--warning-border);
-  background: color-mix(in srgb, var(--warning-bg) 55%, var(--glass-bg));
+  background:
+    linear-gradient(var(--warning-bg), var(--warning-bg)),
+    var(--app-surface-strong);
+  backdrop-filter: var(--glass-backdrop-filter);
 
   &.is-danger {
     border-color: var(--failure-badge-border);
-    background: color-mix(in srgb, var(--failure-badge-bg) 55%, var(--glass-bg));
+    background:
+      linear-gradient(var(--failure-badge-bg), var(--failure-badge-bg)),
+      var(--app-surface-strong);
 
     .runtime-anomaly-title {
       color: var(--failure-badge-text);
@@ -118,6 +134,36 @@
   align-items: center;
   gap: 12px;
   flex-wrap: wrap;
+}
+
+.runtime-anomaly-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: var(--control-height-xs);
+  padding: 0 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--app-radius-xs);
+  background: var(--app-surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    border-color 0.15s ease,
+    background-color 0.15s ease,
+    color 0.15s ease;
+
+  &:hover {
+    border-color: var(--border-hover);
+    background: var(--app-accent-soft);
+    color: var(--primary-text);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--app-input-border-focus);
+    outline-offset: 2px;
+  }
 }
 
 .runtime-anomaly-title {
@@ -948,6 +994,21 @@
 
   .runtime-anomaly-grid {
     grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 768px) {
+  .runtime-status-anomaly {
+    position: static;
+    right: auto;
+    bottom: auto;
+    z-index: auto;
+    width: 100%;
+    max-width: none;
+    max-height: none;
+    overflow-y: visible;
+    box-shadow: none;
+    backdrop-filter: none;
   }
 }
 

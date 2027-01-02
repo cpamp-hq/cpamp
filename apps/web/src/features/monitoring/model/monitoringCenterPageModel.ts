@@ -33,7 +33,12 @@ import {
   type AccountDisplayMode,
   type AccountSortKey,
 } from '@/features/monitoring/accountOverviewState';
-import type { MonitoringCenterUiState } from '@/features/monitoring/monitoringCenterUiState';
+import {
+  MONITORING_DATA_TABS,
+  normalizeMonitoringApiKeyHashes,
+  type MonitoringCenterUiState,
+  type MonitoringDataTab,
+} from '@/features/monitoring/monitoringCenterUiState';
 import type {
   AccountQuotaEntry,
   AccountQuotaState,
@@ -60,6 +65,7 @@ import {
   findCodexProviderWindowMatch,
   resolveCodexUsageQuotaScope,
   resolveGenericQuotaPlanType,
+  sanitizeQuotaDescription,
 } from '@/utils/quota';
 import { getCredentialScopedQuotaState } from '@/utils/quota/credentialScope';
 import {
@@ -86,7 +92,7 @@ import {
   formatApiKeyDisplayName,
   resolveApiKeyDisplayName,
   type ApiKeyDisplayInfo,
-} from '@/features/monitoring/model/apiKeys';
+} from '@/entities/monitoring';
 
 export type StatusFilter = 'all' | 'success' | 'failed';
 
@@ -97,6 +103,7 @@ export type FocusSnapshot = {
   selectedModel: string;
   selectedChannel: string;
   selectedApiKeyHash: string;
+  selectedApiKeyHashes?: string[];
   selectedStatus: StatusFilter;
   selectedHeaderTraceId: string;
 };
@@ -140,9 +147,35 @@ const formatFullNumber = (value: number, locale?: string) => {
   }
 };
 
+const MONITORING_MIN_QUERY_TIMESTAMP_MS = Date.UTC(2000, 0, 1);
+const MONITORING_MAX_QUERY_TIMESTAMP_MS = Date.UTC(2100, 0, 1);
+
 const parseQueryTimestamp = (params: URLSearchParams, key: string) => {
-  const value = Number(params.get(key));
-  return Number.isFinite(value) && value > 0 ? value : null;
+  const raw = params.get(key)?.trim() ?? '';
+  if (!raw) return null;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) &&
+    value >= MONITORING_MIN_QUERY_TIMESTAMP_MS &&
+    value <= MONITORING_MAX_QUERY_TIMESTAMP_MS
+    ? value
+    : null;
+};
+
+export const parseMonitoringDrilldownScope = (params: URLSearchParams) => {
+  const fromMs = parseQueryTimestamp(params, 'from_ms');
+  const toMs = parseQueryTimestamp(params, 'to_ms');
+  const range = fromMs !== null && toMs !== null && fromMs < toMs ? { fromMs, toMs } : null;
+  const isAnalyticsDrilldown =
+    range !== null || params.get('source')?.trim().toLowerCase() === 'usage-analytics';
+  return { range, isAnalyticsDrilldown };
+};
+
+const MONITORING_DATA_TAB_SET = new Set<string>(MONITORING_DATA_TABS);
+
+const parseMonitoringQueryTab = (rawTab: string | null): MonitoringDataTab | null => {
+  const trimmed = rawTab?.trim();
+  if (!trimmed || !MONITORING_DATA_TAB_SET.has(trimmed)) return null;
+  return trimmed as MonitoringDataTab;
 };
 
 export const buildMonitoringInitialStateFromQuery = (
@@ -150,66 +183,108 @@ export const buildMonitoringInitialStateFromQuery = (
   state: MonitoringCenterUiState
 ): MonitoringCenterUiState => {
   const params = new URLSearchParams(search);
-  const fromMs = parseQueryTimestamp(params, 'from_ms');
-  const toMs = parseQueryTimestamp(params, 'to_ms');
+  const { range, isAnalyticsDrilldown } = parseMonitoringDrilldownScope(params);
+  const requestedTab = parseMonitoringQueryTab(params.get('tab'));
   const model = params.get('model')?.trim();
-  const apiKeyHash = params.get('api_key_hash')?.trim();
+  const hasApiKeyHashesParam = params.has('api_key_hashes');
+  const rawApiKeyHashes = hasApiKeyHashesParam ? params.getAll('api_key_hashes') : [];
+  const normalizedApiKeyHashes = normalizeMonitoringApiKeyHashes(rawApiKeyHashes);
+  const legacyApiKeyHash = (params.get('api_key_hash') ?? params.get('apiKey'))?.trim() || '';
+  const hasApiKeySentinel =
+    rawApiKeyHashes.some((value) => value.trim() === '__no_matching_api_key_id__') ||
+    legacyApiKeyHash === '__no_matching_api_key_id__';
+  const apiKeyHash = hasApiKeySentinel
+    ? '__no_matching_api_key_id__'
+    : normalizedApiKeyHashes.length > 0
+      ? normalizedApiKeyHashes[0]
+      : hasApiKeyHashesParam
+        ? 'all'
+        : legacyApiKeyHash;
   const apiKeyId = params.get('apiKeyId')?.trim();
   const status = params.get('status')?.trim();
   const provider = params.get('provider')?.trim();
+  const account = params.get('account')?.trim();
+  const channel = params.get('channel')?.trim();
   const authFile = params.get('auth_file')?.trim();
   const authIndex = params.get('auth_index')?.trim();
+  const clientCategory = params.get('client_category')?.trim();
+  const failCode = params.get('fail_code')?.trim();
   const projectId = params.get('project_id')?.trim();
   const requestType = params.get('request_type')?.trim();
   const searchQuery = params.get('search')?.trim();
   const minLatencyMs = params.get('min_latency_ms')?.trim();
   const cacheStatus = params.get('cache_status')?.trim();
   const headerTraceId = params.get('header_trace_id')?.trim();
-  const hasRange = fromMs !== null && toMs !== null && fromMs < toMs;
   // datetime-local inputs truncate to minute precision; bump a sub-minute range
   // end so a same-minute deep link still formats to a valid start < end pair.
-  const formattedRangeStart = hasRange ? formatDateTimeLocalInput(fromMs) : '';
-  const formattedRangeEnd = hasRange ? formatDateTimeLocalInput(toMs) : '';
+  const formattedRangeStart = range ? formatDateTimeLocalInput(range.fromMs) : '';
+  const formattedRangeEnd = range ? formatDateTimeLocalInput(range.toMs) : '';
   const customEndInput =
-    hasRange && formattedRangeStart === formattedRangeEnd
-      ? formatDateTimeLocalInput(fromMs + 60_000)
+    range && formattedRangeStart === formattedRangeEnd
+      ? formatDateTimeLocalInput(range.fromMs + 60_000)
       : formattedRangeEnd;
   const hasStructuredScopeFilter = Boolean(
     authFile ||
     authIndex ||
+    clientCategory ||
+    failCode ||
     projectId ||
     requestType ||
     minLatencyMs ||
     cacheStatus ||
     headerTraceId
   );
-
-  return {
+  const hasDrilldownScope = Boolean(
+    isAnalyticsDrilldown ||
+    model ||
+    hasApiKeyHashesParam ||
+    legacyApiKeyHash ||
+    apiKeyId ||
+    status ||
+    provider ||
+    account ||
+    channel ||
+    searchQuery ||
+    hasStructuredScopeFilter
+  );
+  const hasApiKeyUrlOverride = Boolean(
+    hasApiKeyHashesParam || legacyApiKeyHash || apiKeyId || isAnalyticsDrilldown
+  );
+  const nextSelectedApiKeyHashes = hasApiKeySentinel
+    ? []
+    : hasApiKeyHashesParam
+      ? normalizedApiKeyHashes
+      : hasApiKeyUrlOverride
+        ? []
+        : normalizeMonitoringApiKeyHashes(state.selectedApiKeyHashes);
+  const nextState: MonitoringCenterUiState = {
     ...state,
-    timeRange: hasRange ? 'custom' : state.timeRange,
-    customStartInput: hasRange ? formattedRangeStart : state.customStartInput,
-    customEndInput: hasRange ? customEndInput : state.customEndInput,
-    selectedModel: model || state.selectedModel,
-    selectedProvider: provider || state.selectedProvider,
-    selectedApiKeyHash: apiKeyHash || (apiKeyId ? 'all' : state.selectedApiKeyHash),
-    selectedHeaderTraceId: headerTraceId || state.selectedHeaderTraceId,
+    timeRange: range ? 'custom' : state.timeRange,
+    customStartInput: range ? formattedRangeStart : state.customStartInput,
+    customEndInput: range ? customEndInput : state.customEndInput,
+    selectedAccount: account || (isAnalyticsDrilldown ? 'all' : state.selectedAccount),
+    selectedModel: model || (isAnalyticsDrilldown ? 'all' : state.selectedModel),
+    selectedProvider: provider || (isAnalyticsDrilldown ? 'all' : state.selectedProvider),
+    selectedChannel: channel || (isAnalyticsDrilldown ? 'all' : state.selectedChannel),
+    selectedApiKeyHash:
+      apiKeyHash || (apiKeyId || isAnalyticsDrilldown ? 'all' : state.selectedApiKeyHash),
+    selectedHeaderTraceId:
+      headerTraceId || (isAnalyticsDrilldown ? 'all' : state.selectedHeaderTraceId),
     selectedStatus:
       status === 'success' || status === 'failed' || status === 'all'
         ? status
-        : state.selectedStatus,
-    searchInput: searchQuery || state.searchInput,
-    activeDataTab:
-      hasRange ||
-      model ||
-      apiKeyHash ||
-      apiKeyId ||
-      status ||
-      provider ||
-      searchQuery ||
-      hasStructuredScopeFilter
-        ? 'realtime'
-        : state.activeDataTab,
+        : isAnalyticsDrilldown
+          ? 'all'
+          : state.selectedStatus,
+    searchInput: searchQuery || (isAnalyticsDrilldown ? '' : state.searchInput),
+    activeDataTab: requestedTab ?? (hasDrilldownScope ? 'realtime' : state.activeDataTab),
   };
+  if (nextSelectedApiKeyHashes.length > 0) {
+    nextState.selectedApiKeyHashes = nextSelectedApiKeyHashes;
+  } else {
+    delete nextState.selectedApiKeyHashes;
+  }
+  return nextState;
 };
 
 export const ensureSelectedOption = <T extends { value: string; label: string }>(
@@ -372,32 +447,35 @@ const buildApiKeyOptionsFromMap = (
   selectedApiKeyHash: string,
   t: TFunction,
   apiKeyDisplayMap?: ReadonlyMap<string, ApiKeyDisplayInfo>,
-  unmatchedApiKeyId?: string
+  unmatchedApiKeyId?: string,
+  selectedApiKeyHashes?: ReadonlyArray<string>
 ) => {
-  const selectedDisplay =
-    selectedApiKeyHash === '__no_matching_api_key_id__'
-      ? formatUnmatchedMonitoringApiKeyId(unmatchedApiKeyId)
-      : selectedApiKeyHash && selectedApiKeyHash !== 'all'
-        ? resolveApiKeyDisplayName(apiKeyDisplayMap?.get(selectedApiKeyHash.toLowerCase())) ||
-          selectedApiKeyHash
-        : selectedApiKeyHash;
-  return ensureSelectedOption(
-    [
-      {
-        value: 'all',
-        label: shortLabel(
-          t,
-          'monitoring.filter_all_api_keys_short',
-          'monitoring.filter_all_api_keys'
-        ),
-      },
-      ...Array.from(optionMap.entries())
-        .sort((left, right) => left[1].localeCompare(right[1]))
-        .map(([value, label]) => ({ value, label })),
-    ],
-    selectedApiKeyHash,
-    selectedDisplay
-  );
+  let options: MonitoringOption[] = [
+    {
+      value: 'all',
+      label: shortLabel(
+        t,
+        'monitoring.filter_all_api_keys_short',
+        'monitoring.filter_all_api_keys'
+      ),
+    },
+    ...Array.from(optionMap.entries())
+      .sort((left, right) => left[1].localeCompare(right[1]))
+      .map(([value, label]) => ({ value, label })),
+  ];
+  const selectedValues = [
+    ...(selectedApiKeyHash ? [selectedApiKeyHash] : []),
+    ...(selectedApiKeyHashes ?? []),
+  ];
+  for (const hash of selectedValues) {
+    if (!hash || hash === 'all') continue;
+    const label =
+      hash === '__no_matching_api_key_id__'
+        ? formatUnmatchedMonitoringApiKeyId(unmatchedApiKeyId)
+        : resolveApiKeyDisplayName(apiKeyDisplayMap?.get(hash.toLowerCase())) || hash;
+    options = ensureSelectedOption(options, hash, label);
+  }
+  return options;
 };
 
 export const buildApiKeyOptions = (
@@ -405,7 +483,8 @@ export const buildApiKeyOptions = (
   selectedApiKeyHash: string,
   t: TFunction,
   apiKeyDisplayMap?: ReadonlyMap<string, ApiKeyDisplayInfo>,
-  unmatchedApiKeyId?: string
+  unmatchedApiKeyId?: string,
+  selectedApiKeyHashes?: ReadonlyArray<string>
 ) => {
   const optionMap = new Map<string, string>();
   rows.forEach((row) => {
@@ -427,7 +506,8 @@ export const buildApiKeyOptions = (
     selectedApiKeyHash,
     t,
     apiKeyDisplayMap,
-    unmatchedApiKeyId
+    unmatchedApiKeyId,
+    selectedApiKeyHashes
   );
 };
 
@@ -436,7 +516,8 @@ export const buildApiKeyOptionsFromRows = (
   selectedApiKeyHash: string,
   t: TFunction,
   apiKeyDisplayMap?: ReadonlyMap<string, ApiKeyDisplayInfo>,
-  unmatchedApiKeyId?: string
+  unmatchedApiKeyId?: string,
+  selectedApiKeyHashes?: ReadonlyArray<string>
 ) => {
   const optionMap = new Map<string, string>();
   rows.forEach((row) => {
@@ -458,7 +539,8 @@ export const buildApiKeyOptionsFromRows = (
     selectedApiKeyHash,
     t,
     apiKeyDisplayMap,
-    unmatchedApiKeyId
+    unmatchedApiKeyId,
+    selectedApiKeyHashes
   );
 };
 
@@ -1408,13 +1490,14 @@ const buildGenericAccountQuotaWindows = (
         groupName && !bucketLabel.toLowerCase().includes(groupName.toLowerCase())
           ? `${groupName} ${bucketLabel}`
           : bucketLabel;
-      const usageLabel = bucket.description?.trim() || null;
+      const rawDescription = bucket.description?.trim() ?? '';
+      const usageLabel = sanitizeQuotaDescription(bucket.description) ?? null;
       pending.push({
         baseId: `generic:bucket:${groupSegment}:${bucketSegment}`,
         discriminator: JSON.stringify([
           groupName,
           bucketWindow,
-          usageLabel ?? '',
+          rawDescription,
           adjustedResetAtMs ?? bucket.resetTime?.trim() ?? '',
           remainingPercent,
         ]),

@@ -16,6 +16,11 @@ import { isValidQuotaResetAtMs } from '@/utils/quota/formatters';
 import { isCodexMainQuotaWindow } from '@/utils/quota/codexQuota';
 import { resolveGenericQuotaPlanType } from '@/utils/quota/genericQuota';
 import { sumRecentRequests, type RecentRequestBucket } from '@/utils/recentRequests';
+import {
+  resolveAntigravityActionLink,
+  type AntigravityErrorActionLink,
+  type AntigravityQuotaValidation,
+} from '@/utils/antigravityErrorLinks';
 import type { AccountRow } from './accountRows';
 import {
   buildAccountListItem,
@@ -35,8 +40,10 @@ import {
 import {
   AccountQuotaBoundaryAccuracy,
   AccountQuotaCycleDefinition,
+  type AccountQuotaAccountingCycleDefinition,
+  type AccountQuotaForecastSegmentDefinition,
 } from './accountQuotaWindowDefinitions';
-import type { WindowUsageForecast } from './estimateWindowUsage';
+import type { WindowUsageForecast, WindowUsageForecastMetrics } from './estimateWindowUsage';
 import {
   resolveAccountQuotaWindowUsageAndForecast,
   type AccountQuotaForecastState,
@@ -61,12 +68,17 @@ import {
 } from '@/entities/accounts/siwcBinding';
 import {
   classifyAccountCredentialStatusEvidence,
+  evaluateAccountQuotaWindowEvidence,
   getAccountRequestCredentialEvidence,
+  getEffectiveAccountQuota,
   isAccountCredentialStatusProblemCurrent,
+  isAccountCredentialStatusSupersededByPositiveEvidence,
   isAccountInspectionAuthenticationFailure,
   isAccountInspectionHealthyEvidence,
   isAccountRequestCredentialEvidenceCurrent,
+  isAccountQuotaRefreshEvidenceSuperseded,
   isAccountRequestHealthEvidenceCurrent,
+  type AccountRequestHealthEvidence,
   mergeAccountRequestEvidenceInputs,
   resolveAccountRequestHealthEvidence,
   type AccountRequestEvidenceDirection,
@@ -119,6 +131,8 @@ export interface AccountDetailQuotaWindowInput extends Omit<
   deactivatedAtMs?: number | null;
   currentCycle?: AccountQuotaCycleDefinition | null;
   previousCycle?: AccountQuotaCycleDefinition | null;
+  accountingCycle?: AccountQuotaAccountingCycleDefinition | null;
+  forecastSegment?: AccountQuotaForecastSegmentDefinition | null;
   snapshotUnavailable?: boolean;
 }
 
@@ -136,6 +150,7 @@ export interface AccountDetailWindowUsageSummary {
   syncStatus: string;
   scopeMatchStatus: string;
   unmatchedRequests: number;
+  coverageIncomplete?: boolean;
 }
 
 export interface AccountDetailQuotaWindow extends Omit<
@@ -150,6 +165,8 @@ export interface AccountDetailQuotaWindow extends Omit<
   previousPeriod: 'previous' | 'previous_equal_range' | null;
   forecast: WindowUsageForecast | null;
   forecastState: AccountQuotaForecastState;
+  forecastRemaining?: WindowUsageForecastMetrics | null;
+  forecastObservedAtMs?: number | null;
 }
 
 export interface AccountDetailResetCreditExpiry {
@@ -251,6 +268,7 @@ export interface AccountDetailOverviewDecision {
   observedAtMs: number | null;
   basisLabelKey: string;
   targetTab: AccountDetailOverviewTargetTab;
+  actionLink?: AntigravityErrorActionLink | null;
 }
 
 export interface AccountDetailOverviewCapacity {
@@ -278,6 +296,7 @@ export interface AccountDetailOverviewRecentStatus {
   successRate: number | null;
   recentRequests: RecentRequestBucket[];
   statusMessage: string;
+  actionLink?: AntigravityErrorActionLink | null;
 }
 
 export interface AccountDetailOverviewActivity {
@@ -340,6 +359,10 @@ export interface AccountDetailViewModel {
     cooldown: QuotaCooldownInfo | null;
     resetCreditsAvailableCount: number | null;
     resetCreditExpiries: AccountDetailResetCreditExpiry[];
+    error?: string;
+    errorStatus?: number;
+    validation?: AntigravityQuotaValidation;
+    actionLink?: AntigravityErrorActionLink | null;
   };
   auth: {
     fields: AccountDetailField[];
@@ -634,16 +657,20 @@ const buildQuotaWindows = (
       window,
       windowUsageByKey
     );
+    const trustedCurrentUsage =
+      window.snapshotUnavailable === true ? null : usagePresentation.currentUsage;
     return {
       ...window,
       providerWindowId: usagePresentation.providerWindowId,
       resetAtMs,
       resetAccuracy: resetAtMs !== null ? (window.resetAccuracy ?? 'unknown') : 'unknown',
-      usage: usagePresentation.currentUsage,
-      currentUsage: usagePresentation.currentUsage,
+      usage: trustedCurrentUsage,
+      currentUsage: trustedCurrentUsage,
       previousUsage: usagePresentation.previousUsage,
       previousPeriod: usagePresentation.previousPeriod,
       forecast: usagePresentation.forecast,
+      forecastRemaining: usagePresentation.forecastRemaining,
+      forecastObservedAtMs: usagePresentation.forecastObservedAtMs,
       forecastState: usagePresentation.forecastState,
     };
   });
@@ -666,8 +693,9 @@ const buildQuotaDiagnostics = (
   const xaiBilling = xaiQuota?.billing;
   const spendControlLimit = row.quota.spendControlIndividualLimit;
   const zeroSpendControlBudget = isZeroSpendControlBudget(row);
-  const quotaErrorGuidance =
-    row.quota.errorStatus === 404
+  const quotaErrorGuidance = row.quota.validation
+    ? null
+    : row.quota.errorStatus === 404
       ? 'common.quota_update_required'
       : row.quota.errorStatus === 403
         ? 'common.quota_check_credential'
@@ -976,13 +1004,56 @@ const resolveOverviewDecisionBasis = (
   };
 };
 
+const resolveCurrentCredentialStatusPresentation = (
+  row: AccountRow,
+  requestEvidence: AccountRequestHealthEvidence | null = null
+): {
+  statusMessage: string;
+  actionLink: AntigravityErrorActionLink | null;
+} => {
+  const credentialStatusKind = classifyAccountCredentialStatusEvidence(row);
+  const superseded = isAccountCredentialStatusSupersededByPositiveEvidence(row, requestEvidence);
+  const hasProblemStatusMessage =
+    credentialStatusKind === 'quota' ||
+    (credentialStatusKind === 'credential_failure'
+      ? isAccountCredentialStatusProblemCurrent(row, requestEvidence)
+      : credentialStatusKind === 'transient_failure');
+  const statusMessage = hasProblemStatusMessage ? row.statusMessage : '';
+  const currentTosAppealUrl =
+    row.tosAppealUrl && credentialStatusKind !== 'healthy' && !superseded
+      ? row.tosAppealUrl
+      : undefined;
+  const actionLink = superseded
+    ? null
+    : resolveAntigravityActionLink({
+        tosAppealUrl: currentTosAppealUrl,
+        statusMessage,
+        provider: row.provider,
+      });
+  return { statusMessage, actionLink };
+};
+
 const buildOverviewDecision = (
   row: AccountRow,
   listItem: AccountListPresentationItem,
-  quotaCooldown: QuotaCooldownInfo | null
+  quotaCooldown: QuotaCooldownInfo | null,
+  requestEvidence: AccountRequestHealthEvidence | null = null
 ): AccountDetailOverviewDecision => {
   const basis = resolveOverviewDecisionBasis(row, listItem, quotaCooldown);
-
+  const quotaSuperseded = isAccountQuotaRefreshEvidenceSuperseded(row, requestEvidence);
+  const quotaActionLink =
+    row.quota.status === 'error' && !quotaSuperseded
+      ? resolveAntigravityActionLink({
+          validation: row.quota.validation,
+          errorText: row.quota.error,
+          provider: row.provider,
+        })
+      : null;
+  const credentialActionLink = resolveCurrentCredentialStatusPresentation(
+    row,
+    requestEvidence
+  ).actionLink;
+  const actionLink = quotaActionLink ?? credentialActionLink;
   return {
     status: listItem.health.status,
     labelKey: listItem.health.labelKey,
@@ -991,6 +1062,7 @@ const buildOverviewDecision = (
     observedAtMs: basis.observedAtMs,
     basisLabelKey: basis.labelKey,
     targetTab: 'diagnostics',
+    ...(actionLink ? { actionLink } : {}),
   };
 };
 
@@ -1023,7 +1095,14 @@ const buildOverviewCapacity = (
     (row.provider === 'antigravity' || candidateGroupedAvailability.totalGroupCount > 1)
       ? candidateGroupedAvailability
       : null;
-  const observedAtMs = getQuotaObservedAtMs(row);
+  const effectiveWindowEvaluation =
+    effectiveQuotaWindows.length > 0
+      ? evaluateAccountQuotaWindowEvidence(row, effectiveQuotaWindows)
+      : (row.quotaSnapshotEvidence ?? null);
+  const effectiveQuota = getEffectiveAccountQuota(row, effectiveWindowEvaluation);
+  const observedAtMs = effectiveQuota.fromSnapshot
+    ? (effectiveQuota.observedAtMs ?? getQuotaObservedAtMs(row))
+    : getQuotaObservedAtMs(row);
 
   if (groupedAvailability) {
     const limitedGroups = groupedAvailability.groups
@@ -1040,7 +1119,7 @@ const buildOverviewCapacity = (
           : groupedAvailability.state === 'exhausted'
             ? 'accounts.quota_status_exhausted'
             : 'accounts.quota_status_ok',
-      remainingPercent: groupedAvailability.remainingPercent ?? row.quota.remainingPercent,
+      remainingPercent: groupedAvailability.remainingPercent ?? effectiveQuota.remainingPercent,
       availableGroupCount: groupedAvailability.availableGroupCount,
       totalGroupCount: groupedAvailability.totalGroupCount,
       hasData: true,
@@ -1059,7 +1138,12 @@ const buildOverviewCapacity = (
           resetValue,
           typeof resetValue === 'number' ? 'quota_reset' : 'text'
         ),
-        field('source', 'accounts.detail_source', quotaSourceLabelKey(row.quota.source), 'i18n'),
+        field(
+          'source',
+          'accounts.detail_source',
+          quotaSourceLabelKey(effectiveQuota.source),
+          'i18n'
+        ),
         field(
           'overviewQuotaObservedAt',
           'accounts.detail_overview_capacity_checked',
@@ -1084,6 +1168,7 @@ const buildOverviewCapacity = (
     kind: 'percent',
     statusLabelKey: listItem.quota.statusLabelKey,
     remainingPercent:
+      listItem.quota.remainingPercent ??
       row.quota.remainingPercent ??
       (row.provider === 'xai' ? quotaWindow?.remainingPercent ?? null : null),
     availableGroupCount: null,
@@ -1109,7 +1194,12 @@ const buildOverviewCapacity = (
         resetValue,
         typeof resetValue === 'number' ? 'quota_reset' : 'text'
       ),
-      field('source', 'accounts.detail_source', quotaSourceLabelKey(row.quota.source), 'i18n'),
+      field(
+        'source',
+        'accounts.detail_source',
+        quotaSourceLabelKey(effectiveQuota.source),
+        'i18n'
+      ),
       field(
         'overviewQuotaObservedAt',
         'accounts.detail_overview_capacity_checked',
@@ -1235,19 +1325,18 @@ export const buildOverviewRecentStatus = (
   const recentRequests = row.usage.recentRequests;
   const totals = sumRecentRequests(recentRequests);
   const total = totals.success + totals.failure;
-  const credentialStatusKind = classifyAccountCredentialStatusEvidence(row);
-  const hasProblemStatusMessage =
-    credentialStatusKind === 'quota' ||
-    (credentialStatusKind === 'credential_failure'
-      ? isAccountCredentialStatusProblemCurrent(row, requestEvidence)
-      : credentialStatusKind === 'transient_failure');
+  const { statusMessage, actionLink } = resolveCurrentCredentialStatusPresentation(
+    row,
+    requestEvidence
+  );
 
   return {
     success: totals.success,
     failure: totals.failure,
     successRate: total > 0 ? (totals.success / total) * 100 : null,
     recentRequests,
-    statusMessage: hasProblemStatusMessage ? row.statusMessage : '',
+    statusMessage,
+    ...(actionLink ? { actionLink } : {}),
   };
 };
 
@@ -1542,7 +1631,13 @@ export const buildAccountDetailViewModel = (
     ]),
     requestEvidence
   );
-  const overviewDecision = buildOverviewDecision(row, listItem, quotaCooldown);
+  const resolvedRequestEvidence = resolveAccountRequestHealthEvidence(requestEvidence);
+  const overviewDecision = buildOverviewDecision(
+    row,
+    listItem,
+    quotaCooldown,
+    resolvedRequestEvidence
+  );
   const overview = {
     decision: overviewDecision,
     capacity: buildOverviewCapacity(row, overviewQuotaWindows, listItem),
@@ -1553,11 +1648,7 @@ export const buildAccountDetailViewModel = (
       options.genericQuota,
       options.snapshotPlanType
     ),
-    recentStatus: buildOverviewRecentStatus(
-      row,
-      overviewDecision,
-      resolveAccountRequestHealthEvidence(requestEvidence)
-    ),
+    recentStatus: buildOverviewRecentStatus(row, overviewDecision, resolvedRequestEvidence),
     activity: buildOverviewActivity(row, value),
     attention: buildOverviewAttention(recommendation, actionCandidates),
   };
@@ -1629,6 +1720,24 @@ export const buildAccountDetailViewModel = (
         title: item.title,
         description: item.description,
       })),
+      ...(row.quota.status === 'error' &&
+      !isAccountQuotaRefreshEvidenceSuperseded(row, resolvedRequestEvidence)
+        ? (() => {
+            const actionLink = resolveAntigravityActionLink({
+              validation: row.quota.validation,
+              errorText: row.quota.error,
+              provider: row.provider,
+            });
+            return {
+              ...(row.quota.error ? { error: row.quota.error } : {}),
+              ...(row.quota.errorStatus !== undefined
+                ? { errorStatus: row.quota.errorStatus }
+                : {}),
+              ...(row.quota.validation ? { validation: row.quota.validation } : {}),
+              ...(actionLink ? { actionLink } : {}),
+            };
+          })()
+        : {}),
     },
     auth: {
       fields: buildAuthFields(row),

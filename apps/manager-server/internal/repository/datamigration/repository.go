@@ -485,14 +485,29 @@ func stageCacheAccountingRow(ctx context.Context, tx *sql.Tx, row cacheAccountin
 }
 
 func correctedDerivedTotal(row cacheAccountingRow, context usage.CacheInputContext, hints usage.RawCacheAccountingHints, accounting usage.CacheAccounting) int64 {
-	if !hints.ValidPayload || hints.HasExplicitTotal {
+	if !hints.ValidPayload {
 		return row.TotalTokens
 	}
-	oldTotalInput := int64(0)
+	if row.TotalTokens <= 0 {
+		if hints.HasExplicitTotal && hints.ExplicitTotal > 0 {
+			return hints.ExplicitTotal
+		}
+		newDerived := accounting.TotalInputTokens + max(row.OutputTokens, int64(0))
+		if usage.ReasoningTokensSeparateFromOutput(context) {
+			newDerived += max(row.ReasoningTokens, int64(0))
+		}
+		return newDerived
+	}
+	if hints.HasExplicitTotal {
+		return row.TotalTokens
+	}
+	matchesOldDerived := false
 	if row.NormalizedTotalInput.Valid {
-		oldTotalInput = row.NormalizedTotalInput.Int64
+		oldDerivedIncluded := row.NormalizedTotalInput.Int64 + max(row.OutputTokens, int64(0))
+		oldDerivedSeparate := oldDerivedIncluded + max(row.ReasoningTokens, int64(0))
+		matchesOldDerived = row.TotalTokens == oldDerivedIncluded || row.TotalTokens == oldDerivedSeparate
 	} else {
-		oldTotalInput = usage.NormalizeCacheAccounting(
+		oldTotalInput := usage.NormalizeCacheAccounting(
 			usage.CacheInputContext{ExplicitMode: row.StoredMode.String},
 			row.InputTokens,
 			row.CachedTokens,
@@ -500,15 +515,20 @@ func correctedDerivedTotal(row cacheAccountingRow, context usage.CacheInputConte
 			row.CacheReadTokens,
 			row.CacheCreationTokens,
 		).TotalInputTokens
+		oldDerivedIncluded := oldTotalInput + max(row.OutputTokens, int64(0))
+		oldDerivedSeparate := oldDerivedIncluded + max(row.ReasoningTokens, int64(0))
+		rawDerivedIncluded := max(row.InputTokens, int64(0)) + max(row.OutputTokens, int64(0))
+		rawDerivedSeparate := rawDerivedIncluded + max(row.ReasoningTokens, int64(0))
+		matchesOldDerived = row.TotalTokens == oldDerivedIncluded ||
+			row.TotalTokens == oldDerivedSeparate ||
+			row.TotalTokens == rawDerivedIncluded ||
+			row.TotalTokens == rawDerivedSeparate
 	}
-	separateReasoning := usage.ReasoningTokensSeparateFromOutput(context)
-	oldDerivedIncluded := oldTotalInput + max(row.OutputTokens, int64(0))
-	oldDerivedSeparate := oldDerivedIncluded + max(row.ReasoningTokens, int64(0))
-	if row.TotalTokens != oldDerivedIncluded && row.TotalTokens != oldDerivedSeparate {
+	if !matchesOldDerived {
 		return row.TotalTokens
 	}
 	newDerived := accounting.TotalInputTokens + max(row.OutputTokens, int64(0))
-	if separateReasoning {
+	if usage.ReasoningTokensSeparateFromOutput(context) {
 		newDerived += max(row.ReasoningTokens, int64(0))
 	}
 	return newDerived
@@ -752,6 +772,16 @@ func invalidateDerivedDataInTx(ctx context.Context, tx *sql.Tx, state *State) er
 	where rollup_name = 'stats_v1' and schema_version = 1`, status, latestEventID); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `update usage_analytics_cube_state set
+		structure_revision = '', status = ?,
+		backfill_last_event_id = 0, coverage_event_id = 0, target_event_id = ?,
+		processed_events = 0, baseline_floor_event_id = 0, historical_banding_partial = 0,
+		min_bucket_ms = null, max_bucket_ms = null,
+		last_run_started_at_ms = null, updated_at_ms = 0,
+		finished_at_ms = null, last_error = null
+	where rollup_name = 'cube_v1' and schema_version = 1`, status, latestEventID); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -762,6 +792,7 @@ func clearDerivedBatchInTx(ctx context.Context, tx *sql.Tx, state State, batchSi
 		"usage_account_model_rollups",
 		"usage_dashboard_hourly_rollups",
 		"usage_hourly_aggregate_v1",
+		"usage_analytics_hourly_cube_v1",
 	} {
 		if remaining > 0 {
 			deleted, err := deleteDerivedRowsBatch(ctx, tx, tableName, remaining)
@@ -857,6 +888,16 @@ func finishClearingInTx(ctx context.Context, tx *sql.Tx, state State) (State, er
 		last_run_started_at_ms = null, updated_at_ms = 0,
 		finished_at_ms = null, last_error = null
 	where rollup_name = 'stats_v1' and schema_version = 1`, status, latestEventID); err != nil {
+		return State{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `update usage_analytics_cube_state set
+		structure_revision = '', status = ?, backfill_last_event_id = 0, coverage_event_id = 0,
+		target_event_id = ?, processed_events = 0,
+		baseline_floor_event_id = 0, historical_banding_partial = 0,
+		min_bucket_ms = null, max_bucket_ms = null,
+		last_run_started_at_ms = null, updated_at_ms = 0,
+		finished_at_ms = null, last_error = null
+	where rollup_name = 'cube_v1' and schema_version = 1`, status, latestEventID); err != nil {
 		return State{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `delete from usage_cache_accounting_v2_changes`); err != nil {

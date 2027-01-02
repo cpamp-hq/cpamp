@@ -12,6 +12,7 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/Button';
 import { SelectionCheckbox } from '@/components/ui/SelectionCheckbox';
 import { ToggleSwitch } from '@/components/ui/ToggleSwitch';
+import { WorkspaceCardsSkeleton } from '@/components/ui/Skeleton';
 import {
   IconBinary,
   IconCheck,
@@ -25,11 +26,13 @@ import {
   IconTrash2,
 } from '@/components/ui/icons';
 import { copyToClipboard } from '@/utils/clipboard';
+import { ProviderFailurePopover } from '../ProviderFailurePopover';
 import { ProviderStatusBar } from '../ProviderStatusBar';
 import {
   formatCompactHistoryUsd,
   formatCompactTimestamp,
   formatCompactTokens,
+  formatProviderFailureSummary,
 } from './formatters';
 import { PROVIDER_KIND_LABELS } from './kindMeta';
 import {
@@ -193,9 +196,10 @@ function resolveCardStatus(
       ? String(row.latestFailure.statusCode)
       : row.latestFailure.errorCode;
     const failureTime = formatCompactTimestamp(row.latestFailure.timestampMs, locale).full;
+    const parsedFailure = formatProviderFailureSummary(row.latestFailure.summary);
     const summaryParts = [
       code ? `HTTP ${code}` : null,
-      row.latestFailure.summary || null,
+      parsedFailure.headline || null,
       failureTime,
     ].filter(Boolean);
     return {
@@ -265,7 +269,14 @@ export function ProviderCardGrid({
   const resolvedToggleDisabled = toggleDisabled ?? actionsDisabled;
 
   if (loading && rows.length === 0) {
-    return <div className="hint">{t('common.loading')}</div>;
+    return (
+      <WorkspaceCardsSkeleton
+        count={6}
+        columns={3}
+        testId="providers-cards-skeleton"
+        label={t('common.loading')}
+      />
+    );
   }
 
   if (rows.length === 0) {
@@ -384,7 +395,10 @@ export function ProviderCardGrid({
               t('ai_providers.latest_failure_fallback', { defaultValue: '异常' })
           : null;
         const showRecentErrorBadge = Boolean(latestFailure?.isMostRecent && latestFailureBadgeText);
-        const failureSummaryText = latestFailure?.summary || latestFailure?.errorCode || '';
+        const parsedFailure = formatProviderFailureSummary(
+          latestFailure?.summary || latestFailure?.errorCode
+        );
+        const failureSummaryText = parsedFailure.headline;
         const failureStatusPrefix =
           latestFailure?.statusCode &&
           !failureSummaryText.includes(String(latestFailure.statusCode))
@@ -394,6 +408,9 @@ export function ProviderCardGrid({
           latestFailure?.isMostRecent && failureSummaryText
             ? [failureStatusPrefix, failureSummaryText].filter(Boolean).join(' · ')
             : null;
+        const latestFailureTimeCompact = latestFailure
+          ? formatCompactTimestamp(latestFailure.timestampMs, i18n?.language).compact
+          : null;
         const cardStatusData = row.recentStatusData ?? row.statusData;
         const recentWindowSuccess = cardStatusData.totalSuccess;
         const recentWindowFailure = cardStatusData.totalFailure;
@@ -481,12 +498,22 @@ export function ProviderCardGrid({
               </div>
 
               <div className={styles.cardHeaderRight} onClick={stopPropagation}>
-                <span
-                  className={`${styles.statusBadge} ${statusBadgeToneClass}`}
-                  title={statusInfo.title}
-                >
-                  {statusInfo.label}
-                </span>
+                {statusInfo.tone === 'bad' && latestFailure?.isMostRecent ? (
+                  <ProviderFailurePopover
+                    failure={latestFailure}
+                    className={`${styles.statusBadge} ${statusBadgeToneClass}`}
+                    ariaLabel={statusInfo.title ?? statusInfo.label}
+                  >
+                    {statusInfo.label}
+                  </ProviderFailurePopover>
+                ) : (
+                  <span
+                    className={`${styles.statusBadge} ${statusBadgeToneClass}`}
+                    title={statusInfo.title}
+                  >
+                    {statusInfo.label}
+                  </span>
+                )}
                 <ToggleSwitch
                   size="sm"
                   ariaLabel={t('ai_providers.config_toggle_label')}
@@ -734,28 +761,35 @@ export function ProviderCardGrid({
                 <div className={styles.cardRecentBarWrap}>
                   <ProviderStatusBar statusData={cardStatusData} hideRate />
                 </div>
-                <span
-                  className={`${styles.recentTrailPill} ${recentTrailToneClass}`}
-                  title={showRecentErrorBadge ? statusInfo.title : undefined}
-                >
-                  {showRecentErrorBadge
-                    ? latestFailureBadgeText
-                    : recentWindowRate !== null
-                      ? `${recentWindowRate}%`
-                      : '--'}
-                </span>
+                {showRecentErrorBadge && latestFailure ? (
+                  <ProviderFailurePopover
+                    failure={latestFailure}
+                    className={`${styles.recentTrailPill} ${recentTrailToneClass}`}
+                    ariaLabel={statusInfo.title ?? latestFailureBadgeText ?? undefined}
+                  >
+                    {latestFailureBadgeText}
+                  </ProviderFailurePopover>
+                ) : (
+                  <span className={`${styles.recentTrailPill} ${recentTrailToneClass}`}>
+                    {recentWindowRate !== null ? `${recentWindowRate}%` : '--'}
+                  </span>
+                )}
               </div>
 
-              {failureBannerSummary ? (
-                <div
+              {failureBannerSummary && latestFailure ? (
+                <ProviderFailurePopover
+                  failure={latestFailure}
                   className={styles.cardFailureBanner}
-                  title={statusInfo.title ?? failureBannerSummary}
+                  ariaLabel={statusInfo.title ?? failureBannerSummary}
                 >
                   <span className={styles.cardFailureBannerLabel}>
                     {t('ai_providers.card_latest_failure_label', { defaultValue: '最近失败' })}
                   </span>
                   <span className={styles.cardFailureBannerText}>{failureBannerSummary}</span>
-                </div>
+                  {latestFailureTimeCompact ? (
+                    <span className={styles.cardFailureBannerTime}>{latestFailureTimeCompact}</span>
+                  ) : null}
+                </ProviderFailurePopover>
               ) : null}
             </div>
 

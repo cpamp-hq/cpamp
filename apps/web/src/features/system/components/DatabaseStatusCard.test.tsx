@@ -1,11 +1,48 @@
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it, vi } from 'vitest';
+import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type * as UseDatabaseMaintenanceModule from '@/components/common/useDatabaseMaintenance';
 import type { UsageServiceStatus } from '@/services/api/usageService';
 import { DatabaseStatusCard } from './DatabaseStatusCard';
 import enLocale from '@/i18n/locales/en.json';
 import ruLocale from '@/i18n/locales/ru.json';
 import zhCNLocale from '@/i18n/locales/zh-CN.json';
 import zhTWLocale from '@/i18n/locales/zh-TW.json';
+
+const mocks = vi.hoisted(() => ({
+  managerServiceAvailable: true,
+  contextStatus: null as UsageServiceStatus | null,
+  canControl: false,
+  actionPending: false,
+  actionError: '',
+  actionErrorCode: '',
+  runMaintenance: vi.fn(),
+}));
+
+vi.mock('@/hooks/usePanelFeatureAvailability', () => ({
+  usePanelFeatureAvailability: () => ({
+    managerServiceAvailable: mocks.managerServiceAvailable,
+  }),
+}));
+
+vi.mock('@/components/common/useDatabaseMaintenance', async (importOriginal) => {
+  const actual = await importOriginal<typeof UseDatabaseMaintenanceModule>();
+  return {
+    ...actual,
+    useDatabaseMaintenance: () => ({
+      status: mocks.contextStatus,
+      loading: false,
+      error: '',
+      canControl: mocks.canControl,
+      actionPending: mocks.actionPending,
+      actionError: mocks.actionError,
+      actionErrorCode: mocks.actionErrorCode,
+      refresh: vi.fn(),
+      runMaintenance: mocks.runMaintenance,
+      cancelMaintenance: vi.fn(),
+    }),
+  };
+});
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -14,6 +51,16 @@ vi.mock('react-i18next', () => ({
     i18n: { language: 'en' },
   }),
 }));
+
+beforeEach(() => {
+  mocks.managerServiceAvailable = true;
+  mocks.contextStatus = null;
+  mocks.canControl = false;
+  mocks.actionPending = false;
+  mocks.actionError = '';
+  mocks.actionErrorCode = '';
+  mocks.runMaintenance.mockReset();
+});
 
 const status: UsageServiceStatus = {
   databaseMaintenance: {
@@ -41,6 +88,19 @@ const status: UsageServiceStatus = {
 };
 
 describe('DatabaseStatusCard', () => {
+  it('shows completed backfill progress and source detach guidance', () => {
+    const markup = renderToStaticMarkup(<DatabaseStatusCard status={{ ...status, historicalBackfill: { status: 'completed', totalEvents: 100, hotCopiedEvents: 10, copiedEvents: 100, skippedDuplicates: 2, percent: 150, hotCutoffTimestampMs: 1, updatedAtMs: 1, canRemoveSourceMount: true } }} loading={false} error="" />);
+    expect(markup).toContain('aria-valuenow="100"');
+    expect(markup).toContain('system_info.database_backfill_skipped');
+    expect(markup).toContain('system_info.database_backfill_detach');
+  });
+
+  it('does not recommend removing the mount before completion is verified', () => {
+    const markup = renderToStaticMarkup(<DatabaseStatusCard status={{ ...status, historicalBackfill: { status: 'completed', totalEvents: 100, hotCopiedEvents: 10, copiedEvents: 100, skippedDuplicates: 0, percent: 100, hotCutoffTimestampMs: 1, updatedAtMs: 1, canRemoveSourceMount: false } }} loading={false} error="" />);
+    expect(markup).toContain('aria-valuenow="100"');
+    expect(markup).not.toContain('system_info.database_backfill_detach');
+  });
+
   it('renders the wide storage summary and latest checkpoint snapshot', () => {
     const markup = renderToStaticMarkup(
       <DatabaseStatusCard status={status} loading={false} error="" />
@@ -183,5 +243,152 @@ describe('DatabaseStatusCard', () => {
         locale.system_info.database_checkpoint_unavailable
       );
     }
+  });
+
+  it('prefers live maintenance context status and gates actions on managerServiceAvailable', () => {
+    mocks.canControl = true;
+    mocks.contextStatus = {
+      databaseMaintenance: {
+        required: true,
+        performanceDegraded: true,
+        deferredIndexes: 2,
+        offlineJobs: 0,
+        reasons: ['deferred_indexes'],
+        execution: {
+          operationId: 'dm-2',
+          state: 'idle',
+          mode: 'manual',
+          eligibility: 'manual_recommended',
+          onlineEligibleCount: 2,
+          offlineOnlyCount: 0,
+          dbSizeBytes: 1024,
+          walSizeBytes: 128,
+          diskSpaceOk: true,
+          subscribeGapWarning: false,
+          totalSteps: 2,
+          completedSteps: 0,
+          canStart: true,
+          canCancel: false,
+          cancelRequested: false,
+          blockedReasonCode: '',
+          lastErrorCode: 'sqlite_busy',
+          startedAtMs: 0,
+          updatedAtMs: 0,
+          finishedAtMs: 0,
+        },
+      },
+    };
+
+    const enabledMarkup = renderToStaticMarkup(
+      <DatabaseStatusCard status={status} loading={false} error="" />
+    );
+    expect(enabledMarkup).toContain('database_maintenance.status_idle');
+    expect(enabledMarkup).toContain('database_maintenance.error_sqlite_busy');
+    expect(enabledMarkup).toContain('database_maintenance.action_start');
+    expect(enabledMarkup.replace(/&amp;/g, '&')).toContain(
+      'docker compose stop cpamp && docker compose run --rm --no-deps --user 10002:10002 --entrypoint /usr/local/bin/cpamp cpamp cleanup-derived --db-path /data/usage.sqlite && docker compose start cpamp'
+    );
+
+    mocks.managerServiceAvailable = false;
+    const disabledMarkup = renderToStaticMarkup(
+      <DatabaseStatusCard status={status} loading={false} error="" />
+    );
+    expect(disabledMarkup).not.toContain('database_maintenance.action_start');
+  });
+
+  it('uses execution onlineEligibleCount and offlineOnlyCount for offline unique index summaries', () => {
+    const status: UsageServiceStatus = {
+      databaseMaintenance: {
+        required: true,
+        performanceDegraded: true,
+        deferredIndexes: 3,
+        offlineJobs: 0,
+        reasons: ['legacy_index_replacement'],
+        execution: {
+          operationId: '',
+          state: 'offline_only',
+          mode: '',
+          eligibility: 'offline_only',
+          onlineEligibleCount: 0,
+          offlineOnlyCount: 3,
+          dbSizeBytes: 1024,
+          walSizeBytes: 128,
+          diskSpaceOk: true,
+          subscribeGapWarning: false,
+          totalSteps: 0,
+          completedSteps: 0,
+          canStart: false,
+          canCancel: false,
+          cancelRequested: false,
+          blockedReasonCode: '',
+          lastErrorCode: '',
+          startedAtMs: 0,
+          updatedAtMs: 0,
+          finishedAtMs: 0,
+        },
+      },
+    };
+    const markup = renderToStaticMarkup(
+      <DatabaseStatusCard status={status} loading={false} error="" />
+    );
+    expect(markup).toContain('database_maintenance.offline_job_count');
+    expect(markup).toContain('count:3');
+    expect(markup).toContain('system_info.database_maintenance_hint');
+  });
+
+  it('shows upfront subscribe-gap notice without duplicating subscribe_mode reason and starts in one click', async () => {
+    mocks.canControl = true;
+    const status: UsageServiceStatus = {
+      databaseMaintenance: {
+        required: true,
+        performanceDegraded: true,
+        deferredIndexes: 1,
+        offlineJobs: 0,
+        reasons: ['deferred_indexes'],
+        execution: {
+          operationId: 'dm-sub',
+          state: 'idle',
+          mode: 'manual',
+          eligibility: 'manual_recommended',
+          onlineEligibleCount: 1,
+          offlineOnlyCount: 0,
+          dbSizeBytes: 1024,
+          walSizeBytes: 128,
+          diskSpaceOk: true,
+          subscribeGapWarning: true,
+          totalSteps: 1,
+          completedSteps: 0,
+          canStart: true,
+          canCancel: false,
+          cancelRequested: false,
+          blockedReasonCode: 'subscribe_mode',
+          lastErrorCode: '',
+          startedAtMs: 0,
+          updatedAtMs: 0,
+          finishedAtMs: 0,
+        },
+      },
+    };
+    const readText = (node: ReactTestInstance): string =>
+      node.children
+        .map((child) => (typeof child === 'string' ? child : readText(child)))
+        .join('');
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(<DatabaseStatusCard status={status} loading={false} error="" />);
+    });
+    const renderedText = readText(renderer.root);
+    expect(renderedText).toContain('database_maintenance.subscribe_gap_confirm_text');
+    expect(renderedText).not.toContain('database_maintenance.reason_subscribe_mode');
+
+    const startBtn = renderer.root.findAll(
+      (node) => node.type === 'button' && readText(node).includes('database_maintenance.action_start')
+    )[0];
+    await act(async () => {
+      startBtn.props.onClick();
+    });
+    expect(mocks.runMaintenance).toHaveBeenCalledTimes(1);
+    expect(mocks.runMaintenance).toHaveBeenCalledWith({ acknowledgeSubscribeGap: true });
+    act(() => renderer.unmount());
   });
 });

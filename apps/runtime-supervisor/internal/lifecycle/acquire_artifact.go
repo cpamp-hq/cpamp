@@ -497,8 +497,46 @@ func (e *Executor) ArtifactStatus() (ArtifactStatusResponse, error) {
 	state.mu.Lock()
 	if !runtimeupdate.SupportedPlatform(state.goos, state.goarch) {
 		goos, goarch := state.goos, state.goarch
+		pinned, pinErr := state.resolvePinnedLocked()
+		bundled := state.bundled
+		manifestPath := state.manifestPath
 		state.mu.Unlock()
-		return ArtifactStatusResponse{}, unsupportedAcquisitionPlatformError(goos, goarch)
+		if pinErr != nil {
+			return ArtifactStatusResponse{}, unsupportedAcquisitionPlatformError(goos, goarch)
+		}
+		e.mu.Lock()
+		observer := e.artifact
+		descriptor := e.currentDescriptorLocked()
+		ambiguous := e.activeSelectionAmbiguous
+		e.mu.Unlock()
+		verifyErr := verifyBundledArtifactFiles(selection.Bundled(bundled.ExecutablePath, manifestPath))
+		var observed *artifact.Observation
+		var refreshErr error
+		if observer != nil && verifyErr == nil {
+			if dynamic, ok := observer.(selectedArtifactRefresher); ok {
+				refreshErr = dynamic.RefreshFrom(bundled.ExecutablePath, manifestPath)
+			} else {
+				refreshErr = observer.Refresh()
+			}
+			observed = observer.Observation()
+		}
+		if ambiguous ||
+			verifyErr != nil ||
+			refreshErr != nil ||
+			descriptor.IsFinalizedStage() ||
+			observed == nil ||
+			!observed.ArtifactID.IsValid() ||
+			observed.ArtifactID != pinned.ArtifactID ||
+			observed.Version != pinned.Version {
+			return ArtifactStatusResponse{}, unsupportedAcquisitionPlatformError(goos, goarch)
+		}
+		return ArtifactStatusResponse{
+			SchemaVersion:    ArtifactSchemaVersion,
+			Pinned:           pinned,
+			Active:           &ArtifactActiveStatus{ArtifactID: observed.ArtifactID, Origin: ArtifactOriginBundled},
+			Required:         false,
+			BundledAvailable: true,
+		}, nil
 	}
 	pinned, err := state.resolvePinnedLocked()
 	var opCopy *ArtifactOperationStatus

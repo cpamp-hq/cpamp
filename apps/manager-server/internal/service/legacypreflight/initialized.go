@@ -3,6 +3,7 @@ package legacypreflight
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -111,8 +112,8 @@ func classifyInitializedV2Candidate(paths sqlite.InspectionPaths, options Option
 // admitInitializedV2 runs the bounded, WAL-consistent startup check for a
 // store that already holds exclusive ownership and persisted completion
 // evidence. It skips full legacy classification and history scans when
-// verified, and declines via (Report{}, false, nil) whenever the store must
-// continue through the conservative full classification path.
+// verified, and declines via (Report{}, false, fallbackWitness, nil) whenever
+// the store must continue through the conservative full classification path.
 func admitInitializedV2(
 	ctx context.Context,
 	paths sqlite.InspectionPaths,
@@ -121,26 +122,29 @@ func admitInitializedV2(
 	upgradeStage UpgradeStage,
 	allowInPlaceWALRead bool,
 	upgradeEvidence upgradeReadEvidence,
-) (Report, bool, error) {
+	freshProvenanceVersion *sqlite.ObservedSourceVersion,
+) (Report, bool, *sqlite.ValidatedWALWitness, error) {
 	candidate := classifyInitializedV2Candidate(paths, options, lock, upgradeStage, upgradeEvidence.sourceVersion)
 	if candidate.state != startupLifecycleInitializedV2 {
-		return Report{}, false, nil
+		return Report{}, false, nil, nil
 	}
 	var freshProtector *security.Protector
 	if candidate.freshIdentity != nil {
 		rawKey, keyErr := security.LoadExistingDataKey(options.DataKey, paths.DataKey)
 		if keyErr != nil {
-			return Report{}, false, nil
+			return Report{}, false, nil, nil
 		}
 		protector, protErr := security.NewProtector(rawKey)
 		if protErr != nil {
-			return Report{}, false, nil
+			return Report{}, false, nil, nil
 		}
 		freshProtector = protector
 	}
 	var expectedVersion *sqlite.ObservedSourceVersion
 	if candidate.kind == "upgrade-completed" {
 		expectedVersion = upgradeEvidence.sourceVersion
+	} else if candidate.kind == "fresh-completed" {
+		expectedVersion = freshProvenanceVersion
 	}
 	observed, err := sqlite.InspectInitializedSource(ctx, paths, sqlite.InitializedInspectionOptions{
 		ManagerLock:         lock,
@@ -162,12 +166,15 @@ func admitInitializedV2(
 	})
 	if err != nil {
 		if errors.Is(err, sqlite.ErrSourceVersionChanged) {
-			return Report{}, false, errors.New("Manager source changed after Upgrade operation verification")
+			if candidate.kind == "fresh-completed" {
+				return Report{}, false, nil, errors.New("Manager source changed after Fresh ownership verification")
+			}
+			return Report{}, false, nil, errors.New("Manager source changed after Upgrade operation verification")
 		}
-		if errors.Is(err, sqlite.ErrInitializedInspectionFallback) {
-			return Report{}, false, nil
+		if err == sqlite.ErrInitializedInspectionFallback {
+			return Report{}, false, observed.ValidatedWALWitness(), nil
 		}
-		return Report{}, false, err
+		return Report{}, false, nil, err
 	}
 	report := Report{
 		SourceKind: SourceKindNativeV2,
@@ -191,7 +198,7 @@ func admitInitializedV2(
 	if afterInitializedV2FastAdmission != nil {
 		afterInitializedV2FastAdmission(candidate.kind)
 	}
-	return report, true, nil
+	return report, true, observed.ValidatedWALWitness(), nil
 }
 
 // verifyUnlockedDatabaseContent performs a bounded post-lock SQLite read when
@@ -318,4 +325,69 @@ func verifyCompletedFreshCheckpoint(
 		}
 	}
 	return nil
+}
+
+// Unexported test seam invoked inside hasDurableFreshOwnershipProvenance after
+// the immutable main-DB check and before post-probe version verification.
+var afterFreshProvenanceProbe func()
+
+// hasDurableFreshOwnershipProvenance verifies that a non-empty WAL store beside
+// a finalized Fresh receipt actually carries a matching durable Fresh ownership
+// checkpoint in its main database file (read via immutable=1 without touching
+// WAL or creating -shm), and brackets that verification with before/after
+// ObservedSourceVersion snapshots. Any unavailable change stamp, probe failure,
+// or file mutation across the probe fails closed to the byte-preserving
+// private-copy path instead of opening in-place or minting a WAL witness.
+func hasDurableFreshOwnershipProvenance(ctx context.Context, databasePath string, lock *processlock.Lock) (*sqlite.ObservedSourceVersion, bool) {
+	if lock == nil || !lockMatchesDatabasePath(lock, databasePath) {
+		return nil, false
+	}
+	canonicalDB := lock.DatabasePath()
+	pending, pendingErr := lock.PendingFreshAdmission()
+	if pendingErr != nil || pending != nil {
+		return nil, false
+	}
+	identity, idErr := lock.FreshIdentity()
+	if idErr != nil || identity == nil || !identity.Valid() || identity.DatabasePath != canonicalDB {
+		return nil, false
+	}
+	beforeState, err := inspectOperationEvidenceState(canonicalDB)
+	if err != nil || !beforeState.database.present || beforeState.database.size == 0 || !beforeState.wal.present || beforeState.wal.size == 0 {
+		return nil, false
+	}
+	beforeVersion, verErr := sqlite.CaptureObservedSourceVersion(canonicalDB, "")
+	if verErr != nil {
+		return nil, false
+	}
+	db, err := sql.Open("sqlite", admissionDataSourceName(canonicalDB, true))
+	if err != nil {
+		return nil, false
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	var raw string
+	queryErr := db.QueryRowContext(ctx, `select value from settings where key = ?`, freshstore.OperationKey).Scan(&raw)
+	closeErr := db.Close()
+	if queryErr != nil || closeErr != nil {
+		return nil, false
+	}
+	var op bootstrap.FreshOperation
+	if err := json.Unmarshal([]byte(raw), &op); err != nil {
+		return nil, false
+	}
+	if op.Version != bootstrap.FreshContractVersion || op.Identity != *identity || op.Identity.DatabasePath != canonicalDB {
+		return nil, false
+	}
+	if afterFreshProvenanceProbe != nil {
+		afterFreshProvenanceProbe()
+	}
+	afterState, err := inspectOperationEvidenceState(canonicalDB)
+	if err != nil || afterState != beforeState {
+		return nil, false
+	}
+	afterVersion, verErr := sqlite.CaptureObservedSourceVersion(canonicalDB, "")
+	if verErr != nil || !beforeVersion.Matches(afterVersion) {
+		return nil, false
+	}
+	return afterVersion, true
 }

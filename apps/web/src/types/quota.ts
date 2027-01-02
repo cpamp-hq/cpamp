@@ -2,6 +2,7 @@
  * Quota management types.
  */
 
+import type { AntigravityQuotaValidation } from '@/utils/antigravityErrorLinks';
 // Theme types
 export type ThemeColors = { bg: string; text: string; border?: string };
 export type TypeColorSet = { light: ThemeColors; dark?: ThemeColors };
@@ -508,6 +509,7 @@ export interface AntigravityQuotaState extends CredentialScopedQuotaState {
   serverTimeOffsetMs?: number | null;
   error?: string;
   errorStatus?: number;
+  validation?: AntigravityQuotaValidation;
 }
 
 export interface CodexQuotaWindow {

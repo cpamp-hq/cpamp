@@ -8,7 +8,7 @@ import {
   type RefObject,
 } from 'react';
 import { Button } from '@/components/ui/Button';
-import { IconCheck, IconChevronLeft, IconCopy } from '@/components/ui/icons';
+import { IconCheck, IconChevronLeft, IconCopy, IconX } from '@/components/ui/icons';
 import styles from './WorkspaceDrawer.module.scss';
 
 export type DrawerStatusTone = 'success' | 'danger' | 'warning' | 'info' | 'neutral';
@@ -423,6 +423,8 @@ export interface DrawerNoticeProps {
   title?: ReactNode;
   children?: ReactNode;
   action?: ReactNode;
+  onDismiss?: () => void;
+  dismissLabel?: string;
   role?: 'alert' | 'status' | 'note';
   testId?: string;
   className?: string;
@@ -434,6 +436,8 @@ export function DrawerNotice({
   title,
   children,
   action,
+  onDismiss,
+  dismissLabel = 'Close',
   role = tone === 'danger' ? 'alert' : 'status',
   testId,
   className = '',
@@ -452,7 +456,23 @@ export function DrawerNotice({
           {typeof children === 'string' ? <p>{children}</p> : children}
         </div>
       </div>
-      {action ? <div className={styles.noticeAction}>{action}</div> : null}
+      {action || onDismiss ? (
+        <div className={styles.noticeAction}>
+          {action}
+          {onDismiss ? (
+            <button
+              type="button"
+              className={styles.noticeDismissBtn}
+              onClick={onDismiss}
+              aria-label={dismissLabel}
+              title={dismissLabel}
+              data-testid={testId ? `${testId}-dismiss` : undefined}
+            >
+              <IconX size={14} />
+            </button>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }

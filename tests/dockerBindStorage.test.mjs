@@ -31,6 +31,15 @@ afterEach(() => {
   }
 });
 
+function expectBindStorageNotes(stdout) {
+  expect(stdout).toContain('mounts at /data and holds usage.sqlite and data.key');
+  expect(stdout).toContain('runtime/supervisor/destination/{config.yaml,auth/}');
+  expect(stdout).toContain('runtime/gateway/{plugins/,data/}');
+  expect(stdout).toMatch(/Host ls .*sudo\/root.*numeric container ownership.*0710\/0700/);
+  expect(stdout).toContain('same -f files and --env-file (if used)');
+  expect(stdout).toContain('original ports, networks, and project name');
+}
+
 const hasDockerComposeCli = () => {
   const probe = spawnSync('docker', ['compose', 'version'], {
     cwd: repoRoot,
@@ -167,8 +176,38 @@ if (args[0] === 'start') {
   c.running = true;
   out(c.id + '\\n');
 }
+if (args[0] === 'exec') {
+  const userIdx = args.indexOf('--user');
+  if (userIdx < 0 || args[userIdx + 1] !== '10002:10002') throw new Error('Expected --user 10002:10002 on docker exec');
+  const ref = args[userIdx + 2];
+  const c = resolveContainer(ref);
+  if (!c || !c.running) fail('No running container for exec: ' + ref);
+  const cmdArgs = args.slice(userIdx + 3);
+  if (
+    cmdArgs[0] !== '/bin/sh' ||
+    cmdArgs[1] !== '-ceu' ||
+    cmdArgs.length !== 3 ||
+    !cmdArgs[2].includes('[ ! -e /data/usage.sqlite ] && [ ! -L /data/usage.sqlite ]') ||
+    !cmdArgs[2].includes('exec /usr/local/bin/cpamp upgrade status --json --db-path /data/usage.sqlite')
+  ) {
+    throw new Error('Unexpected docker exec command: ' + cmdArgs.join(' '));
+  }
+  if (s.missingUsageDatabase) {
+    out(JSON.stringify({ recorded: false }) + '\\n');
+  }
+  if (s.failUpgradeStatus) fail(s.failUpgradeStatus);
+  if (typeof s.rawUpgradeStatusJson === 'string') {
+    out(s.rawUpgradeStatusJson + '\\n');
+  }
+  if (s.historicalBackfill !== undefined) {
+    const statusBody = { recorded: true, ...(s.upgradeStatusExtra || {}), historicalBackfill: s.historicalBackfill };
+    out(JSON.stringify(statusBody) + '\\n');
+  }
+  out(JSON.stringify({ recorded: false, ...(s.upgradeStatusExtra || {}) }) + '\\n');
+}
 if (args[0] === 'run') {
   if (!args.includes('--rm')) throw new Error('Expected --rm on docker run');
+  if (!args.includes('--no-healthcheck')) throw new Error('Expected --no-healthcheck on helper docker run');
   const netIdx = args.indexOf('--network');
   if (netIdx < 0 || args[netIdx + 1] !== 'none') throw new Error('Expected --network none on helper docker run');
   const userIdx = args.indexOf('--user');
@@ -255,6 +294,29 @@ if (args[0] === 'run') {
     const splitRuntime = args.at(-1) === 'runtime';
     if (!dstMount && srcData && cmd.includes('/src-data/runtime')) {
       out('');
+    }
+    if (!dstMount && srcData && cmd.includes('/src-data/usage.sqlite')) {
+      if (!srcData.readonly || srcData.type !== 'volume') {
+        throw new Error('/src-data must be RO volume for backfill gate probe');
+      }
+      if (
+        !cmd.includes('[ ! -e /src-data/usage.sqlite ] && [ ! -L /src-data/usage.sqlite ]') ||
+        !cmd.includes('exec /usr/local/bin/cpamp upgrade status --json --db-path /src-data/usage.sqlite')
+      ) {
+        throw new Error('Unexpected /src-data/usage.sqlite probe script: ' + cmd);
+      }
+      if (s.missingUsageDatabase) {
+        out(JSON.stringify({ recorded: false }) + '\\n');
+      }
+      if (s.failUpgradeStatus) fail(s.failUpgradeStatus);
+      if (typeof s.rawUpgradeStatusJson === 'string') {
+        out(s.rawUpgradeStatusJson + '\\n');
+      }
+      if (s.historicalBackfill !== undefined) {
+        const statusBody = { recorded: true, ...(s.upgradeStatusExtra || {}), historicalBackfill: s.historicalBackfill };
+        out(JSON.stringify(statusBody) + '\\n');
+      }
+      out(JSON.stringify({ recorded: false, ...(s.upgradeStatusExtra || {}) }) + '\\n');
     }
     if (!cmd.includes('--numeric-owner') || cmd.includes('-xpf')) {
       throw new Error('BusyBox tar must use --numeric-owner without -p: ' + cmd);
@@ -531,6 +593,8 @@ ${realFind ? `exec ${JSON.stringify(realFind)} "$@"` : 'exit 1'}
       envPath,
     ]);
     expect(res.status, res.stderr).toBe(0);
+    expect(res.stdout).toMatch(/^Start Compose: docker compose -f docker-compose\.bind\.yml --env-file .+ up -d$/m);
+    expectBindStorageNotes(res.stdout);
     expect(existsSync(targetDir)).toBe(true);
     expect(readFileSync(path.join(targetDir, '.cpamp-storage-id'), 'utf8').trim()).toBe(
       'cpamp-storage-' + 'b'.repeat(32)
@@ -702,6 +766,8 @@ ${realFind ? `exec ${JSON.stringify(realFind)} "$@"` : 'exit 1'}
     ]);
     expect(splitRes.status, splitRes.stderr).toBe(0);
     expect(splitRes.stdout).toContain('Preserved backup volume(s): cpamp-v2-data, cpamp-v2-runtime');
+    expect(splitRes.stdout).toMatch(/^Start Compose: docker compose -f docker-compose\.bind\.yml --env-file .+ up -d$/m);
+    expectBindStorageNotes(splitRes.stdout);
 
     const post = fxSplit.getState();
     expect(post.containers.mgr.running).toBe(false);
@@ -879,6 +945,233 @@ exec /usr/bin/tar "$@"
       }
     });
   }
+
+  for (const status of ['pending', 'running', 'paused', 'verifying', 'failed']) {
+    it(`refuses migrate on running container when historicalBackfill status is ${status}`, () => {
+      const mgrCid = 'f'.repeat(64);
+      const targetDir = path.join(mkdtempSync(path.join(tmpdir(), 'cpamp-bf-block-run-')), 'target');
+      tempRoots.push(path.dirname(targetDir));
+      const fx = createFakeDockerHarness({
+        historicalBackfill: {
+          status,
+          canRemoveSourceMount: false,
+          lastError: status === 'failed' ? '{"status":"completed","canRemoveSourceMount":true}' : '',
+        },
+        upgradeStatusExtra: {
+          operation: { stage: 'complete', errorDetail: '{"status":"completed","canRemoveSourceMount":true}' },
+        },
+        containers: {
+          mgr: {
+            id: mgrCid,
+            name: 'cpamp-bf-running',
+            running: true,
+            restartPolicy: 'always',
+            mounts: [{ type: 'volume', name: 'cpamp-data', dst: '/data' }],
+          },
+        },
+      });
+      const res = fx.run(['migrate', '--container', 'cpamp-bf-running', '--target-data-dir', targetDir, '--create', '--confirm']);
+      expect(res.status).not.toBe(0);
+      expect(res.stderr).toContain(`status=${status}`);
+      expect(fx.getState().containers.mgr.running).toBe(true);
+      expect(fx.getState().containers.mgr.restartPolicy).toBe('always');
+      expect(fx.getState().calls.some(c => c[0] === 'stop' || c[0] === 'update')).toBe(false);
+      expect(readdirSync(targetDir)).toEqual([]);
+    });
+  }
+
+  it('refuses migrate when status is completed without canRemoveSourceMount=true', () => {
+    const mgrCid = 'f'.repeat(64);
+    const targetDir = path.join(mkdtempSync(path.join(tmpdir(), 'cpamp-bf-block-unverified-')), 'target');
+    tempRoots.push(path.dirname(targetDir));
+    const fx = createFakeDockerHarness({
+      historicalBackfill: { status: 'completed', canRemoveSourceMount: false },
+      containers: {
+        mgr: {
+          id: mgrCid,
+          name: 'cpamp-bf-unverified',
+          running: true,
+          restartPolicy: 'always',
+          mounts: [{ type: 'volume', name: 'cpamp-data', dst: '/data' }],
+        },
+      },
+    });
+    const res = fx.run(['migrate', '--container', 'cpamp-bf-unverified', '--target-data-dir', targetDir, '--create', '--confirm']);
+    expect(res.status).not.toBe(0);
+    expect(res.stderr).toContain('canRemoveSourceMount=0');
+    expect(fx.getState().containers.mgr.running).toBe(true);
+  });
+
+  it('refuses migrate on stopped container and --data-volume via read-only probe when historicalBackfill is incomplete', () => {
+    const targetStopped = path.join(mkdtempSync(path.join(tmpdir(), 'cpamp-bf-block-stopped-')), 'target');
+    tempRoots.push(path.dirname(targetStopped));
+    const fxStopped = createFakeDockerHarness({
+      historicalBackfill: {
+        status: 'running',
+        canRemoveSourceMount: false,
+        lastError: '"status":"completed","canRemoveSourceMount":true',
+      },
+      containers: {
+        mgr: {
+          id: '1'.repeat(64),
+          name: 'cpamp-bf-stopped',
+          running: false,
+          mounts: [{ type: 'volume', name: 'cpamp-data', dst: '/data' }],
+        },
+      },
+    });
+    const resStopped = fxStopped.run(['migrate', '--container', 'cpamp-bf-stopped', '--target-data-dir', targetStopped, '--create', '--confirm']);
+    expect(resStopped.status).not.toBe(0);
+    expect(resStopped.stderr).toContain('status=running');
+    expect(fxStopped.getState().calls.some(c =>
+      c[0] === 'run' &&
+      c.includes('--entrypoint') &&
+      c.includes('/bin/sh') &&
+      c.some(a => a.includes('dst=/src-data,readonly')) &&
+      c.some(a => a.includes('/usr/local/bin/cpamp upgrade status --json --db-path /src-data/usage.sqlite'))
+    )).toBe(true);
+
+    const targetVol = path.join(mkdtempSync(path.join(tmpdir(), 'cpamp-bf-block-vol-')), 'target');
+    tempRoots.push(path.dirname(targetVol));
+    const fxVol = createFakeDockerHarness({
+      historicalBackfill: { status: 'failed', canRemoveSourceMount: false },
+    });
+    const resVol = fxVol.run(['migrate', '--data-volume', 'cpamp-data', '--target-data-dir', targetVol, '--create', '--confirm']);
+    expect(resVol.status).not.toBe(0);
+    expect(resVol.stderr).toContain('status=failed');
+  }, 30000);
+
+  it('fails closed on unexpected upgrade status probe errors and allows missing database or completed backfill', () => {
+    const targetErr = path.join(mkdtempSync(path.join(tmpdir(), 'cpamp-bf-probe-err-')), 'target');
+    tempRoots.push(path.dirname(targetErr));
+    const fxErr = createFakeDockerHarness({ failUpgradeStatus: 'permission denied reading sqlite' });
+    const resErr = fxErr.run(['migrate', '--data-volume', 'cpamp-data', '--target-data-dir', targetErr, '--create', '--confirm']);
+    expect(resErr.status).not.toBe(0);
+    expect(resErr.stderr).toContain('permission denied');
+
+    const targetMissingDb = path.join(mkdtempSync(path.join(tmpdir(), 'cpamp-bf-missing-db-')), 'target');
+    tempRoots.push(path.dirname(targetMissingDb));
+    const fxMissingDb = createFakeDockerHarness({ missingUsageDatabase: true });
+    const resMissingDb = fxMissingDb.run(['migrate', '--data-volume', 'cpamp-data', '--target-data-dir', targetMissingDb, '--create', '--confirm']);
+    expect(resMissingDb.status, resMissingDb.stderr).toBe(0);
+
+    const mgrCid = '2'.repeat(64);
+    const targetCompleted = path.join(mkdtempSync(path.join(tmpdir(), 'cpamp-bf-completed-')), 'target');
+    tempRoots.push(path.dirname(targetCompleted));
+    const fxCompleted = createFakeDockerHarness({
+      historicalBackfill: { status: 'completed', canRemoveSourceMount: true },
+      containers: {
+        mgr: {
+          id: mgrCid,
+          name: 'cpamp-bf-done',
+          running: true,
+          mounts: [{ type: 'volume', name: 'cpamp-data', dst: '/data' }],
+        },
+      },
+    });
+    const resCompleted = fxCompleted.run(['migrate', '--container', 'cpamp-bf-done', '--target-data-dir', targetCompleted, '--create', '--confirm']);
+    expect(resCompleted.status, resCompleted.stderr).toBe(0);
+    expect(readFileSync(path.join(targetCompleted, 'usage.sqlite'), 'utf8')).toBe('copied-from-cpamp-data');
+
+    const targetVolCompleted = path.join(mkdtempSync(path.join(tmpdir(), 'cpamp-bf-vol-done-')), 'target');
+    tempRoots.push(path.dirname(targetVolCompleted));
+    const fxVolCompleted = createFakeDockerHarness({
+      historicalBackfill: { status: 'completed', canRemoveSourceMount: true },
+    });
+    const resVolCompleted = fxVolCompleted.run(['migrate', '--data-volume', 'cpamp-data', '--target-data-dir', targetVolCompleted, '--create', '--confirm']);
+    expect(resVolCompleted.status, resVolCompleted.stderr).toBe(0);
+    expect(readFileSync(path.join(targetVolCompleted, 'usage.sqlite'), 'utf8')).toBe('copied-from-cpamp-data');
+  }, 30000);
+
+  it('allows missing database on running containers and fails closed on misleading missing-DB stderr when database exists', () => {
+    const targetMissingRunning = path.join(mkdtempSync(path.join(tmpdir(), 'cpamp-bf-missing-run-')), 'target');
+    tempRoots.push(path.dirname(targetMissingRunning));
+    const fxMissingRun = createFakeDockerHarness({
+      missingUsageDatabase: true,
+      containers: {
+        mgr: {
+          id: '3'.repeat(64),
+          name: 'cpamp-bf-missing-run',
+          running: true,
+          mounts: [{ type: 'volume', name: 'cpamp-data', dst: '/data' }],
+        },
+      },
+    });
+    const resMissingRun = fxMissingRun.run(['migrate', '--container', 'cpamp-bf-missing-run', '--target-data-dir', targetMissingRunning, '--create', '--confirm']);
+    expect(resMissingRun.status, resMissingRun.stderr).toBe(0);
+
+    for (const [modeLabel, extraOpts, args] of [
+      ['data-volume', {}, ['migrate', '--data-volume', 'cpamp-data']],
+      [
+        'running-container',
+        {
+          containers: {
+            mgr: {
+              id: '4'.repeat(64),
+              name: 'cpamp-bf-err-run',
+              running: true,
+              restartPolicy: 'always',
+              mounts: [{ type: 'volume', name: 'cpamp-data', dst: '/data' }],
+            },
+          },
+        },
+        ['migrate', '--container', 'cpamp-bf-err-run'],
+      ],
+    ]) {
+      const targetFail = path.join(mkdtempSync(path.join(tmpdir(), `cpamp-bf-mislead-${modeLabel}-`)), 'target');
+      tempRoots.push(path.dirname(targetFail));
+      const fxFail = createFakeDockerHarness({
+        ...extraOpts,
+        missingUsageDatabase: false,
+        failUpgradeStatus: 'database file is missing',
+      });
+      const resFail = fxFail.run([...args, '--target-data-dir', targetFail, '--create', '--confirm']);
+      expect(resFail.status, `${modeLabel} must fail closed`).not.toBe(0);
+      expect(resFail.stderr).toContain('database file is missing');
+      expect(readdirSync(targetFail)).toEqual([]);
+    }
+  }, 30000);
+
+  for (const [label, rawJson] of [
+    ['duplicate historicalBackfill', '{"recorded":true,"historicalBackfill":{"status":"running"},"historicalBackfill":{"status":"completed","canRemoveSourceMount":true}}'],
+    ['duplicate status', '{"recorded":true,"historicalBackfill":{"status":"running","status":"completed","canRemoveSourceMount":true}}'],
+    ['duplicate canRemoveSourceMount', '{"recorded":true,"historicalBackfill":{"status":"completed","canRemoveSourceMount":false,"canRemoveSourceMount":true}}'],
+    ['unicode-escaped duplicate status', '{"recorded":true,"historicalBackfill":{"status":"completed","\\u0073tatus":"running","canRemoveSourceMount":true}}'],
+    ['invalid \\x escape', '{"recorded":true,"historicalBackfill":{"status":"completed","canRemoveSourceMount":true,"lastError":"bad\\x41"}}'],
+    ['invalid \\a escape', '{"recorded":true,"historicalBackfill":{"status":"completed","canRemoveSourceMount":true,"lastError":"bad\\a"}}'],
+    ['invalid \\\' escape', '{"recorded":true,"historicalBackfill":{"status":"completed","canRemoveSourceMount":true,"lastError":"bad\\\'quote"}}'],
+    ['short \\u escape', '{"recorded":true,"historicalBackfill":{"status":"completed","canRemoveSourceMount":true,"lastError":"bad\\u12G4"}}'],
+    ['invalid escape inside nested object', '{"recorded":true,"operation":{"note":"bad\\x41"},"historicalBackfill":{"status":"completed","canRemoveSourceMount":true}}'],
+    ['invalid ignored primitive', '{"recorded":true,"extra":bogus,"historicalBackfill":{"status":"completed","canRemoveSourceMount":true}}'],
+    ['mismatched delimiters', '{"recorded":true,"extra":[}}'],
+    ['trailing comma', '{"recorded":true,}'],
+    ['unescaped control char', '{"recorded":true,"note":"bad\nnewline","historicalBackfill":{"status":"completed","canRemoveSourceMount":true}}'],
+    ['invalid leading zero number', '{"recorded":true,"count":01,"historicalBackfill":{"status":"completed","canRemoveSourceMount":true}}'],
+    ['trailing tokens after root object', '{"recorded":true,"historicalBackfill":{"status":"completed","canRemoveSourceMount":true}} trailing'],
+  ]) {
+    it(`rejects malformed upgrade status JSON (${label})`, () => {
+      const targetBadJson = path.join(mkdtempSync(path.join(tmpdir(), 'cpamp-bf-badjson-')), 'target');
+      tempRoots.push(path.dirname(targetBadJson));
+      const fxBadJson = createFakeDockerHarness({ rawUpgradeStatusJson: rawJson });
+      const resBadJson = fxBadJson.run(['migrate', '--data-volume', 'cpamp-data', '--target-data-dir', targetBadJson, '--create', '--confirm']);
+      expect(resBadJson.status, `${label} must fail closed`).not.toBe(0);
+      expect(resBadJson.stderr).toContain('Failed to parse upgrade status JSON');
+    });
+  }
+
+  it('accepts valid RFC 8259 escapes and pretty-printed spaced historicalBackfill JSON', () => {
+    for (const rawJson of [
+      '{"recorded":true,"note":"\\"\\\\\\/\\b\\f\\n\\r\\t\\u0026","historicalBackfill":{"status":"completed","canRemoveSourceMount":true,"lastError":"ok\\u0026done"}}',
+      '{\n  "recorded": true ,\n  "historicalBackfill": {\n    "status": "completed" ,\n    "canRemoveSourceMount": true\n  }\n}\n',
+    ]) {
+      const targetValid = path.join(mkdtempSync(path.join(tmpdir(), 'cpamp-bf-valid-json-')), 'target');
+      tempRoots.push(path.dirname(targetValid));
+      const fxValid = createFakeDockerHarness({ rawUpgradeStatusJson: rawJson });
+      const resValid = fxValid.run(['migrate', '--data-volume', 'cpamp-data', '--target-data-dir', targetValid, '--create', '--confirm']);
+      expect(resValid.status, resValid.stderr).toBe(0);
+      expect(readFileSync(path.join(targetValid, 'usage.sqlite'), 'utf8')).toBe('copied-from-cpamp-data');
+    }
+  }, 30000);
 });
 
 // Set CPAMP_LINUX_SMOKE_IMAGE to a local CPAMP image (no pull or service startup).

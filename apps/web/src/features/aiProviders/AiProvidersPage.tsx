@@ -2264,7 +2264,8 @@ export function AiProvidersPage() {
       {error && <div className="error-box">{error}</div>}
 
       <WorkspaceListPanel<ProviderLayoutMode>
-        showHeader={rows.length > 0}
+        showHeader={rows.length > 0 || loading}
+        loading={loading}
         selectionActive={selectionMode || selectedRows.length > 0}
         summary={
           filtersActive

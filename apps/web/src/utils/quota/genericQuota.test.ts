@@ -8,6 +8,8 @@ import {
   formatSnapshotMetricAmountLabel,
   parseGenericQuotaResponse,
   resolveGenericQuotaPlanType,
+  MAX_QUOTA_DESCRIPTION_LENGTH,
+  sanitizeQuotaDescription,
 } from './genericQuota';
 
 describe('generic quota parser and formatters', () => {
@@ -225,5 +227,35 @@ describe('generic quota parser and formatters', () => {
     expect(decodeGenericQuotaIdentitySegment(segCjk)).toBe('对话额度');
     expect(decodeGenericQuotaIdentitySegment(segExplicit)).toBe('grp:1');
     expect(decodeGenericQuotaIdentitySegment(segLiteralIdPrefix)).toBe('id=grp:1');
+  });
+
+  it('sanitizes bucket descriptions by trimming, stripping control chars, and truncating by code points', () => {
+    expect(sanitizeQuotaDescription('\uFEFF  745 / 838 积分  \uFEFF')).toBe('745 / 838 积分');
+    expect(sanitizeQuotaDescription('\u0000  745\n/\t838\u001b 积分\r\n\u007f')).toBe('745 / 838 积分');
+    expect(sanitizeQuotaDescription('745 \uD800 838')).toBe('745 \uFFFD 838');
+    expect(sanitizeQuotaDescription('   \t\r\n\u0000\uFEFF ')).toBeUndefined();
+    expect(sanitizeQuotaDescription(null)).toBeUndefined();
+
+    const longCjk = `\u0000${' '.repeat(20)}${'积'.repeat(MAX_QUOTA_DESCRIPTION_LENGTH + 15)}`;
+    const truncated = sanitizeQuotaDescription(longCjk);
+    expect(Array.from(truncated ?? '')).toHaveLength(MAX_QUOTA_DESCRIPTION_LENGTH);
+    expect(truncated).toBe('积'.repeat(MAX_QUOTA_DESCRIPTION_LENGTH));
+
+    const parsed = parseGenericQuotaResponse({
+      groups: [
+        {
+          displayName: 'Default',
+          buckets: [
+            {
+              window: '总积分',
+              remainingFraction: 0.8858,
+              description: '  A\nB  ',
+            },
+          ],
+        },
+      ],
+    });
+    expect(parsed.ok).toBe(true);
+    expect(parsed.data.groups[0]?.buckets[0]?.description).toBe('A\nB');
   });
 });

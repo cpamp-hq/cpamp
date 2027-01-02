@@ -44,6 +44,8 @@ type Props = {
   working: boolean;
   hasActiveMutex: boolean;
   archiveReadinessBlocked: boolean;
+  backfillNotice: string;
+  backfillFailed: boolean;
   confirmStep: boolean;
   onChangeIntent: (intent: MaintenanceIntent) => void;
   onSelectRetention: (selection: RetentionSelection) => void;
@@ -67,6 +69,8 @@ export function UsageMaintenanceCreateDrawerContent({
   working,
   hasActiveMutex,
   archiveReadinessBlocked,
+  backfillNotice,
+  backfillFailed,
   confirmStep,
   onChangeIntent,
   onSelectRetention,
@@ -100,6 +104,7 @@ export function UsageMaintenanceCreateDrawerContent({
     const cutoffTimestamp = preview.cutoff_timestamp_ms ?? resolvedCutoffMS;
     return (
       <DrawerTabPanel testId="usage-maintenance-create-confirm">
+        {backfillNotice ? <DrawerNotice tone={backfillFailed ? 'danger' : 'warning'}>{backfillNotice}</DrawerNotice> : null}
         <DrawerNotice tone="info">
           {t('usage_maintenance.archive_prepare_confirm_message', {
             defaultValue:
@@ -148,6 +153,7 @@ export function UsageMaintenanceCreateDrawerContent({
 
   return (
     <DrawerTabPanel testId="usage-maintenance-create-drawer">
+      {backfillNotice ? <DrawerNotice tone={backfillFailed ? 'danger' : 'warning'}>{backfillNotice}</DrawerNotice> : null}
       <DrawerSectionCard
         icon={<IconSlidersHorizontal size={15} />}
         headingLevel="h3"
@@ -264,7 +270,7 @@ export function UsageMaintenanceCreateDrawerContent({
             variant="ghost"
             size="xs"
             loading={previewLoading}
-            disabled={working}
+            disabled={working || Boolean(backfillNotice)}
             onClick={onRetryPreview}
             data-testid="usage-maintenance-preview-btn"
           >
@@ -288,7 +294,7 @@ export function UsageMaintenanceCreateDrawerContent({
           <div className={`${styles.alertBanner} ${styles.alertDanger}`} role="alert">
             <span>{previewError}</span>
             {resolvedCutoffMS ? (
-              <Button size="xs" variant="secondary" disabled={working} onClick={onRetryPreview}>
+              <Button size="xs" variant="secondary" disabled={working || Boolean(backfillNotice)} onClick={onRetryPreview}>
                 {t('usage_maintenance.preview_retry', { defaultValue: 'Retry' })}
               </Button>
             ) : null}

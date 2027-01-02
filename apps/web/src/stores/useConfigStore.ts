@@ -9,6 +9,7 @@ import type { RawConfigSection } from '@/types/config';
 import { CONFIG_SECTION_KEYS, extractConfigSectionValue } from '@/entities/config/sections';
 import { configApi } from '@/services/api/config';
 import { providersApi } from '@/services/api/providers';
+import { invalidateGatewayConfigCaches } from '@/services/cache/swrInvalidation';
 import { CACHE_EXPIRY_MS } from '@/utils/constants';
 
 interface ConfigCache {
@@ -373,6 +374,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
       inFlightConfigRequest = null;
 
       set({ cache: newCache, loading: false, error: null });
+      invalidateGatewayConfigCaches();
       return;
     } else {
       newCache.clear();
@@ -385,6 +387,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
     lastSettledRequestId = 0;
     inFlightConfigRequest = null;
     set({ config: null, cache: newCache, loading: false, error: null });
+    invalidateGatewayConfigCaches();
   },
 
   isCacheValid: (section, maxAgeMs = CACHE_EXPIRY_MS) => {

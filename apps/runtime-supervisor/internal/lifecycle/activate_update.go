@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sync"
 	"time"
 
@@ -148,9 +149,81 @@ func (e *Executor) EnableActivateUpdate(
 	return nil
 }
 
-func refreshSelectedDescriptor(observer activeArtifactRefresher, selected *selection.Descriptor) error {
-	if observer == nil || selected == nil || selected.ExecutablePath == "" {
+// BindBundledArtifact attaches a verified bundled descriptor and artifact
+// observer without configuring selection storage, prepare_update, or
+// activate_update.
+func (e *Executor) BindBundledArtifact(active selection.Descriptor, observer activeArtifactRefresher) error {
+	if e == nil {
+		return errors.New("executor is required")
+	}
+	if isNilInterface(observer) || active.Source != selection.SourceBundled || active.ExecutablePath == "" || !active.ArtifactID.IsValid() {
+		return errors.New("bundled artifact binding requires a bundled selection, executable path, valid artifact ID, and observer")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed.Load() {
+		return ErrPersistenceUnavailable
+	}
+	if e.selections != nil || e.isActivateUpdateConfigured() {
+		return errors.New("cannot bind bundled artifact after activate-update is configured")
+	}
+	if err := verifyBundledArtifactFiles(active); err != nil {
+		return fmt.Errorf("bind bundled artifact: %w", err)
+	}
+	refreshErr, err := refreshSelectedDescriptorDetailed(observer, &active)
+	if err != nil {
+		return fmt.Errorf("bind bundled artifact: %w", err)
+	}
+	if active.MetadataPath != "" && refreshErr != nil {
+		if errors.Is(refreshErr, artifact.ErrManifestMismatch) {
+			return fmt.Errorf("bind bundled artifact: %w", ErrActiveArtifactMismatch)
+		}
+		return fmt.Errorf("bind bundled artifact: %w", ErrActiveArtifactUnavailable)
+	}
+	e.active = active
+	e.executable = active.ExecutablePath
+	e.artifact = observer
+	return nil
+}
+
+func isNilInterface(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+func verifyBundledArtifactFiles(active selection.Descriptor) error {
+	info, err := os.Lstat(active.ExecutablePath)
+	if err != nil {
 		return ErrActiveArtifactUnavailable
+	}
+	if !info.Mode().IsRegular() || (runtime.GOOS != "windows" && info.Mode().Perm()&0o111 == 0) {
+		return ErrActiveArtifactUnavailable
+	}
+	if active.MetadataPath != "" {
+		metaInfo, err := os.Lstat(active.MetadataPath)
+		if err != nil || !metaInfo.Mode().IsRegular() {
+			return ErrActiveArtifactUnavailable
+		}
+	}
+	return nil
+}
+
+func refreshSelectedDescriptor(observer activeArtifactRefresher, selected *selection.Descriptor) error {
+	_, err := refreshSelectedDescriptorDetailed(observer, selected)
+	return err
+}
+
+func refreshSelectedDescriptorDetailed(observer activeArtifactRefresher, selected *selection.Descriptor) (error, error) {
+	if observer == nil || selected == nil || selected.ExecutablePath == "" {
+		return nil, ErrActiveArtifactUnavailable
 	}
 	var refreshErr error
 	if dynamic, ok := observer.(selectedArtifactRefresher); ok {
@@ -160,13 +233,48 @@ func refreshSelectedDescriptor(observer activeArtifactRefresher, selected *selec
 	}
 	observed := observer.Observation()
 	if errors.Is(refreshErr, artifact.ErrExecutableUnavailable) || observed == nil || !observed.ArtifactID.IsValid() {
-		return ErrActiveArtifactUnavailable
+		return refreshErr, ErrActiveArtifactUnavailable
 	}
 	if selected.ArtifactID.IsValid() && observed.ArtifactID != selected.ArtifactID {
-		return ErrActiveArtifactMismatch
+		return refreshErr, ErrActiveArtifactMismatch
 	}
 	selected.ArtifactID = observed.ArtifactID
-	return nil
+	return refreshErr, nil
+}
+
+// refreshExpectedActiveArtifactLocked verifies the active artifact before
+// destination staging or start. For non-Linux bundled descriptors bound at
+// startup (without Linux update selection storage), it additionally enforces
+// regular-file, execute-bit, manifest, and startup-bound digest invariants.
+func (e *Executor) isBoundNonLinuxBundledLocked() bool {
+	selected := e.currentDescriptorLocked()
+	return e.selections == nil && selected.Source == selection.SourceBundled && selected.ArtifactID.IsValid()
+}
+
+func (e *Executor) refreshExpectedActiveArtifactLocked(expected artifact.ID) error {
+	selected := e.currentDescriptorLocked()
+	if e.isBoundNonLinuxBundledLocked() {
+		if err := verifyBundledArtifactFiles(selected); err != nil {
+			invalidateArtifactObserver(e.artifact, err)
+			return err
+		}
+		check := selected
+		refreshErr, err := refreshSelectedDescriptorDetailed(e.artifact, &check)
+		if err != nil {
+			return err
+		}
+		if selected.MetadataPath != "" && refreshErr != nil {
+			if errors.Is(refreshErr, artifact.ErrManifestMismatch) {
+				return ErrActiveArtifactMismatch
+			}
+			return ErrActiveArtifactUnavailable
+		}
+		if check.ArtifactID != expected {
+			return ErrActiveArtifactMismatch
+		}
+		return nil
+	}
+	return refreshExpectedActiveArtifact(e.artifact, selected, expected)
 }
 
 // ActivateUpdate performs one bounded A -> candidate B transaction while the

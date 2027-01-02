@@ -40,6 +40,12 @@ else
   home_dir="${script_dir}"
 fi
 
+if [ -e "${home_dir}/.cpamp-user-mode.json" ] || [ -L "${home_dir}/.cpamp-user-mode.json" ] || \
+   [ -e "${home_dir}/.cpamp-user-mode-instance" ] || [ -L "${home_dir}/.cpamp-user-mode-instance" ]; then
+  echo "[cpamp-launcher] Refusing to start system 3-process launcher for user-mode instance at ${home_dir}. Use './cpampctl start' instead." >&2
+  exit 1
+fi
+
 bin_dir="${CPAMP_BIN_DIR:-"${home_dir}/bin"}"
 default_data_dir="${home_dir}/data"
 default_run_dir="${home_dir}/run"
@@ -1582,6 +1588,87 @@ apply_cpa_ownership() {
   fi
 }
 
+# The same data-directory inode is locked by the Go launcher and recovery.
+# Keep the descriptor open for the entire Bash launcher lifetime.
+lock_path="${data_dir}"
+case "${lock_path}" in /*) ;; *) lock_path="$(pwd -P)/${lock_path}" ;; esac
+lock_part="" lock_component="" lock_remaining="${lock_path#/}/"
+while [ -n "${lock_remaining}" ]; do
+  lock_part="${lock_remaining%%/*}"
+  lock_remaining="${lock_remaining#*/}"
+  case "${lock_part}" in
+    '' | .) continue ;;
+    ..) log_err "Refusing Bash launcher: unsafe instance data path component '..'"; exit 1 ;;
+  esac
+  lock_component="${lock_component}/${lock_part}"
+  if [ -L "${lock_component}" ]; then
+    log_err "Refusing Bash launcher: symlinked instance data path ${lock_component}"
+    exit 1
+  fi
+done
+if [ -L "${data_dir}" ]; then
+  log_err "Refusing to use symlinked runtime directory: ${data_dir}"
+  exit 1
+elif [ -e "${data_dir}" ]; then
+  if [ ! -d "${data_dir}" ]; then
+    log_err "Refusing to use non-directory runtime path: ${data_dir}"
+    exit 1
+  fi
+else
+  (umask 077 && mkdir -p "${data_dir}")
+fi
+if [[ "${data_dir}" != /* ]]; then
+  data_dir="$(resolve_path "${data_dir}")"
+fi
+if ! exec 9<"${data_dir}"; then
+  log_err "Refusing Bash launcher: cannot open instance data directory ${data_dir}"
+  exit 1
+fi
+case "$(uname -s 2>/dev/null || true)" in
+  Linux)
+    if ! command -v flock >/dev/null 2>&1; then
+      log_err "Refusing Bash launcher: instance locking requires flock"
+      exit 1
+    fi
+    if ! flock -n 9; then
+      log_err "Refusing Bash launcher: cannot exclusively lock instance data directory ${data_dir}"
+      exit 1
+    fi
+    ;;
+  Darwin)
+    if ! command -v python3 >/dev/null 2>&1; then
+      log_err "Refusing Bash launcher: instance locking requires python3"
+      exit 1
+    fi
+    if ! python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)'; then
+      log_err "Refusing Bash launcher: cannot exclusively lock instance data directory ${data_dir}"
+      exit 1
+    fi
+    ;;
+  *)
+    log_err "Refusing Bash launcher: instance locking is unsupported on this platform"
+    exit 1
+    ;;
+esac
+ensure_private_dir "${data_dir}" "${manage_data_dir}"
+
+# The Bash engine cannot arbitrate slot transactions. Consult the controller
+# shipped alongside this wrapper, never a controller from an overridden home.
+if [ "$(basename "${script_dir}")" = "bin" ]; then
+  slot_ctl="${script_dir}/../cpampctl"
+elif [ -f "${script_dir}/cpampctl" ]; then
+  slot_ctl="${script_dir}/cpampctl"
+else
+  slot_ctl="${script_dir}/cpampctl.sh"
+fi
+if [ -L "${slot_ctl}" ] || [ ! -f "${slot_ctl}" ] || [ ! -r "${slot_ctl}" ]; then
+  log_err "Refusing Bash launcher: trusted slot-state checker is missing or unsafe: ${slot_ctl}"
+  exit 1
+fi
+if ! bash "${slot_ctl}" _check-bash-slot-state "$(pwd -P)" "${data_dir}" "${CPAMP_RUNTIME_DATA_DIR:-}" "${CPAMP_RUNTIME_JOURNAL_PATH:-}"; then
+  log_err "Refusing Bash launcher: slot-state.json requires a compatible Go launcher or recovery."
+  exit 1
+fi
 cpa_uid=""
 cpa_gid=""
 detect_cpa_identity
@@ -1613,9 +1700,6 @@ for pair in \
   fi
 done
 
-if [[ "${data_dir}" != /* ]]; then
-  data_dir="$(resolve_path "${data_dir}")"
-fi
 if [[ "${run_dir}" != /* ]]; then
   run_dir="$(resolve_path "${run_dir}")"
 fi
@@ -1623,7 +1707,6 @@ if [[ "${log_dir}" != /* ]]; then
   log_dir="$(resolve_path "${log_dir}")"
 fi
 
-ensure_private_dir "${data_dir}" "${manage_data_dir}"
 ensure_private_dir "${run_dir}" "${manage_run_dir}"
 ensure_private_dir "${log_dir}" "${manage_log_dir}"
 prepare_private_file "${log_file}"
@@ -2110,6 +2193,18 @@ wait_for_child_readiness() {
   return 1
 }
 
+exec_with_child_environment() {
+  local executable="$1"
+  shift
+  # Pass environment values over a descriptor instead of process arguments.
+  exec env -i "${BASH}" -c '
+    while IFS= read -r -d "" assignment <&8; do
+      export "${assignment}" || exit 1
+    done
+    exec "$@" 8<&-
+  ' bash "${executable}" 8< <(printf '%s\0' "$@")
+}
+
 spawn_runtime_supervisor() {
   # A replacement Supervisor builds an incarnation-local child manager and never
   # adopts a previously started CPA, so the old child must be gone (and the port
@@ -2120,23 +2215,33 @@ spawn_runtime_supervisor() {
   assert_listener_port_available "runtime-supervisor" "${runtime_addr}"
   log_msg "Starting runtime-supervisor on ${runtime_addr} (CPA loopback ${cpa_addr})"
   (
+    # Close the instance lock in the child shell before running any helpers.
+    exec 9<&-
     cd "${gateway_dir}"
-    export CPAMP_RUNTIME_ADDR="${runtime_addr}"
-    export CPAMP_RUNTIME_IDENTITY="${runtime_identity}"
-    export CPAMP_RUNTIME_TOKEN="${runtime_token}"
-    export CPAMP_RUNTIME_TOKEN_FILE="${token_file}"
-    export CPAMP_RUNTIME_JOURNAL_PATH="${journal_path}"
-    export CPAMP_RUNTIME_CPA_ADDR="${cpa_addr}"
-    export CPAMP_RUNTIME_CPA_LISTEN_LOOPBACK=1
-    export CPAMP_CPA_EXECUTABLE="${cpa_bin}"
+    env_args=(
+      "PATH=${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+      "HOME=${HOME:-/}"
+      "CPAMP_RUNTIME_ADDR=${runtime_addr}"
+      "CPAMP_RUNTIME_IDENTITY=${runtime_identity}"
+      "CPAMP_RUNTIME_TOKEN=${runtime_token}"
+      "CPAMP_RUNTIME_TOKEN_FILE=${token_file}"
+      "CPAMP_RUNTIME_JOURNAL_PATH=${journal_path}"
+      "CPAMP_RUNTIME_CPA_ADDR=${cpa_addr}"
+      "CPAMP_RUNTIME_CPA_LISTEN_LOOPBACK=1"
+      "CPAMP_CPA_EXECUTABLE=${cpa_bin}"
+    )
+    for opt_var in TZ TMPDIR SSL_CERT_FILE SSL_CERT_DIR HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy GOMEMLIMIT CPAMP_RUNTIME_CPA_GOMEMLIMIT; do
+      if [ -n "${!opt_var:-}" ]; then
+        env_args+=("${opt_var}=${!opt_var}")
+      fi
+    done
     if [ -n "${cpa_uid}" ]; then
-      export CPAMP_RUNTIME_CPA_UID="${cpa_uid}"
-      export CPAMP_RUNTIME_CPA_GID="${cpa_gid}"
+      env_args+=("CPAMP_RUNTIME_CPA_UID=${cpa_uid}" "CPAMP_RUNTIME_CPA_GID=${cpa_gid}")
     fi
     if [ -n "${cpa_manifest}" ]; then
-      export CPAMP_CPA_ARTIFACT_MANIFEST="${cpa_manifest}"
+      env_args+=("CPAMP_CPA_ARTIFACT_MANIFEST=${cpa_manifest}")
     fi
-    exec "${runtime_bin}"
+    exec_with_child_environment "${runtime_bin}" "${env_args[@]}"
   ) >>"${log_file}" 2>&1 &
   runtime_pid="$!"
 
@@ -2154,6 +2259,7 @@ spawn_manager_server() {
   fi
   log_msg "Starting manager on ${manager_addr}"
   (
+    exec 9<&-
     cd "${home_dir}"
     unset CPAMP_RUNTIME_TOKEN CPAMP_RUNTIME_CPA_LISTEN_LOOPBACK
     export HTTP_ADDR="${manager_addr}"
@@ -2198,14 +2304,23 @@ spawn_ingress() {
   assert_listener_port_available "ingress-control" "${ingress_control_addr}"
   log_msg "Starting ingress on ${ingress_addr} (control ${ingress_control_addr})"
   (
+    exec 9<&-
     cd "${home_dir}"
-    unset CPAMP_RUNTIME_TOKEN CPAMP_RUNTIME_CPA_LISTEN_LOOPBACK
-    export CPAMP_INGRESS_ADDR="${ingress_addr}"
-    export CPAMP_MANAGER_URL="${manager_url}"
-    export CPAMP_GATEWAY_URL="${gateway_url}"
-    export CPAMP_INGRESS_CONTROL_ADDR="${ingress_control_addr}"
-    export CPAMP_INGRESS_SHUTDOWN_TIMEOUT="${ingress_shutdown_timeout}"
-    exec "${ingress_bin}"
+    env_args=(
+      "PATH=${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+      "HOME=${HOME:-/}"
+      "CPAMP_INGRESS_ADDR=${ingress_addr}"
+      "CPAMP_MANAGER_URL=${manager_url}"
+      "CPAMP_GATEWAY_URL=${gateway_url}"
+      "CPAMP_INGRESS_CONTROL_ADDR=${ingress_control_addr}"
+      "CPAMP_INGRESS_SHUTDOWN_TIMEOUT=${ingress_shutdown_timeout}"
+    )
+    for opt_var in TZ TMPDIR GOMEMLIMIT CPAMP_INGRESS_CONTROL_TOKEN; do
+      if [ -n "${!opt_var:-}" ]; then
+        env_args+=("${opt_var}=${!opt_var}")
+      fi
+    done
+    exec_with_child_environment "${ingress_bin}" "${env_args[@]}"
   ) >>"${log_file}" 2>&1 &
   ingress_pid="$!"
 

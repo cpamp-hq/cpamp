@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -716,5 +717,335 @@ func TestFileChangeStampAndFailClosedWitnesses(t *testing.T) {
 			t.Fatalf("WAL creation drift err = %v, want %v", err, ErrSourceVersionChanged)
 		}
 		walInPlaceTestAssertNoSHM(t, dbPath)
+	})
+}
+
+func TestValidatedWALWitnessMatchesPathsAndLegacyInPlaceReuse(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("matches-paths-enforces-strict-identity-links-and-change-stamp", func(t *testing.T) {
+		_, database, _ := walInPlaceTestCrashFixture(t)
+		walPath := database + "-wal"
+
+		var nilWitness *ValidatedWALWitness
+		if nilWitness.MatchesPaths(database) {
+			t.Fatal("nil witness matched live paths")
+		}
+
+		witness, err := ValidateWALHeaderWithWitness(database)
+		if err != nil || witness == nil {
+			t.Fatalf("ValidateWALHeaderWithWitness: witness=%v err=%v", witness, err)
+		}
+		if !witness.MatchesPaths(database) {
+			t.Fatal("freshly minted witness failed MatchesPaths on unchanged database/WAL")
+		}
+		if witness.MatchesPaths(filepath.Join(t.TempDir(), "other.sqlite")) {
+			t.Fatal("witness matched unrelated database path")
+		}
+
+		// Unavailable change stamp (file resolver) must fail closed.
+		restore := SetFileChangeStampResolverForTest(
+			func(string, os.FileInfo) (string, bool) { return "", false },
+			func(*os.File, os.FileInfo) (string, bool) { return "", false },
+		)
+		if witness.MatchesPaths(database) {
+			restore()
+			t.Fatal("MatchesPaths succeeded when change stamps were unavailable")
+		}
+		restore()
+
+		// Symlinked DB or WAL path must fail closed.
+		symlinkDir := t.TempDir()
+		symlinkDB := filepath.Join(symlinkDir, "link.sqlite")
+		if err := os.Symlink(database, symlinkDB); err == nil {
+			if witness.MatchesPaths(symlinkDB) {
+				t.Fatal("MatchesPaths accepted symlinked DB path")
+			}
+		}
+
+		// Isolated same-size mtime-restored WAL rewrite on a freshly minted witness
+		// (no prior os.Link/os.Remove ctime perturbation).
+		walOrigInfo, walOrigStamp := prepareInPlaceRewrite(t, walPath)
+		walWitness, err := ValidateWALHeaderWithWitness(database)
+		if err != nil || walWitness == nil {
+			t.Fatalf("mint isolated WAL witness: %v", err)
+		}
+		if !walWitness.MatchesPaths(database) {
+			t.Fatal("isolated WAL witness did not match immediately prior to rewrite")
+		}
+		if err := applyInPlaceRewriteKeepingSizeAndMTime(t, walPath, walOrigInfo, walOrigStamp, func(b []byte) {
+			b[32+16] ^= 0xff
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if walWitness.MatchesPaths(database) {
+			t.Fatal("MatchesPaths accepted same-size mtime-restored WAL mutation")
+		}
+
+		// Isolated same-size mtime-restored DB rewrite and mid-MatchesPaths WAL rewrite.
+		_, db2, _ := walInPlaceTestCrashFixture(t)
+		db2OrigInfo, db2OrigStamp := prepareInPlaceRewrite(t, db2)
+		db2WalOrigInfo, db2WalOrigStamp := prepareInPlaceRewrite(t, db2+"-wal")
+		w2, err := ValidateWALHeaderWithWitness(db2)
+		if err != nil || w2 == nil {
+			t.Fatalf("mint db2 witness: %v", err)
+		}
+		if !w2.MatchesPaths(db2) {
+			t.Fatal("db2 witness failed MatchesPaths before mid-match WAL rewrite")
+		}
+		var midHookErr error
+		midHook := func(targetDB string) {
+			midHookErr = applyInPlaceRewriteKeepingSizeAndMTime(t, targetDB+"-wal", db2WalOrigInfo, db2WalOrigStamp, func(b []byte) {
+				b[32+16] ^= 0xff
+			})
+		}
+		prevMid := beforeMatchesPathsWALSnapshot.Swap(&midHook)
+		matchedMid := w2.MatchesPaths(db2)
+		beforeMatchesPathsWALSnapshot.Store(prevMid)
+		if midHookErr != nil {
+			t.Fatalf("mid-match WAL rewrite: %v", midHookErr)
+		}
+		if matchedMid {
+			t.Fatal("MatchesPaths accepted WAL mutated inside MatchesPaths window")
+		}
+
+		// Mid-MatchesPaths same-size mtime-restored DB rewrite while DB fd is held
+		// open across the WAL snapshot must also fail closed.
+		_, db2b, _ := walInPlaceTestCrashFixture(t)
+		db2bOrigInfo, db2bOrigStamp := prepareInPlaceRewrite(t, db2b)
+		w2b, err := ValidateWALHeaderWithWitness(db2b)
+		if err != nil || w2b == nil || !w2b.MatchesPaths(db2b) {
+			t.Fatalf("mint db2b witness: w=%v err=%v", w2b, err)
+		}
+		var midDBHookErr error
+		midDBHook := func(targetDB string) {
+			midDBHookErr = applyInPlaceRewriteKeepingSizeAndMTime(t, targetDB, db2bOrigInfo, db2bOrigStamp, func(b []byte) {
+				b[92] ^= 0x01
+			})
+		}
+		prevMidDB := beforeMatchesPathsWALSnapshot.Swap(&midDBHook)
+		matchedMidDB := w2b.MatchesPaths(db2b)
+		beforeMatchesPathsWALSnapshot.Store(prevMidDB)
+		if midDBHookErr != nil {
+			t.Fatalf("mid-match DB rewrite: %v", midDBHookErr)
+		}
+		if matchedMidDB {
+			t.Fatal("MatchesPaths accepted main DB mutated inside MatchesPaths window")
+		}
+
+		// Isolated same-size mtime-restored DB rewrite.
+		_, db3, _ := walInPlaceTestCrashFixture(t)
+		db3OrigInfo, db3OrigStamp := prepareInPlaceRewrite(t, db3)
+		w3, err := ValidateWALHeaderWithWitness(db3)
+		if err != nil || w3 == nil || !w3.MatchesPaths(db3) {
+			t.Fatalf("mint db3 witness: w=%v err=%v", w3, err)
+		}
+		if err := applyInPlaceRewriteKeepingSizeAndMTime(t, db3, db3OrigInfo, db3OrigStamp, func(b []byte) {
+			// Flip a reserved header byte (byte 92: change counter) preserving SQLite magic/page size.
+			b[92] ^= 0x01
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if w3.MatchesPaths(db3) {
+			t.Fatal("MatchesPaths accepted same-size mtime-restored DB mutation")
+		}
+		_ = db2OrigInfo
+		_ = db2OrigStamp
+
+		// Hardlinked WAL, canonical-path symlinked WAL, 0-byte WAL, and missing WAL
+		// must all fail closed.
+		_, db4, _ := walInPlaceTestCrashFixture(t)
+		w4, err := ValidateWALHeaderWithWitness(db4)
+		if err != nil || w4 == nil || !w4.MatchesPaths(db4) {
+			t.Fatalf("mint db4 witness: w=%v err=%v", w4, err)
+		}
+		hardlink := db4 + "-wal.hardlink"
+		if err := os.Link(db4+"-wal", hardlink); err == nil {
+			if w4.MatchesPaths(db4) {
+				_ = os.Remove(hardlink)
+				t.Fatal("MatchesPaths accepted hardlinked WAL")
+			}
+			_ = os.Remove(hardlink)
+		}
+		walBackup := filepath.Join(t.TempDir(), "relocated.sqlite-wal")
+		if err := os.Rename(db4+"-wal", walBackup); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(walBackup, db4+"-wal"); err == nil {
+			if w4.MatchesPaths(db4) {
+				t.Fatal("MatchesPaths accepted canonical WAL replaced by symlink")
+			}
+			if err := os.Remove(db4 + "-wal"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Rename(walBackup, db4+"-wal"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(db4+"-wal", 0); err != nil {
+			t.Fatal(err)
+		}
+		if w4.MatchesPaths(db4) {
+			t.Fatal("MatchesPaths accepted 0-byte WAL")
+		}
+		if err := os.Remove(db4 + "-wal"); err != nil {
+			t.Fatal(err)
+		}
+		if w4.MatchesPaths(db4) {
+			t.Fatal("MatchesPaths accepted missing WAL")
+		}
+	})
+
+	t.Run("inspect-legacy-source-reuses-witness-only-on-owned-inplace-wal", func(t *testing.T) {
+		dir, database, paths := walInPlaceTestCrashFixture(t)
+		walInPlaceTestBlockTempStaging(t, dir)
+		lock, err := processlock.AcquireExisting(database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lock.Close()
+
+		walPath := database + "-wal"
+		walOrigInfo, walOrigStamp := prepareInPlaceRewrite(t, walPath)
+
+		var walScans atomic.Int64
+		restoreObserver := SetWALHeaderValidationObserverForTest(func() { walScans.Add(1) })
+		defer restoreObserver()
+
+		witness, err := ValidateWALHeaderWithWitness(database)
+		if err != nil || witness == nil {
+			t.Fatalf("ValidateWALHeaderWithWitness: witness=%v err=%v", witness, err)
+		}
+		if walScans.Load() != 1 {
+			t.Fatalf("walScans after mint = %d, want 1", walScans.Load())
+		}
+
+		// Matching witness on locked in-place WAL skips redundant full WAL scan
+		// and surfaces the witness on LegacyInspection.ValidatedWALWitness().
+		walScans.Store(0)
+		res, err := InspectLegacySource(ctx, paths, InspectionOptions{
+			SourceStopped:       true,
+			ManagerLock:         lock,
+			AllowInPlaceWALRead: true,
+			ValidatedWALWitness: witness,
+		})
+		if err != nil {
+			t.Fatalf("InspectLegacySource with matching witness: %v", err)
+		}
+		if res.Consistency != "manager-fenced-wal-inplace" {
+			t.Fatalf("consistency = %q, want manager-fenced-wal-inplace", res.Consistency)
+		}
+		if walScans.Load() != 0 {
+			t.Fatalf("walScans with matching witness = %d, want 0", walScans.Load())
+		}
+		if res.ValidatedWALWitness() == nil || !res.ValidatedWALWitness().MatchesPaths(database) {
+			t.Fatal("InspectLegacySource did not retain matching ValidatedWALWitness")
+		}
+
+		// Without a passed witness, locked in-place WAL scans once and mints one.
+		walScans.Store(0)
+		resMinted, err := InspectLegacySource(ctx, paths, InspectionOptions{
+			SourceStopped:       true,
+			ManagerLock:         lock,
+			AllowInPlaceWALRead: true,
+		})
+		if err != nil {
+			t.Fatalf("InspectLegacySource without witness: %v", err)
+		}
+		if walScans.Load() != 1 {
+			t.Fatalf("walScans without witness = %d, want 1", walScans.Load())
+		}
+		if resMinted.ValidatedWALWitness() == nil || !resMinted.ValidatedWALWitness().MatchesPaths(database) {
+			t.Fatal("InspectLegacySource did not mint ValidatedWALWitness on owned in-place WAL")
+		}
+
+		// Same-size mtime-restored corruption invalidates witness and triggers
+		// full WAL re-validation, reporting wal-header-invalid with nil witness.
+		if err := os.Remove(database + "-shm"); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		if err := applyInPlaceRewriteKeepingSizeAndMTime(t, walPath, walOrigInfo, walOrigStamp, func(b []byte) {
+			b[32+16] ^= 0xff
+		}); err != nil {
+			t.Fatal(err)
+		}
+		walScans.Store(0)
+		corruptRes, err := InspectLegacySource(ctx, paths, InspectionOptions{
+			SourceStopped:       true,
+			ManagerLock:         lock,
+			AllowInPlaceWALRead: true,
+			ValidatedWALWitness: witness,
+		})
+		if err != nil {
+			t.Fatalf("InspectLegacySource corrupt WAL unexpected err: %v", err)
+		}
+		if walScans.Load() != 1 {
+			t.Fatalf("walScans on drifted corrupt WAL = %d, want 1", walScans.Load())
+		}
+		if corruptRes.ValidatedWALWitness() != nil {
+			t.Fatal("InspectLegacySource retained witness after corrupt WAL")
+		}
+		hasInvalid := false
+		for _, issue := range corruptRes.Issues {
+			if issue == "wal-header-invalid" {
+				hasInvalid = true
+				break
+			}
+		}
+		if !hasInvalid {
+			t.Fatalf("expected wal-header-invalid issue, got %v", corruptRes.Issues)
+		}
+		walInPlaceTestAssertNoSHM(t, database)
+	})
+
+	t.Run("inspect-legacy-source-rejects-mid-read-same-size-restored-mtime-wal-mutation", func(t *testing.T) {
+		for _, reuseWitness := range []bool{true, false} {
+			name := "minted-witness"
+			if reuseWitness {
+				name = "reused-witness"
+			}
+			t.Run(name, func(t *testing.T) {
+				dir, database, paths := walInPlaceTestCrashFixture(t)
+				walInPlaceTestBlockTempStaging(t, dir)
+				lock, err := processlock.AcquireExisting(database)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer lock.Close()
+
+				walPath := database + "-wal"
+				walOrigInfo, walOrigStamp := prepareInPlaceRewrite(t, walPath)
+				var passedWitness *ValidatedWALWitness
+				if reuseWitness {
+					passedWitness, err = ValidateWALHeaderWithWitness(database)
+					if err != nil || passedWitness == nil {
+						t.Fatalf("mint witness: %v", err)
+					}
+				}
+				var hookErr error
+				hook := func(targetDB string) {
+					hookErr = applyInPlaceRewriteKeepingSizeAndMTime(t, targetDB+"-wal", walOrigInfo, walOrigStamp, func(b []byte) {
+						b[32+16] ^= 0xff
+					})
+				}
+				prev := beforeLegacyInPlaceCloseCheck.Swap(&hook)
+				res, inspectErr := InspectLegacySource(ctx, paths, InspectionOptions{
+					SourceStopped:       true,
+					ManagerLock:         lock,
+					AllowInPlaceWALRead: true,
+					ValidatedWALWitness: passedWitness,
+				})
+				beforeLegacyInPlaceCloseCheck.Store(prev)
+				if hookErr != nil {
+					t.Fatalf("inject mid-read WAL mutation: %v", hookErr)
+				}
+				if inspectErr == nil {
+					t.Fatalf("InspectLegacySource (%s) failed to detect mid-read same-size restored-mtime WAL rewrite", name)
+				}
+				if res.ValidatedWALWitness() != nil {
+					t.Fatalf("InspectLegacySource (%s) leaked ValidatedWALWitness after mid-read WAL mutation", name)
+				}
+			})
+		}
 	})
 }

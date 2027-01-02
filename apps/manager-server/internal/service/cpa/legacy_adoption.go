@@ -79,6 +79,36 @@ func CurrentAcceptedLegacyManagedProfile() (version, archiveSHA256, binarySHA256
 	return AcceptedLegacyManagedProfile("linux/" + runtime.GOARCH)
 }
 
+const (
+	AcceptedBundledCPADarwinAMD64BinarySHA256  = "15a44921076c7905bbb1eacfd480dc8a037190b8f88aae0f74809ffd29a01499"
+	AcceptedBundledCPADarwinARM64BinarySHA256  = "650412b585acae08fbd7d8744823a770e532e219159c28609ffa21537c90c380"
+	AcceptedBundledCPAWindowsAMD64BinarySHA256 = "d6c56c8fbe15cad61906cdb35c818e7e099d9cf6b8407ebf2ba5fd9f04869232"
+	AcceptedBundledCPAWindowsARM64BinarySHA256 = "5abfff1cc4ce51a5c9bd75cf6c89a3b4537b4dcbbc55675cc59c49a04f69b753"
+)
+
+// AcceptedBundledCPABinarySHA256 returns the pinned official CPA v8.1.29
+// executable SHA-256 digest across all six supported platforms
+// (linux/amd64, linux/arm64, darwin/amd64, darwin/arm64, windows/amd64,
+// windows/arm64), failing closed on any unsupported platform.
+func AcceptedBundledCPABinarySHA256(platform string) (string, bool) {
+	switch platform {
+	case "linux/amd64":
+		return AcceptedLegacyManagedBinarySHA256, true
+	case "linux/arm64":
+		return AcceptedLegacyManagedARM64BinarySHA256, true
+	case "darwin/amd64":
+		return AcceptedBundledCPADarwinAMD64BinarySHA256, true
+	case "darwin/arm64":
+		return AcceptedBundledCPADarwinARM64BinarySHA256, true
+	case "windows/amd64":
+		return AcceptedBundledCPAWindowsAMD64BinarySHA256, true
+	case "windows/arm64":
+		return AcceptedBundledCPAWindowsARM64BinarySHA256, true
+	default:
+		return "", false
+	}
+}
+
 // legacySectionFields classifies only the top-level keys of the legacy-shaped
 // v0 config projection into stable bounded categories. Values are ignored;
 // an unrecognized key can only contribute the fixed unknown sentinel.

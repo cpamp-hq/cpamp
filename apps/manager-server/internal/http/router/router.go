@@ -67,7 +67,7 @@ func New(appCtx *app.Context) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		if !freshrouting.RequireAuthorityAuth(w, r, freshrouting.ManagerInternalTokenFromEnv()) {
+		if !freshrouting.RequireAuthorityAuthWithControlFallback(w, r, freshrouting.IngressControlTokenRequiredFromEnv()) {
 			return
 		}
 		if r.Method != http.MethodGet {
@@ -92,6 +92,12 @@ func New(appCtx *app.Context) http.Handler {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	})
 	mux.HandleFunc("/status", middleware.WithCORS(appCtx.Config, systemHandler.Status))
+	mux.HandleFunc(middleware.DatabaseMaintenanceRunPath, middleware.WithCORS(appCtx.Config, systemHandler.RunDatabaseMaintenance))
+	mux.HandleFunc(middleware.DatabaseMaintenanceCancelPath, middleware.WithCORS(appCtx.Config, systemHandler.CancelDatabaseMaintenance))
+	mux.HandleFunc(middleware.CredentialHistoryPath, middleware.WithCORS(appCtx.Config, systemHandler.CredentialHistory))
+	mux.HandleFunc(middleware.CredentialHistoryConfirmPath, middleware.WithCORS(appCtx.Config, systemHandler.ConfirmCredentialHistory))
+	mux.HandleFunc(middleware.CredentialHistoryRevokePath, middleware.WithCORS(appCtx.Config, systemHandler.RevokeCredentialHistory))
+	mux.HandleFunc(middleware.CredentialHistoryRescanPath, middleware.WithCORS(appCtx.Config, systemHandler.RescanCredentialHistory))
 	mux.HandleFunc("/usage-service/info", middleware.WithCORS(appCtx.Config, systemHandler.Info))
 	mux.HandleFunc("/usage-service/config", middleware.WithCORS(appCtx.Config, managerConfigHandler.Handle))
 	mux.HandleFunc("/usage-service/account-processing-policy", middleware.WithCORS(appCtx.Config, automationHandler.Handle))
@@ -201,6 +207,31 @@ func rootHandler(
 		}
 		if hasManagementFamilyPrefix(r.URL.Path, "/v0/management/dashboard") {
 			middleware.WithCORS(appCtx.Config, dashboardHandler.Handle)(w, r)
+			return
+		}
+		cleanMonitoringPath := strings.TrimRight(r.URL.Path, "/")
+		if cleanMonitoringPath == "/v0/management/monitoring/analytics/cube" {
+			middleware.WithCORS(appCtx.Config, monitoringHandler.HandleAnalyticsCube)(w, r)
+			return
+		}
+		if cleanMonitoringPath == "/v0/management/monitoring/analytics/clients" {
+			middleware.WithCORS(appCtx.Config, monitoringHandler.HandleAnalyticsClients)(w, r)
+			return
+		}
+		if cleanMonitoringPath == "/v0/management/monitoring/analytics/telemetry" {
+			middleware.WithCORS(appCtx.Config, monitoringHandler.HandleAnalyticsTelemetry)(w, r)
+			return
+		}
+		if cleanMonitoringPath == "/v0/management/monitoring/analytics/wrapped/summary" {
+			middleware.WithCORS(appCtx.Config, monitoringHandler.HandleAnalyticsWrappedSummary)(w, r)
+			return
+		}
+		if cleanMonitoringPath == "/v0/management/monitoring/analytics/wrapped/highlights" {
+			middleware.WithCORS(appCtx.Config, monitoringHandler.HandleAnalyticsWrappedHighlights)(w, r)
+			return
+		}
+		if cleanMonitoringPath == "/v0/management/monitoring/analytics/wrapped/story" {
+			middleware.WithCORS(appCtx.Config, monitoringHandler.HandleAnalyticsWrappedStory)(w, r)
 			return
 		}
 		if hasManagementFamilyPrefix(r.URL.Path, "/v0/management/monitoring") {

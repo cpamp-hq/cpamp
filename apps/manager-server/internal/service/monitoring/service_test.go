@@ -18,8 +18,8 @@ import (
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/codexquota"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
-	monitoringrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagemonitoring"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageevent"
+	monitoringrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagemonitoring"
 	usageservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/usage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/usagehourly"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
@@ -70,7 +70,7 @@ func TestBuildEventsIncludesRequestMetadata(t *testing.T) {
 		EventHash:         "request-metadata",
 		ClientIP:          "192.0.2.10",
 		XForwardedFor:     "203.0.113.5, 198.51.100.8",
-		UserAgent:         "test-client/1.0",
+		UserAgent:         "codex-cli/1.0 (private device metadata)",
 		ResponseModel:     "gpt-4o-mini",
 		SessionID:         "sess-12345",
 		ParentSessionID:   "parent-sess-67890",
@@ -82,8 +82,22 @@ func TestBuildEventsIncludesRequestMetadata(t *testing.T) {
 		t.Fatalf("events response = %#v", response)
 	}
 	item := response.Items[0]
-	if item.ClientIP != "192.0.2.10" || item.XForwardedFor != "203.0.113.5, 198.51.100.8" || item.UserAgent != "test-client/1.0" {
+	if item.ClientIP != "192.0.2.10" || item.XForwardedFor != "203.0.113.5, 198.51.100.8" || item.UserAgent != "codex-cli/1.0" {
 		t.Fatalf("request metadata = client:%q forwarded:%q agent:%q", item.ClientIP, item.XForwardedFor, item.UserAgent)
+	}
+	custom := buildEvents(store.EventsPage{Items: []store.EventPageItem{
+		{UserAgent: "test-client/1.0 internal-fragment"},
+		{UserAgent: "Codex Desktop/26.803.41515 (Mac OS 26.5.2; arm64)"},
+		{UserAgent: "Bearer sk-secret-1234567890abcdef alice@example.com"},
+	}}, 3)
+	if got := custom.Items[0].UserAgent; got != "test-client/1.0" {
+		t.Fatalf("custom user agent = %q, want test-client/1.0", got)
+	}
+	if got := custom.Items[1].UserAgent; got != "Codex Desktop/26.803.41515" {
+		t.Fatalf("codex desktop user agent = %q, want Codex Desktop/26.803.41515", got)
+	}
+	if got := custom.Items[2].UserAgent; got != "other" {
+		t.Fatalf("credential-only user agent = %q, want other", got)
 	}
 	if item.ResponseModel != "gpt-4o-mini" ||
 		item.SessionID != "sess-12345" ||
@@ -5643,6 +5657,15 @@ func catchUpMonitoringArchiveDeleteReadiness(t *testing.T, ctx context.Context, 
 			}
 		}
 	}
+	for {
+		result, err := db.CatchUpUsageAnalyticsCube(ctx, 100, time.Now().UnixMilli())
+		if err != nil {
+			t.Fatalf("catch up analytics cube: %v", err)
+		}
+		if !result.Pending {
+			break
+		}
+	}
 }
 
 func catchUpMonitoringHourlyRollup(t *testing.T, ctx context.Context, db *store.Store) {
@@ -5744,4 +5767,191 @@ func testCanonicalHash(hash string) string {
 	}
 	sum := sha256.Sum256([]byte(hash))
 	return hex.EncodeToString(sum[:])
+}
+
+func TestAnalyticsClientCategoryAndFailCodeFiltersAndEventDTO(t *testing.T) {
+	ctx := context.Background()
+	db := newMonitoringTestStore(t)
+	baseMS := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC).UnixMilli()
+
+	ev1 := monitoringEvent("cc-fail-1", baseMS+1000, "gpt-4o", "a1", "s1", true, 100, 20, 0, 0, 120, nil)
+	ev1.ClientCategory = "claude-code"
+	ev1.FailCode = "rate_limit_exceeded"
+	ev1.ResponseModel = "gpt-4o-2024-08-06"
+
+	ev2 := monitoringEvent("cc-ok-2", baseMS+2000, "gpt-4o", "a1", "s1", false, 200, 40, 0, 0, 240, nil)
+	ev2.ClientCategory = "claude-code"
+	ev2.ResponseModel = "gpt-4o-2024-08-06"
+
+	ev3 := monitoringEvent("codex-fail-3", baseMS+3000, "gpt-4o", "a1", "s1", true, 300, 60, 0, 0, 360, nil)
+	ev3.ClientCategory = "codex-cli"
+	ev3.FailCode = "insufficient_quota_exceeded_tier"
+	ev3.ResponseModel = "gpt-4o-2024-11-20"
+
+	if _, err := db.UsageEvents.InsertBatch(ctx, []usage.Event{ev1, ev2, ev3}); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	// Catch up hourly aggregate and monitoring rollups/projection so any bypass of
+	// client_category or fail_code filters would immediately surface.
+	catchUpMonitoringHourlyRollup(t, ctx, db)
+	for {
+		res, err := db.CatchUpUsageMonitoringStats(ctx, 100, baseMS+10_000)
+		if err != nil {
+			t.Fatalf("CatchUpUsageMonitoringStats: %v", err)
+		}
+		if !res.Pending {
+			break
+		}
+	}
+	for {
+		res, err := db.CatchUpUsageMonitoringProjection(ctx, 100, baseMS+10_000)
+		if err != nil {
+			t.Fatalf("CatchUpUsageMonitoringProjection: %v", err)
+		}
+		if !res.Pending {
+			break
+		}
+	}
+
+	svc := New(db, true)
+	includeFailed := true
+
+	// Filter by singular client_category (case-insensitive).
+	byClient, err := svc.Analytics(ctx, Request{
+		FromMS: baseMS,
+		ToMS:   baseMS + 2*60*60*1000,
+		Filters: Filters{
+			IncludeFailed:  &includeFailed,
+			ClientCategory: "Claude-Code",
+		},
+		Include: Include{
+			Summary:    true,
+			EventsPage: &EventsPage{Limit: 10},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Analytics(client_category): %v", err)
+	}
+	if byClient.Summary == nil || byClient.Summary.TotalCalls != 2 || byClient.Summary.FailureCalls != 1 {
+		t.Fatalf("byClient summary = %#v, want TotalCalls=2 FailureCalls=1", byClient.Summary)
+	}
+	if byClient.Events == nil || len(byClient.Events.Items) != 2 || byClient.Events.TotalCount != 2 {
+		t.Fatalf("byClient events = %#v, want 2 items", byClient.Events)
+	}
+	for _, item := range byClient.Events.Items {
+		if item.ClientCategory != "claude-code" || item.ResponseModel != "gpt-4o-2024-08-06" {
+			t.Fatalf("unexpected byClient event row = %#v", item)
+		}
+	}
+
+	// Filter by singular fail_code + verify DTO fields.
+	byFailCode, err := svc.Analytics(ctx, Request{
+		FromMS: baseMS,
+		ToMS:   baseMS + 2*60*60*1000,
+		Filters: Filters{
+			IncludeFailed: &includeFailed,
+			FailCode:      "INSUFFICIENT_QUOTA_EXCEEDED_TIER",
+		},
+		Include: Include{
+			Summary:    true,
+			EventsPage: &EventsPage{Limit: 10},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Analytics(fail_code): %v", err)
+	}
+	if byFailCode.Summary == nil || byFailCode.Summary.TotalCalls != 1 || byFailCode.Summary.FailureCalls != 1 {
+		t.Fatalf("byFailCode summary = %#v, want TotalCalls=1 FailureCalls=1", byFailCode.Summary)
+	}
+	if byFailCode.Events == nil || len(byFailCode.Events.Items) != 1 || byFailCode.Events.TotalCount != 1 {
+		t.Fatalf("byFailCode events = %#v, want 1 item", byFailCode.Events)
+	}
+	row := byFailCode.Events.Items[0]
+	if row.ClientCategory != "codex-cli" || row.FailCode != "insufficient_quota_exceeded_tier" || row.ResponseModel != "gpt-4o-2024-11-20" {
+		t.Fatalf("byFailCode event row = (%q, %q, %q), want (codex-cli, insufficient_quota_exceeded_tier, gpt-4o-2024-11-20)",
+			row.ClientCategory, row.FailCode, row.ResponseModel)
+	}
+}
+
+func TestAnalyticsClientCategoryAndFailCodeFiltersUnprojectedFallback(t *testing.T) {
+	ctx := context.Background()
+	db := newMonitoringTestStore(t)
+	baseMS := time.Date(2026, 12, 21, 8, 0, 0, 0, time.UTC).UnixMilli()
+
+	ev1 := monitoringEvent("unproj-cc-fail-1", baseMS+1000, "gpt-4o", "a1", "s1", true, 100, 20, 0, 0, 120, nil)
+	ev1.ClientCategory = "claude-code"
+	ev1.FailCode = "rate_limit_exceeded"
+	ev1.ResponseModel = "gpt-4o-2024-08-06"
+
+	ev2 := monitoringEvent("unproj-cc-ok-2", baseMS+2000, "gpt-4o", "a1", "s1", false, 200, 40, 0, 0, 240, nil)
+	ev2.ClientCategory = "claude-code"
+	ev2.ResponseModel = "gpt-4o-2024-08-06"
+
+	ev3 := monitoringEvent("unproj-codex-fail-3", baseMS+3000, "gpt-4o", "a1", "s1", true, 300, 60, 0, 0, 360, nil)
+	ev3.ClientCategory = "codex-cli"
+	ev3.FailCode = "insufficient_quota_exceeded_tier"
+	ev3.ResponseModel = "gpt-4o-2024-11-20"
+
+	if _, err := db.UsageEvents.InsertBatch(ctx, []usage.Event{ev1, ev2, ev3}); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	// Intentionally skip CatchUpUsageMonitoringProjection so Analytics exercises
+	// the unprojected usage_events fallback path.
+	svc := New(db, false)
+	includeFailed := true
+
+	byClient, err := svc.Analytics(ctx, Request{
+		FromMS: baseMS,
+		ToMS:   baseMS + 2*60*60*1000,
+		Filters: Filters{
+			IncludeFailed:  &includeFailed,
+			ClientCategory: "claude-code",
+		},
+		Include: Include{
+			Summary:    true,
+			Heatmap:    true,
+			EventsPage: &EventsPage{Limit: 10},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Analytics(unprojected client_category): %v", err)
+	}
+	if byClient.Summary == nil || byClient.Summary.TotalCalls != 2 || byClient.Summary.FailureCalls != 1 {
+		t.Fatalf("unprojected byClient summary = %#v, want TotalCalls=2 FailureCalls=1", byClient.Summary)
+	}
+	if byClient.Events == nil || len(byClient.Events.Items) != 2 || byClient.Events.TotalCount != 2 {
+		t.Fatalf("unprojected byClient events = %#v, want 2 items", byClient.Events)
+	}
+	if byClient.FirstStoredMS == nil || *byClient.FirstStoredMS != baseMS+1000 {
+		t.Fatalf("first_stored_ms with heatmap = %v, want %d", byClient.FirstStoredMS, baseMS+1000)
+	}
+
+	// Also verify wildcard search_query containing '_' forces the unprojected usage_events
+	// path even when combined with fail_code and client_category filters.
+	byFailCode, err := svc.Analytics(ctx, Request{
+		FromMS:      baseMS,
+		ToMS:        baseMS + 2*60*60*1000,
+		SearchQuery: "gpt_4o",
+		Filters: Filters{
+			IncludeFailed:  &includeFailed,
+			ClientCategory: "codex-cli",
+			FailCode:       "insufficient_quota_exceeded_tier",
+		},
+		Include: Include{
+			Summary:    true,
+			EventsPage: &EventsPage{Limit: 10},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Analytics(unprojected fail_code): %v", err)
+	}
+	if byFailCode.Summary == nil || byFailCode.Summary.TotalCalls != 1 || byFailCode.Summary.FailureCalls != 1 {
+		t.Fatalf("unprojected byFailCode summary = %#v, want TotalCalls=1 FailureCalls=1", byFailCode.Summary)
+	}
+	if byFailCode.Events == nil || len(byFailCode.Events.Items) != 1 || byFailCode.Events.TotalCount != 1 {
+		t.Fatalf("unprojected byFailCode events = %#v, want 1 item", byFailCode.Events)
+	}
+	if byFailCode.FirstStoredMS != nil {
+		t.Fatalf("first_stored_ms without heatmap = %v, want nil", byFailCode.FirstStoredMS)
+	}
 }

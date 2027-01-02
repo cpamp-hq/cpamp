@@ -337,7 +337,7 @@ func snapshotWithoutDerived(snapshot map[string][]map[string]any) map[string][]m
 				if table == "usage_events" && derived[column] {
 					continue
 				}
-				if table == "account_quota_snapshots" && column == "window_label" && value == nil {
+				if table == "account_quota_snapshots" && (column == "window_label" || column == "description") && value == nil {
 					continue
 				}
 				copy[table][i][column] = value
@@ -373,7 +373,7 @@ func TestSnapshotWithoutDerivedIgnoresAdditiveNilWindowLabel(t *testing.T) {
 	}
 	afterMigrated := map[string][]map[string]any{
 		"account_quota_snapshots": {
-			{"id": int64(1), "provider": "codex", "plan_type": "plus", "window_label": nil},
+			{"id": int64(1), "provider": "codex", "plan_type": "plus", "window_label": nil, "description": nil},
 		},
 		"usage_events": {
 			{"id": int64(1), "model": "gpt-5", "cache_input_mode": "derived"},
@@ -394,6 +394,20 @@ func TestSnapshotWithoutDerivedIgnoresAdditiveNilWindowLabel(t *testing.T) {
 		}
 		if ret01SnapshotDigest(before) == ret01SnapshotDigest(mutated) {
 			t.Fatalf("non-nil window_label %q must change authoritative digest", mutatedValue)
+		}
+	}
+
+	for _, mutatedValue := range []any{"", "745 / 838 积分"} {
+		mutated := map[string][]map[string]any{
+			"account_quota_snapshots": {
+				{"id": int64(1), "provider": "codex", "plan_type": "plus", "description": mutatedValue},
+			},
+			"usage_events": {
+				{"id": int64(1), "model": "gpt-5"},
+			},
+		}
+		if ret01SnapshotDigest(before) == ret01SnapshotDigest(mutated) {
+			t.Fatalf("non-nil description %q must change authoritative digest", mutatedValue)
 		}
 	}
 }

@@ -53,7 +53,9 @@ type Config struct {
 	RuntimeTokenFile                   string
 	RuntimeDataDir                     string
 	RuntimeJournalPath                 string
+	DeploymentProfile                  string
 	PublicOrigin                       string
+	BackfillReaderSocket               string
 	CollectorMode                      string
 	Queue                              string
 	PopSide                            string
@@ -211,7 +213,7 @@ func LoadWithOptions(options LoadOptions) (Config, error) {
 		HTTPAddr:                     env("HTTP_ADDR", stringFallback(cfgFile.HTTPAddr, "0.0.0.0:18317")),
 		DataDir:                      dataDir,
 		DBPath:                       dbPath,
-		CPAUpstreamURL:               env("CPA_UPSTREAM_URL", cfgFile.CPAUpstreamURL),
+		CPAUpstreamURL:               envWithFallback("CPA_UPSTREAM_URL", "CPAMP_GATEWAY_URL", cfgFile.CPAUpstreamURL),
 		ManagementKey:                readSecret("CPA_MANAGEMENT_KEY", "CPA_MANAGEMENT_KEY_FILE", managementKeyFile),
 		AdminKey:                     readSecretWithFallback("CPAMP_ADMIN_KEY", "CPA_MANAGER_ADMIN_KEY", "CPAMP_ADMIN_KEY_FILE", "CPA_MANAGER_ADMIN_KEY_FILE", adminKeyFile),
 		AdminAuthorityConfigured:     adminAuthorityConfigured,
@@ -222,7 +224,9 @@ func LoadWithOptions(options LoadOptions) (Config, error) {
 		RuntimeTokenFile:             strings.TrimSpace(os.Getenv("CPAMP_RUNTIME_TOKEN_FILE")),
 		RuntimeDataDir:               resolveRuntimeEnvPath(os.Getenv("CPAMP_RUNTIME_DATA_DIR")),
 		RuntimeJournalPath:           resolveRuntimeEnvPath(os.Getenv("CPAMP_RUNTIME_JOURNAL_PATH")),
+		DeploymentProfile:            strings.TrimSpace(os.Getenv("CPAMP_DEPLOYMENT_PROFILE")),
 		PublicOrigin:                 strings.TrimSpace(os.Getenv("CPAMP_PUBLIC_ORIGIN")),
+		BackfillReaderSocket:         strings.TrimSpace(os.Getenv("CPAMP_BACKFILL_READER_SOCKET")),
 		CollectorMode:                normalizeCollectorMode(env("USAGE_COLLECTOR_MODE", stringFallback(cfgFile.CollectorMode, "auto"))),
 		Queue:                        env("USAGE_RESP_QUEUE", stringFallback(cfgFile.Queue, "usage")),
 		PopSide:                      env("USAGE_RESP_POP_SIDE", stringFallback(cfgFile.PopSide, "right")),
@@ -269,53 +273,72 @@ func LoadWithOptions(options LoadOptions) (Config, error) {
 	}, nil
 }
 
+// DeploymentProfileLinuxUserExternal marks an explicitly configured Linux
+// user-mode External-only deployment (Manager + Ingress without Runtime
+// Supervisor or managed CPA lifecycle).
+const DeploymentProfileLinuxUserExternal = "linux-user-external"
+
+// IsLinuxUserExternal reports whether this Manager process is explicitly
+// constrained to the Linux user-mode External-only deployment profile.
+func (c Config) IsLinuxUserExternal() bool {
+	return strings.EqualFold(strings.TrimSpace(c.DeploymentProfile), DeploymentProfileLinuxUserExternal)
+}
+
 // EmbeddedRuntimeConfigured reports only whether the private deployment
 // transport is wired. It does not read the token file or infer product desired
 // state from Runtime availability.
 func (c Config) EmbeddedRuntimeConfigured() bool {
+	if c.IsLinuxUserExternal() {
+		return false
+	}
 	return strings.TrimSpace(c.RuntimeURL) != "" && strings.TrimSpace(c.RuntimeTokenFile) != ""
 }
 
-// TrustedSupervisorRoots returns the canonical POSIX Supervisor root directory
-// (or directories, for container deployments rooted at /data) owned by this
-// Manager instance. Priority matches Runtime Supervisor and the native
+// TrustedSupervisorRoots returns the canonical Supervisor root directory
+// (or directories, for POSIX container deployments rooted at /data) owned by
+// this Manager instance. Priority matches Runtime Supervisor and the native
 // launcher: explicit CPAMP_RUNTIME_JOURNAL_PATH, then CPAMP_RUNTIME_DATA_DIR,
-// then DataDir. Windows hosts never run a POSIX Embedded Runtime Supervisor and
-// always fail closed with an empty slice.
+// then DataDir. Windows hosts admit only canonical local drive-letter paths
+// (normalized as <DRIVE>:/...) and fail closed on empty, POSIX, UNC, device,
+// or bare drive-root paths.
 func (c Config) TrustedSupervisorRoots() []string {
-	if runtime.GOOS == "windows" {
-		return []string{}
-	}
+	return c.trustedSupervisorRootsForOS(runtime.GOOS)
+}
+
+func (c Config) trustedSupervisorRootsForOS(goos string) []string {
 	if strings.TrimSpace(c.RuntimeJournalPath) != "" {
-		journal := cleanCanonicalPath(c.RuntimeJournalPath)
+		journal := cleanCanonicalPathForOS(c.RuntimeJournalPath, goos)
 		if journal == "" {
 			return []string{}
 		}
-		supervisorRoot := path.Dir(journal)
-		if supervisorRoot == "/" || supervisorRoot == "." {
+		supervisorRoot := canonicalParentPath(journal)
+		if supervisorRoot == "" {
 			return []string{}
 		}
 		return []string{supervisorRoot}
 	}
 	if strings.TrimSpace(c.RuntimeDataDir) != "" {
-		runtimeRoot := cleanCanonicalPath(c.RuntimeDataDir)
+		runtimeRoot := cleanCanonicalPathForOS(c.RuntimeDataDir, goos)
 		if runtimeRoot == "" {
 			return []string{}
 		}
-		return []string{path.Join(runtimeRoot, "supervisor")}
+		return []string{canonicalJoinPath(runtimeRoot, "supervisor")}
 	}
 	rawDataDir := strings.TrimSpace(c.DataDir)
 	if rawDataDir == "" {
+		if goos == "windows" {
+			return []string{}
+		}
 		rawDataDir = "/data"
 	}
-	dataDir := cleanCanonicalPath(rawDataDir)
+	dataDir := cleanCanonicalPathForOS(rawDataDir, goos)
 	if dataDir == "" {
 		return []string{}
 	}
-	if dataDir == "/data" {
+	if goos != "windows" && dataDir == "/data" {
 		return []string{"/data/runtime/supervisor", "/runtime/supervisor"}
 	}
-	return []string{path.Join(dataDir, "runtime", "supervisor")}
+	return []string{canonicalJoinPath(dataDir, "runtime", "supervisor")}
 }
 
 func resolveRuntimeEnvPath(raw string) string {
@@ -333,11 +356,50 @@ func resolveRuntimeEnvPath(raw string) string {
 }
 
 func cleanCanonicalPath(raw string) string {
+	return cleanCanonicalPathForOS(raw, runtime.GOOS)
+}
+
+func cleanCanonicalPathForOS(raw, goos string) string {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || filepath.VolumeName(trimmed) != "" {
+	if trimmed == "" || strings.ContainsRune(trimmed, 0) {
+		return ""
+	}
+	if goos == "windows" {
+		// Reject POSIX absolute, UNC (\\server\share), and device (\\?\, \\.\) paths.
+		if strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) {
+			return ""
+		}
+		if !hasWindowsDrivePrefix(trimmed) {
+			// Reject drive-relative paths such as "C:foo" or anything containing ':'.
+			if strings.ContainsRune(trimmed, ':') || runtime.GOOS != "windows" {
+				return ""
+			}
+			abs, err := filepath.Abs(trimmed)
+			if err != nil {
+				return ""
+			}
+			trimmed = abs
+		}
+		if !hasWindowsDrivePrefix(trimmed) {
+			return ""
+		}
+		if strings.ContainsRune(trimmed[2:], ':') {
+			return ""
+		}
+		rest := strings.ReplaceAll(trimmed[2:], `\`, "/")
+		cleanedRest := path.Clean(rest)
+		if !strings.HasPrefix(cleanedRest, "/") || cleanedRest == "/" || cleanedRest == "." {
+			return ""
+		}
+		return strings.ToUpper(trimmed[:1]) + ":" + cleanedRest
+	}
+	if filepath.VolumeName(trimmed) != "" || hasWindowsDrivePrefix(trimmed) {
 		return ""
 	}
 	if !filepath.IsAbs(trimmed) {
+		if runtime.GOOS == "windows" {
+			return ""
+		}
 		abs, err := filepath.Abs(trimmed)
 		if err != nil {
 			return ""
@@ -353,6 +415,39 @@ func cleanCanonicalPath(raw string) string {
 		return ""
 	}
 	return cleaned
+}
+
+func hasWindowsDrivePrefix(value string) bool {
+	if len(value) < 3 {
+		return false
+	}
+	c := value[0]
+	isLetter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+	return isLetter && value[1] == ':' && (value[2] == '\\' || value[2] == '/')
+}
+
+func canonicalParentPath(canonical string) string {
+	if hasWindowsDrivePrefix(canonical) {
+		parent := path.Dir(canonical[2:])
+		if !strings.HasPrefix(parent, "/") || parent == "/" || parent == "." {
+			return ""
+		}
+		return canonical[:2] + parent
+	}
+	parent := path.Dir(canonical)
+	if parent == "/" || parent == "." {
+		return ""
+	}
+	return parent
+}
+
+func canonicalJoinPath(base string, elems ...string) string {
+	if hasWindowsDrivePrefix(base) {
+		parts := append([]string{base[2:]}, elems...)
+		return base[:2] + path.Join(parts...)
+	}
+	parts := append([]string{base}, elems...)
+	return path.Join(parts...)
 }
 
 func loadFileConfig(options LoadOptions) (fileConfig, string, error) {

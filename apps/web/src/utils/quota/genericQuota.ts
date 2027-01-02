@@ -45,6 +45,35 @@ const readTrimmedString = (value: unknown): string => {
   return value.trim();
 };
 
+export const MAX_QUOTA_DESCRIPTION_LENGTH = 256;
+
+export const sanitizeQuotaDescription = (value: unknown): string | undefined => {
+  if (typeof value !== 'string') return undefined;
+  let result = '';
+  let count = 0;
+  for (const ch of value) {
+    const code = ch.codePointAt(0) ?? 0;
+    let normalized = ch;
+    if (code === 0x09 || code === 0x0a || code === 0x0d) {
+      normalized = ' ';
+    } else if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+      continue;
+    } else if (code >= 0xd800 && code <= 0xdfff) {
+      normalized = '\uFFFD';
+    }
+    if (count === 0 && normalized.trim() === '') {
+      continue;
+    }
+    if (count >= MAX_QUOTA_DESCRIPTION_LENGTH) {
+      break;
+    }
+    result += normalized;
+    count += 1;
+  }
+  const trimmed = result.trim();
+  return trimmed || undefined;
+};
+
 const readFiniteNumber = (value: unknown): number | null => {
   if (typeof value === 'number') {
     return Number.isFinite(value) ? value : null;

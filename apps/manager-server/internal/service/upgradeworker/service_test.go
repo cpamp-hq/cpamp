@@ -103,33 +103,10 @@ func newLegacySourceAndCopiedTarget(t *testing.T, withParityGap bool) (sourceRoo
 		_ = db.Close()
 		t.Fatalf("disable foreign keys: %v", err)
 	}
-	for _, pattern := range []string{`gateway\_%`, `fresh\_%`, `upgrade\_%`, `governance\_%`, `usage\_coverage\_incomplete\_days`} {
-		rows, err := conn.QueryContext(context.Background(),
-			`select name from sqlite_master where type = 'table' and name like ? escape '\'`, pattern)
-		if err != nil {
-			_ = conn.Close()
-			_ = db.Close()
-			t.Fatalf("query v2 tables: %v", err)
-		}
-		var names []string
-		for rows.Next() {
-			var name string
-			if err := rows.Scan(&name); err != nil {
-				_ = rows.Close()
-				_ = conn.Close()
-				_ = db.Close()
-				t.Fatalf("scan table: %v", err)
-			}
-			names = append(names, name)
-		}
-		_ = rows.Close()
-		for _, name := range names {
-			if _, err := conn.ExecContext(context.Background(), `drop table `+name); err != nil {
-				_ = conn.Close()
-				_ = db.Close()
-				t.Fatalf("drop table %s: %v", name, err)
-			}
-		}
+	if err := stripV2SchemaForLegacyFixture(context.Background(), conn); err != nil {
+		_ = conn.Close()
+		_ = db.Close()
+		t.Fatalf("strip v2-only fixture schema: %v", err)
 	}
 	if _, err := conn.ExecContext(context.Background(), `pragma user_version = 0`); err != nil {
 		_ = conn.Close()
@@ -169,6 +146,60 @@ func newLegacySourceAndCopiedTarget(t *testing.T, withParityGap bool) (sourceRoo
 		t.Fatalf("copy in target: %v", err)
 	}
 	return sourceRoot, targetRoot, bundleDir
+}
+
+func stripV2SchemaForLegacyFixture(ctx context.Context, conn *sql.Conn) error {
+	// These v2 triggers belong to the shared usage_events table and outlive
+	// dropping the v2-only tables referenced by their bodies.
+	for _, event := range []string{"insert", "update", "delete"} {
+		if _, err := conn.ExecContext(ctx, `drop trigger if exists cred_history_usage_`+event); err != nil {
+			return fmt.Errorf("drop history %s trigger: %w", event, err)
+		}
+	}
+	for _, pattern := range []string{
+		`gateway\_%`,
+		`fresh\_%`,
+		`upgrade\_%`,
+		`governance\_%`,
+		`usage\_coverage\_incomplete\_days`,
+		`usage\_analytics\_cube\_state`,
+		`usage\_analytics\_hourly\_cube\_v1`,
+	} {
+		rows, err := conn.QueryContext(ctx,
+			`select name from sqlite_master where type = 'table' and name like ? escape '\'`, pattern)
+		if err != nil {
+			return fmt.Errorf("query v2 tables (%s): %w", pattern, err)
+		}
+		var names []string
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("scan table: %w", err)
+			}
+			names = append(names, name)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("close table list: %w", err)
+		}
+		for _, name := range names {
+			if _, err := conn.ExecContext(ctx, `drop table `+name); err != nil {
+				return fmt.Errorf("drop table %s: %w", name, err)
+			}
+		}
+	}
+	for _, stmt := range []string{
+		`alter table usage_events drop column client_category`,
+		`alter table usage_events drop column fail_code`,
+		`alter table usage_monitoring_event_projection_v1 drop column client_category`,
+		`alter table usage_monitoring_event_projection_v1 drop column fail_code`,
+		`alter table usage_monitoring_event_projection_v1 drop column response_model`,
+	} {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("%s: %w", stmt, err)
+		}
+	}
+	return nil
 }
 
 func newShortSocketPath(t *testing.T) string {
@@ -1794,33 +1825,10 @@ func TestWorkerReconcileTruncated400PendingDaysSucceedsWithAcknowledgeAllMismatc
 		_ = srcDB.Close()
 		t.Fatalf("disable foreign keys: %v", err)
 	}
-	for _, pattern := range []string{`gateway\_%`, `fresh\_%`, `upgrade\_%`, `governance\_%`, `usage\_coverage\_incomplete\_days`} {
-		rows, err := conn.QueryContext(ctx,
-			`select name from sqlite_master where type = 'table' and name like ? escape '\'`, pattern)
-		if err != nil {
-			_ = conn.Close()
-			_ = srcDB.Close()
-			t.Fatalf("query v2 tables: %v", err)
-		}
-		var names []string
-		for rows.Next() {
-			var name string
-			if err := rows.Scan(&name); err != nil {
-				_ = rows.Close()
-				_ = conn.Close()
-				_ = srcDB.Close()
-				t.Fatalf("scan table: %v", err)
-			}
-			names = append(names, name)
-		}
-		_ = rows.Close()
-		for _, name := range names {
-			if _, err := conn.ExecContext(ctx, `drop table `+name); err != nil {
-				_ = conn.Close()
-				_ = srcDB.Close()
-				t.Fatalf("drop table %s: %v", name, err)
-			}
-		}
+	if err := stripV2SchemaForLegacyFixture(ctx, conn); err != nil {
+		_ = conn.Close()
+		_ = srcDB.Close()
+		t.Fatalf("strip v2-only fixture schema: %v", err)
 	}
 	if _, err := conn.ExecContext(ctx, `pragma user_version = 0`); err != nil {
 		_ = conn.Close()
@@ -5031,5 +5039,165 @@ func TestPreflightBlockedErrorRuneSafeTruncationAndCompleteRootScrubbing(t *test
 	}
 	if !strings.Contains(detail2, "<path>") {
 		t.Fatalf("expected scrubbed <path> placeholder in detail2: %q", detail2)
+	}
+}
+
+func TestUpgradeWorkerSupportsDeferredThinBackupTarget(t *testing.T) {
+	rawSource := t.TempDir()
+	sourceRoot, err := filepath.EvalSymlinks(rawSource)
+	if err != nil {
+		t.Fatalf("eval source: %v", err)
+	}
+	rawTarget := t.TempDir()
+	targetRoot, err := filepath.EvalSymlinks(rawTarget)
+	if err != nil {
+		t.Fatalf("eval target: %v", err)
+	}
+	rawBundle := t.TempDir()
+	bundleDir, err := filepath.EvalSymlinks(rawBundle)
+	if err != nil {
+		t.Fatalf("eval bundle: %v", err)
+	}
+	bundleDir = filepath.Join(bundleDir, "bundle")
+
+	dbPath := upgradeservice.SourceDatabasePath(sourceRoot)
+	db, err := sqliterepo.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open source db: %v", err)
+	}
+	coldTS := time.Date(2026, time.March, 1, 10, 0, 0, 0, time.UTC)
+	hotTS := time.Date(2026, time.March, 20, 12, 0, 0, 0, time.UTC)
+	for _, ev := range []struct {
+		hash string
+		ts   time.Time
+	}{
+		{"worker-cold-1", coldTS},
+		{"worker-hot-1", hotTS},
+	} {
+		if _, err := db.Exec(`insert into usage_events (event_hash, timestamp_ms, timestamp, model, requested_model, total_tokens, created_at_ms)
+			values (?, ?, ?, 'gpt-5', 'gpt-5', 100, ?)`,
+			ev.hash, ev.ts.UnixMilli(), ev.ts.Format(time.RFC3339), ev.ts.UnixMilli()); err != nil {
+			_ = db.Close()
+			t.Fatalf("seed event: %v", err)
+		}
+	}
+	cred, err := security.NewAdminCredential(testInheritedAdminKey, "legacy")
+	if err != nil {
+		_ = db.Close()
+		t.Fatalf("create admin credential: %v", err)
+	}
+	if err := setting.New(db).SaveAdminCredential(context.Background(), cred); err != nil {
+		_ = db.Close()
+		t.Fatalf("save admin key: %v", err)
+	}
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		_ = db.Close()
+		t.Fatalf("source conn: %v", err)
+	}
+	_, _ = conn.ExecContext(context.Background(), `pragma foreign_keys = off`)
+	if err := stripV2SchemaForLegacyFixture(context.Background(), conn); err != nil {
+		_ = conn.Close()
+		_ = db.Close()
+		t.Fatalf("strip v2-only fixture schema: %v", err)
+	}
+	_, _ = conn.ExecContext(context.Background(), `pragma wal_checkpoint(truncate)`)
+	_ = conn.Close()
+	if err := db.Close(); err != nil {
+		t.Fatalf("close source db: %v", err)
+	}
+	if _, _, err := security.LoadOrCreateDataKey("", filepath.Join(sourceRoot, "data.key")); err != nil {
+		t.Fatalf("create source data key: %v", err)
+	}
+	if err := os.WriteFile(dbPath+".manager.lock", nil, 0o600); err != nil {
+		t.Fatalf("write lock file: %v", err)
+	}
+
+	sourceLock, err := processlock.AcquireExistingReadOnly(dbPath)
+	if err != nil {
+		t.Fatalf("acquire source lock: %v", err)
+	}
+	if _, err := upgradeservice.CopyIn(context.Background(), upgradeservice.Options{
+		LegacyRoot:  sourceRoot,
+		TargetRoot:  targetRoot,
+		BundleDir:   bundleDir,
+		HistoryMode: model.UpgradeHistoryModeDeferred,
+		Lock:        sourceLock,
+	}); err != nil {
+		_ = sourceLock.Close()
+		t.Fatalf("deferred CopyIn failed: %v", err)
+	}
+	_ = sourceLock.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := config.Config{
+		DBPath:      upgradeservice.TargetDatabasePath(targetRoot),
+		DataKeyPath: filepath.Join(targetRoot, "data.key"),
+	}
+	svc, err := upgradeworker.New(ctx, upgradeworker.Options{
+		Config:          cfg,
+		SourceRoot:      sourceRoot,
+		TargetRoot:      targetRoot,
+		BundleDir:       bundleDir,
+		PublicOrigin:    testPublicOrigin,
+		RepairOwnership: func(string) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("upgradeworker.New on deferred target failed: %v", err)
+	}
+	svc.SetHandler(&upgradewizard.Handler{
+		LegacyRoot:           func() string { return sourceRoot },
+		Database:             func() string { return cfg.DBPath },
+		DataKey:              func() string { return cfg.DataKeyPath },
+		PublicOrigin:         testPublicOrigin,
+		Authenticate:         svc.Authenticate,
+		Execution:            svc.Execution,
+		ReconciliationDays:   svc.ReconciliationDays,
+		ReconciliationState:  svc.ReconciliationState,
+		PreserveManagerStore: true,
+	})
+
+	socketPath := newShortSocketPath(t)
+	serveWorkerOverUnixSocket(t, ctx, socketPath, svc)
+	client := upgradeworker.NewClient(socketPath, testPublicOrigin)
+	publicWizard := &upgradewizard.Handler{
+		Worker:               client,
+		PublicOrigin:         testPublicOrigin,
+		Database:             func() string { return cfg.DBPath },
+		DataKey:              func() string { return cfg.DataKeyPath },
+		PreserveManagerStore: true,
+	}
+
+	// Trigger reconcile through the worker HTTP handler to prove deferred preflight + thin backup + reconcile work end to end.
+	req := httptest.NewRequest(http.MethodPost, testPublicOrigin+"/.well-known/cpamp-bootstrap/api/v1/installation/upgrade/execute", strings.NewReader(`{"action":"reconcile"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+testInheritedAdminKey)
+	req.Header.Set("Origin", testPublicOrigin)
+	rec := httptest.NewRecorder()
+	publicWizard.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("worker deferred reconcile start = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	execState := waitUntilIdle(t, svc)
+	if execState.Code != "" || execState.Action != "reconcile" {
+		t.Fatalf("after deferred worker reconcile: %+v", execState)
+	}
+	statusReq := httptest.NewRequest(http.MethodGet, testPublicOrigin+"/.well-known/cpamp-bootstrap/api/v1/installation/upgrade/status", nil)
+	statusReq.Header.Set("Authorization", "Bearer "+testInheritedAdminKey)
+	statusReq.Header.Set("Origin", testPublicOrigin)
+	statusRec := httptest.NewRecorder()
+	publicWizard.ServeHTTP(statusRec, statusReq)
+	if statusRec.Code != http.StatusOK {
+		t.Fatalf("status after deferred reconcile = %d, body=%s", statusRec.Code, statusRec.Body.String())
+	}
+	var statusDoc struct {
+		Stage string `json:"stage"`
+	}
+	if err := json.Unmarshal(statusRec.Body.Bytes(), &statusDoc); err != nil {
+		t.Fatalf("decode status: %v", err)
+	}
+	if statusDoc.Stage != "reconcile" {
+		t.Fatalf("status stage = %q, want reconcile (body=%s)", statusDoc.Stage, statusRec.Body.String())
 	}
 }

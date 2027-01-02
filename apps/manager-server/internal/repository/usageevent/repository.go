@@ -26,6 +26,7 @@ type Repository interface {
 	ModelUsageSummary(ctx context.Context, limit int) (model.ModelUsageSummary, error)
 	BackfillResponseMetadata(ctx context.Context, batchLimit int) (int, error)
 	ResponseMetadataBackfillPending(ctx context.Context) (bool, error)
+	BackfillClassification(ctx context.Context, batchLimit int) (ClassificationBackfillResult, error)
 	Count(ctx context.Context) (int64, error)
 	ExportJSONL(ctx context.Context) ([]byte, error)
 	WriteCompatibleUsage(ctx context.Context, writer io.Writer, limit int) error
@@ -63,6 +64,7 @@ type Repository interface {
 	EventsPageWithFilter(ctx context.Context, filter AnalyticsFilter, beforeMS int64, beforeID int64, limit int) (EventsPage, error)
 	EventsCountWithFilter(ctx context.Context, filter AnalyticsFilter) (int64, error)
 	LatestHeaderSnapshots(ctx context.Context, sinceMS int64, limit int) ([]HeaderSnapshot, error)
+	LatestHeaderSnapshotsForScopes(ctx context.Context, fromMS int64, scopes CredentialScopeFilter) ([]HeaderSnapshot, error)
 	ActiveDaysWithFilter(ctx context.Context, filter AnalyticsFilter, location *time.Location) (int64, error)
 	ZeroTokenModelsWithFilter(ctx context.Context, filter AnalyticsFilter) ([]string, error)
 }
@@ -293,9 +295,13 @@ func (r *repository) prepareUsageEvent(rawEvent model.UsageEvent) (preparedUsage
 			}
 		}
 		if recomputeDerivedTotal {
-			event.TotalTokens = accounting.TotalInputTokens + max(event.OutputTokens, int64(0))
-			if usage.ReasoningTokensSeparateFromOutput(accountingContext) {
-				event.TotalTokens += max(event.ReasoningTokens, int64(0))
+			if event.TotalTokens <= 0 && rawHints.HasExplicitTotal && rawHints.ExplicitTotal > 0 {
+				event.TotalTokens = rawHints.ExplicitTotal
+			} else {
+				event.TotalTokens = accounting.TotalInputTokens + max(event.OutputTokens, int64(0))
+				if usage.ReasoningTokensSeparateFromOutput(accountingContext) {
+					event.TotalTokens += max(event.ReasoningTokens, int64(0))
+				}
 			}
 		}
 		if event.RequestServiceTier == "" {
@@ -481,8 +487,9 @@ func (r *repository) InsertBatch(ctx context.Context, events []model.UsageEvent)
 		response_metadata_json, header_quota_recover_at_ms, header_quota_used_percent, header_quota_plan_type, header_error_kind, header_error_code, header_trace_id,
 		fail_body, raw_json,
 		response_model, session_id, parent_session_id, access_token_sha256, generate, stream,
+		fail_code, client_category,
 		created_at_ms
-		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return model.InsertResult{}, err
 	}
@@ -573,6 +580,8 @@ func (r *repository) InsertBatch(ctx context.Context, events []model.UsageEvent)
 			nullString(ev.AccessTokenSHA256),
 			nullBool(ev.Generate),
 			nullBool(ev.Stream),
+			nullString(ev.FailCode),
+			nullString(ev.ClientCategory),
 			ev.CreatedAtMS,
 		)
 		if err != nil {
@@ -634,6 +643,7 @@ func (r *repository) ListRecent(ctx context.Context, limit int) ([]model.UsageEv
 		coalesce(response_metadata_json, ''), header_quota_recover_at_ms, header_quota_used_percent, coalesce(header_quota_plan_type, ''), coalesce(header_error_kind, ''), coalesce(header_error_code, ''), coalesce(header_trace_id, ''),
 		coalesce(response_model, ''), coalesce(session_id, ''), coalesce(parent_session_id, ''), coalesce(access_token_sha256, ''),
 		generate, stream,
+		coalesce(fail_code, ''), coalesce(client_category, ''),
 		coalesce(raw_json, ''), created_at_ms
 		from usage_events
 		order by timestamp_ms desc, id desc
@@ -649,6 +659,7 @@ func (r *repository) ListRecent(ctx context.Context, limit int) ([]model.UsageEv
 		var requestID, provider, executorType, endpoint, method, path, clientIP, xForwardedFor, userAgent, authType, authIndex, source, sourceHash, apiKeyHash, accountSnapshot, authLabelSnapshot, authFileSnapshot, authProviderSnapshot, authAccountIDSnapshot, authProjectIDSnapshot, requestedModel, resolvedModel, reasoningEffort, serviceTier, requestServiceTier, responseServiceTier, cacheInputMode, failSummary sql.NullString
 		var responseMetadataJSON, quotaPlanType, errorKind, errorCode, traceID, rawJSON string
 		var responseModel, sessionID, parentSessionID, accessTokenSHA256 sql.NullString
+		var failCode, clientCategory sql.NullString
 		var generateVal, streamVal sql.NullInt64
 		var authSnapshotAt sql.NullInt64
 		var latency, ttft sql.NullInt64
@@ -720,6 +731,8 @@ func (r *repository) ListRecent(ctx context.Context, limit int) ([]model.UsageEv
 			&accessTokenSHA256,
 			&generateVal,
 			&streamVal,
+			&failCode,
+			&clientCategory,
 			&rawJSON,
 			&event.CreatedAtMS,
 		); err != nil {
@@ -760,6 +773,8 @@ func (r *repository) ListRecent(ctx context.Context, limit int) ([]model.UsageEv
 			v := streamVal.Int64 != 0
 			event.Stream = &v
 		}
+		event.FailCode = failCode.String
+		event.ClientCategory = clientCategory.String
 		event.ReasoningEffort = reasoningEffort.String
 		event.ServiceTier = serviceTier.String
 		event.RequestServiceTier = requestServiceTier.String

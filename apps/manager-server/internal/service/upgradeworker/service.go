@@ -161,9 +161,10 @@ type Service struct {
 	instanceHMAC              [32]byte
 	recordedSourceFingerprint string
 	operationRevision         string
+	historyMode               model.UpgradeHistoryMode
 
-	mu        sync.Mutex
-	execution Execution
+	mu              sync.Mutex
+	execution       Execution
 	executionDetail string
 	// mutation serializes every write, including routing and artifact mutations.
 	mutation                    sync.Mutex
@@ -377,20 +378,27 @@ func New(ctx context.Context, options Options) (*Service, error) {
 	// read-only target snapshot before touching ownership. A Fresh or partial
 	// target must never be mutated by starting this service.
 	var (
-		op         model.UpgradeOperation
-		opFound    bool
-		credential model.AdminCredential
-		credFound  bool
-		credErr    error
+		op            model.UpgradeOperation
+		opFound       bool
+		backfillFound bool
+		credential    model.AdminCredential
+		credFound     bool
+		credErr       error
 	)
 	if err := upgrade.WithSnapshotRetry(ctx, upgrade.OpenSnapshot, dbPath, "", func(snapshot *upgrade.Snapshot) error {
 		credFound = false
 		credErr = nil
+		backfillFound = false
 		credential = model.AdminCredential{}
 		var readErr error
 		op, opFound, readErr = upgrade.ReadRecordFrom(ctx, snapshot.DB())
 		if readErr != nil {
 			return readErr
+		}
+		if _, hasBF, bfErr := upgrade.ReadBackfillFrom(ctx, snapshot.DB()); bfErr != nil {
+			return bfErr
+		} else {
+			backfillFound = hasBF
 		}
 		if opFound && ValidPreparedOperation(op) {
 			credential, credFound, credErr = setting.New(snapshot.DB()).LoadAdminCredential(ctx)
@@ -398,6 +406,10 @@ func New(ctx context.Context, options Options) (*Service, error) {
 		return nil
 	}); err != nil {
 		return nil, err
+	}
+	historyMode := model.UpgradeHistoryModeFull
+	if backfillFound {
+		historyMode = model.UpgradeHistoryModeDeferred
 	}
 	if !opFound {
 		return nil, errors.New("upgrade_operation_missing")
@@ -451,33 +463,37 @@ func New(ctx context.Context, options Options) (*Service, error) {
 	var initialHasParityGaps bool
 	if len(op.PendingReconcileDays) > 0 {
 		initialDays = normalizeDays(op.PendingReconcileDays)
-		if report, preErr := upgrade.Preflight(ctx, upgrade.Options{
-			LegacyRoot:           options.SourceRoot,
-			CPADir:               options.cpaDir(),
-			TargetDir:            options.TargetRoot,
-			BundleDir:            options.bundleDir(),
-			ReconcileTargetReady: true,
-		}); preErr == nil && len(report.ParityGaps.AffectedDates) > 0 {
-			initialHasParityGaps = true
+		if historyMode != model.UpgradeHistoryModeDeferred {
+			if report, preErr := upgrade.Preflight(ctx, upgrade.Options{
+				LegacyRoot:           options.SourceRoot,
+				CPADir:               options.cpaDir(),
+				TargetDir:            options.TargetRoot,
+				BundleDir:            options.bundleDir(),
+				HistoryMode:          historyMode,
+				ReconcileTargetReady: true,
+			}); preErr == nil && len(report.ParityGaps.AffectedDates) > 0 {
+				initialHasParityGaps = true
+			}
 		}
-	} else if op.Stage == model.UpgradeStageCopyIn && op.HasDomain(model.UpgradeDomainSourceCopy) {
+	} else if historyMode != model.UpgradeHistoryModeDeferred && op.Stage == model.UpgradeStageCopyIn && op.HasDomain(model.UpgradeDomainSourceCopy) {
 		if report, preErr := upgrade.Preflight(ctx, upgrade.Options{
 			LegacyRoot:           options.SourceRoot,
 			CPADir:               options.cpaDir(),
 			TargetDir:            options.TargetRoot,
 			BundleDir:            options.bundleDir(),
+			HistoryMode:          historyMode,
 			ReconcileTargetReady: true,
 		}); preErr == nil && len(report.ParityGaps.AffectedDates) > 0 {
 			initialDays = normalizeDays(report.ParityGaps.AffectedDates)
 			initialHasParityGaps = true
 		}
 	}
-
 	svc := &Service{
 		options:                   options,
 		instanceHMAC:              instanceKey,
 		recordedSourceFingerprint: recordedFP,
 		operationRevision:         OperationRevision(op),
+		historyMode:               historyMode,
 		ctx:                       ctx,
 		execution:                 Execution{Available: true, ManagedAvailable: managedAvailable(options)},
 		reconcileDays:             initialDays,
@@ -983,6 +999,7 @@ func (s *Service) sourceMatchesRecordedFingerprint(ctx context.Context) (bool, e
 		CPADir:               s.options.cpaDir(),
 		TargetDir:            s.options.TargetRoot,
 		BundleDir:            s.options.bundleDir(),
+		HistoryMode:          s.historyMode,
 		ReconcileTargetReady: true,
 	})
 	if err != nil {
@@ -1710,6 +1727,7 @@ func (s *Service) run(ctx context.Context, request Request) error {
 			CPADir:               o.cpaDir(),
 			TargetDir:            o.TargetRoot,
 			BundleDir:            o.bundleDir(),
+			HistoryMode:          s.historyMode,
 			ReconcileTargetReady: true,
 		})
 		if err != nil {
@@ -1796,13 +1814,15 @@ func (s *Service) run(ctx context.Context, request Request) error {
 		} else if errors.Is(err, upgrade.ErrReconcileMismatch) {
 			days := normalizeDays(reconciled.MismatchDays, reconciled.ParityGapDays, reconciled.UnacknowledgedDays)
 			s.reconcileDays = days
-			s.reconcileHasParityGaps = len(days) > 0 && (len(reconciled.ParityGapDays) > 0 || len(report.ParityGaps.AffectedDates) > 0)
+			preflightHasParityGaps := s.historyMode != model.UpgradeHistoryModeDeferred && len(report.ParityGaps.AffectedDates) > 0
+			s.reconcileHasParityGaps = s.historyMode != model.UpgradeHistoryModeDeferred && len(days) > 0 && (len(reconciled.ParityGapDays) > 0 || preflightHasParityGaps)
 			if observedFound {
 				s.reconcileDaysRevision = observedRev
 			} else {
 				s.reconcileDaysRevision++
 			}
 		} else {
+			preflightHasParityGaps := s.historyMode != model.UpgradeHistoryModeDeferred && len(report.ParityGaps.AffectedDates) > 0
 			if !isTransientReconcileError(err) && (!observedFound || len(observedOp.PendingReconcileDays) == 0) {
 				s.reconcileDays = nil
 				s.reconcileHasParityGaps = false
@@ -1810,16 +1830,17 @@ func (s *Service) run(ctx context.Context, request Request) error {
 					s.reconcileDaysRevision = observedRev
 				}
 			} else if !observedFound {
-				s.reconcileHasParityGaps = s.reconcileHasParityGaps || len(report.ParityGaps.AffectedDates) > 0
+				s.reconcileHasParityGaps = s.historyMode != model.UpgradeHistoryModeDeferred && (s.reconcileHasParityGaps || preflightHasParityGaps)
 			} else if len(observedOp.PendingReconcileDays) > 0 {
 				s.reconcileDays = normalizeDays(observedOp.PendingReconcileDays)
-				s.reconcileHasParityGaps = s.reconcileHasParityGaps || len(report.ParityGaps.AffectedDates) > 0
+				s.reconcileHasParityGaps = s.historyMode != model.UpgradeHistoryModeDeferred && (s.reconcileHasParityGaps || preflightHasParityGaps)
 				s.reconcileDaysRevision = observedRev
 			} else if observedOp.Stage == model.UpgradeStageCopyIn &&
 				isTransientReconcileError(err) &&
-				(s.reconcileHasParityGaps || len(report.ParityGaps.AffectedDates) > 0) {
+				s.historyMode != model.UpgradeHistoryModeDeferred &&
+				(s.reconcileHasParityGaps || preflightHasParityGaps) {
 				s.reconcileHasParityGaps = true
-				if len(report.ParityGaps.AffectedDates) > 0 {
+				if preflightHasParityGaps {
 					s.reconcileDays = normalizeDays(s.reconcileDays, report.ParityGaps.AffectedDates)
 				}
 				s.reconcileDaysRevision = observedRev

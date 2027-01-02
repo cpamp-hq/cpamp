@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/upgradebackfill"
 )
 
 type rowQueryer interface {
@@ -338,13 +339,67 @@ func validateDurableReconciliationFrom(
 		return evidence, nil, newUpgradeError(codes.fingerprint,
 			"the mounted 1.x source is not the volume the recorded reconciliation compared; nothing was written", nil)
 	}
+	historyMode := strings.TrimSpace(evidence.HistoryMode)
+	isDeferred := historyMode == string(model.UpgradeHistoryModeDeferred)
+	switch historyMode {
+	case "", string(model.UpgradeHistoryModeFull):
+		if evidence.DeferredHistoryBeforeMS != 0 {
+			return evidence, nil, newUpgradeError(codes.invalid,
+				"the recorded non-deferred reconciliation must not set deferredHistoryBeforeMs; nothing was written", nil)
+		}
+		if q != nil {
+			_, hasBackfill, bfErr := upgradebackfill.GetTx(ctx, q)
+			if bfErr != nil {
+				return evidence, nil, fmt.Errorf("read upgrade historical backfill state: %w", bfErr)
+			}
+			if hasBackfill {
+				return evidence, nil, newUpgradeError(codes.invalid,
+					"the recorded non-deferred reconciliation conflicts with a persisted upgrade_historical_backfill row; nothing was written", nil)
+			}
+		}
+	case string(model.UpgradeHistoryModeDeferred):
+		if evidence.DeferredHistoryBeforeMS <= 0 || evidence.DeferredHistoryBeforeMS%utcDayMilliseconds != 0 {
+			return evidence, nil, newUpgradeError(codes.invalid,
+				"the recorded deferred reconciliation must name a positive UTC-midnight deferredHistoryBeforeMs; nothing was written", nil)
+		}
+		if q == nil {
+			return evidence, nil, newUpgradeError(codes.invalid,
+				"the recorded deferred reconciliation cannot be verified without access to upgrade_historical_backfill; nothing was written", nil)
+		}
+		backfill, hasBackfill, bfErr := upgradebackfill.GetTx(ctx, q)
+		if bfErr != nil {
+			return evidence, nil, fmt.Errorf("read upgrade historical backfill state: %w", bfErr)
+		}
+		if !hasBackfill {
+			return evidence, nil, newUpgradeError(codes.invalid,
+				"the recorded deferred reconciliation has no persisted upgrade_historical_backfill row; nothing was written", nil)
+		}
+		if backfill.HotCutoffTimestampMS != evidence.DeferredHistoryBeforeMS {
+			return evidence, nil, newUpgradeError(codes.invalid,
+				"the recorded deferred reconciliation cutoff does not match upgrade_historical_backfill; nothing was written", nil)
+		}
+	default:
+		return evidence, nil, newUpgradeError(codes.invalid, fmt.Sprintf(
+			"the recorded reconciliation names an unsupported historyMode %q; nothing was written", historyMode), nil)
+	}
 	for _, domain := range evidence.Domains {
 		if !domain.Applicable {
-			if strings.TrimSpace(domain.Reason) == "" {
+			reason := strings.TrimSpace(domain.Reason)
+			if reason == "" {
 				return evidence, nil, newUpgradeError(codes.invalid, fmt.Sprintf(
 					"the recorded reconciliation reports the %q domain as not applicable without saying why; nothing was written", domain.Domain), nil)
 			}
+			if reason == ReasonDeferredBackfill {
+				if !isDeferred || evidence.DeferredHistoryBeforeMS <= 0 || !reconcileDerivedDomains[domain.Domain] {
+					return evidence, nil, newUpgradeError(codes.invalid, fmt.Sprintf(
+						"the recorded reconciliation uses reason %q for domain %q outside a valid deferred cutover; nothing was written", ReasonDeferredBackfill, domain.Domain), nil)
+				}
+			}
 			continue
+		}
+		if strings.TrimSpace(domain.Reason) == ReasonDeferredBackfill {
+			return evidence, nil, newUpgradeError(codes.invalid, fmt.Sprintf(
+				"the recorded reconciliation marks domain %q applicable with reason %q; nothing was written", domain.Domain, ReasonDeferredBackfill), nil)
 		}
 		if err := domain.targetIncompleteError(); err != nil {
 			return evidence, nil, newUpgradeError(codes.unacked, fmt.Sprintf(

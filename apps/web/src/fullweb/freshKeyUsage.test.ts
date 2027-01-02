@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  formatKeyPreviewDisplay,
   parseKeyUsage,
   parseUsageSummary,
   usageCompactNumberText,
@@ -79,16 +80,25 @@ describe('freshKeyUsage summary parsing and compact formatters', () => {
     expect(usageCompactUsdText(999_999.99, 'complete')).toBe('$1.00M');
   });
 
-  it('returns em-dash for zero under partial coverage and zero/dollar-zero under complete coverage', () => {
-    expect(usageCompactNumberText(0, 'partial')).toBe('—');
-    expect(usageCompactUsdText(0, 'partial')).toBe('—');
-    expect(usageExactUsdText(0, 'partial')).toBe('—');
+  it('returns double-hyphen for zero under partial coverage and zero/dollar-zero under complete coverage', () => {
+    expect(usageCompactNumberText(0, 'partial')).toBe('--');
+    expect(usageCompactUsdText(0, 'partial')).toBe('--');
+    expect(usageExactUsdText(0, 'partial')).toBe('--');
     expect(usageCompactNumberText(0, 'complete')).toBe('0');
     expect(usageCompactUsdText(0, 'complete')).toBe('$0.00');
     expect(usageExactUsdText(0, 'complete')).toBe('$0.00');
     expect(usageCompactNumberText(12, 'partial')).toBe('12');
     expect(usageCompactUsdText(0.5, 'partial')).toBe('$0.50');
     expect(usageExactUsdText(0.5, 'partial')).toBe('$0.50');
+  });
+
+  it('formats masked key previews with uniform asterisks instead of ellipsis prefixes', () => {
+    expect(formatKeyPreviewDisplay('…246Z')).toBe('****246Z');
+    expect(formatKeyPreviewDisplay('...KNwg')).toBe('****KNwg');
+    expect(formatKeyPreviewDisplay('cpamp_sk_…1111')).toBe('cpamp_sk_****1111');
+    expect(formatKeyPreviewDisplay('sk-…2222')).toBe('sk-****2222');
+    expect(formatKeyPreviewDisplay('…')).toBe('****');
+    expect(formatKeyPreviewDisplay('')).toBe('');
   });
 
   it('formats sub-cent and larger USD values cleanly without >= or >$0.00 while preserving exact hover values', () => {

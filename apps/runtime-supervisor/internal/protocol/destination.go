@@ -9,6 +9,7 @@ import (
 
 	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/journal"
 	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/lifecycle"
+	runtimeupdate "github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/update"
 )
 
 const destinationPath = "/v1/runtime/operations/stage-destination"
@@ -53,6 +54,10 @@ func (h *handler) submitDestination(w http.ResponseWriter, r *http.Request) {
 	if errors.Is(err, lifecycle.ErrGatewayAuthPresent) {
 		// No journal entry exists: the Operator must first move provider logins.
 		writeError(w, http.StatusConflict, "gateway_auth_present", "bootstrap Gateway auth directory is not empty")
+		return
+	}
+	if errors.Is(err, runtimeupdate.ErrUnsupportedPlatform) {
+		writeError(w, http.StatusConflict, lifecycle.ArtifactCodeUnsupportedPlatform, "destination source class is unsupported on this platform")
 		return
 	}
 	if err != nil {

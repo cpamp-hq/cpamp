@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -34,7 +35,19 @@ func TestRuntimeDestinationImplementationPinMatchesExecutionChain(t *testing.T) 
 		"apps/manager-server/internal/service/runtime/destination.go",
 		"apps/manager-server/internal/service/runtime/embedded.go",
 		"apps/runtime-supervisor/cmd/cpamp-runtime-supervisor/runtime.go",
+		"apps/runtime-supervisor/internal/lifecycle/acquire_artifact.go",
+		"apps/runtime-supervisor/internal/lifecycle/activate_update.go",
+		"apps/runtime-supervisor/internal/lifecycle/adopt_baseline.go",
 		"apps/runtime-supervisor/internal/lifecycle/destination.go",
+		"apps/runtime-supervisor/internal/lifecycle/destination_sync_unix.go",
+		"apps/runtime-supervisor/internal/lifecycle/destination_sync_windows.go",
+		"apps/runtime-supervisor/internal/lifecycle/plugin_migration.go",
+		"apps/runtime-supervisor/internal/lifecycle/plugin_migration_other.go",
+		"apps/runtime-supervisor/internal/lifecycle/plugin_migration_rename_darwin.go",
+		"apps/runtime-supervisor/internal/lifecycle/plugin_migration_rename_linux.go",
+		"apps/runtime-supervisor/internal/lifecycle/plugin_migration_rename_unix_other.go",
+		"apps/runtime-supervisor/internal/lifecycle/plugin_migration_unix.go",
+		"apps/runtime-supervisor/internal/lifecycle/plugin_migration_windows.go",
 		"apps/runtime-supervisor/internal/lifecycle/start.go",
 		"apps/runtime-supervisor/internal/lifecycle/restart.go",
 		"apps/runtime-supervisor/internal/lifecycle/recovery.go",
@@ -133,8 +146,8 @@ func TestProductionRecordContainsOnlyIndependentlyReviewedConsumers(t *testing.T
 }
 
 func TestProductionConstructorDiscardsInjectedQualification(t *testing.T) {
-	runtime := &managedRuntime{}
-	service := NewProduction(Options{Runtime: runtime, Qualification: bootstrap.CPAQualification{
+	rt := &managedRuntime{}
+	service := NewProduction(Options{Runtime: rt, Qualification: bootstrap.CPAQualification{
 		ManagementGeneration: "v8", ArtifactQualified: true, RequiredProfileQualified: true,
 		StagingV8TransitionQualified: true,
 	}, QualifiedArtifactID: model.RuntimeArtifactID("sha256:" + strings.Repeat("a", 64)),
@@ -145,8 +158,22 @@ func TestProductionConstructorDiscardsInjectedQualification(t *testing.T) {
 		t.Fatal("injected qualification was not discarded by production constructor")
 	}
 	// No request-supplied status can enlarge compiled qualification.
-	if len(service.consumers) != 4 {
-		t.Fatal("missing accepted compiled consumers")
+	if runtime.GOOS == "linux" {
+		if len(service.consumers) != 4 {
+			t.Fatalf("missing accepted compiled consumers on linux: got %d", len(service.consumers))
+		}
+	} else if nativeSHA, pinned := cpa.AcceptedBundledCPABinarySHA256(runtime.GOOS + "/" + runtime.GOARCH); pinned {
+		if len(service.consumers) != 2 {
+			t.Fatalf("unexpected consumer count on %s/%s: got %d, want 2", runtime.GOOS, runtime.GOARCH, len(service.consumers))
+		}
+		newManaged := service.consumers[consumerKey{bootstrap.NewManaged, bootstrap.AdoptSourceNone}]
+		if !newManaged.Qualification.ArtifactQualified || newManaged.ArtifactID != model.RuntimeArtifactID("sha256:"+nativeSHA) {
+			t.Fatalf("unexpected NewManaged consumer on %s/%s: %+v", runtime.GOOS, runtime.GOARCH, newManaged)
+		}
+		external := service.consumers[consumerKey{bootstrap.ConnectExternal, bootstrap.AdoptSourceNone}]
+		if !external.Qualification.RequiredProfileQualified {
+			t.Fatalf("missing ConnectExternal consumer on %s/%s: %+v", runtime.GOOS, runtime.GOARCH, external)
+		}
 	}
 	// A failed or withdrawn compiled record must not fall back to the injected
 	// options, even after production normally has accepted consumers.
@@ -175,7 +202,7 @@ func TestProductionConstructorDiscardsInjectedQualification(t *testing.T) {
 			}
 		}
 	}
-	if requests.Load() != 0 || len(runtime.starts) != 0 {
+	if requests.Load() != 0 || len(rt.starts) != 0 {
 		t.Fatal("unqualified production strategy had effects")
 	}
 }
@@ -1447,4 +1474,206 @@ func TestProductionLoaderRequiresExactApplicabilityForEveryConsumer(t *testing.T
 			}
 		})
 	}
+}
+
+func TestResolveHostConsumersAcrossPlatforms(t *testing.T) {
+	_, files := allAcceptedConsumerFixture(t)
+	byPlatform, err := loadAndValidateProductionRecord(files)
+	if err != nil {
+		t.Fatalf("loadAndValidateProductionRecord: %v", err)
+	}
+	hasBlocker := func(err error, code string) bool {
+		var blocker *Blocker
+		return errors.As(err, &blocker) && blocker.Code == code
+	}
+
+	for _, tc := range []struct {
+		goos   string
+		goarch string
+	}{
+		{"linux", "amd64"},
+		{"linux", "arm64"},
+	} {
+		t.Run(tc.goos+"/"+tc.goarch, func(t *testing.T) {
+			consumers, err := resolveHostConsumers(byPlatform, tc.goos, tc.goarch)
+			if err != nil {
+				t.Fatalf("resolveHostConsumers(%s/%s): %v", tc.goos, tc.goarch, err)
+			}
+			if len(consumers) != 4 {
+				t.Fatalf("got %d consumers, want 4", len(consumers))
+			}
+			wantSHA, ok := cpa.AcceptedBundledCPABinarySHA256(tc.goos + "/" + tc.goarch)
+			if !ok {
+				t.Fatalf("missing bundled pin for %s/%s", tc.goos, tc.goarch)
+			}
+			wantArtifact := model.RuntimeArtifactID("sha256:" + wantSHA)
+			newManaged := consumers[consumerKey{bootstrap.NewManaged, bootstrap.AdoptSourceNone}]
+			if !newManaged.Qualification.ArtifactQualified || newManaged.ArtifactID != wantArtifact {
+				t.Fatalf("NewManaged mismatch: %+v want %q", newManaged, wantArtifact)
+			}
+			external := consumers[consumerKey{bootstrap.ConnectExternal, bootstrap.AdoptSourceNone}]
+			if !external.Qualification.RequiredProfileQualified || external.ArtifactID != "" {
+				t.Fatalf("ConnectExternal mismatch: %+v", external)
+			}
+			netAdopt := consumers[consumerKey{bootstrap.AdoptExisting, bootstrap.AdoptNetworkExisting}]
+			if !netAdopt.Qualification.RequiredProfileQualified || netAdopt.ArtifactID != wantArtifact {
+				t.Fatalf("AdoptNetworkExisting mismatch: %+v", netAdopt)
+			}
+			legAdopt := consumers[consumerKey{bootstrap.AdoptExisting, bootstrap.AdoptLegacyManaged}]
+			if !legAdopt.Qualification.StagingV8TransitionQualified || legAdopt.ArtifactID != wantArtifact {
+				t.Fatalf("AdoptLegacyManaged mismatch: %+v", legAdopt)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		goos   string
+		goarch string
+	}{
+		{"darwin", "amd64"},
+		{"darwin", "arm64"},
+		{"windows", "amd64"},
+		{"windows", "arm64"},
+	} {
+		t.Run(tc.goos+"/"+tc.goarch, func(t *testing.T) {
+			consumers, err := resolveHostConsumers(byPlatform, tc.goos, tc.goarch)
+			if err != nil {
+				t.Fatalf("resolveHostConsumers(%s/%s): %v", tc.goos, tc.goarch, err)
+			}
+			if len(consumers) != 2 {
+				t.Fatalf("got %d consumers, want 2", len(consumers))
+			}
+			wantNativeSHA, ok := cpa.AcceptedBundledCPABinarySHA256(tc.goos + "/" + tc.goarch)
+			if !ok {
+				t.Fatalf("missing bundled pin for %s/%s", tc.goos, tc.goarch)
+			}
+			linuxSHA, ok := cpa.AcceptedBundledCPABinarySHA256("linux/" + tc.goarch)
+			if !ok || linuxSHA == wantNativeSHA {
+				t.Fatalf("expected distinct native pin for %s/%s", tc.goos, tc.goarch)
+			}
+			wantArtifact := model.RuntimeArtifactID("sha256:" + wantNativeSHA)
+			newManaged, ok := consumers[consumerKey{bootstrap.NewManaged, bootstrap.AdoptSourceNone}]
+			if !ok || !newManaged.Qualification.ArtifactQualified || newManaged.ArtifactID != wantArtifact || len(newManaged.AdoptionResources) != 0 {
+				t.Fatalf("NewManaged mismatch on %s/%s: %+v ok=%v want=%q", tc.goos, tc.goarch, newManaged, ok, wantArtifact)
+			}
+			if err := newManaged.Qualification.ValidateForStrategy(bootstrap.NewManaged, bootstrap.AdoptSourceNone); err != nil {
+				t.Fatalf("NewManaged ValidateForStrategy failed: %v", err)
+			}
+			external, ok := consumers[consumerKey{bootstrap.ConnectExternal, bootstrap.AdoptSourceNone}]
+			if !ok || !external.Qualification.RequiredProfileQualified || external.ArtifactID != "" {
+				t.Fatalf("ConnectExternal mismatch on %s/%s: %+v ok=%v", tc.goos, tc.goarch, external, ok)
+			}
+			if err := external.Qualification.ValidateForStrategy(bootstrap.ConnectExternal, bootstrap.AdoptSourceNone); err != nil {
+				t.Fatalf("ConnectExternal ValidateForStrategy failed: %v", err)
+			}
+			for _, class := range []bootstrap.AdoptSourceClass{bootstrap.AdoptNetworkExisting, bootstrap.AdoptLegacyManaged} {
+				key := consumerKey{bootstrap.AdoptExisting, class}
+				if c, present := consumers[key]; present {
+					t.Fatalf("%s/%s unexpectedly populated AdoptExisting %s: %+v", tc.goos, tc.goarch, class, c)
+				}
+				if err := consumers[key].Qualification.ValidateForStrategy(bootstrap.AdoptExisting, class); err == nil {
+					t.Fatalf("%s/%s unexpectedly validated AdoptExisting %s", tc.goos, tc.goarch, class)
+				}
+			}
+
+			rt, baseURL, protector, _ := managedDestinationFixture(t)
+			rt.status.ActiveGatewayArtifact.ArtifactID = model.RuntimeArtifactID("sha256:" + linuxSHA)
+			svc := &Service{options: Options{Runtime: rt, Protector: protector, DestinationBaseURL: baseURL, InitialClientKey: installInitialClientKey()}, production: true, consumers: consumers}
+			if res, err := svc.Execute(context.Background(), operation(), Request{
+				Strategy:                  bootstrap.NewManaged,
+				ExpectedRuntimeIdentity:   rt.status.Identity,
+				ExpectedRuntimeGeneration: rt.status.Generation,
+				ExpectedArtifactID:        model.RuntimeArtifactID("sha256:" + linuxSHA),
+			}); !hasBlocker(err, "exact_v8_artifact_qualification_required") || res.Checkpoint.Strategy != "" {
+				t.Fatalf("non-linux NewManaged accepted Linux artifact on %s/%s: res=%+v err=%v", tc.goos, tc.goarch, res, err)
+			}
+			rt.status.ActiveGatewayArtifact.ArtifactID = wantArtifact
+			if res, err := svc.Execute(context.Background(), operation(), Request{
+				Strategy:                  bootstrap.NewManaged,
+				ExpectedRuntimeIdentity:   rt.status.Identity,
+				ExpectedRuntimeGeneration: rt.status.Generation,
+				ExpectedArtifactID:        wantArtifact,
+			}); err != nil || res.Checkpoint.Stage != "staged" || res.Checkpoint.TargetArtifactID != string(wantArtifact) {
+				t.Fatalf("non-linux NewManaged failed to stage native artifact on %s/%s: res=%+v err=%v", tc.goos, tc.goarch, res, err)
+			}
+			for _, class := range []bootstrap.AdoptSourceClass{bootstrap.AdoptNetworkExisting, bootstrap.AdoptLegacyManaged} {
+				if res, err := svc.Execute(context.Background(), operation(), Request{
+					Strategy:         bootstrap.AdoptExisting,
+					AdoptSourceClass: class,
+					BaseURL:          "http://127.0.0.1:8317",
+					ManagementKey:    "private-source-secret",
+				}); !hasBlocker(err, "adoption_source_qualification_required") || res.Checkpoint.Strategy != "" {
+					t.Fatalf("non-linux AdoptExisting %s not refused at qualification on %s/%s: res=%+v err=%v", class, tc.goos, tc.goarch, res, err)
+				}
+			}
+		})
+	}
+
+	t.Run("unsupported non-linux platform freebsd/amd64 does not grant NewManaged", func(t *testing.T) {
+		consumers, err := resolveHostConsumers(byPlatform, "freebsd", "amd64")
+		if err != nil {
+			t.Fatalf("resolveHostConsumers(freebsd/amd64): %v", err)
+		}
+		if c, present := consumers[consumerKey{bootstrap.NewManaged, bootstrap.AdoptSourceNone}]; present {
+			t.Fatalf("freebsd/amd64 unexpectedly granted NewManaged: %+v", c)
+		}
+		if err := consumers[consumerKey{bootstrap.NewManaged, bootstrap.AdoptSourceNone}].Qualification.ValidateForStrategy(bootstrap.NewManaged, bootstrap.AdoptSourceNone); err == nil {
+			t.Fatal("freebsd/amd64 NewManaged unexpectedly validated")
+		}
+		rt, baseURL, protector, _ := managedDestinationFixture(t)
+		svc := &Service{options: Options{Runtime: rt, Protector: protector, DestinationBaseURL: baseURL, InitialClientKey: installInitialClientKey()}, production: true, consumers: consumers}
+		if res, err := svc.Execute(context.Background(), operation(), Request{Strategy: bootstrap.NewManaged}); !hasBlocker(err, "exact_v8_artifact_qualification_required") || res.Checkpoint.Strategy != "" {
+			t.Fatalf("freebsd/amd64 NewManaged was not blocked: res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("unsupported architecture fails closed", func(t *testing.T) {
+		for _, tc := range []struct {
+			goos   string
+			goarch string
+		}{
+			{"linux", "386"},
+			{"darwin", "386"},
+			{"windows", "386"},
+		} {
+			if consumers, err := resolveHostConsumers(byPlatform, tc.goos, tc.goarch); !errors.Is(err, errProductionQualification) || consumers != nil {
+				t.Fatalf("resolveHostConsumers(%s/%s) = (%v, %v), want errProductionQualification", tc.goos, tc.goarch, consumers, err)
+			}
+		}
+	})
+
+	t.Run("pending baseline NewManaged does not grant non-linux NewManaged", func(t *testing.T) {
+		pendingBase := map[string]map[consumerKey]qualifiedConsumer{
+			"linux/amd64": {
+				{bootstrap.NewManaged, bootstrap.AdoptSourceNone}: {
+					Qualification: bootstrap.CPAQualification{ManagementGeneration: bootstrap.CPAManagementGenerationV8},
+				},
+				{bootstrap.ConnectExternal, bootstrap.AdoptSourceNone}: byPlatform["linux/amd64"][consumerKey{bootstrap.ConnectExternal, bootstrap.AdoptSourceNone}],
+			},
+		}
+		consumers, err := resolveHostConsumers(pendingBase, "darwin", "amd64")
+		if err != nil {
+			t.Fatalf("resolveHostConsumers: %v", err)
+		}
+		if c, present := consumers[consumerKey{bootstrap.NewManaged, bootstrap.AdoptSourceNone}]; present {
+			t.Fatalf("pending baseline NewManaged granted non-linux NewManaged: %+v", c)
+		}
+	})
+
+	t.Run("loadProductionQualificationForHost validates dual-arch evidence before host resolution", func(t *testing.T) {
+		record, files := allAcceptedConsumerFixture(t)
+		hostConsumers, err := loadProductionQualificationForHost(files, "darwin", "arm64")
+		if err != nil || len(hostConsumers) != 2 {
+			t.Fatalf("loadProductionQualificationForHost(darwin/arm64) = (%d, %v)", len(hostConsumers), err)
+		}
+		wantNativeSHA, _ := cpa.AcceptedBundledCPABinarySHA256("darwin/arm64")
+		if got := hostConsumers[consumerKey{bootstrap.NewManaged, bootstrap.AdoptSourceNone}].ArtifactID; got != model.RuntimeArtifactID("sha256:"+wantNativeSHA) {
+			t.Fatalf("host NewManaged ArtifactID = %q, want sha256:%s", got, wantNativeSHA)
+		}
+		// Drift on linux/arm64 fails even darwin/amd64 host loading.
+		files["qualification/evidence/"+record.Platforms["linux/arm64"].Consumers[0].Evidence[0].ReportSHA256+".json"].Data = []byte("{}")
+		if consumers, err := loadProductionQualificationForHost(files, "darwin", "amd64"); !errors.Is(err, errProductionQualification) || consumers != nil {
+			t.Fatalf("tampered linux/arm64 evidence did not fail darwin/amd64 host load: (%v, %v)", consumers, err)
+		}
+	})
 }

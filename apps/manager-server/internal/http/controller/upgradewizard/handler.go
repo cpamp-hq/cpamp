@@ -35,8 +35,8 @@ import (
 	"time"
 
 	// The projection opens the Manager store read-only through database/sql.
-	_ "modernc.org/sqlite"
 	_ "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
+	_ "modernc.org/sqlite"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/upgradesurface"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
@@ -1131,10 +1131,10 @@ type preflightGaps struct {
 }
 
 type preflightDocument struct {
-	ContractVersion string           `json:"contractVersion"`
-	SourceKind      string           `json:"sourceKind"`
-	SourceVersion   string           `json:"sourceVersion"`
-	Fingerprint     string           `json:"fingerprint,omitempty"`
+	ContractVersion  string           `json:"contractVersion"`
+	SourceKind       string           `json:"sourceKind"`
+	SourceVersion    string           `json:"sourceVersion"`
+	Fingerprint      string           `json:"fingerprint,omitempty"`
 	Checks           []preflightCheck `json:"checks"`
 	ParityGaps       preflightGaps    `json:"parityGaps"`
 	UnexpectedTables []string         `json:"unexpectedTables,omitempty"`
@@ -2194,6 +2194,9 @@ func reconciliationSummary(raw string) (reconciliationDocument, error) {
 	if err := json.Unmarshal([]byte(raw), &object); err != nil {
 		return empty, fmt.Errorf("%w: reconciliation is not a JSON object", errStatusRowInvalid)
 	}
+	if err := validateDeferredReconciliationObject(object); err != nil {
+		return empty, err
+	}
 	seen := map[string]bool{}
 	days := []string{}
 	hasParityGaps := false
@@ -2237,6 +2240,57 @@ func reconciliationSummary(raw string) (reconciliationDocument, error) {
 		MismatchDaysTruncated: truncated,
 		HasParityGaps:         hasParityGaps,
 	}, nil
+}
+
+const utcDayMilliseconds int64 = 86_400_000
+
+func validateDeferredReconciliationObject(object map[string]json.RawMessage) error {
+	var historyMode string
+	if rawMode, ok := object["historyMode"]; ok {
+		if err := json.Unmarshal(rawMode, &historyMode); err != nil {
+			return fmt.Errorf("%w: reconciliation.historyMode is not a string", errStatusRowInvalid)
+		}
+	}
+	historyMode = strings.TrimSpace(historyMode)
+	var deferredBeforeMS int64
+	if rawCutoff, ok := object["deferredHistoryBeforeMs"]; ok {
+		if err := json.Unmarshal(rawCutoff, &deferredBeforeMS); err != nil {
+			return fmt.Errorf("%w: reconciliation.deferredHistoryBeforeMs is not an integer", errStatusRowInvalid)
+		}
+	}
+	isDeferred := historyMode == string(model.UpgradeHistoryModeDeferred)
+	switch historyMode {
+	case "", string(model.UpgradeHistoryModeFull):
+		if deferredBeforeMS != 0 {
+			return fmt.Errorf("%w: reconciliation.deferredHistoryBeforeMs is not allowed outside deferred mode", errStatusRowInvalid)
+		}
+	case string(model.UpgradeHistoryModeDeferred):
+		if deferredBeforeMS <= 0 || deferredBeforeMS%utcDayMilliseconds != 0 {
+			return fmt.Errorf("%w: deferred reconciliation requires a positive UTC-midnight deferredHistoryBeforeMs", errStatusRowInvalid)
+		}
+	default:
+		return fmt.Errorf("%w: unsupported reconciliation.historyMode %q", errStatusRowInvalid, historyMode)
+	}
+	if rawDomains, ok := object["domains"]; ok {
+		var domains []struct {
+			Domain     string `json:"domain"`
+			Applicable bool   `json:"applicable"`
+			Reason     string `json:"reason"`
+		}
+		if err := json.Unmarshal(rawDomains, &domains); err != nil {
+			return fmt.Errorf("%w: reconciliation.domains is not an array", errStatusRowInvalid)
+		}
+		for _, domain := range domains {
+			if strings.TrimSpace(domain.Reason) == upgradeservice.ReasonDeferredBackfill {
+				derived := domain.Domain == upgradeservice.ReconcileDomainPricing || domain.Domain == upgradeservice.ReconcileDomainHistory
+				if domain.Applicable || !isDeferred || deferredBeforeMS <= 0 || !derived {
+					return fmt.Errorf("%w: reconciliation reason %q on domain %q requires deferred historyMode with a positive UTC-midnight deferredHistoryBeforeMs",
+						errStatusRowInvalid, upgradeservice.ReasonDeferredBackfill, domain.Domain)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func isDate(value string) bool {

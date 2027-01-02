@@ -2526,3 +2526,365 @@ func TestPluginRouteCacheSingleflightConcurrency(t *testing.T) {
 		}
 	})
 }
+
+func TestManualClaudeDisableRevokesOnlyTargetCooldownEvenIfForwardingFails(t *testing.T) {
+	for _, upstreamStatus := range []int{http.StatusOK, http.StatusBadGateway} {
+		t.Run(http.StatusText(upstreamStatus), func(t *testing.T) {
+			ctx := context.Background()
+			st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			for _, row := range []model.QuotaCooldownUpsert{
+				{AuthFileName: "shared.json", AuthIndex: "claude-1", Provider: "claude", Owner: model.QuotaCooldownOwnerClaudeUsage429},
+				{AuthFileName: "shared.json", AuthIndex: "claude-2", Provider: "claude", Owner: model.QuotaCooldownOwnerClaudeUsage429},
+				{AuthFileName: "shared.json", AuthIndex: "codex-1", Provider: "codex", Owner: model.QuotaCooldownOwnerUsage429},
+				{AuthFileName: "shared.json", AuthIndex: "xai-1", Provider: "xai", Owner: model.QuotaCooldownOwnerXAIFreeUsage},
+			} {
+				row.RecoverAtMS = time.Now().Add(time.Hour).UnixMilli()
+				if _, err := st.UpsertQuotaCooldown(ctx, row); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var patchCalls atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
+					_, _ = io.WriteString(w, `{"files":[{"id":"runtime-1","name":"shared.json","auth_index":"claude-1","provider":"claude","disabled":true},{"id":"runtime-2","name":"shared.json","auth_index":"claude-2","provider":"claude","disabled":true}]}`)
+				case r.Method == http.MethodPatch && r.URL.Path == "/v8/management/credentials/status":
+					patchCalls.Add(1)
+					active, err := st.QuotaCooldowns.ListActive(ctx)
+					if err != nil || len(active) != 3 {
+						t.Errorf("ownership was not revoked before forwarding: %+v / %v", active, err)
+					}
+					for _, row := range active {
+						if row.AuthIndex == "claude-1" {
+							t.Error("manual disable left Claude recovery authorized")
+						}
+					}
+					w.WriteHeader(upstreamStatus)
+					_, _ = io.WriteString(w, `{"status":"ok"}`)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer upstream.Close()
+			if err := st.SaveSetup(ctx, store.Setup{CPAUpstreamURL: upstream.URL, ManagementKey: "test-key"}); err != nil {
+				t.Fatal(err)
+			}
+			svc := New(managerconfig.New(config.Config{}, st, nil), st)
+			req := httptest.NewRequest(http.MethodPatch, "/v8/management/credentials/status", strings.NewReader(`{"name":"runtime-1","auth_index":"claude-1","disabled":true}`))
+			res := httptest.NewRecorder()
+			svc.ProxyManagement(res, req, func(w http.ResponseWriter, status int, err error) { http.Error(w, err.Error(), status) })
+			if res.Code != upstreamStatus || patchCalls.Load() != 1 {
+				t.Fatalf("proxy response=%d %s patchCalls=%d", res.Code, res.Body, patchCalls.Load())
+			}
+			active, err := st.QuotaCooldowns.ListActive(ctx)
+			if err != nil || len(active) != 3 {
+				t.Fatalf("ownership changed after response: %+v / %v", active, err)
+			}
+		})
+	}
+}
+
+func TestManualClaudeFieldsDisableAndUploadRevokeCooldownOwnership(t *testing.T) {
+	t.Run("v8_fields_disable_revokes_only_target_claude_cooldown", func(t *testing.T) {
+		ctx := context.Background()
+		st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		for _, row := range []model.QuotaCooldownUpsert{
+			{AuthFileName: "shared.json", AuthIndex: "claude-1", Provider: "claude", Owner: model.QuotaCooldownOwnerClaudeUsage429},
+			{AuthFileName: "shared.json", AuthIndex: "claude-2", Provider: "claude", Owner: model.QuotaCooldownOwnerClaudeUsage429},
+			{AuthFileName: "shared.json", AuthIndex: "codex-1", Provider: "codex", Owner: model.QuotaCooldownOwnerUsage429},
+		} {
+			row.RecoverAtMS = time.Now().Add(time.Hour).UnixMilli()
+			if _, err := st.UpsertQuotaCooldown(ctx, row); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var patchCalls atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
+				_, _ = io.WriteString(w, `{"files":[{"id":"runtime-1","name":"shared.json","auth_index":"claude-1","provider":"claude","disabled":true},{"id":"runtime-2","name":"shared.json","auth_index":"claude-2","provider":"claude","disabled":true}]}`)
+			case r.Method == http.MethodPatch && r.URL.Path == "/v8/management/credentials/fields":
+				patchCalls.Add(1)
+				active, err := st.QuotaCooldowns.ListActive(ctx)
+				if err != nil || len(active) != 2 {
+					t.Errorf("fields disable did not revoke target before forwarding: %+v / %v", active, err)
+				}
+				for _, row := range active {
+					if row.AuthIndex == "claude-1" {
+						t.Error("fields disable left claude-1 cooldown active")
+					}
+				}
+				_, _ = io.WriteString(w, `{"status":"ok"}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer upstream.Close()
+		if err := st.SaveSetup(ctx, store.Setup{CPAUpstreamURL: upstream.URL, ManagementKey: "test-key"}); err != nil {
+			t.Fatal(err)
+		}
+		svc := New(managerconfig.New(config.Config{}, st, nil), st)
+		req := httptest.NewRequest(http.MethodPatch, "/v8/management/credentials/fields", strings.NewReader(`{"name":"runtime-1","auth_index":"claude-1","disabled":true}`))
+		res := httptest.NewRecorder()
+		svc.ProxyManagement(res, req, func(w http.ResponseWriter, status int, err error) { http.Error(w, err.Error(), status) })
+		if res.Code != http.StatusOK || patchCalls.Load() != 1 {
+			t.Fatalf("fields disable response=%d %s calls=%d", res.Code, res.Body, patchCalls.Load())
+		}
+		active, err := st.QuotaCooldowns.ListActive(ctx)
+		if err != nil || len(active) != 2 {
+			t.Fatalf("expected sibling claude-2 and codex-1 to remain active: %+v / %v", active, err)
+		}
+	})
+
+	t.Run("upload_replacement_with_disabled_true_revokes_claude_cooldown", func(t *testing.T) {
+		ctx := context.Background()
+		st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		for _, row := range []model.QuotaCooldownUpsert{
+			{AuthFileName: "claude.json", AuthIndex: "claude-1", Provider: "claude", Owner: model.QuotaCooldownOwnerClaudeUsage429},
+			{AuthFileName: "other.json", AuthIndex: "claude-2", Provider: "claude", Owner: model.QuotaCooldownOwnerClaudeUsage429},
+		} {
+			row.RecoverAtMS = time.Now().Add(time.Hour).UnixMilli()
+			if _, err := st.UpsertQuotaCooldown(ctx, row); err != nil {
+				t.Fatal(err)
+			}
+		}
+		currentContent := []byte(`{"type":"claude","email":"team@example.test","disabled":false}`)
+		nextContent := []byte(`{"type":"claude","email":"team@example.test","disabled":true}`)
+		var uploadCalls atomic.Int32
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
+				_, _ = io.WriteString(w, `{"files":[{"id":"runtime-1","name":"claude.json","auth_index":"claude-1","provider":"claude","email":"team@example.test","disabled":true}]}`)
+			case r.Method == http.MethodGet && (r.URL.Path == "/v8/management/credentials/download" || r.URL.Path == "/v0/management/auth-files/download"):
+				_, _ = w.Write(currentContent)
+			case r.Method == http.MethodPost && r.URL.Path == "/v0/management/auth-files":
+				uploadCalls.Add(1)
+				active, err := st.QuotaCooldowns.ListActive(ctx)
+				if err != nil || len(active) != 1 || active[0].AuthFileName != "other.json" {
+					t.Errorf("upload replacement did not revoke claude.json cooldown before forwarding: %+v / %v", active, err)
+				}
+				_, _ = io.WriteString(w, `{"status":"ok"}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer upstream.Close()
+		if err := st.SaveSetup(ctx, store.Setup{CPAUpstreamURL: upstream.URL, ManagementKey: "test-key"}); err != nil {
+			t.Fatal(err)
+		}
+		svc := New(managerconfig.New(config.Config{}, st, nil), st)
+		var body bytes.Buffer
+		writer := multipart.NewWriter(&body)
+		part, err := writer.CreateFormFile("file", "claude.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := part.Write(nextContent); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		identityJSON, _ := json.Marshal([]map[string]any{{
+			"name":      "claude.json",
+			"runtimeId": "runtime-1",
+			"authIndex": "claude-1",
+			"provider":  "claude",
+		}})
+		req := httptest.NewRequest(http.MethodPost, "/v0/management/auth-files", bytes.NewReader(body.Bytes()))
+		req.Header.Set("Content-Type", writer.FormDataContentType())
+		req.Header.Set(authFileWriteIdentitiesHeader, url.QueryEscape(string(identityJSON)))
+		req.Header.Set(authFileWriteContentSHA256Header, testAuthFileContentSHA256(currentContent))
+		res := httptest.NewRecorder()
+		svc.ProxyManagement(res, req, func(w http.ResponseWriter, status int, err error) { http.Error(w, err.Error(), status) })
+		if res.Code != http.StatusOK || uploadCalls.Load() != 1 {
+			t.Fatalf("upload replacement response=%d %s calls=%d", res.Code, res.Body, uploadCalls.Load())
+		}
+		active, err := st.QuotaCooldowns.ListActive(ctx)
+		if err != nil || len(active) != 1 || active[0].AuthFileName != "other.json" {
+			t.Fatalf("expected only other.json to remain active: %+v / %v", active, err)
+		}
+	})
+
+	t.Run("definite_4xx_rejection_restores_claude_cooldown_while_5xx_keeps_revoked", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			statusCode   int
+			expectActive bool
+		}{
+			{"rejected_409_restores_active", http.StatusConflict, true},
+			{"ambiguous_502_stays_revoked", http.StatusBadGateway, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer st.Close()
+				seeded, err := st.UpsertQuotaCooldown(ctx, model.QuotaCooldownUpsert{
+					AuthFileName:    "claude.json",
+					AuthIndex:       "claude-1",
+					AccountSnapshot: "alice@example.test",
+					Provider:        "claude",
+					Owner:           model.QuotaCooldownOwnerClaudeUsage429,
+					RecoverAtMS:     time.Now().Add(time.Hour).UnixMilli(),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
+						_, _ = io.WriteString(w, `{"files":[{"id":"runtime-1","name":"claude.json","auth_index":"claude-1","provider":"claude","disabled":true}]}`)
+					case r.Method == http.MethodPatch && r.URL.Path == "/v8/management/credentials/status":
+						active, err := st.QuotaCooldowns.ListActive(ctx)
+						if err != nil || len(active) != 0 {
+							t.Errorf("cooldown must be fenced before forwarding: %+v / %v", active, err)
+						}
+						http.Error(w, `{"error":"rejected"}`, tc.statusCode)
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer upstream.Close()
+				if err := st.SaveSetup(ctx, store.Setup{CPAUpstreamURL: upstream.URL, ManagementKey: "test-key"}); err != nil {
+					t.Fatal(err)
+				}
+				svc := New(managerconfig.New(config.Config{}, st, nil), st)
+				req := httptest.NewRequest(http.MethodPatch, "/v8/management/credentials/status", strings.NewReader(`{"name":"runtime-1","auth_index":"claude-1","disabled":false}`))
+				res := httptest.NewRecorder()
+				svc.ProxyManagement(res, req, func(w http.ResponseWriter, status int, err error) { http.Error(w, err.Error(), status) })
+				if res.Code != tc.statusCode {
+					t.Fatalf("status=%d want %d body=%s", res.Code, tc.statusCode, res.Body)
+				}
+				active, err := st.QuotaCooldowns.ListActive(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.expectActive {
+					if len(active) != 1 || active[0].ID != seeded.ID || active[0].Owner != model.QuotaCooldownOwnerClaudeUsage429 {
+						t.Fatalf("expected Claude cooldown restored active after definite %d rejection: %+v", tc.statusCode, active)
+					}
+				} else if len(active) != 0 {
+					t.Fatalf("expected Claude cooldown to stay revoked after ambiguous %d: %+v", tc.statusCode, active)
+				}
+			})
+		}
+	})
+
+	t.Run("partial_batch_delete_restores_only_unmutated_claude_cooldown", func(t *testing.T) {
+		ctx := context.Background()
+		st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		for _, row := range []model.QuotaCooldownUpsert{
+			{AuthFileName: "deleted.json", AuthIndex: "claude-1", Provider: "claude", Owner: model.QuotaCooldownOwnerClaudeUsage429},
+			{AuthFileName: "kept.json", AuthIndex: "claude-2", Provider: "claude", Owner: model.QuotaCooldownOwnerClaudeUsage429},
+		} {
+			row.RecoverAtMS = time.Now().Add(time.Hour).UnixMilli()
+			if _, err := st.UpsertQuotaCooldown(ctx, row); err != nil {
+				t.Fatal(err)
+			}
+		}
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
+				_, _ = io.WriteString(w, `{"files":[{"id":"r1","name":"deleted.json","auth_index":"claude-1","provider":"claude","disabled":true},{"id":"r2","name":"kept.json","auth_index":"claude-2","provider":"claude","disabled":true}]}`)
+			case r.Method == http.MethodDelete && r.URL.Path == "/v0/management/auth-files":
+				_, _ = io.WriteString(w, `{"status":"ok","deleted":1,"failed":[{"name":"kept.json","error":"locked"}]}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer upstream.Close()
+		if err := st.SaveSetup(ctx, store.Setup{CPAUpstreamURL: upstream.URL, ManagementKey: "test-key"}); err != nil {
+			t.Fatal(err)
+		}
+		svc := New(managerconfig.New(config.Config{}, st, nil), st)
+		req := httptest.NewRequest(http.MethodDelete, "/v0/management/auth-files?all=true", nil)
+		res := httptest.NewRecorder()
+		svc.ProxyManagement(res, req, func(w http.ResponseWriter, status int, err error) { http.Error(w, err.Error(), status) })
+		if res.Code != http.StatusOK {
+			t.Fatalf("batch delete status=%d body=%s", res.Code, res.Body)
+		}
+		active, err := st.QuotaCooldowns.ListActive(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(active) != 1 || active[0].AuthFileName != "kept.json" {
+			t.Fatalf("expected only unmutated kept.json cooldown to be restored: %+v", active)
+		}
+	})
+
+	t.Run("multipart_upload_207_failed_keeps_claude_cooldown_revoked", func(t *testing.T) {
+		ctx := context.Background()
+		st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		for _, row := range []model.QuotaCooldownUpsert{
+			{AuthFileName: "ok.json", AuthIndex: "claude-1", Provider: "claude", Owner: model.QuotaCooldownOwnerClaudeUsage429},
+			{AuthFileName: "hook-fail.json", AuthIndex: "claude-2", Provider: "claude", Owner: model.QuotaCooldownOwnerClaudeUsage429},
+		} {
+			row.RecoverAtMS = time.Now().Add(time.Hour).UnixMilli()
+			if _, err := st.UpsertQuotaCooldown(ctx, row); err != nil {
+				t.Fatal(err)
+			}
+		}
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/v0/management/auth-files":
+				w.WriteHeader(http.StatusMultiStatus)
+				_, _ = io.WriteString(w, `{"status":"ok","uploaded":1,"failed":[{"name":"hook-fail.json","error":"post-persist hook failed"}]}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer upstream.Close()
+		if err := st.SaveSetup(ctx, store.Setup{CPAUpstreamURL: upstream.URL, ManagementKey: "test-key"}); err != nil {
+			t.Fatal(err)
+		}
+		svc := New(managerconfig.New(config.Config{}, st, nil), st)
+		var body bytes.Buffer
+		writer := multipart.NewWriter(&body)
+		for _, name := range []string{"ok.json", "hook-fail.json"} {
+			part, err := writer.CreateFormFile("file", name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := part.Write([]byte(`{"type":"claude","disabled":true}`)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/v0/management/auth-files", bytes.NewReader(body.Bytes()))
+		req.Header.Set("Content-Type", writer.FormDataContentType())
+		res := httptest.NewRecorder()
+		svc.ProxyManagement(res, req, func(w http.ResponseWriter, status int, err error) { http.Error(w, err.Error(), status) })
+		if res.Code != http.StatusMultiStatus {
+			t.Fatalf("upload 207 status=%d body=%s", res.Code, res.Body)
+		}
+		active, err := st.QuotaCooldowns.ListActive(ctx)
+		if err != nil || len(active) != 0 {
+			t.Fatalf("upload 207 failed entry must not reopen Claude cooldown ownership: %+v / %v", active, err)
+		}
+	})
+}

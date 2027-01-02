@@ -393,12 +393,24 @@ export function usageReasonText(reason: string): string {
   }
 }
 
+// Normalizes backend masked key previews (e.g. "…246Z", "cpamp_sk_…1111")
+// into uniform asterisk masking for UI display without changing wire values.
+export function formatKeyPreviewDisplay(maskedPreview: string | null | undefined): string {
+  const raw = String(maskedPreview ?? '').trim();
+  if (!raw) return '';
+  if (/^(?:…|\.{3,})$/.test(raw)) return '****';
+  if (/^(?:…|\.{3,})/.test(raw)) {
+    return raw.replace(/^(?:…|\.{3,})/, '****');
+  }
+  return raw.replace(/…|\.{3,}/g, '****');
+}
+
 // Prints observed counts for complete and partial windows; unproven zeroes under
-// partial coverage and unknown/unavailable windows print an em-dash.
+// partial coverage and unknown/unavailable windows print a double hyphen.
 export function usageCountText(value: number | null | undefined, state: UsageState): string {
   if (state === 'unknown' || state === 'unavailable' || value === null || value === undefined)
-    return '—';
-  if (state === 'partial' && value === 0) return '—';
+    return '--';
+  if (state === 'partial' && value === 0) return '--';
   return value.toLocaleString();
 }
 
@@ -435,8 +447,8 @@ export function usageCompactNumberText(
     value === undefined ||
     !Number.isFinite(value)
   )
-    return '—';
-  if (state === 'partial' && value <= 0) return '—';
+    return '--';
+  if (state === 'partial' && value <= 0) return '--';
   return formatBoundedCompactMagnitude(Math.max(0, value));
 }
 
@@ -451,11 +463,11 @@ export function usageCompactUsdText(
     value === undefined ||
     !Number.isFinite(value)
   ) {
-    return '—';
+    return '--';
   }
   const safe = Math.max(0, value);
   if (state === 'partial' && safe === 0) {
-    return '—';
+    return '--';
   }
   if (safe > 0 && safe < 0.01) {
     return '<$0.01';
@@ -509,11 +521,11 @@ export function usageExactUsdText(
     value === undefined ||
     !Number.isFinite(value)
   ) {
-    return '—';
+    return '--';
   }
   const safe = Math.max(0, value);
   if (safe === 0) {
-    return state === 'partial' ? '—' : '$0.00';
+    return state === 'partial' ? '--' : '$0.00';
   }
   const expanded = expandUnsignedDecimal(safe);
   if (safe < 0.01) {

@@ -9,6 +9,7 @@ import {
   readClaudeResetStatus,
   type ClaudeResetPending,
   type ClaudeResetReconciliation,
+  type ClaudeResetResult,
 } from '@/services/api/claudeQuotaReset';
 import { apiClient, type ApiClientRequestScope } from '@/services/api/client';
 import { useNotificationStore } from '@/stores';
@@ -137,7 +138,7 @@ interface ClaudeQuotaResetProps {
    */
   allowNewReset?: boolean;
   actionClassName?: string;
-  onQuotaChanged: () => unknown;
+  onQuotaChanged: (context?: { result: ClaudeResetResult }) => unknown;
 }
 
 export function ClaudeQuotaReset({
@@ -276,11 +277,11 @@ export function ClaudeQuotaReset({
     }
   };
 
-  const refreshAfterCompletion = async (epoch: number) => {
+  const refreshAfterCompletion = async (epoch: number, result: ClaudeResetResult) => {
     setView(closedView(identity));
     showNotification(t('claude_reset.completed', { name: displayName }), 'success');
     try {
-      await onQuotaChanged();
+      await onQuotaChanged({ result });
     } catch {
       // After a connection switch the failed refresh no longer concerns what is on screen.
       if (apiClient.getConnectionEpoch() === epoch)
@@ -309,7 +310,7 @@ export function ClaudeQuotaReset({
       const pending = session.pending;
       if (!pending && (result === 'reset' || result === 'already_used')) {
         // Redeemed or confirmed, and the gateway cooldown is in sync: nothing is left here.
-        await refreshAfterCompletion(epoch);
+        await refreshAfterCompletion(epoch, result);
         return;
       }
       setView((previous) => ({
@@ -325,7 +326,7 @@ export function ClaudeQuotaReset({
       }));
       if (SPENT_RESULTS.has(result)) {
         try {
-          await onQuotaChanged();
+          await onQuotaChanged({ result });
         } catch {
           /* Keep the gateway sync message, which matters more than the refresh. */
         }

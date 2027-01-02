@@ -18,6 +18,7 @@ import {
   type KeyOperationMode,
   type KeyOperationResult,
 } from './freshKeyMetadata';
+import { formatKeyPreviewDisplay } from './freshKeyUsage';
 import { Modal } from '../components/ui/Modal';
 import { Select } from '../components/ui/Select';
 
@@ -1277,7 +1278,7 @@ export function FreshKeyRevocation({
     preflight.selection === currentSelection &&
     preflight.ready;
   const formatKeyOptionLabel = (key: Key) =>
-    `${keyDisplayName(key, k('installerOrigin'), k('adoptedOrigin'), t('keysUnnamed'))} · ${key.maskedPreview}`;
+    `${keyDisplayName(key, k('installerOrigin'), k('adoptedOrigin'), t('keysUnnamed'))} · ${formatKeyPreviewDisplay(key.maskedPreview)}`;
   const keeperPlaceholder =
     mode === 'revoke' && available.length > 1
       ? k('anySurvivingKeeperOption')
@@ -1335,7 +1336,7 @@ export function FreshKeyRevocation({
                 ? keyDisplayName(presetKey, k('installerOrigin'), k('adoptedOrigin'), t('keysUnnamed'))
                 : t('keysUnnamed')}
             </strong>
-            {presetKey?.maskedPreview && <code>{presetKey.maskedPreview}</code>}
+            {presetKey?.maskedPreview && <code>{formatKeyPreviewDisplay(presetKey.maskedPreview)}</code>}
           </div>
         </div>
       )}
@@ -1760,7 +1761,7 @@ export function FreshKeyRevocation({
           <div className="key-operation-resource-body">
             <span className="key-operation-resource-label">{k('operationTargetLabel')}</span>
             <strong>{modalTargetName}</strong>
-            <code>{modalTargetKey.maskedPreview}</code>
+            <code>{formatKeyPreviewDisplay(modalTargetKey.maskedPreview)}</code>
           </div>
         </div>
       )}

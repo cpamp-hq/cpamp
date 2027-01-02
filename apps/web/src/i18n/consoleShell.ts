@@ -56,7 +56,7 @@ const en = {
   newHelp: 'Create a new managed CPA instance on this host.',
   newManaged: 'New embedded installation',
   newDetail:
-    'Use the official CPA this deployment provides, or download/upload the official release when the image ships without it. Linux (amd64 / arm64) embedded only.',
+    'Use the official CPA bundled with this deployment; Linux deployments without a bundled engine can download or upload the official release first.',
   adopt: 'Adopt existing CPA',
   adoptHelp:
     'Copy the credentials, gateway configuration and client keys of another CPA v8 into the CPA this Manager runs. The source is only read.',
@@ -172,7 +172,7 @@ const zh: typeof en = {
   newHelp: '在当前宿主机创建全新的托管 CPA 实例。',
   newManaged: '内置托管安装',
   newDetail:
-    '使用本部署提供的官方 CPA；镜像未附带引擎时可先下载或上传官方发布包。仅支持 Linux (amd64 / arm64) 内嵌模式。',
+    '使用本部署随附的官方 CPA；未附带引擎的 Linux 部署可先下载或上传官方发布包。',
   adopt: '接管现有 CPA',
   adoptHelp:
     '把另一个 CPA v8 的凭证、网关配置与客户端密钥迁移到本管理程序运行的 CPA。源 CPA 只会被读取。',
@@ -265,7 +265,7 @@ const tw: typeof en = {
   newHelp: '在目前主機建立全新的受管 CPA 執行個體。',
   newManaged: '內建託管安裝',
   newDetail:
-    '使用本部署提供的官方 CPA；映像未附帶引擎時可先下載或上傳官方發佈包。僅支援 Linux (amd64 / arm64) 內嵌模式。',
+    '使用本部署隨附的官方 CPA；未附帶引擎的 Linux 部署可先下載或上傳官方發佈包。',
   adopt: '接管現有 CPA',
   adoptHelp:
     '把另一個 CPA v8 的憑證、閘道設定與用戶端金鑰遷移到本管理程式執行的 CPA。來源 CPA 只會被讀取。',
@@ -359,7 +359,7 @@ const ru: typeof en = {
   newHelp: 'Создать новый управляемый экземпляр CPA на этом хосте.',
   newManaged: 'Новая встроенная установка',
   newDetail:
-    'Используется официальный CPA из этого развёртывания; если образ поставляется без движка, скачайте или загрузите официальный пакет. Только встроенный режим Linux (amd64 / arm64).',
+    'Используется официальный CPA из этого развёртывания; развёртывания Linux без встроенного движка могут сначала скачать или загрузить официальный пакет.',
   adopt: 'Подключить существующий CPA',
   adoptHelp:
     'Скопируйте учётные данные, конфигурацию шлюза и клиентские ключи другого CPA v8 в CPA этого Manager. Источник только читается.',

@@ -226,7 +226,7 @@ func NewProduction(options Options) *Service {
 	options.Qualification = bootstrap.CPAQualification{}
 	options.QualifiedArtifactID = ""
 	options.AdoptionResources = nil
-	consumers, err := loadProductionQualification(productionEvidence)
+	consumers, err := loadProductionQualificationForHost(productionEvidence, runtime.GOOS, runtime.GOARCH)
 	if err != nil {
 		consumers = nil // Invalid or unavailable evidence grants nothing.
 	}
@@ -245,6 +245,26 @@ func loadProductionQualificationForPlatform(files fs.FS, targetPlatform string) 
 	if !slices.Contains(requiredQualificationPlatforms, targetPlatform) {
 		return nil, errProductionQualification
 	}
+	byPlatform, err := loadAndValidateProductionRecord(files)
+	if err != nil {
+		return nil, err
+	}
+	selected, ok := byPlatform[targetPlatform]
+	if !ok {
+		return nil, errProductionQualification
+	}
+	return selected, nil
+}
+
+func loadProductionQualificationForHost(files fs.FS, goos, goarch string) (map[consumerKey]qualifiedConsumer, error) {
+	byPlatform, err := loadAndValidateProductionRecord(files)
+	if err != nil {
+		return nil, err
+	}
+	return resolveHostConsumers(byPlatform, goos, goarch)
+}
+
+func loadAndValidateProductionRecord(files fs.FS) (map[string]map[consumerKey]qualifiedConsumer, error) {
 	data, err := fs.ReadFile(files, "qualification/consumer.json")
 	if err != nil {
 		return nil, errProductionQualification
@@ -263,9 +283,9 @@ func loadProductionQualificationForPlatform(files fs.FS, targetPlatform string) 
 		len(record.Platforms) != len(requiredQualificationPlatforms) {
 		return nil, errProductionQualification
 	}
-	// Validate every required platform completely before returning the target
-	// platform's consumers so corruption or drift on either architecture fails
-	// closed everywhere.
+	// Validate every required platform completely before returning any host
+	// consumers so corruption or drift on either architecture fails closed
+	// everywhere.
 	byPlatform := make(map[string]map[consumerKey]qualifiedConsumer, len(requiredQualificationPlatforms))
 	for _, platform := range requiredQualificationPlatforms {
 		set, ok := record.Platforms[platform]
@@ -278,11 +298,35 @@ func loadProductionQualificationForPlatform(files fs.FS, targetPlatform string) 
 		}
 		byPlatform[platform] = consumers
 	}
-	selected, ok := byPlatform[targetPlatform]
+	return byPlatform, nil
+}
+
+func resolveHostConsumers(byPlatform map[string]map[consumerKey]qualifiedConsumer, goos, goarch string) (map[consumerKey]qualifiedConsumer, error) {
+	if goos == "linux" {
+		selected, ok := byPlatform["linux/"+goarch]
+		if !ok {
+			return nil, errProductionQualification
+		}
+		return selected, nil
+	}
+	base, ok := byPlatform["linux/"+goarch]
 	if !ok {
 		return nil, errProductionQualification
 	}
-	return selected, nil
+	host := make(map[consumerKey]qualifiedConsumer, 2)
+	extKey := consumerKey{Strategy: bootstrap.ConnectExternal, Class: bootstrap.AdoptSourceNone}
+	if ext, ok := base[extKey]; ok {
+		host[extKey] = ext
+	}
+	newKey := consumerKey{Strategy: bootstrap.NewManaged, Class: bootstrap.AdoptSourceNone}
+	if baseNew, ok := base[newKey]; ok && baseNew.Qualification.ArtifactQualified {
+		if nativeSHA, pinned := cpa.AcceptedBundledCPABinarySHA256(goos + "/" + goarch); pinned {
+			hostNew := baseNew
+			hostNew.ArtifactID = model.RuntimeArtifactID("sha256:" + nativeSHA)
+			host[newKey] = hostNew
+		}
+	}
+	return host, nil
 }
 
 func validatePlatformQualificationSet(files fs.FS, record productionRecord, platform string, set platformQualificationSet) (map[consumerKey]qualifiedConsumer, error) {

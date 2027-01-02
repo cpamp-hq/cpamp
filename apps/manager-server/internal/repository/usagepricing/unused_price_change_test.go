@@ -544,3 +544,150 @@ func TestCheckAndAdvanceUnusedPriceStructureChange_StateC_FailClosedPrecondition
 		}
 	})
 }
+
+func TestUnusedAndUsedPriceChangeAfterRawDeleteUpdatesAnalyticsCube(t *testing.T) {
+	deleteRawEvent := func(t *testing.T, rawDB *sql.DB, runID string, eventID int64, eventHash string, tsMS int64) {
+		t.Helper()
+		if _, err := rawDB.Exec(`pragma foreign_keys = off`); err != nil {
+			t.Fatalf("disable foreign keys: %v", err)
+		}
+		if _, err := rawDB.Exec(`insert into usage_archive_event_refs(
+			event_hash, run_id, segment_sequence, raw_event_id, timestamp_ms, archived_at_ms, raw_deleted_at_ms
+		) values(?, ?, 1, ?, ?, 11000, 12000)`, eventHash, runID, eventID, tsMS); err != nil {
+			t.Fatalf("insert archive ref: %v", err)
+		}
+		if _, err := rawDB.Exec(`delete from usage_events where id = ?`, eventID); err != nil {
+			t.Fatalf("delete raw event: %v", err)
+		}
+	}
+
+	t.Run("unused price change after raw deletion restamps cube in place cleanly", func(t *testing.T) {
+		ctx, st, rawDB := openUsagePricingFixture(t)
+		beforePrices := map[string]model.ModelPrice{
+			"used-model":   {Prompt: 1, Completion: 2, Cache: 0.5},
+			"unused-model": {Prompt: 3, Completion: 4, Cache: 1},
+		}
+		if err := st.SaveModelPrices(ctx, beforePrices); err != nil {
+			t.Fatalf("SaveModelPrices: %v", err)
+		}
+		ev := usage.Event{
+			EventHash:      testEventHash("cube-unused-price-1"),
+			TimestampMS:    3_600_000,
+			Timestamp:      "1970-01-01T01:00:00Z",
+			Provider:       "openai",
+			Model:          "used-model",
+			AnalyticsModel: "used-model",
+			InputTokens:    100,
+			OutputTokens:   20,
+			TotalTokens:    120,
+			ClientCategory: "codex-cli",
+			CreatedAtMS:    3_600_000,
+		}
+		if _, err := st.UsageEvents.InsertBatch(ctx, []usage.Event{ev}); err != nil {
+			t.Fatalf("InsertBatch: %v", err)
+		}
+		catchUpAllUsageDerived(t, ctx, st)
+		if _, err := st.CatchUpUsageAnalyticsCube(ctx, 100, 10_000); err != nil {
+			t.Fatalf("CatchUpUsageAnalyticsCube: %v", err)
+		}
+		deleteRawEvent(t, rawDB, "run-cube-unused", 1, ev.EventHash, ev.TimestampMS)
+
+		afterPrices := map[string]model.ModelPrice{
+			"used-model": beforePrices["used-model"],
+			"unused-model": {
+				Prompt:     3,
+				Completion: 4,
+				Cache:      1,
+				ContextTiers: []model.ModelPriceContextTier{
+					{ThresholdTokens: 200_000, Prompt: 6, Completion: 8, PromptConfigured: true, CompletionConfigured: true},
+				},
+			},
+		}
+		if err := st.SaveModelPrices(ctx, afterPrices); err != nil {
+			t.Fatalf("SaveModelPrices unused after raw delete: %v", err)
+		}
+
+		afterFullRev := usageidentity.PricingStructureRevision(model.ModelPriceStructureRevision(afterPrices))
+		wantCubeRev := usageidentity.AnalyticsCubeStructureRevision(afterFullRev)
+		queried, err := st.QueryUsageAnalyticsCubeRange(ctx, store.UsageAnalyticsCubeFilter{
+			FromMS:        3_600_000,
+			ToMS:          7_200_000,
+			IncludeFailed: true,
+		})
+		if err != nil {
+			t.Fatalf("QueryUsageAnalyticsCubeRange: %v", err)
+		}
+		if !queried.Coverage.Ready || queried.Coverage.StructureRevision != wantCubeRev || queried.Coverage.HistoricalBandingPartial {
+			t.Fatalf("cube coverage = %#v, want Ready=true StructureRevision=%q HistoricalBandingPartial=false", queried.Coverage, wantCubeRev)
+		}
+		if len(queried.Rows) != 1 || queried.Rows[0].Calls != 1 {
+			t.Fatalf("cube rows = %#v, want 1 row with Calls=1", queried.Rows)
+		}
+	})
+
+	t.Run("State B used price change after raw deletion migrates cube with HistoricalBandingPartial", func(t *testing.T) {
+		ctx, st, rawDB := openUsagePricingFixture(t)
+		beforePrices := map[string]model.ModelPrice{
+			"used-model": {Prompt: 1, Completion: 2, Cache: 0.5},
+		}
+		if err := st.SaveModelPrices(ctx, beforePrices); err != nil {
+			t.Fatalf("SaveModelPrices: %v", err)
+		}
+		ev := usage.Event{
+			EventHash:      testEventHash("cube-used-price-1"),
+			TimestampMS:    3_600_000,
+			Timestamp:      "1970-01-01T01:00:00Z",
+			Provider:       "openai",
+			Model:          "used-model",
+			AnalyticsModel: "used-model",
+			InputTokens:    100,
+			OutputTokens:   20,
+			TotalTokens:    120,
+			ClientCategory: "claude-code",
+			CreatedAtMS:    3_600_000,
+		}
+		if _, err := st.UsageEvents.InsertBatch(ctx, []usage.Event{ev}); err != nil {
+			t.Fatalf("InsertBatch: %v", err)
+		}
+		catchUpAllUsageDerived(t, ctx, st)
+		if _, err := st.CatchUpUsageAnalyticsCube(ctx, 100, 10_000); err != nil {
+			t.Fatalf("CatchUpUsageAnalyticsCube: %v", err)
+		}
+		deleteRawEvent(t, rawDB, "run-cube-used", 1, ev.EventHash, ev.TimestampMS)
+
+		afterPrices := map[string]model.ModelPrice{
+			"used-model": {
+				Prompt:     1,
+				Completion: 2,
+				Cache:      0.5,
+				ContextTiers: []model.ModelPriceContextTier{
+					{ThresholdTokens: 50, Prompt: 2, Completion: 4, PromptConfigured: true, CompletionConfigured: true},
+				},
+			},
+		}
+		// State B (intact projection) permits used model price structure change.
+		if err := st.SaveModelPrices(ctx, afterPrices); err != nil {
+			t.Fatalf("SaveModelPrices State B used after raw delete: %v", err)
+		}
+		if _, err := st.CatchUpUsageAnalyticsCube(ctx, 100, 20_000); err != nil {
+			t.Fatalf("CatchUpUsageAnalyticsCube after State B used change: %v", err)
+		}
+
+		afterFullRev := usageidentity.PricingStructureRevision(model.ModelPriceStructureRevision(afterPrices))
+		wantCubeRev := usageidentity.AnalyticsCubeStructureRevision(afterFullRev)
+		queried, err := st.QueryUsageAnalyticsCubeRange(ctx, store.UsageAnalyticsCubeFilter{
+			FromMS:        3_600_000,
+			ToMS:          7_200_000,
+			IncludeFailed: true,
+		})
+		if err != nil {
+			t.Fatalf("QueryUsageAnalyticsCubeRange: %v", err)
+		}
+		if !queried.Coverage.Ready || queried.Coverage.StructureRevision != wantCubeRev || !queried.Coverage.HistoricalBandingPartial {
+			t.Fatalf("cube coverage = %#v, want Ready=true StructureRevision=%q HistoricalBandingPartial=true", queried.Coverage, wantCubeRev)
+		}
+		if len(queried.Rows) != 1 || queried.Rows[0].Calls != 1 {
+			t.Fatalf("cube rows = %#v, want 1 preserved row with Calls=1", queried.Rows)
+		}
+	})
+}

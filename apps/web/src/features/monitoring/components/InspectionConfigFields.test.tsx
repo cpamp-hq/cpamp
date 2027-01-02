@@ -146,4 +146,21 @@ describe('InspectionConfigFields', () => {
     expect(markup).toContain('monitoring.codex_inspection_settings_quota_window_mode_label');
     expect(markup).toContain('monitoring.codex_inspection_quota_window_mode_five_hour');
   });
+
+  it('forwards thresholdMin to the usedPercentThreshold input', () => {
+    const markup = renderToStaticMarkup(
+      <InspectionConfigFields
+        draft={createDraft()}
+        errors={{}}
+        t={t}
+        thresholdMin={0.1}
+        onFieldChange={vi.fn()}
+        onXaiInferenceEnabledChange={vi.fn()}
+        onAutoActionModeChange={vi.fn()}
+        onAutoRecoverEnabledChange={vi.fn()}
+      />
+    );
+    expect(markup).toContain('id="usedPercentThreshold"');
+    expect(markup).toContain('min="0.1"');
+  });
 });

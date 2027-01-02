@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/Button';
 import { Modal } from '@/components/ui/Modal';
 import { usageServiceApi, type ApiKeyAlias } from '@/services/api/usageService';
+import { invalidateApiKeyCaches } from '@/services/cache/swrInvalidation';
 import { useAuthStore, useNotificationStore } from '@/stores';
 import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
 import { copyToClipboard } from '@/utils/clipboard';
@@ -320,6 +321,7 @@ export const ApiKeysCardEditor = memo(function ApiKeysCardEditor({
     );
     setAliasesAvailable(true);
     setApiKeyAliases(Array.isArray(response.items) ? response.items : []);
+    invalidateApiKeyCaches();
   };
 
   const deleteAliasForHash = async (apiKeyHash: string) => {
@@ -332,6 +334,7 @@ export const ApiKeysCardEditor = memo(function ApiKeysCardEditor({
     setApiKeyAliases((previous) =>
       previous.filter((item) => item.apiKeyHash.toLowerCase() !== apiKeyHash.toLowerCase())
     );
+    invalidateApiKeyCaches();
   };
 
   const getAliasErrorMessage = (error: unknown) => {

@@ -813,6 +813,31 @@ describe('canonical Full Web Public API transport', () => {
     }
   });
 
+  it('preserves plugin_switch_requires_managed_install on gateway/config/source 409 responses', async () => {
+    browserOrigin();
+    const transport = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(
+        Response.json({ code: 'plugin_switch_requires_managed_install' }, { status: 409 })
+      );
+    const error = (await createPublicApiClient(() => context, transport)
+      .post(
+        'gateway/config/source',
+        { requestId: 'a'.repeat(32), expected: { generation: '1', baseline: 'b'.repeat(64) }, yaml: 'plugins:\n  enabled: true\n' },
+        credential
+      )
+      .catch((value: unknown) => value)) as Error & {
+      kind?: string;
+      status?: number;
+      code?: string;
+    };
+    expect(error).toMatchObject({
+      kind: 'http',
+      status: 409,
+      code: 'plugin_switch_requires_managed_install',
+    });
+  });
+
   it('retains operation_not_found on gateway/config operation reconcile 404 responses', async () => {
     browserOrigin();
     const transport = vi

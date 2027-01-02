@@ -279,22 +279,84 @@ const verifyReleaseIdentity = ({
   prerelease,
   body,
   draft,
+  expectedMakeLatest,
+  latestRelease,
   allowV2Beta = false,
   allowV2ChannelDryRun = false,
   dryRun = false,
 }) => {
+  if (expectedMakeLatest !== undefined && typeof expectedMakeLatest !== 'boolean') {
+    throw new TypeError('expectedMakeLatest must be a boolean');
+  }
   parseReleaseTag(tag);
   const version = assertSupportedVersion(tag, { allowV2Beta, allowV2ChannelDryRun, dryRun });
   if (version.core[0] === '2') {
     // Scope 9 / GA-02: v2 Beta and RC must be published as GitHub Prereleases
-    // and must never take the `releases/latest` pointer; v2 Stable must not be prerelease.
+    // and must never take the `releases/latest` pointer; v2 Stable must not be prerelease
+    // and follows two-phase `make_latest` promotion (false in Phase 1, true only in Phase 2).
     if (version.stage !== 'stable') {
       const label = version.stage === 'beta' ? 'Beta' : 'RC';
       if (prerelease !== true) fail(`v2 ${label} ${tag} must be published as a GitHub Prerelease`);
+      if (expectedMakeLatest === true) fail(`v2 ${label} ${tag} must not be made Latest`);
       if (release?.make_latest === 'true' || release?.make_latest === true)
         fail(`v2 ${label} ${tag} must not be made Latest`);
-    } else if (prerelease !== false) {
-      fail(`v2 Stable ${tag} must not be published as a GitHub Prerelease`);
+      if (
+        latestRelease &&
+        typeof latestRelease === 'object' &&
+        (latestRelease.tag_name === tag ||
+          (release?.id !== undefined && latestRelease.id === release.id))
+      ) {
+        fail(`v2 ${label} ${tag} must not be GitHub Latest`);
+      }
+    } else {
+      if (prerelease !== false) {
+        fail(`v2 Stable ${tag} must not be published as a GitHub Prerelease`);
+      }
+      if (draft) {
+        if (expectedMakeLatest === true) {
+          fail(`Draft GitHub Release ${tag} must not be made Latest`);
+        }
+        if (release?.make_latest === 'true' || release?.make_latest === true) {
+          fail(`Draft GitHub Release ${tag} must not be made Latest`);
+        }
+      } else if (expectedMakeLatest === false) {
+        if (release?.make_latest === 'true' || release?.make_latest === true) {
+          fail(
+            `v2 Stable ${tag} must not be made Latest during Phase 1 before update-index and OCI alias reconciliation`
+          );
+        }
+        if (
+          latestRelease &&
+          typeof latestRelease === 'object' &&
+          (latestRelease.tag_name === tag ||
+            (release?.id !== undefined && latestRelease.id === release.id))
+        ) {
+          fail(`v2 Stable ${tag} must not be GitHub Latest before Phase 2 promotion`);
+        }
+      } else if (expectedMakeLatest === true) {
+        if (release?.make_latest === 'false' || release?.make_latest === false) {
+          fail(`v2 Stable ${tag} was not promoted to GitHub Latest`);
+        }
+        if (latestRelease !== undefined) {
+          if (!latestRelease || typeof latestRelease !== 'object') {
+            fail('GitHub Latest response must be an object');
+          }
+          if (
+            latestRelease.tag_name !== tag ||
+            latestRelease.draft !== false ||
+            latestRelease.prerelease !== false ||
+            (release?.id !== undefined && latestRelease.id !== release.id)
+          ) {
+            fail(
+              `GitHub Latest did not advance to v2 Stable ${tag} (received ${String(latestRelease.tag_name)})`
+            );
+          }
+        } else if (release?.make_latest !== true && release?.make_latest !== 'true') {
+          fail(
+            `Verifying expectedMakeLatest=true for v2 Stable ${tag} requires latestRelease or release.make_latest=true`
+          );
+        }
+      }
     }
   }
   if (!release || typeof release !== 'object') fail('GitHub Release response must be an object');
@@ -410,11 +472,12 @@ export const verifyPublishedRelease = ({
   body,
   assets,
   allowMissingAssets = false,
+  expectedMakeLatest,
+  latestRelease,
   allowV2Beta = false,
   allowV2ChannelDryRun = false,
   dryRun = false,
 }) => {
-  // Verify opted-in v2 Beta/RC releases as prereleases; v2 Stable only under explicit dry-run opt-in.
   assertV2Rehearsal(tag, { allowV2Beta, allowV2ChannelDryRun, dryRun });
   allowMissingAssets = assertBooleanOption({ allowMissingAssets }, 'allowMissingAssets');
   verifyReleaseIdentity({
@@ -423,6 +486,8 @@ export const verifyPublishedRelease = ({
     prerelease,
     body,
     draft: false,
+    expectedMakeLatest,
+    latestRelease,
     allowV2Beta,
     allowV2ChannelDryRun,
     dryRun,
@@ -437,6 +502,7 @@ export const verifyDraftRelease = ({
   body,
   assets,
   allowMissingAssets = false,
+  expectedMakeLatest,
   allowV2Beta = false,
   allowV2ChannelDryRun = false,
   dryRun = false,
@@ -449,6 +515,7 @@ export const verifyDraftRelease = ({
     prerelease,
     body,
     draft: true,
+    expectedMakeLatest,
     allowV2Beta,
     allowV2ChannelDryRun,
     dryRun,
@@ -466,6 +533,8 @@ export const verifyPublishedReleaseMetadata = ({
   tag,
   prerelease,
   body,
+  expectedMakeLatest,
+  latestRelease,
   allowV2Beta = false,
   allowV2ChannelDryRun = false,
   dryRun = false,
@@ -477,6 +546,8 @@ export const verifyPublishedReleaseMetadata = ({
     prerelease,
     body,
     draft: false,
+    expectedMakeLatest,
+    latestRelease,
     allowV2Beta,
     allowV2ChannelDryRun,
     dryRun,
@@ -557,7 +628,9 @@ const runCli = () => {
     'assets-dir',
     'body-path',
     'release-json',
+    'latest-release-json',
     'prerelease',
+    'expected-make-latest',
     'mode',
     'allow-missing-assets',
     'allow-v2-beta',
@@ -584,7 +657,7 @@ const runCli = () => {
   }
   if (parseVersion(tag).core[0] === '2') {
     if (!allowV2Beta && !allowV2ChannelDryRun) {
-      fail('v2 Beta/RC release verification is fail-closed; --allow-v2-beta is required');
+      fail('v2 release verification is fail-closed; --allow-v2-beta is required');
     }
     assertSupportedVersion(tag, { allowV2Beta, allowV2ChannelDryRun, dryRun });
   }
@@ -611,6 +684,14 @@ const runCli = () => {
   const bodyPath = requiredOption(options, 'body-path');
   const releaseJsonPath = requiredOption(options, 'release-json');
   const prerelease = booleanOption(options, 'prerelease');
+  const expectedMakeLatest =
+    options['expected-make-latest'] !== undefined
+      ? booleanOption(options, 'expected-make-latest')
+      : undefined;
+  const latestRelease =
+    options['latest-release-json'] !== undefined
+      ? JSON.parse(readFileSync(options['latest-release-json'], 'utf8'))
+      : undefined;
   const mode = options.mode || 'artifact';
   if (mode !== 'artifact' && mode !== 'published' && mode !== 'draft' && mode !== 'metadata') {
     fail('--mode must be assets, artifact, published, draft, or metadata');
@@ -625,6 +706,8 @@ const runCli = () => {
           tag,
           prerelease,
           body,
+          ...(expectedMakeLatest !== undefined ? { expectedMakeLatest } : {}),
+          ...(latestRelease !== undefined ? { latestRelease } : {}),
           allowV2Beta,
           allowV2ChannelDryRun,
           dryRun,
@@ -643,6 +726,7 @@ const runCli = () => {
               ...(slotPublicKeyHex !== undefined ? { slotPublicKeyHex } : {}),
             }),
             allowMissingAssets: booleanOption(options, 'allow-missing-assets'),
+            ...(expectedMakeLatest !== undefined ? { expectedMakeLatest } : {}),
             allowV2Beta,
             allowV2ChannelDryRun,
             dryRun,
@@ -660,6 +744,8 @@ const runCli = () => {
               ...(slotPublicKeyHex !== undefined ? { slotPublicKeyHex } : {}),
             }),
             allowMissingAssets: booleanOption(options, 'allow-missing-assets'),
+            ...(expectedMakeLatest !== undefined ? { expectedMakeLatest } : {}),
+            ...(latestRelease !== undefined ? { latestRelease } : {}),
             allowV2Beta,
             allowV2ChannelDryRun,
             dryRun,

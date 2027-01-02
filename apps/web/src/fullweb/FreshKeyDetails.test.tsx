@@ -1897,7 +1897,7 @@ describe('Canonical key detail and rename', () => {
     expect(
       renderer.root.findByProps({ 'data-testid': 'detail-access-info-protocol-header-openai' })
         .props.children
-    ).toBe('Authorization: Bearer cpamp_sk_…cccc');
+    ).toBe('Authorization: Bearer cpamp_sk_****cccc');
     expect(
       readNodeText(
         renderer.root.findByProps({ 'data-testid': 'detail-access-info-external-note' })
@@ -1912,7 +1912,7 @@ describe('Canonical key detail and rename', () => {
     expect(
       renderer.root.findByProps({ 'data-testid': 'detail-access-info-protocol-header-anthropic' })
         .props.children
-    ).toBe('x-api-key: cpamp_sk_…cccc');
+    ).toBe('x-api-key: cpamp_sk_****cccc');
 
     await act(async () => {
       renderer.root
@@ -3619,7 +3619,7 @@ describe('Canonical key detail and rename', () => {
     });
     expect(
       readText(renderer.root.findByProps({ 'data-testid': 'detail-last-active' }))
-    ).toBe('—');
+    ).toBe('--');
     expect(
       readText(renderer.root.findByProps({ 'data-testid': 'key-overview-kpi-strip' }))
     ).not.toContain(k('noUsageInWindow'));
@@ -3627,8 +3627,15 @@ describe('Canonical key detail and rename', () => {
       readText(renderer.root.findByProps({ 'data-testid': 'key-usage-totals' }))
     ).not.toContain(k('noUsageInWindow'));
     const partialEmpty = renderer.root.findByProps({ 'data-testid': 'key-usage-empty' });
-    expect(readText(partialEmpty)).toBe('—');
+    expect(readText(partialEmpty)).toBe('--');
     expect(readText(partialEmpty)).not.toContain(k('usageNoCalls'));
+    const coverageNoticeDismiss = renderer.root.findByProps({
+      'data-testid': 'key-usage-state-dismiss',
+    });
+    await act(async () => {
+      coverageNoticeDismiss.props.onClick();
+    });
+    expect(renderer.root.findAllByProps({ 'data-testid': 'key-usage-state' })).toHaveLength(0);
 
     await act(async () => renderer.unmount());
     await mount(vi.fn<typeof fetch>().mockResolvedValue(Response.json(key)), key.id, {

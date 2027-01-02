@@ -34,6 +34,7 @@ import {
   IconSlidersHorizontal,
 } from '@/components/ui/icons';
 import { SectionActionFooter } from '@/components/common/SectionActionFooter';
+import { useIsRouteActive } from '@/router/routeActivity';
 import {
   getUsageServiceErrorCode,
   usageServiceApi,
@@ -113,6 +114,7 @@ export function UsageMaintenanceTransferSection({
 }: Props) {
   const { t, i18n } = useTranslation();
   const { showNotification } = useNotificationStore();
+  const isRouteActive = useIsRouteActive();
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const pendingSessionIdRef = useRef<string | undefined>(undefined);
@@ -121,6 +123,9 @@ export function UsageMaintenanceTransferSection({
   const sessionListSeqRef = useRef(0);
   const sessionListAbortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
+  const lastSessionsLoadAtRef = useRef<number | null>(null);
+  const lastLoadSessionsFnRef = useRef<((background?: boolean) => Promise<void>) | null>(null);
+  const previousRouteActiveRef = useRef(isRouteActive);
 
   const [sessionList, setSessionList] = useState<UsageImportSessionList | null>(null);
   const [sessionsLoading, setSessionsLoading] = useState(true);
@@ -182,6 +187,7 @@ export function UsageMaintenanceTransferSection({
   const loadSessions = useCallback(
     async (background = false) => {
       if (!managerBase || !managementKey) return;
+      lastSessionsLoadAtRef.current = Date.now();
       const reqId = ++sessionListSeqRef.current;
       sessionListAbortRef.current?.abort();
       const controller = new AbortController();
@@ -217,18 +223,39 @@ export function UsageMaintenanceTransferSection({
     [formatImportError, managementKey, managerBase]
   );
 
-  useEffect(() => {
-    void loadSessions(false);
-  }, [loadSessions]);
-
-  const shouldPoll = Boolean(
+  const hasActiveImportSession = Boolean(
     activeTask?.progress.phase === 'processing' ||
       sessionList?.sessions.some((session) => isActiveImportSessionStatus(session.status))
   );
 
   useEffect(() => {
+    const regainedRouteActivity = isRouteActive && !previousRouteActiveRef.current;
+    previousRouteActiveRef.current = isRouteActive;
+    if (!isRouteActive) return;
+    const now = Date.now();
+    if (lastLoadSessionsFnRef.current !== loadSessions) {
+      lastLoadSessionsFnRef.current = loadSessions;
+      lastSessionsLoadAtRef.current = now;
+      void loadSessions(false);
+      return;
+    }
+    const staleThresholdMs = hasActiveImportSession ? 5_000 : 30_000;
+    if (
+      regainedRouteActivity &&
+      lastSessionsLoadAtRef.current !== null &&
+      now - lastSessionsLoadAtRef.current >= staleThresholdMs
+    ) {
+      lastSessionsLoadAtRef.current = now;
+      void loadSessions(true);
+    }
+  }, [hasActiveImportSession, isRouteActive, loadSessions]);
+
+  const shouldPoll = Boolean(isRouteActive && hasActiveImportSession);
+
+  useEffect(() => {
     if (!shouldPoll) return;
     const timer = window.setInterval(() => {
+      lastSessionsLoadAtRef.current = Date.now();
       void loadSessions(true);
     }, 5_000);
     return () => window.clearInterval(timer);
@@ -944,7 +971,7 @@ export function UsageMaintenanceTransferSection({
       </section>
 
       <Drawer
-        open={drawerOpen}
+        open={drawerOpen && isRouteActive}
         onClose={() => setDrawerMode(null)}
         width={DRAWER_WIDTH.SM}
         title={
@@ -1214,7 +1241,7 @@ export function UsageMaintenanceTransferSection({
       </Drawer>
 
       <Modal
-        open={Boolean(pendingImport)}
+        open={Boolean(pendingImport) && isRouteActive}
         title={t(
           pendingImport?.sessionId
             ? 'usage_maintenance.transfer_resume_confirm_title'
@@ -1257,7 +1284,7 @@ export function UsageMaintenanceTransferSection({
       </Modal>
 
       <Modal
-        open={cancelConfirmOpen}
+        open={cancelConfirmOpen && isRouteActive}
         title={t('usage_stats.import_cancel')}
         onClose={() => setCancelConfirmOpen(false)}
         footer={

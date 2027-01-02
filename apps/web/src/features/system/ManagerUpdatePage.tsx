@@ -14,10 +14,22 @@ import { Button } from '@/components/ui/Button';
 import { Modal } from '@/components/ui/Modal';
 import { SegmentedTabs } from '@/components/ui/SegmentedTabs';
 import { PageControlBar } from '@/components/common/PageControlBar';
+import { DatabaseMaintenanceOfflineSteps } from '@/components/common/DatabaseMaintenanceOfflineSteps';
+import {
+  formatMaintenanceCount,
+  getDatabaseMaintenanceProgressPercent,
+  isDatabaseMaintenanceExecutionActive,
+  normalizeMaintenanceCount,
+  resolveDatabaseMaintenanceErrorLabel,
+  resolveDatabaseMaintenanceReasonLabel,
+  useDatabaseMaintenance,
+} from '@/components/common/useDatabaseMaintenance';
 import type { DrawerStatusTone } from '@/components/common/WorkspaceDrawer';
 import {
   IconArrowUpFromLine,
   IconCheck,
+  IconChevronDown,
+  IconChevronUp,
   IconCopy,
   IconExternalLink,
   IconFileText,
@@ -33,7 +45,7 @@ import {
 } from '@/features/dashboard/versionReleaseLinks';
 import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { copyToClipboard } from '@/utils/clipboard';
-import { formatDateTime } from '@/utils/format';
+import { formatDateTime, formatFileSize } from '@/utils/format';
 import { isValidHttpsCDNPrefix } from './cpaUpdateApi';
 import {
   activateManagerSlot,
@@ -74,6 +86,7 @@ import {
   isSafeGuideUrl,
   resolveSelfUpdateErrorGuidance,
 } from './updateErrorClassifier';
+import { normalizeSafeHttpUrl } from '@/utils/httpUrl';
 import { useCPAUpdateFlow } from './useCPAUpdateFlow';
 import { CPAUpdateCard } from './CPAUpdateCard';
 import styles from './ManagerUpdatePage.module.scss';
@@ -221,6 +234,7 @@ const EXPLICIT_REJECTION_ERROR_CODES: Record<string, true> = {
   service_shutting_down: true,
   activation_state_persist_failed: true,
   activation_state_corrupt: true,
+  database_maintenance_active: true,
 };
 
 function isExplicitServerRejection(err: unknown): boolean {
@@ -390,6 +404,14 @@ export function ManagerUpdatePage({
     commitSelfUpdateObservation,
     getLatestVerifiedSelfUpdate,
   } = useManagerUpdates();
+  const maintenanceContext = useDatabaseMaintenance();
+  const refreshMaintenanceRef = useRef(maintenanceContext.refresh);
+  refreshMaintenanceRef.current = maintenanceContext.refresh;
+  const [dismissedMaintenanceState, setDismissedMaintenanceState] = useState<{
+    scope: string;
+    key: string;
+  } | null>(null);
+  const [maintenanceDetailsOpen, setMaintenanceDetailsOpen] = useState(false);
   const connectionBase = connection?.base || '';
   const connectionKey = connection?.key || '';
   const hasConnection = Boolean(connectionBase && connectionKey);
@@ -1483,6 +1505,7 @@ export function ManagerUpdatePage({
               action: reconnectAction,
               version: reconnectTarget,
             });
+            void refreshMaintenanceRef.current();
             await refresh();
             return;
           }
@@ -1999,6 +2022,7 @@ export function ManagerUpdatePage({
                 action: 'activate',
                 version: target || next.current_version,
               });
+              void refreshMaintenanceRef.current();
               await refresh();
               return;
             }
@@ -2188,6 +2212,7 @@ export function ManagerUpdatePage({
             action: 'activate',
             version: nextSelf.active_slot || next.current_version || observedTrialTarget,
           });
+          void refreshMaintenanceRef.current();
         }
         if (
           ambiguousSwitchRef.current &&
@@ -3521,79 +3546,93 @@ export function ManagerUpdatePage({
       cpa.unresolved &&
       ['submitting', 'accepted', 'running'].includes(cpa.stage)
   );
-  const cpaPreparedWaiting = Boolean(
-    cpa.status?.mode !== 'external' && cpa.stage === 'prepared'
+  const cpaEmbedded = cpa.available && cpa.status?.mode === 'embedded';
+  const cpaPreparedWaiting = Boolean(cpaEmbedded && cpa.stage === 'prepared');
+  const cpampHasCandidate = Boolean(available && info && !readyToActivateVersion);
+  const cpaHasCandidate = Boolean(
+    cpaEmbedded && cpa.status?.state === 'update_available' && !cpaPreparedWaiting
   );
-  const availableUpdateCount =
-    Number(Boolean((state === 'update_available' && info) || readyToActivateVersion)) +
-    Number(cpa.status?.state === 'update_available' || cpaPreparedWaiting);
+  const stagedUpdateCount = Number(Boolean(readyToActivateVersion)) + Number(cpaPreparedWaiting);
+  const newVersionCount = Number(cpampHasCandidate) + Number(cpaHasCandidate);
   const showControlSummary = Boolean(
     status ||
       cpa.status ||
+      cpampHasWarning ||
+      cpaHasWarning ||
       recoveryRequired ||
       ambiguousLocked ||
       cpampUpdating ||
       cpaUpdating
   );
-  const cpampHealthyOrBenign =
-    state === 'up_to_date' ||
-    state === 'ahead_of_channel' ||
-    isBenignChannelUnpublished ||
-    Boolean(slotCompleted);
-  const cpaHealthyOrAbsent =
-    !cpa.available ||
-    cpa.status?.mode === 'external' ||
-    cpa.status?.state === 'up_to_date' ||
-    cpa.status?.state === 'ahead_of_stable';
+  const cpampConfirmed = Boolean(
+    available &&
+      !isBenignChannelUnpublished &&
+      (state === 'up_to_date' || state === 'ahead_of_channel' || Boolean(info))
+  );
+  const cpaConfirmed = Boolean(
+    cpaEmbedded &&
+      (cpa.status?.state === 'up_to_date' ||
+        cpa.status?.state === 'ahead_of_stable' ||
+        cpa.status?.state === 'update_available')
+  );
+  const cpaExternal = cpa.available && cpa.status?.mode === 'external';
+  const partiallyChecked = !cpampConfirmed || (!cpaConfirmed && !cpaExternal);
+  const coverageLabel = isBenignChannelUnpublished
+    ? t('manager_updates.control_summary_channel_unpublished')
+    : partiallyChecked
+      ? t('manager_updates.control_summary_partial')
+      : '';
 
-  const overallControl: {
+  const overallControl = ((): {
     tone: 'is-danger' | 'is-warning' | 'is-info' | 'is-success' | 'is-neutral';
     label: string;
-  } = recoveryRequired
-    ? { tone: 'is-danger', label: t('manager_updates.slot_recovery_required_title') }
-    : ambiguousLocked
-      ? { tone: 'is-warning', label: t('manager_updates.slot_switch_ambiguous_title') }
-      : cpampUpdating
-        ? {
-            tone: 'is-info',
-            label: t(
-              reconnect?.action === 'rollback'
-                ? 'manager_updates.control_summary_rolling_back_cpamp'
-                : 'manager_updates.control_summary_updating_cpamp'
-            ),
-          }
-        : cpaUpdating
-          ? { tone: 'is-info', label: t('manager_updates.control_summary_updating_cpa') }
-          : cpampHasWarning || cpaHasWarning
-            ? { tone: 'is-warning', label: t('manager_updates.control_summary_check_attention') }
-            : availableUpdateCount > 0
-              ? {
-                  tone: 'is-info',
-                  label: t('manager_updates.control_summary_updates_available', {
-                    count: availableUpdateCount,
-                  }),
-                }
-              : cpampHealthyOrBenign && cpaHealthyOrAbsent
-                ? { tone: 'is-success', label: t('manager_updates.control_summary_all_normal') }
-                : { tone: 'is-neutral', label: t('manager_updates.not_checked_short') };
+  } => {
+    if (recoveryRequired) {
+      return { tone: 'is-danger', label: t('manager_updates.slot_recovery_required_title') };
+    }
+    if (ambiguousLocked) {
+      return { tone: 'is-warning', label: t('manager_updates.slot_switch_ambiguous_title') };
+    }
+    if (cpampUpdating) {
+      return {
+        tone: 'is-info',
+        label: t(reconnect?.action === 'rollback'
+          ? 'manager_updates.control_summary_rolling_back_cpamp'
+          : 'manager_updates.control_summary_updating_cpamp'),
+      };
+    }
+    if (cpaUpdating) {
+      return { tone: 'is-info', label: t('manager_updates.control_summary_updating_cpa') };
+    }
+    if (cpampHasWarning || cpaHasWarning) {
+      return { tone: 'is-warning', label: t('manager_updates.control_summary_check_attention') };
+    }
+    if (newVersionCount > 0 || stagedUpdateCount > 0) {
+      const label = [
+        newVersionCount > 0 && t('manager_updates.control_summary_updates_available', { count: newVersionCount }),
+        stagedUpdateCount > 0 && t('manager_updates.control_summary_ready_to_activate', { count: stagedUpdateCount }),
+        coverageLabel,
+      ].filter(Boolean).join(' · ');
+      return { tone: 'is-info', label };
+    }
+    if (isBenignChannelUnpublished || (partiallyChecked && (cpampConfirmed || cpaConfirmed || cpaExternal))) {
+      return { tone: 'is-neutral', label: coverageLabel };
+    }
+    if (cpaExternal && cpampConfirmed) {
+      return { tone: 'is-neutral', label: t('manager_updates.control_summary_external_cpa') };
+    }
+    if (cpampConfirmed && cpaConfirmed) {
+      return {
+        tone: 'is-success',
+        label: t(state === 'up_to_date' && cpa.status?.state === 'up_to_date'
+          ? 'manager_updates.control_summary_all_normal'
+          : 'manager_updates.control_summary_no_updates'),
+      };
+    }
+    return { tone: 'is-neutral', label: t('manager_updates.not_checked_short') };
+  })();
   const overallStatusTone = overallControl.tone;
   const controlSummaryLabel = overallControl.label;
-
-  const latestCheckedDate = (() => {
-    const validCPAMP =
-      checkedAt && Number.isFinite(checkedAt.getTime()) && checkedAt.getUTCFullYear() > 1
-        ? checkedAt
-        : null;
-    const validCPA =
-      cpa.status?.mode !== 'external' && hasCPAPriorCache && cpaCheckedAt ? cpaCheckedAt : null;
-    if (validCPAMP && validCPA) {
-      return validCPAMP.getTime() >= validCPA.getTime() ? validCPAMP : validCPA;
-    }
-    return validCPAMP || validCPA;
-  })();
-  const latestCheckedTime = latestCheckedDate
-    ? formatDateTime(latestCheckedDate, i18n.language)
-    : '';
 
   const cardStatusTone = recoveryRequired
     ? 'is-danger'
@@ -3601,14 +3640,14 @@ export function ManagerUpdatePage({
       ? 'is-info'
       : ambiguousLocked
         ? 'is-warning'
-        : state === 'update_available' && info
+        : readyToActivateVersion
           ? 'is-info'
-          : readyToActivateVersion
+          : state === 'update_available' && info
             ? 'is-info'
             : slotCompleted
               ? 'is-success'
               : isBenignChannelUnpublished
-                ? 'is-success'
+                ? 'is-neutral'
                 : actionableCPAMPFailure
                   ? 'is-warning'
                   : !available || !status
@@ -3648,16 +3687,16 @@ export function ManagerUpdatePage({
         )
       : ambiguousLocked
         ? t('manager_updates.badge_attention')
-        : state === 'update_available' && info
-          ? t('manager_updates.available_badge')
-          : readyToActivateVersion
-            ? t('manager_updates.badge_staged_ready')
-            : slotCompleted || isBenignChannelUnpublished || state === 'up_to_date'
-              ? t('manager_updates.badge_latest')
+        : readyToActivateVersion
+          ? t('manager_updates.badge_staged_ready')
+          : state === 'update_available' && info
+            ? t('manager_updates.available_badge')
+            : isBenignChannelUnpublished
+              ? t('manager_updates.badge_channel_unpublished')
               : actionableCPAMPFailure
                 ? t('manager_updates.badge_attention')
-                : !available || !status
-                  ? t('manager_updates.badge_pending')
+                : slotCompleted || state === 'up_to_date'
+                  ? t('manager_updates.badge_latest')
                   : state === 'ahead_of_channel'
                     ? t('manager_updates.badge_ahead')
                     : state === 'unknown_version'
@@ -3728,9 +3767,8 @@ export function ManagerUpdatePage({
 
   const isRollbackReconnect = reconnect?.action === 'rollback';
   const displayRunningVersion = effectiveRunningVersion || currentVersion;
-  const runningReleaseUrl = buildDashboardVersionReleaseURL(
-    'manager',
-    effectiveRunningVersion || status?.current_version
+  const runningReleaseUrl = normalizeSafeHttpUrl(
+    buildDashboardVersionReleaseURL('manager', effectiveRunningVersion || status?.current_version)
   );
   const channelOptions = CHANNELS.map((c) => ({
     value: c,
@@ -3806,10 +3844,57 @@ export function ManagerUpdatePage({
       actionableCPAMPStale
   );
 
+  const inlineMaintenance = maintenanceContext.status?.databaseMaintenance;
+  const inlineMaintenanceExecution = inlineMaintenance?.execution;
+  const inlineMaintenanceActive = isDatabaseMaintenanceExecutionActive(inlineMaintenanceExecution);
+  const inlineMaintenanceKey = inlineMaintenanceExecution
+    ? `${inlineMaintenanceExecution.operationId || 'idle'}:${inlineMaintenanceExecution.state}`
+    : '';
+  const inlineMaintenanceDismissed = Boolean(
+    dismissedMaintenanceState?.scope === connectionScope &&
+      dismissedMaintenanceState.key === inlineMaintenanceKey
+  );
+  const inlineMaintenanceCompletedAfterUpdate = Boolean(
+    slotCompleted !== null &&
+      inlineMaintenanceExecution?.state === 'completed' &&
+      !inlineMaintenance?.required
+  );
+  const showInlineMaintenance = Boolean(
+    inlineMaintenance &&
+      inlineMaintenanceExecution &&
+      (inlineMaintenanceActive ||
+        inlineMaintenanceCompletedAfterUpdate ||
+        (inlineMaintenance.required && !inlineMaintenanceDismissed))
+  );
+  const showRestoreDeferredMaintenance = Boolean(
+    inlineMaintenance &&
+      inlineMaintenanceExecution &&
+      inlineMaintenance.required &&
+      !inlineMaintenanceActive &&
+      inlineMaintenanceDismissed
+  );
+  const cpampHasPrimaryUpdateCTA = Boolean(
+    showStagedCallout || (showAvailableCallout && directSlotUpgradeReady)
+  );
+  const cpaHasPrimaryUpdateCTA = Boolean(
+    cpa.status?.mode !== 'external' &&
+      ((cpa.status?.state === 'update_available' && !cpa.unresolved) ||
+        cpaPreparedWaiting ||
+        cpa.stage === 'outcome_unknown' ||
+        (cpa.statusError && !cpa.canRetry && !cpa.canActivate))
+  );
+  const maintenanceStartVariant: 'primary' | 'secondary' =
+    !slotCompleted && (cpampHasPrimaryUpdateCTA || cpaHasPrimaryUpdateCTA)
+      ? 'secondary'
+      : 'primary';
+  useEffect(() => {
+    setMaintenanceDetailsOpen(false);
+  }, [connectionScope, inlineMaintenanceKey, inlineMaintenanceActive]);
   const hasCPAMPInset = Boolean(
     recoveryRequired ||
       showTrialRollbackBanner ||
       slotCompleted ||
+      showInlineMaintenance ||
       ambiguousSwitch ||
       slotErrorGuidance ||
       (reconnectTimedOut && !ambiguousSwitch) ||
@@ -3847,8 +3932,6 @@ export function ManagerUpdatePage({
     if (!cpampLiveProgressActive && !showStagedCallout && !showAvailableCallout) {
       if (showSchemaBlockedControl) {
         parts.push(t('manager_updates.footer_status_schema_blocked'));
-      } else if (isBenignChannelUnpublished) {
-        parts.push(t('manager_updates.plaque_channel_no_newer'));
       } else if (state === 'up_to_date') {
         parts.push(t('manager_updates.up_to_date'));
       } else if (state === 'ahead_of_channel') {
@@ -3864,7 +3947,10 @@ export function ManagerUpdatePage({
         parts.push(t('manager_updates.footer_status_unsupported'));
       }
     }
-    return parts.join(' · ');
+    if (checkedTime) {
+      parts.push(t('manager_updates.last_successful_check', { time: checkedTime }));
+    }
+    return parts.map((part) => part.replace(/[。.]$/, '')).join(' · ');
   })();
 
   const trialTotalSeconds = reconnect?.trialTimeoutSeconds ?? 60;
@@ -3932,6 +4018,9 @@ export function ManagerUpdatePage({
     <div className={styles.page}>
       <PageControlBar
         as="header"
+        topRowClassName={styles.controlBarTopRow}
+        leadingClassName={styles.controlBarLeadingSlot}
+        actionsClassName={styles.controlBarActionsSlot}
         leading={
           <div className={styles.controlBarLeading}>
             <span className={`status-dot ${overallStatusTone}`} aria-hidden="true" />
@@ -3939,11 +4028,6 @@ export function ManagerUpdatePage({
             {showControlSummary && (
               <span className={`${styles.controlMetaChip} ${styles[overallStatusTone]}`}>
                 {controlSummaryLabel}
-              </span>
-            )}
-            {latestCheckedTime && (
-              <span className={styles.controlMetaTime}>
-                {t('manager_updates.last_checked', { time: latestCheckedTime })}
               </span>
             )}
           </div>
@@ -4006,7 +4090,21 @@ export function ManagerUpdatePage({
                     {cardStatusLabel}
                   </span>
                 </div>
-                <p className={styles.plaqueSubtitle}>{cpampSubtitle}</p>
+                <p className={styles.plaqueSubtitle}>
+                  {cpampSubtitle}
+                  {showRestoreDeferredMaintenance ? (
+                    <>
+                      {' · '}
+                      <button
+                        type="button"
+                        className={styles.inlineTextButton}
+                        onClick={() => setDismissedMaintenanceState(null)}
+                      >
+                        {t('database_maintenance.action_show_deferred')}
+                      </button>
+                    </>
+                  ) : null}
+                </p>
               </div>
             </div>
             <div className={styles.plaqueActions}>
@@ -4193,6 +4291,347 @@ export function ManagerUpdatePage({
                   </div>
                 </div>
               )}
+
+              {showInlineMaintenance && inlineMaintenance && inlineMaintenanceExecution && (() => {
+                const onlineEligibleCount = normalizeMaintenanceCount(
+                  inlineMaintenanceExecution.onlineEligibleCount
+                );
+                const offlineOnlyCount = normalizeMaintenanceCount(
+                  inlineMaintenanceExecution.offlineOnlyCount
+                );
+                const rawTotalSteps = normalizeMaintenanceCount(
+                  inlineMaintenanceExecution.totalSteps
+                );
+                const totalSteps =
+                  rawTotalSteps > 0 ? rawTotalSteps : Math.max(onlineEligibleCount, 1);
+                const completedSteps = normalizeMaintenanceCount(
+                  inlineMaintenanceExecution.completedSteps
+                );
+                const progressPercent = getDatabaseMaintenanceProgressPercent(
+                  inlineMaintenanceExecution
+                );
+                const onlineIndexLabel = t('database_maintenance.query_index_count', {
+                  count: onlineEligibleCount,
+                  formattedCount: formatMaintenanceCount(onlineEligibleCount, i18n.language),
+                });
+                const offlineItemLabel = t('database_maintenance.offline_job_count', {
+                  count: offlineOnlyCount,
+                  formattedCount: formatMaintenanceCount(offlineOnlyCount, i18n.language),
+                });
+                const blockedLabel = resolveDatabaseMaintenanceReasonLabel(
+                  inlineMaintenanceExecution.blockedReasonCode,
+                  t
+                );
+                const lastErrorLabel = resolveDatabaseMaintenanceErrorLabel(
+                  inlineMaintenanceExecution.lastErrorCode,
+                  '',
+                  t
+                );
+                const actionErrorLabel = resolveDatabaseMaintenanceErrorLabel(
+                  maintenanceContext.actionErrorCode,
+                  maintenanceContext.actionError,
+                  t
+                );
+                const maintenanceActionPending = Boolean(maintenanceContext.actionPending);
+                const canControlMaintenance = Boolean(maintenanceContext.canControl);
+                const diskSpaceLow = inlineMaintenanceExecution.diskSpaceOk === false;
+                const hasOfflineMaintenanceItems = Boolean(
+                  offlineOnlyCount > 0 ||
+                    inlineMaintenanceExecution.state === 'offline_only' ||
+                    inlineMaintenanceExecution.eligibility === 'offline_only'
+                );
+                const showMaintenanceStart = Boolean(
+                  canControlMaintenance &&
+                    inlineMaintenanceExecution.canStart &&
+                    !inlineMaintenanceActive
+                );
+                const showSubscribeGapNotice = Boolean(
+                  showMaintenanceStart && inlineMaintenanceExecution.subscribeGapWarning
+                );
+                const showMaintenanceCancel = Boolean(
+                  canControlMaintenance &&
+                    inlineMaintenanceActive &&
+                    (inlineMaintenanceExecution.canCancel ||
+                      inlineMaintenanceExecution.cancelRequested)
+                );
+                const showMaintenanceDetailsToggle = Boolean(
+                  !inlineMaintenanceActive && !inlineMaintenanceCompletedAfterUpdate
+                );
+                const showMaintenanceLater = Boolean(
+                  canControlMaintenance &&
+                    !inlineMaintenanceActive &&
+                    !inlineMaintenanceCompletedAfterUpdate &&
+                    inlineMaintenance.required
+                );
+                const maintenanceStatusTone = inlineMaintenanceCompletedAfterUpdate
+                  ? 'is-success'
+                  : inlineMaintenanceActive
+                    ? 'is-info'
+                    : inlineMaintenanceExecution.state === 'failed'
+                      ? 'is-danger'
+                      : hasOfflineMaintenanceItems && onlineEligibleCount === 0
+                        ? ''
+                        : 'is-warning';
+                const maintenanceStatusKey = inlineMaintenanceCompletedAfterUpdate
+                  ? 'completed'
+                  : inlineMaintenanceExecution.state;
+                const maintenanceStatusLabel = maintenanceStatusKey
+                  ? t(`database_maintenance.status_${maintenanceStatusKey}`, {
+                      defaultValue: maintenanceStatusKey,
+                    })
+                  : '';
+                const handleLaterInlineMaintenance = () => {
+                  setMaintenanceDetailsOpen(false);
+                  setDismissedMaintenanceState({
+                    scope: connectionScope,
+                    key: inlineMaintenanceKey,
+                  });
+                  maintenanceContext.setBannerCollapsed?.(false);
+                };
+                const progressCopy =
+                  inlineMaintenanceExecution.state === 'pausing'
+                    ? t('database_maintenance.pausing_progress_summary', {
+                        completed: completedSteps,
+                        total: totalSteps,
+                      })
+                    : inlineMaintenanceExecution.mode === 'auto' ||
+                        inlineMaintenanceExecution.state === 'auto_pending'
+                      ? t('database_maintenance.update_handoff_progress_auto', {
+                          completed: completedSteps,
+                          total: totalSteps,
+                        })
+                      : t('database_maintenance.update_handoff_progress_manual', {
+                          completed: completedSteps,
+                          total: totalSteps,
+                        });
+                const stepCopy =
+                  inlineMaintenanceExecution.currentStepKind === 'draining_queue'
+                    ? t('database_maintenance.step_draining_queue')
+                    : inlineMaintenanceExecution.currentStepKind === 'query_index'
+                      ? t('database_maintenance.step_query_index')
+                      : '';
+                const idleCopy =
+                  inlineMaintenanceExecution.state === 'failed'
+                    ? t('database_maintenance.manual_summary_failed', {
+                        reason:
+                          lastErrorLabel ||
+                          actionErrorLabel ||
+                          t('database_maintenance.error_step_failed'),
+                      })
+                    : inlineMaintenanceExecution.state === 'offline_only' ||
+                        inlineMaintenanceExecution.eligibility === 'offline_only'
+                      ? t('database_maintenance.offline_only_summary', { jobs: offlineItemLabel })
+                      : onlineEligibleCount > 0 && offlineOnlyCount > 0
+                        ? t('database_maintenance.manual_summary_both', {
+                            indexes: onlineIndexLabel,
+                            jobs: offlineItemLabel,
+                          })
+                        : t('database_maintenance.update_handoff_manual_hint', {
+                            indexes: onlineIndexLabel,
+                          });
+                return (
+                  <div className={styles.inlineMaintenance}>
+                    <div className={styles.inlineMaintenanceRow}>
+                      <div className={styles.inlineMaintenanceCopy}>
+                        <div className={styles.inlineMaintenanceHead}>
+                          <strong>{t('database_maintenance.update_handoff_title')}</strong>
+                          {maintenanceStatusLabel ? (
+                            <span
+                              className={`status-pill ${maintenanceStatusTone} ${styles.inlineMaintenancePill}`}
+                            >
+                              <span
+                                className={`status-dot ${maintenanceStatusTone}`}
+                                aria-hidden="true"
+                              />
+                              {maintenanceStatusLabel}
+                            </span>
+                          ) : null}
+                        </div>
+                        <p className={styles.inlineMaintenanceDesc} role="status" aria-live="polite">
+                          {inlineMaintenanceCompletedAfterUpdate
+                            ? t('database_maintenance.update_handoff_done')
+                            : inlineMaintenanceActive
+                              ? `${progressCopy}${stepCopy ? ` · ${stepCopy}` : ''}`
+                              : idleCopy}
+                        </p>
+                        {showSubscribeGapNotice ? (
+                          <p className={styles.inlineMaintenanceNote}>
+                            {t('database_maintenance.subscribe_gap_confirm_text')}
+                          </p>
+                        ) : null}
+                        {!inlineMaintenanceActive &&
+                        !inlineMaintenanceCompletedAfterUpdate &&
+                        (diskSpaceLow ||
+                          (blockedLabel &&
+                            !(
+                              showSubscribeGapNotice &&
+                              inlineMaintenanceExecution.blockedReasonCode === 'subscribe_mode'
+                            ))) ? (
+                          <p
+                            className={
+                              diskSpaceLow
+                                ? styles.inlineMaintenanceError
+                                : styles.inlineMaintenanceNote
+                            }
+                          >
+                            {diskSpaceLow
+                              ? t('database_maintenance.detail_disk_low')
+                              : blockedLabel}
+                          </p>
+                        ) : null}
+                        {actionErrorLabel ? (
+                          <p className={styles.inlineMaintenanceError} role="alert">
+                            {actionErrorLabel}
+                          </p>
+                        ) : null}
+                      </div>
+                      <div className={styles.inlineMaintenanceActions}>
+                        {inlineMaintenanceActive ? (
+                          <div
+                            className={styles.inlineMaintenanceTrack}
+                            role="progressbar"
+                            aria-label={t('database_maintenance.update_handoff_title')}
+                            aria-valuenow={progressPercent}
+                            aria-valuemin={0}
+                            aria-valuemax={100}
+                          >
+                            <div
+                              className={styles.inlineMaintenanceFill}
+                              style={{ width: `${progressPercent}%` }}
+                            />
+                          </div>
+                        ) : null}
+                        {showMaintenanceCancel ? (
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            disabled={
+                              maintenanceActionPending ||
+                              inlineMaintenanceExecution.cancelRequested
+                            }
+                            onClick={() => void maintenanceContext.cancelMaintenance?.()}
+                          >
+                            {inlineMaintenanceExecution.cancelRequested
+                              ? t('database_maintenance.action_stopping')
+                              : t('database_maintenance.action_stop_remaining')}
+                          </Button>
+                        ) : null}
+                        {showMaintenanceDetailsToggle ? (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            aria-expanded={maintenanceDetailsOpen}
+                            onClick={() => setMaintenanceDetailsOpen((open) => !open)}
+                          >
+                            {maintenanceDetailsOpen
+                              ? t('database_maintenance.action_hide_details')
+                              : t('database_maintenance.action_details')}
+                            {maintenanceDetailsOpen ? (
+                              <IconChevronUp size={14} aria-hidden="true" />
+                            ) : (
+                              <IconChevronDown size={14} aria-hidden="true" />
+                            )}
+                          </Button>
+                        ) : null}
+                        {showMaintenanceLater ? (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            disabled={maintenanceActionPending}
+                            onClick={handleLaterInlineMaintenance}
+                          >
+                            {t('database_maintenance.action_later')}
+                          </Button>
+                        ) : null}
+                        {showMaintenanceStart ? (
+                          <Button
+                            type="button"
+                            variant={maintenanceStartVariant}
+                            size="sm"
+                            loading={maintenanceActionPending}
+                            disabled={maintenanceActionPending}
+                            onClick={() =>
+                              void maintenanceContext.runMaintenance?.({
+                                acknowledgeSubscribeGap: Boolean(
+                                  inlineMaintenanceExecution.subscribeGapWarning
+                                ),
+                              })
+                            }
+                          >
+                            {inlineMaintenanceExecution.state === 'failed'
+                              ? t('database_maintenance.action_retry')
+                              : t('database_maintenance.action_start')}
+                          </Button>
+                        ) : null}
+                      </div>
+                    </div>
+                    {showMaintenanceDetailsToggle && maintenanceDetailsOpen ? (
+                      <div className={styles.inlineMaintenanceDetails}>
+                        <dl className={styles.inlineMaintenanceMetaList}>
+                          <div className={styles.inlineMaintenanceMetaItem}>
+                            <dt>{t('database_maintenance.detail_db_size')}</dt>
+                            <dd>
+                              {formatFileSize(
+                                Math.max(0, inlineMaintenanceExecution.dbSizeBytes || 0)
+                              )}
+                            </dd>
+                          </div>
+                          <div className={styles.inlineMaintenanceMetaItem}>
+                            <dt>{t('database_maintenance.detail_wal_size')}</dt>
+                            <dd>
+                              {formatFileSize(
+                                Math.max(0, inlineMaintenanceExecution.walSizeBytes || 0)
+                              )}
+                            </dd>
+                          </div>
+                          <div className={styles.inlineMaintenanceMetaItem}>
+                            <dt>{t('database_maintenance.detail_online_count')}</dt>
+                            <dd>{formatMaintenanceCount(onlineEligibleCount, i18n.language)}</dd>
+                          </div>
+                          <div className={styles.inlineMaintenanceMetaItem}>
+                            <dt>{t('database_maintenance.detail_offline_count')}</dt>
+                            <dd>{formatMaintenanceCount(offlineOnlyCount, i18n.language)}</dd>
+                          </div>
+                          {diskSpaceLow ? (
+                            <div className={styles.inlineMaintenanceMetaItem}>
+                              <dt>{t('database_maintenance.detail_blocked')}</dt>
+                              <dd className={styles.inlineMaintenanceMetaWarn}>
+                                {t('database_maintenance.detail_disk_low')}
+                              </dd>
+                            </div>
+                          ) : blockedLabel &&
+                            !(
+                              showSubscribeGapNotice &&
+                              inlineMaintenanceExecution.blockedReasonCode === 'subscribe_mode'
+                            ) ? (
+                            <div className={styles.inlineMaintenanceMetaItem}>
+                              <dt>{t('database_maintenance.detail_blocked')}</dt>
+                              <dd>{blockedLabel}</dd>
+                            </div>
+                          ) : null}
+                          {lastErrorLabel ? (
+                            <div className={styles.inlineMaintenanceMetaItem}>
+                              <dt>{t('database_maintenance.detail_last_error')}</dt>
+                              <dd className={styles.inlineMaintenanceMetaWarn}>{lastErrorLabel}</dd>
+                            </div>
+                          ) : null}
+                        </dl>
+
+                        <details
+                          className={styles.inlineMaintenanceOfflineDisclosure}
+                          open={hasOfflineMaintenanceItems}
+                        >
+                          <summary>{t('database_maintenance.offline_steps_title')}</summary>
+                          <DatabaseMaintenanceOfflineSteps compact />
+                        </details>
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })()}
 
               {ambiguousSwitch && (
                 <div className={`${styles.priorityBanner} ${styles['is-warning']}`} role="alert">
@@ -4567,13 +5006,15 @@ export function ManagerUpdatePage({
                           </p>
                         )}
                       </div>
-                      {upgradeAllowed && isSafeGuideUrl(info.update.upgrade_guide_url) && (
-                        <a
-                          className="btn btn-secondary btn-sm"
-                          href={info.update.upgrade_guide_url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                        >
+                      {upgradeAllowed &&
+                        isSafeGuideUrl(info.update.upgrade_guide_url) &&
+                        normalizeSafeHttpUrl(info.update.upgrade_guide_url) && (
+                          <a
+                            className="btn btn-secondary btn-sm"
+                            href={normalizeSafeHttpUrl(info.update.upgrade_guide_url)!}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
                           {t('manager_updates.migration_guide')}
                           <IconExternalLink size={14} aria-hidden="true" />
                         </a>

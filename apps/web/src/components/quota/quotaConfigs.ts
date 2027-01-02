@@ -1,4 +1,5 @@
 import type { TFunction } from 'i18next';
+import { AntigravityValidationError } from '@/utils/antigravityErrorLinks';
 import type {
   AntigravityQuotaState,
   AuthFileItem,
@@ -82,13 +83,19 @@ export interface QuotaConfig<TState, TData> {
   ) => Promise<TState>;
   buildLoadingState: (file?: AuthFileItem) => TState;
   buildSuccessState: (data: TData, file?: AuthFileItem, currentState?: TState) => TState;
-  buildErrorState: (message: string, status?: number, file?: AuthFileItem) => TState;
+  buildErrorState: (
+    message: string,
+    status?: number,
+    file?: AuthFileItem,
+    cause?: unknown
+  ) => TState;
   buildFailureState?: (
     message: string,
     status: number | undefined,
     file: AuthFileItem | undefined,
     activeState: TState | undefined,
-    failedAtMs: number
+    failedAtMs: number,
+    cause?: unknown
   ) => TState;
   scopeState?: (file: AuthFileItem, state: TState | undefined) => TState | undefined;
   buildObservedState?: (
@@ -122,13 +129,14 @@ export const buildQuotaFailureState = <TState, TData>(
   status: number | undefined,
   file: AuthFileItem | undefined,
   activeState: TState | undefined,
-  failedAtMs = Date.now()
+  failedAtMs = Date.now(),
+  cause?: unknown
 ): TState => {
   if (config.buildFailureState) {
-    return config.buildFailureState(message, status, file, activeState, failedAtMs);
+    return config.buildFailureState(message, status, file, activeState, failedAtMs, cause);
   }
 
-  const errorState = config.buildErrorState(message, status, file);
+  const errorState = config.buildErrorState(message, status, file, cause);
   if (!activeState || typeof activeState !== 'object') {
     return { ...errorState, failedAtMs } as TState;
   }
@@ -136,14 +144,20 @@ export const buildQuotaFailureState = <TState, TData>(
   // Provider states own the payload shape. Preserve it on a transient refresh
   // failure while replacing only the lifecycle/error metadata from the failed
   // request. This keeps non-Codex windows/groups/rows/billing visible too.
-  return {
+  const merged = {
     ...errorState,
     ...activeState,
     status: 'error',
     error: message,
     errorStatus: status,
     failedAtMs,
-  } as TState;
+  } as Record<string, unknown>;
+  if (errorState && typeof errorState === 'object' && 'validation' in errorState) {
+    merged.validation = (errorState as Record<string, unknown>).validation;
+  } else if ('validation' in merged) {
+    delete merged.validation;
+  }
+  return merged as TState;
 };
 
 type DisplayQuotaState = {
@@ -717,13 +731,16 @@ export const ANTIGRAVITY_CONFIG: QuotaConfig<AntigravityQuotaState, AntigravityQ
     ...buildQuotaCredentialIdentity(file),
     fetchedAtMs: Date.now(),
   }),
-  buildErrorState: (message, status, file) => ({
+  buildErrorState: (message, status, file, cause) => ({
     status: 'error',
     groups: [],
     subscription: null,
     serverTimeOffsetMs: null,
     error: message,
     errorStatus: status,
+    ...(cause instanceof AntigravityValidationError
+      ? { validation: { url: cause.url, kind: cause.actionKind } }
+      : {}),
     ...buildQuotaCredentialIdentity(file),
     failedAtMs: Date.now(),
   }),

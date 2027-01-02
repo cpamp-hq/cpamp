@@ -308,3 +308,26 @@ describe('buildRealtimeSourceDisplay opaque source priority (#781)', () => {
     expect(fullBare.title).toContain(`h:${validHash}`);
   });
 });
+
+describe('buildRealtimeSourceDisplay OAuth plugin providers', () => {
+  it('prefers the account identity over a plugin provider name when channel equals provider', () => {
+    const pluginRow = {
+      account: 'alice@workbuddy.cn',
+      accountMasked: 'ali***@workbuddy.cn',
+      authLabel: 'workbuddy-cn-alice.json',
+      channel: 'workbuddy-cn',
+      channelHost: '-',
+      provider: 'workbuddy-cn',
+      source: 'alice@workbuddy.cn',
+      sourceMasked: 'ali***@workbuddy.cn',
+    };
+
+    const masked = buildRealtimeSourceDisplay(pluginRow, t, 'masked');
+    expect(masked.primary).toBe('ali***@workbuddy.cn');
+    expect(masked.meta).toBe('Provider: workbuddy-cn');
+
+    const full = buildRealtimeSourceDisplay(pluginRow, t, 'full');
+    expect(full.primary).toBe('alice@workbuddy.cn');
+    expect(full.meta).toBe('Provider: workbuddy-cn');
+  });
+});

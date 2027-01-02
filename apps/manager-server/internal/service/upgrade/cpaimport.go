@@ -72,10 +72,12 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	domain "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/credentiallineage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/processlock"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
@@ -174,6 +176,10 @@ type CPAImportOptions struct {
 	// never inherited from the source and has no default: a run that does not say
 	// so is refused.
 	PluginsEnabled *bool
+	// SourceInventoryPath optionally names a verified pre-stop 1.x capture.
+	// When omitted, cpa-import uses only a capture already persisted in the v2 DB.
+	SourceInventoryPath    string
+	sourceInventoryCapture *domain.InventoryCapture // Verified once, before mutation.
 }
 
 // CPAImportRuntime is the Runtime capability set this step uses. It is the subset
@@ -218,6 +224,17 @@ type CPAImportResult struct {
 	// destination during Managed CPA import.
 	OAuthRefreshedCount int `json:"oauthRefreshedCount,omitempty"`
 	OAuthRotatedCount   int `json:"oauthRotatedCount,omitempty"`
+	// Lineage fields report only the disposition and counts of optional evidence.
+	LineageStatus                string `json:"lineageStatus,omitempty"`
+	LineageLinkedCount           int    `json:"lineageLinkedCount,omitempty"`
+	LineageUnchangedCount        int    `json:"lineageUnchangedCount,omitempty"`
+	LineageUnresolvedCount       int    `json:"lineageUnresolvedCount,omitempty"`
+	LineagePreservedRevokedCount int    `json:"lineagePreservedRevokedCount,omitempty"`
+	RuntimeRebindStatus          string `json:"runtimeRebindStatus,omitempty"`
+	RuntimeReboundCount          int    `json:"runtimeReboundCount,omitempty"`
+	RuntimeMergedCount           int    `json:"runtimeMergedCount,omitempty"`
+	RuntimeSkippedCount          int    `json:"runtimeSkippedCount,omitempty"`
+	RuntimeRebindWarning         string `json:"runtimeRebindWarning,omitempty"`
 	// ServerFingerprint is the digest of the destination's own build version and
 	// v8 configuration body this run proved with. The completion gate re-proves it
 	// against the live CPA, so it is evidence about the target, not a caller's
@@ -237,13 +254,14 @@ type CPAImportResult struct {
 // the destination management secret, which the result must never carry, and the
 // adoption authorization every copy runs under.
 type cpaImportRun struct {
-	options           CPAImportOptions
-	source            *cpaManagedSource
-	databasePath      string
-	dataKeyPath       string
-	managementKey     string
-	serverFingerprint string
-	auth              freshadopt.Authorization
+	options              CPAImportOptions
+	source               *cpaManagedSource
+	databasePath         string
+	dataKeyPath          string
+	managementKey        string
+	serverFingerprint    string
+	actualDestGeneration model.RuntimeGeneration
+	auth                 freshadopt.Authorization
 	// qualifiedArtifactID is the v8 artifact both accepted adoption consumers were
 	// qualified against. The Supervisor reports the artifact actually active, and a
 	// destination staged on another one is an artifact no chain accepted, so the
@@ -278,6 +296,13 @@ func ImportCPA(ctx context.Context, options CPAImportOptions) (CPAImportResult, 
 		return CPAImportResult{}, err
 	}
 	result := CPAImportResult{DomainsDone: []string{}, ManualItems: []CPAImportManualItem{}}
+	if path := strings.TrimSpace(options.SourceInventoryPath); path != "" {
+		capture, err := readVerifiedCaptureFileStrict(path, "explicit source inventory capture")
+		if err != nil {
+			return result, err
+		}
+		options.sourceInventoryCapture = &capture
+	}
 	if options.PluginsEnabled == nil {
 		return result, newUpgradeError(UpgradeErrorCPAPluginChoiceRequired,
 			"the CPA import requires v2's explicit plugin-runtime choice; it is never inherited from the 1.x source and never defaulted", nil)
@@ -442,6 +467,7 @@ func ImportCPA(ctx context.Context, options CPAImportOptions) (CPAImportResult, 
 	}); err != nil {
 		return result, err
 	}
+	// Record the settled import independently of the optional lineage evidence.
 	recorded, err = recordCPAImportCompletion(ctx, paths.Database, result)
 	if err != nil {
 		return result, err
@@ -449,6 +475,25 @@ func ImportCPA(ctx context.Context, options CPAImportOptions) (CPAImportResult, 
 	result.Stage = recorded.Stage
 	result.DomainsDone = recorded.DomainsDone
 	result.UpdatedAtMS = recorded.UpdatedAtMS
+	destRecord, foundDest, lineageErr := loadCPAImportDestinationMetadata(ctx, paths.Database)
+	if lineageErr != nil || !foundDest {
+		result.LineageStatus = "failed_nonblocking"
+		return result, nil
+	}
+	actualDestGeneration := run.actualDestGeneration
+	if actualDestGeneration == 0 {
+		actualDestGeneration = model.RuntimeGeneration(destRecord.StartRuntimeGeneration)
+	}
+	lineageSummary, lineageErr := reconcileCPAImportCredentialLineage(
+		ctx, paths.Database, options.sourceInventoryCapture, result.DestinationURL,
+		run.managementKey, func() []domain.SettledImportReceipt {
+			return convertSettledReceipts(destRecord.CredentialReceipts, run.source)
+		}, formatLineageGeneration(actualDestGeneration),
+		destRecord.OperationID, options, recorded.CreatedAtMS, nil,
+		makeCPAImportRuntimeGenerationVerifier(options.Runtime, destRecord.Intent.ExpectedRuntimeIdentity, actualDestGeneration),
+		false,
+	)
+	result.applyLineageSummary(lineageSummary, lineageErr)
 	return result, nil
 }
 
@@ -599,6 +644,14 @@ func replayRecordedManagedImport(
 		return newUpgradeError(UpgradeErrorCPAImportUnproven,
 			"the Manager's stored CPA connection is not the sealed credential the CPA import handed the destination, so this run cannot report the handoff as complete; nothing was written", err)
 	}
+	lineageGeneration := model.RuntimeGeneration(target.attempt.StartRuntimeGeneration)
+	if lineageGeneration == 0 {
+		lineageGeneration = target.attempt.Intent.ExpectedRuntimeGeneration
+	}
+	if options.sourceInventoryCapture == nil {
+		lineageSummary, lineageErr := readRecordedLineageSummary(ctx, db, target.attempt.OperationID, formatLineageGeneration(lineageGeneration))
+		result.applyLineageSummary(lineageSummary, lineageErr)
+	}
 	_ = db.Close()
 	// The recorded import staged one request, and the Supervisor never applies
 	// another under it. A replay that named different inputs would report that
@@ -608,6 +661,7 @@ func replayRecordedManagedImport(
 		return err
 	}
 	managementKey := strings.TrimSpace(target.connection.ManagementKey)
+	actualDestGeneration := status.Generation
 	if restartOfflineReplay {
 		nextRecord := nextCPAImportDestinationStart(target.attempt)
 		nextRecord.TerminalFailure = false
@@ -625,6 +679,7 @@ func replayRecordedManagedImport(
 			return err
 		}
 		target.attempt = nextRecord
+		actualDestGeneration = startRun.actualDestGeneration
 	}
 	fingerprint, err := refreshRecordedManagedDestination(ctx, paths, target, managementKey)
 	if err != nil {
@@ -640,7 +695,89 @@ func replayRecordedManagedImport(
 	result.ManualItems = restoreManualItems(recorded, target.attempt)
 	result.OAuthRefreshedCount = target.attempt.OAuthRefreshedCount
 	result.OAuthRotatedCount = target.attempt.OAuthRotatedCount
+	if options.sourceInventoryCapture != nil {
+		if restartOfflineReplay || lineageGeneration == 0 || actualDestGeneration != lineageGeneration {
+			result.LineageStatus = "skipped_replay_generation_changed"
+			return nil
+		}
+		// Re-read only the fenced source and prove its bytes against the historical
+		// receipts; a replay has no in-memory copy from the original import.
+		if err := requireCPAImportSourceLock(options.SourceLock, options.LegacyRoot); err != nil {
+			result.LineageStatus = "skipped_replay_source_unverified"
+			return nil
+		}
+		source, err := openManagedCPASource(cpaSourceOptions{
+			LegacyRoot: options.LegacyRoot, CPADirectory: options.CPADirectory,
+			CPAAuthDirectory: options.CPAAuthDirectory, CPAVersion: options.CPAVersion,
+		})
+		if err != nil {
+			result.LineageStatus = "skipped_replay_source_unverified"
+			return nil
+		}
+		lineageSummary, lineageErr := reconcileCPAImportCredentialLineage(
+			ctx, paths.Database, options.sourceInventoryCapture, target.attempt.BaseURL,
+			managementKey, func() []domain.SettledImportReceipt {
+				return convertSettledReceipts(target.attempt.CredentialReceipts, source)
+			}, formatLineageGeneration(actualDestGeneration),
+			target.attempt.OperationID, options, recorded.CreatedAtMS, nil,
+			makeCPAImportRuntimeGenerationVerifier(options.Runtime, target.attempt.Intent.ExpectedRuntimeIdentity, lineageGeneration),
+			true,
+		)
+		result.applyLineageSummary(lineageSummary, lineageErr)
+	}
 	return nil
+}
+
+func formatLineageGeneration(generation model.RuntimeGeneration) string {
+	if generation == 0 {
+		return ""
+	}
+	return strconv.FormatUint(uint64(generation), 10)
+}
+
+func (r *CPAImportResult) applyLineageSummary(summary lineageReconcileSummary, err error) {
+	r.LineageStatus = summary.Status
+	if err != nil && summary.Status == "" {
+		r.LineageStatus = "failed_nonblocking"
+	}
+	r.LineageLinkedCount = summary.LinkedCount
+	r.LineageUnchangedCount = summary.UnchangedCount
+	r.LineageUnresolvedCount = summary.UnresolvedCount
+	r.LineagePreservedRevokedCount = summary.PreservedRevokedCount
+	r.RuntimeRebindStatus = summary.RuntimeRebindStatus
+	r.RuntimeReboundCount = summary.RuntimeReboundCount
+	r.RuntimeMergedCount = summary.RuntimeMergedCount
+	r.RuntimeSkippedCount = summary.RuntimeSkippedCount
+	r.RuntimeRebindWarning = summary.RuntimeRebindWarning
+}
+
+func makeCPAImportRuntimeGenerationVerifier(
+	runtime CPAImportRuntime,
+	expectedIdentity model.RuntimeIdentity,
+	expectedGeneration model.RuntimeGeneration,
+) func(ctx context.Context) error {
+	if runtime == nil {
+		return nil
+	}
+	return func(ctx context.Context) error {
+		statusAfter, err := runtime.Status(ctx)
+		if err != nil {
+			return fmt.Errorf("verify runtime generation after destination inventory readback: %w", err)
+		}
+		if err := statusAfter.Validate(); err != nil {
+			return fmt.Errorf("verify runtime generation after destination inventory readback: %w", err)
+		}
+		if statusAfter.State != model.RuntimeStateReady {
+			return fmt.Errorf("runtime state is %q instead of ready during destination inventory readback", statusAfter.State)
+		}
+		if expectedIdentity != "" && statusAfter.Identity != expectedIdentity {
+			return errors.New("runtime identity changed during destination inventory readback")
+		}
+		if expectedGeneration == 0 || statusAfter.Generation != expectedGeneration {
+			return errors.New("runtime generation changed during destination inventory readback")
+		}
+		return nil
+	}
 }
 
 // requireRecordedReplayRequest compares the inputs a replay still carries with the
@@ -787,6 +924,7 @@ func (r *cpaImportRun) stageDestination(ctx context.Context, result *CPAImportRe
 	if err != nil || status.Validate() != nil || status.ProtocolVersion != "v1" || status.ActiveGatewayArtifact == nil {
 		return newUpgradeError(UpgradeErrorCPADestinationUnready, "the Manager-owned Runtime did not report a staged destination CPA", err)
 	}
+	r.actualDestGeneration = status.Generation
 	if !status.Capabilities.Supports(model.RuntimeCapabilityStageDestination) || !status.Capabilities.Supports(model.RuntimeCapabilityStart) {
 		return newUpgradeError(UpgradeErrorCPADestinationUnready,
 			"this Runtime cannot stage a destination CPA, so the import has nowhere to write", nil)
@@ -1490,6 +1628,7 @@ func (r *cpaImportRun) awaitRuntimeDestinationReady(ctx context.Context, intent 
 		}
 		switch observed.State {
 		case model.RuntimeStateReady:
+			r.actualDestGeneration = observed.Generation
 			return nil
 		case model.RuntimeStateStarting:
 		default:

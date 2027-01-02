@@ -2,6 +2,7 @@ import type { CSSProperties } from 'react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { MetricSummaryGrid, type MetricSummaryCardProps } from '@/components/common/MetricSummaryCard';
+import { ChartCardSkeleton } from '@/components/ui/Skeleton';
 import { ModelPriceAttentionLink } from '@/features/model-price-attention';
 import type { DashboardSummaryResponse } from '@/services/api/usageService';
 import { formatCompactNumber, formatDurationMs, formatUsd } from '@/utils/usage';
@@ -179,7 +180,17 @@ export function UsageMetricsCard({
             );
           })}
           {!modelCostRank?.length && topModels.length === 0 ? (
-            <div className={styles.empty}>{loading ? '...' : t('dashboard.no_usage_rank_data')}</div>
+            loading ? (
+              <ChartCardSkeleton
+                variant="list"
+                lines={5}
+                bare
+                height={196}
+                testId="dashboard-rank-skeleton"
+              />
+            ) : (
+              <div className={styles.empty}>{t('dashboard.no_usage_rank_data')}</div>
+            )
           ) : null}
         </div>
       </section>

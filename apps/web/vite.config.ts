@@ -1,4 +1,4 @@
-import { defineConfig } from 'vite';
+import { defineConfig } from 'vitest/config';
 import react from '@vitejs/plugin-react';
 import { viteSingleFile } from 'vite-plugin-singlefile';
 import { licenseNoticesPlugin } from './build/licenseNoticesPlugin.ts';
@@ -53,6 +53,16 @@ export default defineConfig(({ mode }) => {
       ...(panelBuild
         ? [
             {
+              name: 'panel-lite-locales',
+              enforce: 'pre' as const,
+              transform(source: string, id: string) {
+                if (!/\/src\/i18n\/locales\/[^/]+\.json$/.test(id)) return;
+                const panelMessages = JSON.parse(source);
+                delete panelMessages.wrapped;
+                return { code: JSON.stringify(panelMessages), map: null };
+              },
+            },
+            {
               name: 'panel-lite-artifact',
               apply: 'build' as const,
               closeBundle() {
@@ -81,6 +91,10 @@ export default defineConfig(({ mode }) => {
                 find: /^(?:@\/fullweb\/publicApi|\.\/publicApi|.*\/fullweb\/publicApi(?:\.ts)?)$/,
                 replacement: path.resolve(__dirname, './src/panel/unsupportedPublicApi.ts'),
               },
+              {
+                find: /^(?:@\/features\/usage-analytics\/UsageAnalyticsPage|.*\/features\/usage-analytics\/UsageAnalyticsPage(?:\.tsx)?)$/,
+                replacement: path.resolve(__dirname, './src/panel/unsupportedUsageAnalyticsPage.tsx'),
+              },
             ]
           : []),
         {
@@ -96,7 +110,7 @@ export default defineConfig(({ mode }) => {
       },
       preprocessorOptions: {
         scss: {
-          additionalData: `@use "@/styles/variables" as *;\n@use "@/styles/mixins" as *;\n`,
+          additionalData: `${panelBuild ? '$include-wrapped: false;\n' : ''}@use "@/styles/variables" as *;\n@use "@/styles/mixins" as *;\n`,
         },
       },
     },
@@ -111,6 +125,9 @@ export default defineConfig(({ mode }) => {
           codeSplitting: false,
         },
       },
+    },
+    test: {
+      setupFiles: ['./src/test/setupSwrReset.ts'],
     },
   };
 });

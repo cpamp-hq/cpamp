@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -742,7 +743,7 @@ func TestRunStartsAndAnswersStatusWithMinimalAdoptionEnvAndPrefixedManifestVersi
 			wantHTTPStatus:   http.StatusConflict,
 		},
 		{
-			name:             "unsupported platform darwin/amd64 returns 409 unsupported_platform on GET, probe, acquire, and upload",
+			name:             "unsupported platform darwin/amd64 with verified bundled CPA returns 200 on GET and 409 on mutations",
 			manifestMode:     "canonical",
 			goos:             "darwin",
 			goarch:           "amd64",
@@ -821,7 +822,8 @@ func TestRunStartsAndAnswersStatusWithMinimalAdoptionEnvAndPrefixedManifestVersi
 				t.Fatalf("/v1/runtime/status = %+v, want identity isolated-adopt-runtime and artifact %s", status, artifactID)
 			}
 
-			// All four artifact routes return the expected error class (409 unsupported_platform vs 500 install_failed).
+			// Check artifact routes. On non-Linux with a verified bundled CPA,
+			// GET /v1/runtime/artifact returns 200 while mutations remain 409 unsupported_platform.
 			for _, route := range []struct {
 				method      string
 				path        string
@@ -832,6 +834,7 @@ func TestRunStartsAndAnswersStatusWithMinimalAdoptionEnvAndPrefixedManifestVersi
 				{method: http.MethodPost, path: artifactProbePath, contentType: "application/json", body: []byte(`{}`)},
 				{method: http.MethodPost, path: artifactAcquirePath, contentType: "application/json", body: []byte(`{"source":"github"}`)},
 				{method: http.MethodPut, path: artifactUploadPath, contentType: "application/gzip", body: archive},
+				{method: http.MethodPost, path: artifactAdoptBaselinePath, contentType: "application/json", body: []byte(fmt.Sprintf(`{"expectedActiveArtifactId":%q}`, artifactID))},
 			} {
 				artReq := httptest.NewRequest(route.method, route.path, bytes.NewReader(route.body))
 				artReq.Header.Set("Authorization", "Bearer isolated-runtime-transport-token")
@@ -840,6 +843,27 @@ func TestRunStartsAndAnswersStatusWithMinimalAdoptionEnvAndPrefixedManifestVersi
 				}
 				artRec := httptest.NewRecorder()
 				rh.ServeHTTP(artRec, artReq)
+				if route.method == http.MethodGet && tc.manifestMode == "canonical" && !runtimeupdate.SupportedPlatform(tc.goos, tc.goarch) {
+					if artRec.Code != http.StatusOK {
+						t.Fatalf("GET %s status = %d (%s), want 200", route.path, artRec.Code, artRec.Body.String())
+					}
+					var artStatus lifecycle.ArtifactStatusResponse
+					if err := json.Unmarshal(artRec.Body.Bytes(), &artStatus); err != nil {
+						t.Fatalf("decode GET %s: %v", route.path, err)
+					}
+					if artStatus.Required || !artStatus.BundledAvailable || artStatus.Active == nil ||
+						artStatus.Active.Origin != lifecycle.ArtifactOriginBundled || string(artStatus.Active.ArtifactID) != artifactID {
+						t.Fatalf("GET %s = %+v", route.path, artStatus)
+					}
+					continue
+				}
+				if route.path == artifactAdoptBaselinePath && !runtimeupdate.SupportedPlatform(runtime.GOOS, runtime.GOARCH) {
+					if artRec.Code != http.StatusConflict {
+						t.Fatalf("%s %s status = %d (%s), want 409", route.method, route.path, artRec.Code, artRec.Body.String())
+					}
+					assertArtifactErrorCode(t, artRec, lifecycle.ArtifactCodeUnsupportedPlatform)
+					continue
+				}
 				if artRec.Code != tc.wantHTTPStatus {
 					t.Fatalf("%s %s status = %d (%s), want %d", route.method, route.path, artRec.Code, artRec.Body.String(), tc.wantHTTPStatus)
 				}
@@ -1016,6 +1040,146 @@ func TestArtifactBaselineRoutes(t *testing.T) {
 				check(request(http.MethodPut, artifactUploadPath+"?allow_baseline_upgrade=true", "runtime-token", archive), http.StatusBadRequest, lifecycle.ArtifactCodeInvalidRequest)
 				check(request(http.MethodPut, artifactUploadPath+"?allow_baseline_upgrade=1&allow_baseline_upgrade=1", "runtime-token", archive), http.StatusBadRequest, lifecycle.ArtifactCodeInvalidRequest)
 				check(request(http.MethodPut, artifactUploadPath+"?allow_baseline_upgrade=1", "runtime-token", archive), http.StatusOK, "")
+			}
+		})
+	}
+}
+
+func TestArtifactRoutesNonLinuxBundledAndMissing(t *testing.T) {
+	build := func(t *testing.T, writeBundled, mismatchHash bool) (*runtimeHandler, string, []byte) {
+		t.Helper()
+		root := t.TempDir()
+		supervisorRoot := filepath.Join(root, "supervisor")
+		bundledPath := filepath.Join(root, "cli-proxy-api")
+		manifestPath := filepath.Join(root, "cpa-artifact.json")
+		binary := []byte("#!/bin/sh\necho non-linux-route-cpa\n")
+		sum := sha256.Sum256(binary)
+		pinnedID := "sha256:" + hex.EncodeToString(sum[:])
+		archive := buildRouteTarGzip(t, binary, []byte("MIT License\n"))
+		manifestJSON := fmt.Sprintf(`{"schemaVersion":1,"engine":"cpa","version":"8.0.55","artifactId":%q}`, pinnedID)
+		if err := os.WriteFile(manifestPath, []byte(manifestJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if writeBundled {
+			diskBytes := binary
+			if mismatchHash {
+				diskBytes = []byte("#!/bin/sh\necho tampered-route-cpa\n")
+			}
+			if err := os.WriteFile(bundledPath, diskBytes, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		artifactObserver := artifact.NewObserver(bundledPath, manifestPath)
+		initialRefreshErr := artifactObserver.RefreshFrom(bundledPath, manifestPath)
+		child := cpaprocess.NewManager(nil)
+		observer, err := readiness.New(child, "127.0.0.1:18399")
+		if err != nil {
+			t.Fatal(err)
+		}
+		store, err := journal.Open(t.Context(), filepath.Join(supervisorRoot, "operations.sqlite"), journal.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		executor, err := lifecycle.NewExecutor(
+			journal.Authority{RuntimeIdentity: "runtime-01", RuntimeGeneration: 41},
+			store,
+			child,
+			bundledPath,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = executor.Close() })
+		if obs := artifactObserver.Observation(); obs != nil && obs.ArtifactID.IsValid() {
+			bound := selection.Bundled(bundledPath, manifestPath)
+			bound.ArtifactID = obs.ArtifactID
+			bindErr := executor.BindBundledArtifact(bound, artifactObserver)
+			if initialRefreshErr == nil && bindErr != nil {
+				t.Fatalf("BindBundledArtifact() error = %v", bindErr)
+			}
+			if initialRefreshErr != nil && bindErr == nil {
+				t.Fatalf("BindBundledArtifact() unexpectedly succeeded with refresh error %v", initialRefreshErr)
+			}
+		}
+		protocolHandler, err := protocol.NewHandler(protocol.Config{
+			RuntimeIdentity:   "runtime-01",
+			RuntimeGeneration: 41,
+			Token:             "runtime-token",
+			Start:             executor,
+			Stop:              executor,
+			Restart:           executor,
+			Status:            observer,
+			Recovery:          executor,
+			Artifact:          artifactObserver,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := config{
+			runtimeIdentity:     "runtime-01",
+			runtimeGeneration:   41,
+			token:               "runtime-token",
+			journalPath:         filepath.Join(supervisorRoot, "operations.sqlite"),
+			cpaExecutable:       bundledPath,
+			cpaArtifactManifest: manifestPath,
+		}
+		rh := &runtimeHandler{Handler: protocolHandler, executor: executor}
+		if err := enableArtifactRoutes(cfg, rh, lifecycle.WithAcquisitionPlatform("darwin", "arm64")); err != nil {
+			t.Fatal(err)
+		}
+		return rh, pinnedID, archive
+	}
+
+	for _, tc := range []struct {
+		name         string
+		writeBundled bool
+		mismatchHash bool
+		wantStatusOK bool
+	}{
+		{name: "verified_bundled", writeBundled: true, wantStatusOK: true},
+		{name: "missing_bundled", writeBundled: false, wantStatusOK: false},
+		{name: "hash_mismatch", writeBundled: true, mismatchHash: true, wantStatusOK: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rh, pinnedID, archive := build(t, tc.writeBundled, tc.mismatchHash)
+			routes := []struct {
+				method      string
+				path        string
+				contentType string
+				body        []byte
+			}{
+				{method: http.MethodGet, path: artifactStatusPath},
+				{method: http.MethodPost, path: artifactProbePath, contentType: "application/json", body: []byte(`{}`)},
+				{method: http.MethodPost, path: artifactAcquirePath, contentType: "application/json", body: []byte(`{"source":"github"}`)},
+				{method: http.MethodPut, path: artifactUploadPath, contentType: "application/gzip", body: archive},
+				{method: http.MethodPost, path: artifactAdoptBaselinePath, contentType: "application/json", body: []byte(fmt.Sprintf(`{"expectedActiveArtifactId":%q}`, pinnedID))},
+			}
+			for _, route := range routes {
+				req := httptest.NewRequest(route.method, route.path, bytes.NewReader(route.body))
+				req.Header.Set("Authorization", "Bearer runtime-token")
+				if route.contentType != "" {
+					req.Header.Set("Content-Type", route.contentType)
+				}
+				rec := httptest.NewRecorder()
+				rh.ServeHTTP(rec, req)
+				if route.method == http.MethodGet && tc.wantStatusOK {
+					if rec.Code != http.StatusOK {
+						t.Fatalf("GET %s status = %d (%s), want 200", route.path, rec.Code, rec.Body.String())
+					}
+					var status lifecycle.ArtifactStatusResponse
+					if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
+						t.Fatalf("decode GET %s: %v", route.path, err)
+					}
+					if status.Required || !status.BundledAvailable || status.Active == nil ||
+						status.Active.Origin != lifecycle.ArtifactOriginBundled || string(status.Active.ArtifactID) != pinnedID {
+						t.Fatalf("GET %s = %+v", route.path, status)
+					}
+					continue
+				}
+				if rec.Code != http.StatusConflict {
+					t.Fatalf("%s %s status = %d (%s), want 409", route.method, route.path, rec.Code, rec.Body.String())
+				}
+				assertArtifactErrorCode(t, rec, lifecycle.ArtifactCodeUnsupportedPlatform)
 			}
 		})
 	}

@@ -1,8 +1,10 @@
 package model
 
 const (
-	QuotaCooldownOwnerUsage429     = "cpamp_usage_429"
-	QuotaCooldownOwnerXAIFreeUsage = "cpamp_xai_free_usage"
+	QuotaCooldownOwnerUsage429              = "cpamp_usage_429"
+	QuotaCooldownOwnerXAIFreeUsage          = "cpamp_xai_free_usage"
+	QuotaCooldownOwnerClaudeUsage429        = "cpamp_claude_quota_429"
+	QuotaCooldownReasonClaudeDisablePending = "claude_disable_unconfirmed"
 
 	QuotaCooldownStatusActive    = "active"
 	QuotaCooldownStatusRecovered = "recovered"

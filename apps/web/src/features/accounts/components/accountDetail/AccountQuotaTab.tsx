@@ -4,6 +4,7 @@ import type { JSX, ReactNode } from 'react';
 import type { ClaudeResetStatus } from '@/types';
 import { getClaudeResetsRemaining, listClaudeResetGrants } from '@/utils/quota/claudeReset';
 import { Button } from '@/components/ui/Button';
+import { ErrorActionLink } from '@/components/common/ErrorActionLink';
 import {
   DrawerEmptyBox,
   DrawerNotice,
@@ -27,9 +28,11 @@ import {
 import {
   getAccountQuotaSemanticGroup,
 } from '@/features/accounts/model/accountQuotaDisplayWindows';
+import { CLAUDE_COOLDOWN_OWNER } from '@/features/accounts/model/claudeCooldownSync';
 import { useInterval } from '@/hooks/useInterval';
 import { formatCompactNumber, formatUsd } from '@/utils/usage';
 import { QuotaWindowCard } from '../QuotaWindowCard';
+import { getQuotaWindowHeading } from '../../model/quotaWindowHeading';
 import styles from '@/features/accounts/AccountsPage.module.scss';
 import claudeResetStyles from '../ClaudeQuotaReset.module.scss';
 
@@ -235,9 +238,17 @@ export function AccountQuotaTab({
   const standardWindows = activeWindows.filter(
     (window) => getAccountQuotaSemanticGroup(window) === 'standard'
   );
-  const modelWindows = activeWindows.filter(
-    (window) => getAccountQuotaSemanticGroup(window) === 'model'
-  );
+  // Sort the drawer only. The shared definitions also drive list priority and requests.
+  const modelWindows = activeWindows
+    .filter((window) => getAccountQuotaSemanticGroup(window) === 'model')
+    .map((window) => ({ window, group: getQuotaWindowHeading(window, t).group }))
+    .sort(
+      (left, right) =>
+        Number(!left.group) - Number(!right.group) ||
+        left.group.localeCompare(right.group, i18n.language) ||
+        (left.window.limitWindowSeconds ?? Number.MAX_SAFE_INTEGER) -
+          (right.window.limitWindowSeconds ?? Number.MAX_SAFE_INTEGER)
+    );
   const otherQuotaItems = activeWindows.filter(
     (window) => getAccountQuotaSemanticGroup(window) === 'other'
   );
@@ -280,7 +291,16 @@ export function AccountQuotaTab({
     : resetCount !== null ||
       detailView.quota.resetCreditExpiries.length > 0 ||
       Boolean(hasPendingResetIntent);
-  useInterval(() => setNowMs(Date.now()), shouldShowResetRecords ? 60_000 : null);
+  const hasTimedWindows = activeWindows.some(
+    (window) =>
+      (window.windowMode === 'fixed' || window.windowMode === 'calendar') &&
+      window.resetAtMs != null &&
+      window.resetAtMs > nowMs
+  );
+  useInterval(
+    () => setNowMs(Date.now()),
+    shouldShowResetRecords || hasTimedWindows ? 60_000 : null
+  );
 
   return (
     <div
@@ -355,6 +375,23 @@ export function AccountQuotaTab({
           {windowUsageError}
         </DrawerNotice>
       ) : null}
+      {detailView.quota.error || detailView.quota.actionLink ? (
+        <DrawerNotice
+          tone="danger"
+          role="alert"
+          testId="account-quota-error-notice"
+          action={
+            detailView.quota.actionLink ? (
+              <ErrorActionLink link={detailView.quota.actionLink} variant="inline" />
+            ) : undefined
+          }
+        >
+          {detailView.quota.error ||
+            (detailView.quota.validation
+              ? t('antigravity_quota.verify_account', { defaultValue: '请验证账号以继续。' })
+              : t('common.unknown_error'))}
+        </DrawerNotice>
+      ) : null}
 
       {standardWindows.length > 0 || activeWindows.length === 0 ? (
         <DrawerSectionCard
@@ -373,6 +410,7 @@ export function AccountQuotaTab({
                   key={window.key}
                   window={window}
                   mode="standard"
+                  nowMs={nowMs}
                   locale={i18n.language}
                 />
               ))}
@@ -394,11 +432,12 @@ export function AccountQuotaTab({
           dataAttributes={{ 'data-quota-window-group': 'model' }}
         >
           <div className={styles.quotaCardList}>
-            {modelWindows.map((window) => (
+            {modelWindows.map(({ window }) => (
               <QuotaWindowCard
                 key={window.key}
                 window={window}
                 mode="model"
+                nowMs={nowMs}
                 locale={i18n.language}
               />
             ))}
@@ -422,6 +461,7 @@ export function AccountQuotaTab({
                 key={window.key}
                 window={window}
                 mode="other"
+                nowMs={nowMs}
                 locale={i18n.language}
               />
             ))}
@@ -561,9 +601,12 @@ export function AccountQuotaTab({
         <DrawerSectionCard
           id="quota-cooldown"
           icon={<IconRefreshCw size={15} />}
-          title={t('codex_quota.cooldown_title')}
+          title={t(isClaude ? 'claude_quota.cooldown_title' : 'codex_quota.cooldown_title')}
           headingLevel="h3"
-          hint={clearCooldown?.disabledReason || t('codex_quota.cooldown_description')}
+          hint={
+            clearCooldown?.disabledReason ||
+            t(isClaude ? 'claude_quota.cooldown_description' : 'codex_quota.cooldown_description')
+          }
           metaActions={
             clearCooldown ? (
               <Button
@@ -577,7 +620,11 @@ export function AccountQuotaTab({
                 title={clearCooldown.disabledReason}
               >
                 <IconRefreshCw size={13} />
-                {t('codex_quota.cooldown_clear_button')}
+                {t(
+                  isClaude
+                    ? 'claude_quota.cooldown_clear_button'
+                    : 'codex_quota.cooldown_clear_button'
+                )}
               </Button>
             ) : undefined
           }
@@ -593,7 +640,9 @@ export function AccountQuotaTab({
                   {t('codex_quota.cooldown_source_manager')} ·{' '}
                   {detailView.quota.cooldown.owner === 'cpamp_usage_429'
                     ? t('codex_quota.cooldown_reason_usage_429')
-                    : t('accounts.detail_cooldown')}
+                    : detailView.quota.cooldown.owner === CLAUDE_COOLDOWN_OWNER
+                      ? t('claude_quota.cooldown_reason_usage_429')
+                      : t('accounts.detail_cooldown')}
                 </span>
                 <strong data-quota-cooldown-recover-at="true">
                   {formatQuotaResetTimestamp(detailView.quota.cooldown.recoverAtMs, i18n.language)}

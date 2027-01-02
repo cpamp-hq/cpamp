@@ -78,6 +78,26 @@ describe('usageService and versionApi edge-auth cookie opt-in', () => {
     );
     expect(patchSpy.mock.calls[0]?.[2]).toMatchObject({ withCredentials: true });
 
+    patchSpy.mockResolvedValueOnce(ok({ config: {} }));
+    await usageServiceApi.patchManagerCodexInspection(
+      'https://manager.test/console/api/v2/cpamp',
+      { enabled: false, schedule: { mode: 'interval', intervalMinutes: 60 } },
+      'admin-key'
+    );
+    expect(patchSpy).toHaveBeenLastCalledWith(
+      'https://manager.test/console/api/v2/cpamp/usage-service/config',
+      {
+        codexInspection: {
+          enabled: false,
+          schedule: { mode: 'interval', intervalMinutes: 60 },
+        },
+      },
+      expect.objectContaining({
+        withCredentials: true,
+        headers: { Authorization: 'Bearer admin-key' },
+      })
+    );
+
     postSpy.mockResolvedValueOnce(ok({}));
     await monitoringAnalyticsApi.getAnalytics(
       '/console/api/v2/cpamp',

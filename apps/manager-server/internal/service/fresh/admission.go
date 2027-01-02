@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
@@ -229,7 +230,10 @@ func Open(ctx context.Context, paths sqlite.InspectionPaths, opts OpenOptions) (
 			}
 			return nil, freshstore.ErrNotFresh
 		}
-		prior, err = inspectCheckpoint(ctx, paths.Database, pendingIdentity(pending), true)
+		if fn := beforeInspectCheckpoint.Load(); fn != nil && *fn != nil {
+			(*fn)(paths.Database)
+		}
+		prior, err = inspectCheckpointWithWitness(ctx, paths.Database, pendingIdentity(pending), true, admission.ValidatedWALWitness())
 		if err != nil {
 			return nil, err
 		}
@@ -346,6 +350,10 @@ func Open(ctx context.Context, paths sqlite.InspectionPaths, opts OpenOptions) (
 		if o.Record.Operation.Identity != pending.Identity {
 			return nil, freshstore.ErrConflict
 		}
+		// Checkpoint the initial Fresh ownership record into the main database
+		// before finalizing the receipt so future WAL restarts can prove Fresh
+		// provenance from the main file without opening WAL in-place first.
+		_, _ = o.DB.ExecContext(ctx, "pragma wal_checkpoint(passive)")
 		if err = admission.FinalizeFreshAdmission(o.Record.Operation.Identity); err != nil {
 			return nil, err
 		}
@@ -374,7 +382,18 @@ func pendingIdentity(r *processlock.FreshReceipt) *bootstrap.FreshIdentity {
 	return nil
 }
 
+// Unexported test seams invoked in Open around inspectCheckpointWithWitness.
+// Production leaves them nil.
+var (
+	beforeInspectCheckpoint        atomic.Pointer[func(string)]
+	beforeCheckpointPostCloseCheck atomic.Pointer[func(string)]
+)
+
 func inspectCheckpoint(ctx context.Context, path string, pending *bootstrap.FreshIdentity, validateWAL bool) (record freshstore.Record, err error) {
+	return inspectCheckpointWithWitness(ctx, path, pending, validateWAL, nil)
+}
+
+func inspectCheckpointWithWitness(ctx context.Context, path string, pending *bootstrap.FreshIdentity, validateWAL bool, walWitness *sqlite.ValidatedWALWitness) (record freshstore.Record, err error) {
 	if _, err := processlock.InspectDatabaseFile(path); err != nil {
 		return freshstore.Record{}, err
 	}
@@ -394,9 +413,22 @@ func inspectCheckpoint(ctx context.Context, path string, pending *bootstrap.Fres
 			walNonEmpty = true
 		}
 	}
+	if walWitness != nil && !walNonEmpty {
+		return freshstore.Record{}, errors.New("Fresh database WAL disappeared after startup admission")
+	}
+	var activeWitness *sqlite.ValidatedWALWitness
 	if validateWAL && walNonEmpty {
-		if err := sqlite.ValidateWALHeader(path); err != nil {
-			return freshstore.Record{}, err
+		if walWitness != nil && walWitness.MatchesPaths(path) {
+			activeWitness = walWitness
+		} else {
+			minted, walErr := sqlite.ValidateWALHeaderWithWitness(path)
+			if walErr != nil {
+				return freshstore.Record{}, walErr
+			}
+			if walWitness != nil {
+				return freshstore.Record{}, errors.New("Fresh database changed after startup admission")
+			}
+			activeWitness = minted
 		}
 	}
 	if err := sqlite.PlatformVFSReady(); err != nil {
@@ -436,6 +468,12 @@ func inspectCheckpoint(ctx context.Context, path string, pending *bootstrap.Fres
 		if err = closeDB(); err != nil {
 			return freshstore.Record{}, err
 		}
+		if fn := beforeCheckpointPostCloseCheck.Load(); fn != nil && *fn != nil {
+			(*fn)(path)
+		}
+		if validateWAL && walNonEmpty && activeWitness != nil && !activeWitness.MatchesPaths(path) {
+			return freshstore.Record{}, errors.New("Fresh database changed during checkpoint inspection")
+		}
 		return v, nil
 	}
 	if pending == nil {
@@ -448,6 +486,12 @@ func inspectCheckpoint(ctx context.Context, path string, pending *bootstrap.Fres
 	}
 	if err = closeDB(); err != nil {
 		return freshstore.Record{}, err
+	}
+	if fn := beforeCheckpointPostCloseCheck.Load(); fn != nil && *fn != nil {
+		(*fn)(path)
+	}
+	if validateWAL && walNonEmpty && activeWitness != nil && !activeWitness.MatchesPaths(path) {
+		return freshstore.Record{}, errors.New("Fresh database changed during checkpoint inspection")
 	}
 	return freshstore.Record{}, nil
 }

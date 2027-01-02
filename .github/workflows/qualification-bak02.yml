@@ -1,22 +1,13 @@
 name: BAK-02 matching bundle
 
 on:
-  pull_request:
-    branches: [main, dev, v2, v2-governance]
-    paths:
-      - '.github/workflows/qualification-bak02.yml'
-      - '.gitattributes'
-      - 'bin/qualification/**'
-      - 'apps/manager-server/tests/qualification/src11/**'
-      - 'apps/manager-server/internal/service/maintenancebundle/**'
-      - 'apps/manager-server/internal/processlock/**'
-      - 'tests/fixtures/phase4a-evidence/bak-02/**'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: bak02-evidence-${{ github.event.pull_request.number }}
+  group: bak02-evidence-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

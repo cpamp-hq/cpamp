@@ -8,15 +8,19 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"os"
+	"strings"
+	"sync/atomic"
+	"testing"
+
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/bootstrap"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/legacypreflight"
-	"os"
-	"strings"
-	"testing"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/upgrade/copyinmarker"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/testutil"
 )
 
 func seedCompletedFreshStoreForAdmission(t *testing.T, strategy bootstrap.CPAStrategy, withWAL bool) (string, sqlite.InspectionPaths, freshWALInPlaceFixture) {
@@ -527,6 +531,263 @@ func TestFreshInitializedV2AdmissionAndOpenBoundaries(t *testing.T) {
 		}
 		if !opened.Record.ConfigGroupsInvalid {
 			t.Fatal("fresh.Open lost ConfigGroupsInvalid flag")
+		}
+	})
+}
+
+func TestFreshOpenSingleWALScanAndDriftFailClosed(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("completed-fresh-wal-open-runs-single-wal-validation", func(t *testing.T) {
+		dir, paths, fixture := seedCompletedFreshStoreForAdmission(t, bootstrap.ConnectExternal, true)
+		blockTempStaging(t, dir)
+
+		var walScans atomic.Int64
+		restore := sqlite.SetWALHeaderValidationObserverForTest(func() { walScans.Add(1) })
+		defer restore()
+
+		opened, err := Open(ctx, paths, OpenOptions{})
+		if err != nil {
+			t.Fatalf("fresh.Open completed WAL: %v", err)
+		}
+		defer opened.Close()
+		if walScans.Load() != 1 {
+			t.Fatalf("completed fresh.Open WAL scans = %d, want 1", walScans.Load())
+		}
+		if opened.Admission.Report.Observed.History["migrations"] != "not-inspected" {
+			t.Fatalf("expected fast path, got history=%v", opened.Admission.Report.Observed.History)
+		}
+		assertSealedFreshSecrets(t, opened, fixture)
+		assertFreshWALRowPresent(t, opened.DB, "fresh_completed_wal_marker", "wal-present", "fresh-completed-wal-event")
+	})
+
+	t.Run("unfinished-fresh-wal-open-runs-single-wal-validation", func(t *testing.T) {
+		dir := t.TempDir()
+		paths := pathsFor(dir)
+		opened, err := Open(ctx, paths, OpenOptions{Initialize: true, AdminKey: freshWALInPlaceAdminKey})
+		if err != nil {
+			t.Fatalf("initialize Fresh store: %v", err)
+		}
+		if err := opened.Close(); err != nil {
+			t.Fatalf("close initialized Fresh store: %v", err)
+		}
+		checkpointFreshMain(t, paths.Database)
+		runFreshWALFixture(t, nil, dir, freshWALFixtureModeRows, map[string]string{
+			freshWALFixtureKeyEnv:   "fresh_unfinished_wal_marker",
+			freshWALFixtureValueEnv: "wal-present",
+			freshWALFixtureEventEnv: "fresh-unfinished-wal-event",
+		})
+		requirePendingWALWithoutSHM(t, paths.Database)
+		blockTempStaging(t, dir)
+
+		var walScans atomic.Int64
+		restore := sqlite.SetWALHeaderValidationObserverForTest(func() { walScans.Add(1) })
+		defer restore()
+
+		reopened, err := Open(ctx, paths, OpenOptions{})
+		if err != nil {
+			t.Fatalf("fresh.Open unfinished WAL: %v", err)
+		}
+		defer reopened.Close()
+		if walScans.Load() != 1 {
+			t.Fatalf("unfinished fresh.Open WAL scans = %d, want 1", walScans.Load())
+		}
+		if reopened.Admission.Report.Observed.History["migrations"] == "not-inspected" {
+			t.Fatalf("unfinished Fresh store unexpectedly took fast path: %v", reopened.Admission.Report.Observed.History)
+		}
+		assertFreshWALRowPresent(t, reopened.DB, "fresh_unfinished_wal_marker", "wal-present", "fresh-unfinished-wal-event")
+	})
+
+	t.Run("same-size-restored-mtime-wal-corruption-between-admit-and-checkpoint-refused", func(t *testing.T) {
+		dir, paths, _ := seedCompletedFreshStoreForAdmission(t, bootstrap.ConnectExternal, true)
+		blockTempStaging(t, dir)
+		walPath := paths.Database + "-wal"
+		testutil.PrepareDetectableRewrite(t, walPath, copyinmarker.ChangeStamp)
+		origInfo, err := os.Lstat(walPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origStamp, err := copyinmarker.ChangeStamp(walPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origBytes, err := os.ReadFile(walPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		corruptBytes := append([]byte(nil), origBytes...)
+		corruptBytes[32+16] ^= 0xff
+
+		var walScans atomic.Int64
+		restoreObserver := sqlite.SetWALHeaderValidationObserverForTest(func() { walScans.Add(1) })
+		defer restoreObserver()
+
+		var hookErr error
+		hook := func(dbPath string) {
+			target := dbPath + "-wal"
+			hookErr = testutil.ApplyDetectableRewrite(t, target, origStamp, func() error {
+				f, openErr := os.OpenFile(target, os.O_WRONLY, 0)
+				if openErr != nil {
+					return openErr
+				}
+				_, writeErr := f.WriteAt(corruptBytes, 0)
+				closeErr := f.Close()
+				if writeErr != nil {
+					return writeErr
+				}
+				if closeErr != nil {
+					return closeErr
+				}
+				return os.Chtimes(target, origInfo.ModTime(), origInfo.ModTime())
+			}, copyinmarker.ChangeStamp)
+		}
+		prevHook := beforeInspectCheckpoint.Swap(&hook)
+		t.Cleanup(func() { beforeInspectCheckpoint.Store(prevHook) })
+
+		opened, err := Open(ctx, paths, OpenOptions{})
+		if hookErr != nil {
+			if opened != nil {
+				_ = opened.Close()
+			}
+			t.Fatalf("inject WAL corruption: %v", hookErr)
+		}
+		if err == nil {
+			if opened != nil {
+				_ = opened.Close()
+			}
+			t.Fatal("fresh.Open admitted WAL corrupted between AdmitStartup and inspectCheckpoint")
+		}
+		if !strings.Contains(err.Error(), "corrupt WAL frame") {
+			t.Fatalf("unexpected error = %v, want corrupt WAL frame", err)
+		}
+		if walScans.Load() != 2 {
+			t.Fatalf("expected witness invalidation to force 2nd WAL scan, got walScans=%d", walScans.Load())
+		}
+	})
+
+	t.Run("witnessed-wal-deleted-or-truncated-between-admit-and-checkpoint-refused", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			truncate bool
+		}{
+			{name: "deleted-wal", truncate: false},
+			{name: "truncated-wal", truncate: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir, paths, _ := seedCompletedFreshStoreForAdmission(t, bootstrap.ConnectExternal, true)
+				blockTempStaging(t, dir)
+				var hookErr error
+				hook := func(dbPath string) {
+					if tc.truncate {
+						hookErr = os.Truncate(dbPath+"-wal", 0)
+					} else {
+						hookErr = os.Remove(dbPath + "-wal")
+					}
+				}
+				prevHook := beforeInspectCheckpoint.Swap(&hook)
+				t.Cleanup(func() { beforeInspectCheckpoint.Store(prevHook) })
+
+				opened, err := Open(ctx, paths, OpenOptions{})
+				if hookErr != nil {
+					if opened != nil {
+						_ = opened.Close()
+					}
+					t.Fatalf("mutate WAL (%s): %v", tc.name, hookErr)
+				}
+				if err == nil {
+					if opened != nil {
+						_ = opened.Close()
+					}
+					t.Fatalf("fresh.Open (%s) proceeded to writable startup after witnessed WAL disappeared", tc.name)
+				}
+				if !strings.Contains(err.Error(), "WAL disappeared after startup admission") {
+					t.Fatalf("unexpected error (%s) = %v", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("same-size-restored-mtime-wal-corruption-during-checkpoint-open-refused", func(t *testing.T) {
+		dir, paths, _ := seedCompletedFreshStoreForAdmission(t, bootstrap.ConnectExternal, true)
+		blockTempStaging(t, dir)
+		walPath := paths.Database + "-wal"
+		testutil.PrepareDetectableRewrite(t, walPath, copyinmarker.ChangeStamp)
+		origInfo, err := os.Lstat(walPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origStamp, err := copyinmarker.ChangeStamp(walPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origBytes, err := os.ReadFile(walPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		corruptBytes := append([]byte(nil), origBytes...)
+		corruptBytes[32+16] ^= 0xff
+
+		var hookErr error
+		hook := func(dbPath string) {
+			target := dbPath + "-wal"
+			hookErr = testutil.ApplyDetectableRewrite(t, target, origStamp, func() error {
+				f, openErr := os.OpenFile(target, os.O_WRONLY, 0)
+				if openErr != nil {
+					return openErr
+				}
+				_, writeErr := f.WriteAt(corruptBytes, 0)
+				closeErr := f.Close()
+				if writeErr != nil {
+					return writeErr
+				}
+				if closeErr != nil {
+					return closeErr
+				}
+				return os.Chtimes(target, origInfo.ModTime(), origInfo.ModTime())
+			}, copyinmarker.ChangeStamp)
+		}
+		prevHook := beforeCheckpointPostCloseCheck.Swap(&hook)
+		t.Cleanup(func() { beforeCheckpointPostCloseCheck.Store(prevHook) })
+
+		opened, err := Open(ctx, paths, OpenOptions{})
+		if hookErr != nil {
+			if opened != nil {
+				_ = opened.Close()
+			}
+			t.Fatalf("inject mid-checkpoint WAL corruption: %v", hookErr)
+		}
+		if err == nil {
+			if opened != nil {
+				_ = opened.Close()
+			}
+			t.Fatal("fresh.Open admitted WAL corrupted during checkpoint inspection")
+		}
+		if !strings.Contains(err.Error(), "Fresh database changed during checkpoint inspection") {
+			t.Fatalf("unexpected error = %v, want Fresh database changed during checkpoint inspection", err)
+		}
+	})
+
+	t.Run("unavailable-change-stamp-never-skips-checkpoint-wal-validation", func(t *testing.T) {
+		_, paths, _ := seedCompletedFreshStoreForAdmission(t, bootstrap.ConnectExternal, true)
+		var walScans atomic.Int64
+		restoreObserver := sqlite.SetWALHeaderValidationObserverForTest(func() { walScans.Add(1) })
+		defer restoreObserver()
+		restoreStamps := sqlite.SetFileChangeStampResolverForTest(
+			func(string, os.FileInfo) (string, bool) { return "", false },
+			func(*os.File, os.FileInfo) (string, bool) { return "", false },
+		)
+		defer restoreStamps()
+
+		opened, err := Open(ctx, paths, OpenOptions{})
+		if err != nil {
+			t.Fatalf("fresh.Open without change stamps: %v", err)
+		}
+		defer opened.Close()
+		if opened.Admission.Report.Observed.Consistency != "manager-fenced-recovery-copy" {
+			t.Fatalf("expected fail-closed recovery-copy path without change stamps, got %q", opened.Admission.Report.Observed.Consistency)
+		}
+		if walScans.Load() < 2 {
+			t.Fatalf("expected fail-closed WAL re-validation when change stamps unavailable, got walScans=%d", walScans.Load())
 		}
 	})
 }

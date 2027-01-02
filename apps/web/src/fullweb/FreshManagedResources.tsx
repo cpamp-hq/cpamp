@@ -10,6 +10,7 @@ import { FreshRebindDialog } from './FreshRebindDialog';
 import { externalWorkspaceText as x } from '../i18n/freshExternal';
 import type { createPublicApiClient } from './publicApi';
 import { governanceText as g } from '../i18n/governanceWorkspace';
+import { RouteActivityContext } from '../router/routeActivity';
 
 // Stage 5A governance workspace is code-split out of the bootstrap bundle so the
 // Full Web entry never eagerly loads the policy/pool/global editor graph.
@@ -40,8 +41,13 @@ function RetainedRoutePanel({
   if ((active || prewarm) && !visited) setVisited(true);
   if (!active && !visited) return null;
   return (
-    <div data-testid={`fresh-route-${name}`} hidden={!active} lang={language}>
-      {children}
+    <div
+      data-testid={`fresh-route-${name}`}
+      className={active ? 'route-enter-surface' : undefined}
+      hidden={!active}
+      lang={language}
+    >
+      <RouteActivityContext.Provider value={active}>{children}</RouteActivityContext.Provider>
     </div>
   );
 }
@@ -131,13 +137,19 @@ export function FreshManagedResources({
   }, [locks.keys, locks.retry]);
 
   const isPluginResourceRoute = route === '/plugin-pages' || route.startsWith('/plugin-pages/');
+  const isShellFreeRoute =
+    isPluginResourceRoute ||
+    route === '/annual-review' ||
+    route.startsWith('/annual-review/') ||
+    route === '/annual-story' ||
+    route.startsWith('/annual-story/');
   // Avoid stacking a redundant shell-level alert above <PageControlBar> while the
   // operator is already on the owning workspace (which renders its own in-page
   // pending banner or recovery modal). Keep beforeunload + logout lock active and
   // surface the cross-route reminder immediately when navigating to other routes.
   const showKeysExitBanner = locks.keys && route !== '/api-keys';
   const showRetryExitBanner = locks.retry && route !== '/config' && route !== '/gateway';
-  const bannerNode = !isPluginResourceRoute ? (
+  const bannerNode = !isShellFreeRoute ? (
     <>
       {rebound && (
         <p className="alert alert-info" role="status" data-testid="rebind-recovered">
@@ -220,6 +232,7 @@ export function FreshManagedResources({
         language={language}
       >
         <FreshGatewayWorkspace
+          visible={route === '/config' || route === '/gateway'}
           onDirtyChange={(value) => reportDirty('retry', value)}
           client={client}
           credential={credential}

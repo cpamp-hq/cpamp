@@ -975,6 +975,14 @@
   }
 }
 
+.accountGridCardRegionTrigger {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  cursor: pointer;
+}
+
 .accountGridCardQuotaList {
   display: flex;
   flex-direction: column;
@@ -1142,6 +1150,15 @@
     -webkit-box-orient: vertical;
     word-break: break-word;
   }
+}
+
+.accountGridCardStatusAction {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+  line-height: 1.35;
 }
 
 .accountGridCardFooter {
@@ -1523,14 +1540,33 @@
   display: flex;
   align-items: center;
   justify-content: center;
+  min-height: 44px;
 }
 
 .accountCardEvidence {
+  position: relative;
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   justify-content: center;
   flex-direction: column;
   gap: 6px;
+  min-height: 44px;
+
+  .accountHistoryGrid {
+    height: 44px;
+    min-height: 44px;
+  }
+}
+
+@include desktop {
+  .accountCardEvidence .accountHistoryFootnote {
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    text-align: center;
+  }
 }
 
 .accountCardDetailTrigger {
@@ -1576,6 +1612,7 @@
   .accountHistoryGrid {
     grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 6px;
+    min-height: 48px;
   }
 
   .accountHistoryMetric {
@@ -1807,6 +1844,56 @@
   font-size: 11px;
   font-weight: 700;
   white-space: nowrap;
+}
+
+.quotaValidationError {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.quotaValidationErrorText {
+  color: var(--danger-solid-hover);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.quotaValidationListWrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+  padding: 4px;
+  margin: -4px;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.quotaValidationTrigger {
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  height: auto;
+  padding: 0;
+  align-items: flex-start;
+  justify-content: flex-start;
+  text-align: left;
+}
+
+.quotaValidationTriggerStack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
 }
 
 .accountCardQuotaMeta {
@@ -2939,6 +3026,12 @@
   font-size: 13px;
   font-weight: 500;
   line-height: 1.5;
+}
+
+.overviewDecisionAction {
+  position: relative;
+  z-index: 1;
+  margin-top: 2px;
 }
 
 .overviewEvidenceRow {
@@ -6259,7 +6352,7 @@
   border-radius: var(--app-radius-sm);
   background: color-mix(in srgb, var(--data-red-base) 4%, var(--app-surface-strong));
 
-  span {
+  > span {
     color: var(--text-secondary);
     font-size: 11px;
     font-weight: 700;
@@ -6277,6 +6370,13 @@
     font-size: 11px;
     line-height: 1.4;
   }
+}
+
+.diagnosticRecentFailureAction {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .diagnosticRequestList {
@@ -6379,6 +6479,15 @@
   font-size: 11px;
   line-height: 1.45;
   overflow-wrap: anywhere;
+}
+
+.diagnosticRequestFailureBlock {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  font-size: 11px;
+  line-height: 1.45;
 }
 
 .diagnosticActivityFooter {
@@ -6918,32 +7027,135 @@
   gap: 8px;
 }
 
+.configurationModelAliasesSection {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 16px;
+  margin-top: 4px;
+}
+
+.configurationModelAliasHeader {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 12px;
+
+  @include mobile {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}
+
+.configurationModelAliasHeaderText {
+  min-width: 0;
+}
+
+.configurationModelAliasTitleRow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.configurationModelAliasCount {
+  padding: 2px 8px;
+  border-radius: var(--app-radius-pill);
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .configurationModelAliasList {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  margin-top: 8px;
+  gap: 10px;
 }
 
 .configurationModelAliasRow {
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--app-radius-md);
-  padding: 12px;
-  background: var(--bg-secondary);
   display: flex;
   flex-direction: column;
   gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--app-radius-md);
+  background: var(--surface-subtle);
+
+  :global(.form-group) {
+    min-width: 0;
+    margin-bottom: 0;
+  }
+
+  :global(.form-group) label {
+    margin-bottom: 4px;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 500;
+  }
+
+  :global(.form-group input.input) {
+    height: var(--control-height-sm);
+    min-height: var(--control-height-sm);
+  }
 }
 
-.configurationModelAliasInputs {
+.configurationModelAliasCore {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-  gap: 10px;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 8px;
+
+  @include mobile {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.configurationModelAliasMono {
+  font-family: var(--font-mono);
+}
+
+.configurationModelAliasArrow {
+  display: flex;
+  align-items: center;
+  height: var(--control-height-sm);
+  color: var(--text-secondary);
+
+  @include mobile {
+    display: none;
+  }
+}
+
+.configurationModelAliasRemove {
+  white-space: nowrap;
+
+  @include mobile {
+    justify-self: end;
+  }
+}
+
+.configurationModelAliasMeta {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+
+.configurationModelAliasTitle {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
 }
 
 .configurationModelAliasOptions {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   align-items: center;
-  gap: 12px;
+  gap: 8px 16px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+
+  @include mobile {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }

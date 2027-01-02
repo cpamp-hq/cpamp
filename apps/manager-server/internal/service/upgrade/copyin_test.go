@@ -3,6 +3,7 @@ package upgrade
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -82,26 +83,10 @@ func newLegacyVolume(t *testing.T) legacyVolume {
 		_ = db.Close()
 		t.Fatalf("disable fixture foreign keys: %v", err)
 	}
-	for _, prefix := range v2OnlyTablePrefixes {
-		pattern := strings.ReplaceAll(prefix, "_", `\_`) + "%"
-		names, err := fixtureTableNames(conn, pattern)
-		if err != nil {
-			_ = conn.Close()
-			_ = db.Close()
-			t.Fatalf("list v2-only fixture tables: %v", err)
-		}
-		for _, name := range names {
-			if _, err := conn.ExecContext(context.Background(), `drop table `+name); err != nil {
-				_ = conn.Close()
-				_ = db.Close()
-				t.Fatalf("drop v2-only fixture table %s: %v", name, err)
-			}
-		}
-	}
-	if _, err := conn.ExecContext(context.Background(), `drop table if exists usage_coverage_incomplete_days`); err != nil {
+	if err := stripV2SchemaForLegacyFixture(context.Background(), conn); err != nil {
 		_ = conn.Close()
 		_ = db.Close()
-		t.Fatalf("drop v2-only coverage table: %v", err)
+		t.Fatalf("strip v2-only fixture schema: %v", err)
 	}
 	if _, err := conn.ExecContext(context.Background(), `pragma user_version = 0`); err != nil {
 		_ = conn.Close()
@@ -125,6 +110,47 @@ func newLegacyVolume(t *testing.T) legacyVolume {
 		t.Fatalf("create 1.x fixture ownership marker: %v", err)
 	}
 	return volume
+}
+
+func stripV2SchemaForLegacyFixture(ctx context.Context, conn *sql.Conn) error {
+	// These v2 triggers belong to the shared usage_events table and outlive
+	// dropping the v2-only tables referenced by their bodies.
+	for _, event := range []string{"insert", "update", "delete"} {
+		if _, err := conn.ExecContext(ctx, `drop trigger if exists cred_history_usage_`+event); err != nil {
+			return fmt.Errorf("drop history %s trigger: %w", event, err)
+		}
+	}
+	for _, pattern := range []string{
+		`gateway\_%`,
+		`fresh\_%`,
+		`upgrade\_%`,
+		`governance\_%`,
+		`usage\_coverage\_incomplete\_days`,
+		`usage\_analytics\_cube\_state`,
+		`usage\_analytics\_hourly\_cube\_v1`,
+	} {
+		names, err := fixtureTableNames(conn, pattern)
+		if err != nil {
+			return fmt.Errorf("list v2-only fixture tables (%s): %w", pattern, err)
+		}
+		for _, name := range names {
+			if _, err := conn.ExecContext(ctx, `drop table `+name); err != nil {
+				return fmt.Errorf("drop v2-only fixture table %s: %w", name, err)
+			}
+		}
+	}
+	for _, stmt := range []string{
+		`alter table usage_events drop column client_category`,
+		`alter table usage_events drop column fail_code`,
+		`alter table usage_monitoring_event_projection_v1 drop column client_category`,
+		`alter table usage_monitoring_event_projection_v1 drop column fail_code`,
+		`alter table usage_monitoring_event_projection_v1 drop column response_model`,
+	} {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("%s: %w", stmt, err)
+		}
+	}
+	return nil
 }
 
 type fixtureQueryer interface {
@@ -702,6 +728,74 @@ func TestCopyInRefusesToResumeOverAMemberItDidNotWrite(t *testing.T) {
 	}
 	if markerAfter, found, err := copyinmarker.Read(targetRoot); err != nil || !found || markerAfter != markerBefore {
 		t.Fatalf("refused resume changed the copy-in marker: found=%t err=%v", found, err)
+	}
+}
+
+func TestEnsureBackupUsesCreationEvidenceAndVerifiesReuse(t *testing.T) {
+	volume := newLegacyVolume(t)
+	layout := sourceBundleLayout(volume.root, true)
+	bundleDir := DefaultBundleDirectory(canonicalTempDir(t))
+	lock := volume.lock(t)
+	scratchDir := canonicalTempDir(t)
+
+	backup := func() (maintenancebundle.Manifest, string, bool, error) {
+		verified := false
+		ctx := maintenancebundle.WithProgress(context.Background(), func(event maintenancebundle.ProgressEvent) {
+			if event.Stage == maintenancebundle.StageBundleVerify {
+				verified = true
+			}
+		})
+		manifest, digest, err := ensureBackup(ctx, layout, bundleDir, lock, scratchDir)
+		return manifest, digest, verified, err
+	}
+
+	created, createdDigest, verified, err := backup()
+	if err != nil {
+		t.Fatalf("create backup: %v", err)
+	}
+	if verified {
+		t.Fatal("new backup ran a standalone bundle verification")
+	}
+	manifestPath := filepath.Join(bundleDir, "manifest.json")
+	rawManifest, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatalf("read published manifest: %v", err)
+	}
+	var published maintenancebundle.Manifest
+	if err := json.Unmarshal(rawManifest, &published); err != nil {
+		t.Fatalf("decode published manifest: %v", err)
+	}
+	wantDigest, err := fileContentDigest(context.Background(), manifestPath)
+	if err != nil {
+		t.Fatalf("digest published manifest: %v", err)
+	}
+	if !reflect.DeepEqual(created, published) || createdDigest != wantDigest {
+		t.Fatalf("new backup evidence = %+v, %q; want %+v, %q", created, createdDigest, published, wantDigest)
+	}
+
+	reused, reusedDigest, verified, err := backup()
+	if err != nil {
+		t.Fatalf("reuse backup: %v", err)
+	}
+	if !verified {
+		t.Fatal("existing backup did not run a standalone bundle verification")
+	}
+	if !reflect.DeepEqual(reused, published) || reusedDigest != wantDigest {
+		t.Fatalf("reused backup evidence = %+v, %q; want %+v, %q", reused, reusedDigest, published, wantDigest)
+	}
+
+	// Change a payload byte without touching the manifest or source fixture.
+	archivePath := filepath.Join(maintenancebundle.BundleLayout(bundleDir).ArchivesPath, "2026-03", "segment-000001.jsonl")
+	archive, err := os.ReadFile(archivePath)
+	if err != nil {
+		t.Fatalf("read published archive: %v", err)
+	}
+	archive[0] ^= 1
+	if err := os.WriteFile(archivePath, archive, 0o600); err != nil {
+		t.Fatalf("corrupt published archive: %v", err)
+	}
+	if _, _, verified, err := backup(); !verified || err == nil || !strings.Contains(err.Error(), "the existing backup does not verify:") {
+		t.Fatalf("reuse corrupted backup = %v, standalone verification = %t; want existing backup verification error", err, verified)
 	}
 }
 

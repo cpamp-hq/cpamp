@@ -2,6 +2,7 @@ package freshkeyapply
 
 import (
 	"context"
+	"errors"
 	"os"
 	"slices"
 	"time"
@@ -103,25 +104,33 @@ func (s *Service) DefaultInstallCPAAuthorityProven(ctx context.Context) bool {
 // the fenced snapshot stamp that justified it so concurrent callers can verify
 // they observed the identical Runtime and CPA keyset.
 func (s *Service) DefaultInstallCPAAuthorityProvenStamp(ctx context.Context) (bool, ManagedProofStamp) {
+	proven, stamp, _ := s.DefaultInstallCPAAuthorityProvenDetails(ctx)
+	return proven, stamp
+}
+
+// DefaultInstallCPAAuthorityProvenDetails returns the admission verdict,
+// fenced snapshot stamp, and any core managed posture mismatch observed on the
+// destination CPA.
+func (s *Service) DefaultInstallCPAAuthorityProvenDetails(ctx context.Context) (bool, ManagedProofStamp, *cpa.PostureMismatchError) {
 	s = s.active()
 	if s == nil || s.profile != ProfileManaged {
-		return false, ManagedProofStamp{}
+		return false, ManagedProofStamp{}, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	p, err := s.permit(ctx)
 	if err != nil {
-		return false, ManagedProofStamp{}
+		return false, ManagedProofStamp{}, nil
 	}
 	target, err := s.target(ctx, p)
 	if err != nil {
-		return false, ManagedProofStamp{}
+		return false, ManagedProofStamp{}, nil
 	}
 	p.runtimeGeneration = uint64(target.Generation)
 	p.runtimeArtifact = string(target.ActiveGatewayArtifact.ArtifactID)
 	if p.Strategy == string(bootstrap.AdoptExisting) {
 		if err = s.requireInstallJournal(ctx, p); err != nil {
-			return false, ManagedProofStamp{}
+			return false, ManagedProofStamp{}, nil
 		}
 	}
 	// A configuration read is not proof that the live client middleware has
@@ -129,22 +138,36 @@ func (s *Service) DefaultInstallCPAAuthorityProvenStamp(ctx context.Context) (bo
 	// fence the result against both Runtime and the source configuration.
 	w, ok := s.wire.(keyWire)
 	if !ok {
-		return false, ManagedProofStamp{}
+		return false, ManagedProofStamp{}, nil
 	}
 	snapshot, err := w.KeySnapshot(ctx, p.ManagementKey)
-	if err != nil || len(snapshot.Keys) == 0 {
-		return false, ManagedProofStamp{}
+	if err != nil {
+		var mismatch *cpa.PostureMismatchError
+		if errors.As(err, &mismatch) {
+			return false, ManagedProofStamp{}, mismatch
+		}
+		return false, ManagedProofStamp{}, nil
+	}
+	if len(snapshot.Keys) == 0 {
+		return false, ManagedProofStamp{}, nil
 	}
 	proven, err := w.SampleKeySet(ctx, snapshot.Keys[:1], nil)
 	if err != nil || !proven {
-		return false, ManagedProofStamp{}
+		return false, ManagedProofStamp{}, nil
 	}
 	if _, err = s.target(ctx, p); err != nil {
-		return false, ManagedProofStamp{}
+		return false, ManagedProofStamp{}, nil
 	}
 	current, err := w.KeySnapshot(ctx, p.ManagementKey)
-	if err != nil || current.SourceSHA256 != snapshot.SourceSHA256 || !slices.Equal(current.Keys, snapshot.Keys) {
-		return false, ManagedProofStamp{}
+	if err != nil {
+		var mismatch *cpa.PostureMismatchError
+		if errors.As(err, &mismatch) {
+			return false, ManagedProofStamp{}, mismatch
+		}
+		return false, ManagedProofStamp{}, nil
+	}
+	if current.SourceSHA256 != snapshot.SourceSHA256 || !slices.Equal(current.Keys, snapshot.Keys) {
+		return false, ManagedProofStamp{}, nil
 	}
 	return true, ManagedProofStamp{
 		valid: true,
@@ -157,5 +180,5 @@ func (s *Service) DefaultInstallCPAAuthorityProvenStamp(ctx context.Context) (bo
 			sourceSHA256:      snapshot.SourceSHA256,
 			keysSHA256:        orderedKeysDigest(snapshot.Keys),
 		},
-	}
+	}, nil
 }

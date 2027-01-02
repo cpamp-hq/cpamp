@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -16,6 +17,8 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/artifact"
 	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/cpaprocess"
 	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/journal"
+	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/selection"
+	runtimeupdate "github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/update"
 )
 
 func destinationFixture(t *testing.T) (*prepareFixture, DestinationRequest, string) {
@@ -36,6 +39,9 @@ func destinationFixture(t *testing.T) (*prepareFixture, DestinationRequest, stri
 	if err := f.starter.EnableDestination(root, gatewayAuthFixture(f), "127.0.0.1:8317", nil); err != nil {
 		t.Fatal(err)
 	}
+	// Existing adoption destination fixtures exercise Linux adopt semantics even
+	// when tests execute on non-Linux hosts.
+	f.starter.destination.goos = "linux"
 	r := DestinationRequest{OperationID: "fresh-operation:adopt-destination", ExpectedRuntimeIdentity: "runtime-01", ExpectedRuntimeGeneration: 41, ExpectedActiveArtifactID: id, SourceIdentity: "external:sha256:" + strings.Repeat("b", 64), SourceClass: "network_existing", APIKeys: []string{"test-client-secret"}, ManagementKey: strings.Repeat("c", 64)}
 	return f, r, root
 }
@@ -298,6 +304,7 @@ func TestDestinationStageReplayReopenAndEverySpawnRetainOwnedConfiguration(t *te
 	if err = e.EnableDestination(root, gatewayAuthFixture(f), "127.0.0.1:8317", nil); err != nil {
 		t.Fatal(err)
 	}
+	e.destination.goos = "linux"
 	if _, err = e.StageDestination(t.Context(), r); err != nil {
 		t.Fatal("reopened stage", err)
 	}
@@ -523,4 +530,237 @@ func TestDestinationTemplateNativeLoopback(t *testing.T) {
 func TestDestinationTemplateNativeLoopbackIPv6(t *testing.T) {
 	data, root, r := stageTemplateShape(t, "[::1]:8317", testChildIdentity(), true)
 	assertDestinationTemplate(t, data, root, r, "::1", false)
+}
+
+func TestBindBundledArtifactValidationAndNonUpdateBoundary(t *testing.T) {
+	dir := t.TempDir()
+	execPath := filepath.Join(dir, "cpa")
+	data := []byte("bundled-cpa-bytes")
+	if err := os.WriteFile(execPath, data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(data)
+	id := artifact.ID("sha256:" + hex.EncodeToString(sum[:]))
+	observer := artifact.NewObserver(execPath, "")
+	store, err := journal.Open(t.Context(), filepath.Join(dir, "operations.sqlite"), journal.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := &recordingAcquireProcess{}
+	e, err := NewExecutor(journal.Authority{RuntimeIdentity: "runtime-01", RuntimeGeneration: 41}, store, child, execPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+
+	valid := selection.Bundled(execPath, "")
+	valid.ArtifactID = id
+
+	var typedNilObserver *artifact.Observer
+	if err := e.BindBundledArtifact(valid, nil); err == nil {
+		t.Fatal("expected error for nil observer")
+	}
+	if err := e.BindBundledArtifact(valid, typedNilObserver); err == nil {
+		t.Fatal("expected error for typed nil observer")
+	}
+	invalidID := valid
+	invalidID.ArtifactID = "sha256:short"
+	if err := e.BindBundledArtifact(invalidID, observer); err == nil {
+		t.Fatal("expected error for invalid artifact ID")
+	}
+	finalized := selection.Descriptor{Source: selection.SourceFinalized, Version: "8.0.55", ArtifactID: id, ExecutablePath: execPath}
+	if err := e.BindBundledArtifact(finalized, observer); err == nil {
+		t.Fatal("expected error for finalized stage source")
+	}
+	if runtime.GOOS != "windows" {
+		nonExecPath := filepath.Join(dir, "cpa-nonexec")
+		if err := os.WriteFile(nonExecPath, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		nonExecDesc := selection.Bundled(nonExecPath, "")
+		nonExecDesc.ArtifactID = id
+		if err := e.BindBundledArtifact(nonExecDesc, artifact.NewObserver(nonExecPath, "")); !errors.Is(err, ErrActiveArtifactUnavailable) {
+			t.Fatalf("expected ErrActiveArtifactUnavailable for non-executable bundled binary, got %v", err)
+		}
+		symlinkPath := filepath.Join(dir, "cpa-symlink")
+		if err := os.Symlink(execPath, symlinkPath); err != nil {
+			t.Fatal(err)
+		}
+		symlinkDesc := selection.Bundled(symlinkPath, "")
+		symlinkDesc.ArtifactID = id
+		if err := e.BindBundledArtifact(symlinkDesc, artifact.NewObserver(symlinkPath, "")); !errors.Is(err, ErrActiveArtifactUnavailable) {
+			t.Fatalf("expected ErrActiveArtifactUnavailable for symlinked bundled binary, got %v", err)
+		}
+	}
+	manifestPath := filepath.Join(dir, "cpa-artifact.json")
+	missingManifestDesc := selection.Bundled(execPath, manifestPath)
+	missingManifestDesc.ArtifactID = id
+	if err := e.BindBundledArtifact(missingManifestDesc, artifact.NewObserver(execPath, manifestPath)); !errors.Is(err, ErrActiveArtifactUnavailable) {
+		t.Fatalf("expected ErrActiveArtifactUnavailable for missing manifest, got %v", err)
+	}
+	otherSum := sha256.Sum256([]byte("other-binary"))
+	mismatchManifest := fmt.Sprintf(`{"schemaVersion":1,"engine":"cpa","version":"8.0.55","artifactId":%q}`, "sha256:"+hex.EncodeToString(otherSum[:]))
+	if err := os.WriteFile(manifestPath, []byte(mismatchManifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.BindBundledArtifact(missingManifestDesc, artifact.NewObserver(execPath, manifestPath)); !errors.Is(err, ErrActiveArtifactMismatch) {
+		t.Fatalf("expected ErrActiveArtifactMismatch for mismatched manifest, got %v", err)
+	}
+	if err := e.BindBundledArtifact(valid, observer); err != nil {
+		t.Fatalf("BindBundledArtifact() error = %v", err)
+	}
+	if e.isActivateUpdateConfigured() || e.selections != nil || e.readiness != nil || e.updates != nil {
+		t.Fatalf("BindBundledArtifact enabled update state: activate=%v selections=%v readiness=%v updates=%v",
+			e.isActivateUpdateConfigured(), e.selections != nil, e.readiness != nil, e.updates != nil)
+	}
+	if _, err := e.ActivateUpdate(t.Context(), ActivateUpdateRequest{
+		OperationID: "activate-blocked", ExpectedRuntimeIdentity: "runtime-01", ExpectedRuntimeGeneration: 41,
+		ExpectedActiveArtifactID: id, TargetVersion: "8.0.56",
+	}); !errors.Is(err, ErrUnsupportedActivation) {
+		t.Fatalf("ActivateUpdate() = %v, want ErrUnsupportedActivation", err)
+	}
+
+	// Post-startup replacement on disk must be fenced by the startup-bound
+	// bundled digest even if a caller supplies the replacement's digest, and a
+	// post-startup symlink to identical bytes must also be rejected.
+	if err := e.EnableDestination(filepath.Join(dir, "supervisor", "destination"), filepath.Join(dir, "gateway", "auth"), "127.0.0.1:8317", nil); err != nil {
+		t.Fatalf("EnableDestination() error = %v", err)
+	}
+	e.destination.goos = "darwin"
+	replaced := []byte("#!/bin/sh\necho replaced\n")
+	replacedSum := sha256.Sum256(replaced)
+	replacedID := artifact.ID("sha256:" + hex.EncodeToString(replacedSum[:]))
+	if err := os.WriteFile(execPath, replaced, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.StageDestination(t.Context(), DestinationRequest{
+		OperationID: "stage-replaced-digest", ExpectedRuntimeIdentity: "runtime-01", ExpectedRuntimeGeneration: 41,
+		ExpectedActiveArtifactID: replacedID, SourceIdentity: "managed:sha256:" + strings.Repeat("1", 64),
+		SourceClass: SourceClassNewManaged, APIKeys: []string{initialClientKeyFixture()}, ManagementKey: strings.Repeat("a", 64),
+	}); !errors.Is(err, ErrActiveArtifactMismatch) {
+		t.Fatalf("StageDestination with post-startup replaced bytes = %v, want ErrActiveArtifactMismatch", err)
+	}
+	if _, err := e.Start(t.Context(), StartRequest{
+		OperationID: "start-replaced-digest", ExpectedRuntimeIdentity: "runtime-01", ExpectedRuntimeGeneration: 41,
+		ExpectedActiveArtifactID: replacedID,
+	}); !errors.Is(err, ErrActiveArtifactMismatch) {
+		t.Fatalf("Start with post-startup replaced bytes = %v, want ErrActiveArtifactMismatch", err)
+	}
+	if runtime.GOOS != "windows" {
+		targetCopy := filepath.Join(dir, "cpa-target-copy")
+		if err := os.WriteFile(targetCopy, data, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(execPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(targetCopy, execPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.StageDestination(t.Context(), DestinationRequest{
+			OperationID: "stage-symlink-swap", ExpectedRuntimeIdentity: "runtime-01", ExpectedRuntimeGeneration: 41,
+			ExpectedActiveArtifactID: id, SourceIdentity: "managed:sha256:" + strings.Repeat("2", 64),
+			SourceClass: SourceClassNewManaged, APIKeys: []string{initialClientKeyFixture()}, ManagementKey: strings.Repeat("b", 64),
+		}); !errors.Is(err, ErrActiveArtifactUnavailable) {
+			t.Fatalf("StageDestination after post-startup symlink swap = %v, want ErrActiveArtifactUnavailable", err)
+		}
+		if _, err := e.Start(t.Context(), StartRequest{
+			OperationID: "start-symlink-swap", ExpectedRuntimeIdentity: "runtime-01", ExpectedRuntimeGeneration: 41,
+			ExpectedActiveArtifactID: id,
+		}); !errors.Is(err, ErrActiveArtifactUnavailable) {
+			t.Fatalf("Start after post-startup symlink swap = %v, want ErrActiveArtifactUnavailable", err)
+		}
+	}
+}
+
+func TestDestinationNonLinuxPermitsOnlyNewManagedAndStartsWithBoundArtifact(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("destination template fixture checks POSIX permission bits")
+	}
+	for _, goos := range []string{"darwin", "windows"} {
+		t.Run(goos, func(t *testing.T) {
+			dir := t.TempDir()
+			execPath := filepath.Join(dir, "cpa")
+			data := []byte("non-linux-bundled-cpa")
+			if err := os.WriteFile(execPath, data, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			sum := sha256.Sum256(data)
+			id := artifact.ID("sha256:" + hex.EncodeToString(sum[:]))
+			observer := artifact.NewObserver(execPath, "")
+			journalPath := filepath.Join(dir, "operations.sqlite")
+			store, err := journal.Open(t.Context(), journalPath, journal.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			child := &recordingAcquireProcess{}
+			e, err := NewExecutor(journal.Authority{RuntimeIdentity: "runtime-01", RuntimeGeneration: 41}, store, child, execPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer e.Close()
+
+			bound := selection.Bundled(execPath, "")
+			bound.ArtifactID = id
+			if err := e.BindBundledArtifact(bound, observer); err != nil {
+				t.Fatalf("BindBundledArtifact() error = %v", err)
+			}
+			if e.isActivateUpdateConfigured() || e.selections != nil {
+				t.Fatal("BindBundledArtifact unexpectedly enabled update selection state")
+			}
+			destRoot := filepath.Join(dir, "destination")
+			gatewayAuth := filepath.Join(dir, "gateway", "auth")
+			if err := e.EnableDestination(destRoot, gatewayAuth, "127.0.0.1:8317", nil, true); err != nil {
+				t.Fatal(err)
+			}
+			e.destination.goos = goos
+
+			for _, class := range []string{SourceClassAdoptNetwork, SourceClassAdoptLegacy} {
+				req := DestinationRequest{
+					OperationID:               "fresh-operation:adopt-" + class,
+					ExpectedRuntimeIdentity:   "runtime-01",
+					ExpectedRuntimeGeneration: 41,
+					ExpectedActiveArtifactID:  id,
+					SourceIdentity:            "external:sha256:" + strings.Repeat("b", 64),
+					SourceClass:               class,
+					APIKeys:                   []string{"test-client-secret"},
+					ManagementKey:             strings.Repeat("c", 64),
+				}
+				if _, err := e.StageDestination(t.Context(), req); !errors.Is(err, runtimeupdate.ErrUnsupportedPlatform) || ArtifactErrorCode(err) != ArtifactCodeUnsupportedPlatform {
+					t.Fatalf("StageDestination(%s) on %s = %v, want unsupported_platform", class, goos, err)
+				}
+				if _, err := e.journal.Get(t.Context(), "runtime-01", req.OperationID); !errors.Is(err, journal.ErrOperationNotFound) {
+					t.Fatalf("rejected %s stage wrote journal record: %v", class, err)
+				}
+				if _, err := os.Stat(destRoot); !os.IsNotExist(err) {
+					t.Fatalf("rejected %s stage created destination directory: %v", class, err)
+				}
+			}
+
+			managed := DestinationRequest{
+				OperationID:               "fresh-operation:managed-destination",
+				ExpectedRuntimeIdentity:   "runtime-01",
+				ExpectedRuntimeGeneration: 41,
+				ExpectedActiveArtifactID:  id,
+				SourceIdentity:            "managed:sha256:" + strings.Repeat("a", 64),
+				SourceClass:               SourceClassNewManaged,
+				APIKeys:                   []string{initialClientKeyFixture()},
+				ManagementKey:             strings.Repeat("c", 64),
+			}
+			staged, err := e.StageDestination(t.Context(), managed)
+			if err != nil || staged.State != journal.StateSucceeded {
+				t.Fatalf("StageDestination(new_managed) on %s = %+v, %v", goos, staged, err)
+			}
+			startReq := StartRequest{
+				OperationID:               managed.OperationID + ":start",
+				ExpectedRuntimeIdentity:   managed.ExpectedRuntimeIdentity,
+				ExpectedRuntimeGeneration: managed.ExpectedRuntimeGeneration,
+				ExpectedActiveArtifactID:  id,
+			}
+			started, err := e.Start(t.Context(), startReq)
+			if err != nil || started.State != journal.StateSucceeded || child.starts != 1 {
+				t.Fatalf("Start with bound bundled artifact on %s = %+v, err=%v, starts=%d", goos, started, err, child.starts)
+			}
+		})
+	}
 }

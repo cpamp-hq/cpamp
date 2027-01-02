@@ -430,6 +430,7 @@ func TestBuildWindowsEnvContracts(t *testing.T) {
 			"cpamp_runtime_token":             "mixed-case-runtime-token",
 			"CPAMP_RUNTIME_TOKEN_FILE":        `C:\cpamp\run\wrong-token`,
 			"CPAMP_LAUNCHER_TOKEN":            "secret-launcher-token-value",
+			"cpamp_launcher_token":            "lowercase-launcher-token",
 			"cpamp_launcher_control_url":      "http://127.0.0.1:9083",
 			"CpAmP_LaUnChEr_CuStOm":           "custom-launcher-secret",
 			"cpamp_trial_hold":                "1",
@@ -441,6 +442,10 @@ func TestBuildWindowsEnvContracts(t *testing.T) {
 			"CPAMP_PUBLIC_ORIGIN":             "https://cpamp.example.com",
 			"MANAGEMENT_PASSWORD":             "super-secret-password",
 			"example_secret":                  "must-not-leak",
+			"CPAMP_CUSTOM_SECRET":             "unlisted-cpamp-value",
+			"UNLISTED_HOST_SECRET":            "unlisted-host-value",
+			"MYSQL_DSN":                       "user:pass@tcp(127.0.0.1:3306)/cpamp",
+			"REDIS_PASSWORD":                  "redis-secret-value",
 			"CPAMP_RUNTIME_CPA_UID":           "10001",
 			"CPAMP_RUNTIME_CPA_GID":           "10001",
 		},
@@ -524,12 +529,27 @@ func TestBuildWindowsEnvContracts(t *testing.T) {
 	if mgrEnv["CPAMP_RUNTIME_TOKEN_FILE"] != cfg.Paths.TokenFile {
 		t.Fatalf("expected CPAMP_RUNTIME_TOKEN_FILE=%q, got %q", cfg.Paths.TokenFile, mgrEnv["CPAMP_RUNTIME_TOKEN_FILE"])
 	}
+	if mgrEnv["CPAMP_GATEWAY_URL"] != "http://"+cfg.Paths.RuntimeCPAAddr {
+		t.Fatalf("expected CPAMP_GATEWAY_URL=%q, got %q", "http://"+cfg.Paths.RuntimeCPAAddr, mgrEnv["CPAMP_GATEWAY_URL"])
+	}
+	emptyGatewayCfg := cfg
+	emptyGatewayCfg.Paths.RuntimeCPAAddr = ""
+	emptyGatewayEnv := envSliceToMapForTest(buildWindowsManagerEnv(emptyGatewayCfg))
+	if emptyGatewayEnv["CPAMP_GATEWAY_URL"] != "http://"+DefaultRuntimeCPAAddr {
+		t.Fatalf("expected empty RuntimeCPAAddr CPAMP_GATEWAY_URL=%q, got %q", "http://"+DefaultRuntimeCPAAddr, emptyGatewayEnv["CPAMP_GATEWAY_URL"])
+	}
 	if mgrEnv["CPAMP_INGRESS_CONTROL_TOKEN"] != cfg.IngressControlToken {
 		t.Fatalf("expected manager CPAMP_INGRESS_CONTROL_TOKEN=%q, got %q", cfg.IngressControlToken, mgrEnv["CPAMP_INGRESS_CONTROL_TOKEN"])
 	}
 	if mgrEnv["CPAMP_MANAGER_INTERNAL_TOKEN"] != cfg.ManagerInternalToken {
 		t.Fatalf("expected manager CPAMP_MANAGER_INTERNAL_TOKEN=%q, got %q", cfg.ManagerInternalToken, mgrEnv["CPAMP_MANAGER_INTERNAL_TOKEN"])
 	}
+	assertNoCaseInsensitiveKey(t, "supervisor", supEnv,
+		"CPAMP_CUSTOM_SECRET",
+		"UNLISTED_HOST_SECRET",
+		"MYSQL_DSN",
+		"REDIS_PASSWORD",
+	)
 	if mgrEnv["CPAMP_PUBLIC_ORIGIN"] != "https://cpamp.example.com" {
 		t.Fatalf("expected manager to keep CPAMP_PUBLIC_ORIGIN, got %q", mgrEnv["CPAMP_PUBLIC_ORIGIN"])
 	}
@@ -568,6 +588,19 @@ func TestBuildWindowsEnvContracts(t *testing.T) {
 	}
 	if ingEnv["CPAMP_MANAGER_INTERNAL_TOKEN"] != cfg.ManagerInternalToken {
 		t.Fatalf("expected CPAMP_MANAGER_INTERNAL_TOKEN=%q, got %q", cfg.ManagerInternalToken, ingEnv["CPAMP_MANAGER_INTERNAL_TOKEN"])
+	}
+	assertNoCaseInsensitiveKey(t, "ingress", ingEnv,
+		"CPAMP_CUSTOM_SECRET",
+		"UNLISTED_HOST_SECRET",
+		"MYSQL_DSN",
+		"REDIS_PASSWORD",
+		"CPAMP_RUNTIME_CPA_GOMEMLIMIT",
+	)
+	noTokCfg := cfg
+	noTokCfg.IngressControlToken = ""
+	noTokIngEnv := envSliceToMapForTest(buildWindowsIngressEnv(noTokCfg))
+	if _, present := noTokIngEnv["CPAMP_INGRESS_CONTROL_TOKEN"]; present {
+		t.Fatalf("CPAMP_INGRESS_CONTROL_TOKEN must not be inherited when config token is empty")
 	}
 	if mgrEnv["CPAMP_INGRESS_CONTROL_TOKEN"] != ingEnv["CPAMP_INGRESS_CONTROL_TOKEN"] ||
 		mgrEnv["CPAMP_MANAGER_INTERNAL_TOKEN"] != ingEnv["CPAMP_MANAGER_INTERNAL_TOKEN"] {
@@ -984,4 +1017,32 @@ func envSliceToMapForTest(env []string) map[string]string {
 		}
 	}
 	return out
+}
+
+func TestBuildWindowsManagerEnvStripsBackfillVars(t *testing.T) {
+	cfg := windowsSupervisorConfig{
+		Paths: nativePathsAndAddrs{
+			HomeDir:            `C:\cpamp`,
+			DataDir:            `C:\cpamp\data`,
+			ManagerAddr:        DefaultManagerAddr,
+			RuntimeAddr:        DefaultRuntimeAddr,
+			RuntimeCPAAddr:     DefaultRuntimeCPAAddr,
+			IngressControlAddr: DefaultIngressAdminAddr,
+			IngressPublicAddr:  DefaultIngressPublicAddr,
+			TokenFile:          `C:\cpamp\run\runtime-token`,
+		},
+		EnvMap: map[string]string{
+			"PATH":                                `C:\Windows\System32`,
+			"CPAMP_BACKFILL_READER_SOCKET":        "/run/cpamp-backfill/reader.sock",
+			"CPAMP_BACKFILL_SOURCE_PATH":          "/upgrade/source/legacy.db",
+			"CPAMP_BACKFILL_ALLOWED_SOURCE_ROOT":  "/upgrade/source",
+			"cpamp_backfill_manager_uid":          "10002",
+		},
+	}
+	envMap := envSliceToMapForTest(buildWindowsManagerEnv(cfg))
+	for k := range envMap {
+		if strings.HasPrefix(strings.ToUpper(k), "CPAMP_BACKFILL_") {
+			t.Fatalf("Windows Manager env leaked backfill variable %s=%q", k, envMap[k])
+		}
+	}
 }

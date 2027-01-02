@@ -35,6 +35,13 @@ func (e AdaptedEntry) toProjection() projectedAdaptation {
 // Returns (projectedBytes, true) when body is a valid JSON object; returns
 // (body, false) untouched when body is invalid JSON or not a JSON object.
 func ProjectStoreResponseBody(body []byte, adapted *AdaptedIndex) ([]byte, bool) {
+	return ProjectStoreResponseBodyWithLogos(body, adapted, nil)
+}
+
+// ProjectStoreResponseBodyWithLogos behaves like ProjectStoreResponseBody and
+// also replaces any upstream logo_token/logoToken fields with a registered
+// LogoCache token when the plugin's logo URL passes validation.
+func ProjectStoreResponseBodyWithLogos(body []byte, adapted *AdaptedIndex, logos *LogoCache) ([]byte, bool) {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
 
@@ -100,6 +107,15 @@ func ProjectStoreResponseBody(body []byte, adapted *AdaptedIndex) ([]byte, bool)
 			if adapted != nil {
 				if entry, matched := adapted.Lookup(pluginID, repository); matched {
 					m["cpamp_adaptation"] = entry.toProjection()
+				}
+			}
+
+			// Always strip upstream logo_token keys and derive tokens locally from logo.
+			delete(m, "logo_token")
+			delete(m, "logoToken")
+			if logos != nil {
+				if token, matched := logos.Register(stringField(m, "logo")); matched {
+					m["logo_token"] = token
 				}
 			}
 		}

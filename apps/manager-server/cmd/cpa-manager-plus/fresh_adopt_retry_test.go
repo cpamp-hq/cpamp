@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -523,9 +524,13 @@ func TestFreshAdoptProductionQualificationCannotAdmitLegacyClass(t *testing.T) {
 	legacy := freshstrategy.Request{Strategy: bootstrap.AdoptExisting, AdoptSourceClass: bootstrap.AdoptLegacyManaged,
 		BaseURL: "http://127.0.0.1:8317", ManagementKey: adoptTestSourceKey}
 	if _, err = app.strategy.Execute(t.Context(), before.Operation, legacy); err != nil {
+		wantLegacyBlocker := "adoption_destination_staging_required"
+		if runtime.GOOS != "linux" {
+			wantLegacyBlocker = "adoption_source_qualification_required"
+		}
 		var blocker *freshstrategy.Blocker
-		if !errors.As(err, &blocker) || blocker.Code != "adoption_destination_staging_required" {
-			t.Fatalf("production qualification does not accept legacy_managed: %v", err)
+		if !errors.As(err, &blocker) || blocker.Code != wantLegacyBlocker {
+			t.Fatalf("production qualification legacy_managed blocker = %v, want %q", err, wantLegacyBlocker)
 		}
 	} else {
 		t.Fatal("production adoption unexpectedly executed without a destination runtime")

@@ -497,7 +497,8 @@ func writeArchiveError(w http.ResponseWriter, err error) {
 		errors.Is(err, usagesvc.ErrArchiveCancelUnsafe),
 		errors.Is(err, usagesvc.ErrArchiveCancelPublished),
 		errors.Is(err, usagesvc.ErrArchiveCoverageIncomplete),
-		errors.Is(err, usagesvc.ErrArchiveDeleteUnavailable):
+		errors.Is(err, usagesvc.ErrArchiveDeleteUnavailable),
+		errors.Is(err, usagesvc.ErrArchiveHistoricalBackfillPending):
 		status = http.StatusConflict
 	case errors.Is(err, usagesvc.ErrArchiveNotFound):
 		status = http.StatusNotFound
@@ -531,6 +532,8 @@ func archiveErrorMessage(err error) string {
 		return "usage archive coverage is not ready"
 	case errors.Is(err, usagesvc.ErrArchiveDeleteUnavailable):
 		return "usage archive deletion is not enabled"
+	case errors.Is(err, usagesvc.ErrArchiveHistoricalBackfillPending):
+		return "Usage archive actions are unavailable until the deferred upgrade historical backfill completes."
 	case errors.Is(err, usagesvc.ErrArchiveNotFound):
 		return "usage archive run was not found"
 	case errors.Is(err, usagesvc.ErrArchiveUnavailable):
@@ -562,6 +565,8 @@ func archiveErrorCode(err error) string {
 		return "usage_archive_coverage_incomplete"
 	case errors.Is(err, usagesvc.ErrArchiveDeleteUnavailable):
 		return "usage_archive_delete_unavailable"
+	case errors.Is(err, usagesvc.ErrArchiveHistoricalBackfillPending):
+		return "historical_backfill_pending"
 	case errors.Is(err, usagesvc.ErrArchiveNotFound):
 		return "usage_archive_not_found"
 	case errors.Is(err, usagesvc.ErrArchiveUnavailable):

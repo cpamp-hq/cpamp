@@ -461,6 +461,58 @@ describe('Codex inspection settings', () => {
     });
   });
 
+  it('rejects empty thresholds in all modes and enforces server threshold parity when strict', () => {
+    const t = ((key: string, values?: Record<string, unknown>) => {
+      if (key === 'monitoring.codex_inspection_settings_invalid_threshold') {
+        return `${values?.field} invalid`;
+      }
+      return key;
+    }) as never;
+    const baseDraft = {
+      targetTypes: 'codex',
+      workers: '3',
+      deleteWorkers: '2',
+      timeout: '15000',
+      retries: '0',
+      userAgent: 'agent',
+      xaiInferenceUserAgent: 'xai-agent',
+      xaiInferenceEnabled: false,
+      xaiInferenceModel: '',
+      xaiInferencePrompt: '',
+      usedPercentThreshold: '100',
+      quotaWindowMode: 'either',
+      sampleSize: '0',
+      autoActionMode: 'none',
+      autoRecoverEnabled: false,
+    };
+
+    for (const empty of ['', '   ']) {
+      const res = validateInspectionConfigDraft({ ...baseDraft, usedPercentThreshold: empty }, t);
+      expect(res.ok).toBe(false);
+      expect(res.errors.usedPercentThreshold).toContain('invalid');
+    }
+
+    // Browser-local mode retains 0..100 compatibility.
+    expect(validateInspectionConfigDraft({ ...baseDraft, usedPercentThreshold: '0' }, t).ok).toBe(
+      true
+    );
+
+    for (const bad of ['', '   ', '0', '0.00005', '0.005', '0.01', '100.1']) {
+      const res = validateInspectionConfigDraft({ ...baseDraft, usedPercentThreshold: bad }, t, {
+        strictServerThreshold: true,
+      });
+      expect(res.ok).toBe(false);
+      expect(res.errors.usedPercentThreshold).toContain('invalid');
+    }
+    for (const good of ['0.5', '1', '1.1', '100']) {
+      expect(
+        validateInspectionConfigDraft({ ...baseDraft, usedPercentThreshold: good }, t, {
+          strictServerThreshold: true,
+        }).ok
+      ).toBe(true);
+    }
+  });
+
   it('builds local and server config overview items from the shared model', () => {
     const labels: Record<string, string> = {
       'monitoring.codex_inspection_threshold': 'Threshold',

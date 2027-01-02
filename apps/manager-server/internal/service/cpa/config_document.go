@@ -194,6 +194,19 @@ const (
 
 // LookupConfigValue resolves one dotted path inside a read document.
 func LookupConfigValue(document map[string]any, path string) (any, ConfigPresence) {
+	if strings.HasPrefix(path, "plugins.configs.") {
+		rest := strings.TrimPrefix(path, "plugins.configs.")
+		if plugins, ok := document["plugins"].(map[string]any); ok {
+			if configs, ok := plugins["configs"].(map[string]any); ok {
+				if val, exists := configs[rest]; exists {
+					if val == nil {
+						return nil, ConfigNull
+					}
+					return val, ConfigPresent
+				}
+			}
+		}
+	}
 	var current any = document
 	for _, part := range strings.Split(path, ".") {
 		mapping, ok := current.(map[string]any)

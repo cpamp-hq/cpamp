@@ -1113,6 +1113,7 @@ const mergeQuotaObservationFields = (
     parseCodexCreditsBalance(summary.creditsBalance, summary.creditsUnlimited).kind === 'amount' ||
     (parseCodexCreditsBalance(summary.creditsBalance, summary.creditsUnlimited).kind === 'zero' &&
       summary.creditsHasCredits === true);
+  const baseHasCreditsDecision = baseHasCreditsBalance || summary.creditsHasCredits === false;
   const incomingParsedBalance = parseCodexCreditsBalance(
     fields.creditsBalance,
     fields.creditsUnlimited
@@ -1140,7 +1141,10 @@ const mergeQuotaObservationFields = (
   if (unboundWorkspaceHeader) {
     // Reject unbound/mismatched header credit mutations against a confirmed workspace summary.
   } else if (incomingHasCreditsBalance) {
-    if (!baseHasCreditsBalance || (incomingCreditsAtMs > 0 && incomingCreditsAtMs >= baseCreditsAtMs)) {
+    if (
+      !baseHasCreditsDecision ||
+      (incomingCreditsAtMs > 0 && incomingCreditsAtMs >= baseCreditsAtMs)
+    ) {
       const winnerUnlimited = incomingParsedBalance.kind === 'unlimited';
       merged.creditsUnlimited = winnerUnlimited;
       merged.creditsHasCredits =

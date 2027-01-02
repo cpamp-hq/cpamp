@@ -373,6 +373,7 @@ const mergeQuotaSuccessState = (
     status: 'success',
     windows: stampQuotaEvidenceWindows(event.state, event.source, event.atMs),
     observedAtMs: event.atMs,
+    observedFromUsageHeaders: event.source === 'header' ? true : undefined,
   };
   if (!current) {
     return { ...observedState, fetchedAtMs: event.atMs };

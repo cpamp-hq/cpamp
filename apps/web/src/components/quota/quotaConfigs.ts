@@ -395,11 +395,13 @@ const mergeObservedQuotaIntoActive = <TState extends DisplayQuotaState>(
     }
   });
   if (!scopedObservation) {
+    const incomingIsPassiveHeader = observed.observedFromUsageHeaders === true;
     const activeIsWorkspace =
       active.creditsBalanceScope === 'workspace' || isCodexWorkspaceCreditsPlan(active.planType);
     const activeWorkspaceAccountId = normalizeStringValue(active.creditsBalanceAccountId);
     const observedAccountId = normalizeStringValue(observed.creditsBalanceAccountId);
     const unboundWorkspaceHeader =
+      incomingIsPassiveHeader &&
       activeIsWorkspace &&
       (!observedAccountId ||
         (activeWorkspaceAccountId !== null && observedAccountId !== activeWorkspaceAccountId));
@@ -413,7 +415,8 @@ const mergeObservedQuotaIntoActive = <TState extends DisplayQuotaState>(
       (observedParsedBalance.kind === 'zero' && observed.creditsHasCredits === true);
     const observedBalanceAtMs =
       readFiniteTimestamp(observed.creditsBalanceObservedAtMs) ??
-      readFiniteTimestamp(observed.observedAtMs);
+      readFiniteTimestamp(observed.observedAtMs) ??
+      readFiniteTimestamp(observed.fetchedAtMs);
     const activeBalanceAtMs = Math.max(
       readFiniteTimestamp(active.creditsBalanceObservedAtMs) ?? 0,
       readFiniteTimestamp(active.fetchedAtMs) ?? 0
@@ -423,6 +426,7 @@ const mergeObservedQuotaIntoActive = <TState extends DisplayQuotaState>(
       parseCodexCreditsBalance(active.creditsBalance, active.creditsUnlimited).kind === 'amount' ||
       (parseCodexCreditsBalance(active.creditsBalance, active.creditsUnlimited).kind === 'zero' &&
         active.creditsHasCredits === true);
+    const activeHasCreditsDecision = activeHasBalance || active.creditsHasCredits === false;
 
     if (unboundWorkspaceHeader) {
       // Never allow an unbound or mismatched passive header (including one lacking
@@ -430,7 +434,7 @@ const mergeObservedQuotaIntoActive = <TState extends DisplayQuotaState>(
       // workspace credit balance.
     } else if (observedHasBalanceValue) {
       const observedIsNewerOrActiveEmpty =
-        !activeHasBalance ||
+        !activeHasCreditsDecision ||
         (observedBalanceAtMs !== null &&
           (activeBalanceAtMs === null || observedBalanceAtMs >= activeBalanceAtMs));
       if (observedIsNewerOrActiveEmpty) {

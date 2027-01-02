@@ -14,6 +14,12 @@ import type {
 import type { AuthFileCodexStatusSummary } from '@/features/authFiles/model/credentialStatus';
 import { isValidQuotaResetAtMs } from '@/utils/quota/formatters';
 import { isCodexMainQuotaWindow } from '@/utils/quota/codexQuota';
+import {
+  formatCodexCreditsBalance,
+  hasDisplayableCodexCredits,
+  isCodexCreditsAccountConsistent,
+  resolveCodexCreditsDisplayScope,
+} from '@/utils/quota/codexCredits';
 import { resolveGenericQuotaPlanType } from '@/utils/quota/genericQuota';
 import { sumRecentRequests, type RecentRequestBucket } from '@/utils/recentRequests';
 import {
@@ -709,7 +715,46 @@ const buildQuotaDiagnostics = (
     field('errorKind', 'accounts.detail_header_error_kind', row.quota.observedErrorKind),
     field('errorCode', 'accounts.detail_header_error_code', row.quota.observedErrorCode),
     field('activeLimit', 'accounts.detail_active_limit', row.quota.activeLimit),
-    field('creditsBalance', 'accounts.detail_credits_balance', row.quota.creditsBalance),
+    ...(() => {
+      const creditsScope = resolveCodexCreditsDisplayScope({
+        creditsBalanceScope: row.quota.creditsBalanceScope,
+        creditsBalanceSource: row.quota.creditsBalanceSource,
+        planType: row.quota.planType ?? row.planType,
+      });
+      const creditsAccountConsistent = isCodexCreditsAccountConsistent(
+        row.raw,
+        row.quota.creditsBalanceAccountId,
+        creditsScope
+      );
+      const displayableCredits =
+        creditsAccountConsistent && hasDisplayableCodexCredits(row.quota);
+      const formattedCreditsBalance = displayableCredits
+        ? row.quota.creditsUnlimited === true
+          ? null
+          : formatCodexCreditsBalance(row.quota.creditsBalance)
+        : null;
+      const scopeLabelKey =
+        displayableCredits && creditsScope === 'workspace'
+          ? 'accounts.detail_credits_scope_workspace'
+          : displayableCredits && creditsScope === 'personal'
+            ? 'accounts.detail_credits_scope_personal'
+            : null;
+      const sourceLabelKey =
+        displayableCredits && row.quota.creditsBalanceSource
+          ? `accounts.detail_credits_source_${row.quota.creditsBalanceSource}`
+          : null;
+      return [
+        field('creditsBalance', 'accounts.detail_credits_balance', formattedCreditsBalance),
+        field('creditsBalanceScope', 'accounts.detail_credits_scope', scopeLabelKey, 'i18n'),
+        field('creditsBalanceSource', 'accounts.detail_credits_source', sourceLabelKey, 'i18n'),
+        field(
+          'creditsBalanceObservedAtMs',
+          'accounts.detail_credits_observed_at',
+          displayableCredits ? row.quota.creditsBalanceObservedAtMs : null,
+          'timestamp'
+        ),
+      ];
+    })(),
     booleanField(
       'creditsHasCredits',
       'accounts.detail_credits_available',

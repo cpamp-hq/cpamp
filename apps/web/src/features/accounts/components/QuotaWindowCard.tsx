@@ -836,16 +836,18 @@ export const QuotaWindowCard = ({
             defaultValue: 'Most recent observation',
           })}
         </span>
-        <span className={styles.sourceMetaItem}>
-          {isReliableBoundary(q.boundaryAccuracy) ? (
-            <IconShieldCheck size={13} />
-          ) : (
-            <IconShield size={13} />
-          )}
-          {t(`accounts.quota_boundary_${q.boundaryAccuracy ?? 'unknown'}`, {
-            defaultValue: q.boundaryAccuracy ?? 'unknown',
-          })}
-        </span>
+        {q.windowMode !== 'non_window' ? (
+          <span className={styles.sourceMetaItem}>
+            {isReliableBoundary(q.boundaryAccuracy) ? (
+              <IconShieldCheck size={13} />
+            ) : (
+              <IconShield size={13} />
+            )}
+            {t(`accounts.quota_boundary_${q.boundaryAccuracy ?? 'unknown'}`, {
+              defaultValue: q.boundaryAccuracy ?? 'unknown',
+            })}
+          </span>
+        ) : null}
         {q.relationshipKind === 'concurrent_subwindow' && q.containerProviderWindowId ? (
           <span className={styles.sourceMetaItem} data-quota-window-relationship="subwindow">
             <IconTimer size={13} />

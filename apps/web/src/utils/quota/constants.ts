@@ -137,6 +137,12 @@ export const CODEX_RATE_LIMIT_RESET_CREDITS_URL =
 export const CODEX_RATE_LIMIT_RESET_CREDITS_CONSUME_URL =
   'https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume';
 
+// Team / Business / Enterprise workspaces may report `credits.balance: null` from
+// `wham/usage` while `has_credits` is true; their shared balance lives on the
+// workspace-scoped remaining_balance endpoint.
+export const buildCodexRemainingBalanceUrl = (accountId: string): string =>
+  `https://chatgpt.com/backend-api/accounts/${encodeURIComponent(accountId)}/remaining_balance`;
+
 export const CODEX_REQUEST_HEADERS = {
   Authorization: 'Bearer $TOKEN$',
   'Content-Type': 'application/json',

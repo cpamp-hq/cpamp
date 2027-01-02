@@ -2,6 +2,7 @@ import type { TFunction } from 'i18next';
 import { describe, expect, it } from 'vitest';
 import type { CodexQuotaState } from '@/types';
 import { buildCodexQuotaWindowInfos, CODEX_SPARK_MODEL_ID } from '@/utils/quota/codexQuota';
+import { shouldFetchCodexWorkspaceBalance } from '@/utils/quota/codexCredits';
 import { AntigravityValidationError } from '@/utils/antigravityErrorLinks';
 import {
   ANTIGRAVITY_CONFIG,
@@ -9,6 +10,7 @@ import {
   buildQuotaFailureState,
   CLAUDE_CONFIG,
   CODEX_CONFIG,
+  CODEX_SUMMARY_CONFIG,
   getCodexQuotaStoreKey,
   KIMI_CONFIG,
   getSortedCodexResetCreditExpiries,
@@ -1749,5 +1751,605 @@ describe('Codex plan precedence', () => {
     );
     expect(subsequentError.error).toBe('Request timed out');
     expect(subsequentError.validation).toBeUndefined();
+  });
+});
+
+describe('Codex credits balance state transitions across summary, full, and passive header paths', () => {
+  const t = ((key: string) => key) as TFunction;
+  const teamFile = {
+    name: 'team-a.json',
+    type: 'codex',
+    auth_index: 'auth-team-a',
+    account_id: 'ws-team-a',
+  };
+
+  it('preserves workspace balance across summary -> full and full -> summary refreshes without forging live timestamps or disturbing reset credits / spend controls', () => {
+    const initialObservedAt = Date.UTC(2027, 0, 1, 10, 0, 0);
+    const summaryRefreshAt = Date.UTC(2027, 0, 1, 10, 5, 0);
+    const fullRefreshAt = Date.UTC(2027, 0, 1, 10, 10, 0);
+
+    const summaryBase = CODEX_SUMMARY_CONFIG.buildSuccessState(
+      {
+        planType: 'team',
+        windows: [],
+        quotaInventoryObserved: true,
+        subscriptionActiveUntil: null,
+        observedAtMs: initialObservedAt,
+        creditsHasCredits: true,
+        creditsUnlimited: false,
+        creditsBalance: null,
+        spendControlReached: true,
+        spendControlIndividualLimit: {
+          source: 'workspace_spend_controls',
+          unit: 'USD',
+          limit: '100',
+          used: '80',
+          remaining: '20',
+          usedPercent: 80,
+          remainingPercent: 20,
+          resetAfterSeconds: 3600,
+          resetAtMs: null,
+        },
+        rateLimitResetCreditsAvailableCount: 2,
+        rateLimitResetCredits: [],
+        rateLimitResetCreditsError: null,
+      },
+      teamFile
+    );
+    const enrichedSummary: CodexQuotaState = {
+      ...summaryBase,
+      creditsBalance: '2347.2',
+      creditsBalanceScope: 'workspace',
+      creditsBalanceSource: 'workspace_balance_api',
+      creditsBalanceObservedAtMs: initialObservedAt + 500,
+      creditsBalanceAccountId: 'ws-team-a',
+    };
+
+    // Full refresh arrives next with balance=null -> carries forward balance with its ORIGINAL timestamp
+    const fullState = CODEX_CONFIG.buildSuccessState(
+      {
+        planType: 'team',
+        windows: [],
+        quotaInventoryObserved: true,
+        subscriptionActiveUntil: null,
+        observedAtMs: fullRefreshAt,
+        creditsHasCredits: true,
+        creditsUnlimited: false,
+        creditsBalance: null,
+        spendControlReached: true,
+        spendControlIndividualLimit: {
+          source: 'workspace_spend_controls',
+          unit: 'USD',
+          limit: '100',
+          used: '85',
+          remaining: '15',
+          usedPercent: 85,
+          remainingPercent: 15,
+          resetAfterSeconds: 3600,
+          resetAtMs: null,
+        },
+        rateLimitResetCreditsAvailableCount: 2,
+        resetCreditsDetailEvidenceAtMs: fullRefreshAt,
+        rateLimitResetCredits: [
+          {
+            id: 'rc-1',
+            status: 'available',
+            grantedAt: '2027-01-01T00:00:00Z',
+            expiresAt: '2027-02-01T00:00:00Z',
+          },
+        ],
+        rateLimitResetCreditsError: null,
+      },
+      teamFile,
+      enrichedSummary
+    );
+
+    expect(fullState.creditsBalance).toBe('2347.2');
+    expect(fullState.creditsBalanceSource).toBe('workspace_balance_api');
+    expect(fullState.creditsBalanceObservedAtMs).toBe(initialObservedAt + 500);
+    expect(fullState.rateLimitResetCreditsAvailableCount).toBe(2);
+    expect(fullState.rateLimitResetCredits).toHaveLength(1);
+    expect(fullState.spendControlReached).toBe(true);
+    expect(fullState.spendControlIndividualLimit?.used).toBe('85');
+
+    // Subsequent summary refresh keeps both workspace balance and full reset credit details intact
+    const nextSummary = CODEX_SUMMARY_CONFIG.buildSuccessState(
+      {
+        planType: 'team',
+        windows: [],
+        quotaInventoryObserved: true,
+        subscriptionActiveUntil: null,
+        observedAtMs: summaryRefreshAt + 600_000,
+        creditsHasCredits: true,
+        creditsUnlimited: false,
+        creditsBalance: null,
+        rateLimitResetCreditsAvailableCount: 2,
+        rateLimitResetCredits: [],
+        rateLimitResetCreditsError: null,
+      },
+      teamFile,
+      fullState
+    );
+    expect(nextSummary.creditsBalance).toBe('2347.2');
+    expect(nextSummary.creditsBalanceObservedAtMs).toBe(initialObservedAt + 500);
+    expect(nextSummary.rateLimitResetCredits).toHaveLength(1);
+
+    // Account switch (different account_id) clears carried workspace balance
+    const switchedFile = { ...teamFile, account_id: 'ws-team-b' };
+    const switchedState = CODEX_SUMMARY_CONFIG.buildSuccessState(
+      {
+        planType: 'team',
+        windows: [],
+        quotaInventoryObserved: true,
+        subscriptionActiveUntil: null,
+        observedAtMs: fullRefreshAt + 1_000,
+        creditsHasCredits: true,
+        creditsUnlimited: false,
+        creditsBalance: null,
+        rateLimitResetCreditsAvailableCount: null,
+        rateLimitResetCredits: [],
+        rateLimitResetCreditsError: null,
+      },
+      switchedFile,
+      fullState
+    );
+    expect(switchedState.creditsBalance).toBeNull();
+    expect(switchedState.creditsBalanceAccountId).toBeNull();
+  });
+
+  it('merges passive response headers and active workspace balance safely regardless of arrival order', () => {
+    const activeAt = Date.UTC(2027, 0, 1, 12, 0, 0);
+    const newerHeaderAt = Date.UTC(2027, 0, 1, 12, 5, 0);
+    const olderHeaderAt = Date.UTC(2027, 0, 1, 11, 55, 0);
+
+    const activeWorkspaceState: CodexQuotaState = {
+      status: 'success',
+      windows: [
+        {
+          id: 'five-hour',
+          label: '5-hour limit',
+          usedPercent: 25,
+          resetLabel: '4h',
+          limitWindowSeconds: 18_000,
+          observationSource: 'api_query',
+          observedAtMs: activeAt,
+          modelScope: { kind: 'family', key: 'codex_main', complete: true },
+        },
+      ],
+      planType: 'team',
+      creditsHasCredits: true,
+      creditsUnlimited: false,
+      creditsBalance: '1500.75',
+      creditsBalanceScope: 'workspace',
+      creditsBalanceSource: 'workspace_balance_api',
+      creditsBalanceObservedAtMs: activeAt,
+      creditsBalanceAccountId: 'ws-team-a',
+      fetchedAtMs: activeAt,
+    };
+
+    // 1. Newer main-pool passive header with has_credits=true but balance=null preserves active workspace balance & timestamp
+    const newerHeaderWithoutBalance = buildObservedCodexQuotaState(
+      teamFile,
+      {
+        event_hash: 'ev-keep',
+        timestamp_ms: newerHeaderAt,
+        model: 'gpt-5-codex',
+        header_quota_plan_type: 'team',
+        response_metadata: {
+          quota: {
+            plan_type: 'team',
+            credits_has_credits: true,
+            credits_unlimited: false,
+            primary: { used_percent: 30, window_minutes: 300 },
+          },
+        },
+      },
+      t
+    );
+    const mergedKeep = resolveQuotaDisplayState(
+      activeWorkspaceState,
+      newerHeaderWithoutBalance
+    ) as CodexQuotaState;
+    expect(mergedKeep.creditsBalance).toBe('1500.75');
+    expect(mergedKeep.creditsBalanceSource).toBe('workspace_balance_api');
+    expect(mergedKeep.creditsBalanceObservedAtMs).toBe(activeAt);
+
+    // 2. Newer main-pool passive header (verified for the same workspace account) reporting has_credits=false clears stale balance
+    const newerHeaderNoCredits = buildObservedCodexQuotaState(
+      teamFile,
+      {
+        event_hash: 'ev-clear',
+        timestamp_ms: newerHeaderAt,
+        model: 'gpt-5-codex',
+        auth_account_id_snapshot: 'ws-team-a',
+        header_quota_plan_type: 'team',
+        response_metadata: {
+          quota: {
+            plan_type: 'team',
+            credits_has_credits: false,
+            credits_unlimited: false,
+            primary: { used_percent: 35, window_minutes: 300 },
+          },
+        },
+      },
+      t
+    );
+    const mergedCleared = resolveQuotaDisplayState(
+      activeWorkspaceState,
+      newerHeaderNoCredits
+    ) as CodexQuotaState;
+    expect(mergedCleared.creditsBalance).toBeNull();
+    expect(mergedCleared.creditsBalanceObservedAtMs).toBeNull();
+
+    // 3. Older passive header with stale personal balance does not overwrite newer active query
+    const plusFile = { ...teamFile, name: 'plus.json', account_id: 'acct-plus' };
+    const activePlusState: CodexQuotaState = {
+      status: 'success',
+      windows: activeWorkspaceState.windows,
+      planType: 'plus',
+      creditsHasCredits: true,
+      creditsUnlimited: false,
+      creditsBalance: '40.5',
+      creditsBalanceScope: 'personal',
+      creditsBalanceSource: 'usage_api',
+      creditsBalanceObservedAtMs: activeAt,
+      creditsBalanceAccountId: 'acct-plus',
+      fetchedAtMs: activeAt,
+    };
+    const olderHeaderWithBalance = buildObservedCodexQuotaState(
+      plusFile,
+      {
+        event_hash: 'ev-older',
+        timestamp_ms: olderHeaderAt,
+        model: 'gpt-5-codex',
+        header_quota_plan_type: 'plus',
+        response_metadata: {
+          quota: {
+            plan_type: 'plus',
+            credits_has_credits: true,
+            credits_balance: '99.9',
+            primary: { used_percent: 10, window_minutes: 300 },
+          },
+        },
+      },
+      t
+    );
+    const mergedKeepActive = resolveQuotaDisplayState(
+      activePlusState,
+      olderHeaderWithBalance
+    ) as CodexQuotaState;
+    expect(mergedKeepActive.creditsBalance).toBe('40.5');
+    expect(mergedKeepActive.creditsBalanceSource).toBe('usage_api');
+    expect(mergedKeepActive.creditsBalanceObservedAtMs).toBe(activeAt);
+
+    // 4. Newer passive header with invalid balance string is sanitized to null and does not corrupt active balance
+    const invalidHeader = buildObservedCodexQuotaState(
+      plusFile,
+      {
+        event_hash: 'ev-invalid',
+        timestamp_ms: newerHeaderAt,
+        model: 'gpt-5-codex',
+        header_quota_plan_type: 'plus',
+        response_metadata: {
+          quota: {
+            plan_type: 'plus',
+            credits_has_credits: true,
+            credits_balance: 'not-a-number',
+            primary: { used_percent: 35, window_minutes: 300 },
+          },
+        },
+      },
+      t
+    );
+    expect(invalidHeader?.creditsBalance).toBeNull();
+    const mergedAfterInvalid = resolveQuotaDisplayState(
+      activePlusState,
+      invalidHeader
+    ) as CodexQuotaState;
+    expect(mergedAfterInvalid.creditsBalance).toBe('40.5');
+  });
+
+  it('triggers workspace lookup after a prior usage_api balance transitions to null on subsequent refresh', () => {
+    const firstAt = Date.UTC(2027, 0, 1, 13, 0, 0);
+    const secondAt = Date.UTC(2027, 0, 1, 13, 5, 0);
+    const firstState = CODEX_SUMMARY_CONFIG.buildSuccessState(
+      {
+        planType: 'team',
+        windows: [],
+        quotaInventoryObserved: true,
+        subscriptionActiveUntil: null,
+        observedAtMs: firstAt,
+        creditsHasCredits: true,
+        creditsUnlimited: false,
+        creditsBalance: '120',
+        creditsBalanceScope: 'workspace',
+        creditsBalanceSource: 'usage_api',
+        creditsBalanceObservedAtMs: firstAt,
+        creditsBalanceAccountId: 'ws-team-a',
+        rateLimitResetCreditsAvailableCount: null,
+        rateLimitResetCredits: [],
+        rateLimitResetCreditsError: null,
+      },
+      teamFile
+    );
+    expect(shouldFetchCodexWorkspaceBalance(teamFile, firstState)).toBe(false);
+
+    const secondState = CODEX_SUMMARY_CONFIG.buildSuccessState(
+      {
+        planType: 'team',
+        windows: [],
+        quotaInventoryObserved: true,
+        subscriptionActiveUntil: null,
+        observedAtMs: secondAt,
+        creditsHasCredits: true,
+        creditsUnlimited: false,
+        creditsBalance: null,
+        rateLimitResetCreditsAvailableCount: null,
+        rateLimitResetCredits: [],
+        rateLimitResetCreditsError: null,
+      },
+      teamFile,
+      firstState
+    );
+    expect(secondState.creditsBalance).toBe('120');
+    expect(secondState.creditsBalanceObservedAtMs).toBe(firstAt);
+    expect(secondState.creditsBalanceNeedsWorkspaceLookup).toBe(true);
+    expect(shouldFetchCodexWorkspaceBalance(teamFile, secondState)).toBe(true);
+  });
+
+  it('blocks stale header flags/amounts in t1<t2<t3, rejects A->B replaced credential header provenance, and ignores scoped-only headers', () => {
+    const t1 = Date.UTC(2027, 0, 1, 15, 0, 0);
+    const t2 = t1 + 10_000;
+    const t3 = t1 + 20_000;
+
+    // Active state: usage at t1, workspace balance enriched at t3 = '10'
+    const activeAtT3: CodexQuotaState = {
+      status: 'success',
+      windows: [
+        {
+          id: 'five-hour',
+          label: '5-hour limit',
+          usedPercent: 20,
+          resetLabel: '4h',
+          limitWindowSeconds: 18_000,
+          observationSource: 'api_query',
+          observedAtMs: t1,
+          modelScope: { kind: 'family', key: 'codex_main', complete: true },
+        },
+      ],
+      planType: 'team',
+      creditsHasCredits: true,
+      creditsUnlimited: false,
+      creditsBalance: '10',
+      creditsBalanceScope: 'workspace',
+      creditsBalanceSource: 'workspace_balance_api',
+      creditsBalanceObservedAtMs: t3,
+      creditsBalanceAccountId: 'ws-team-a',
+      fetchedAtMs: t1,
+    };
+
+    // Main-pool header at t2 (< t3) with balance='20' and unlimited=true must NOT overwrite t3 balance or flip unlimited
+    const headerAtT2 = buildObservedCodexQuotaState(
+      teamFile,
+      {
+        event_hash: 'ev-t2',
+        timestamp_ms: t2,
+        model: 'gpt-5-codex',
+        auth_account_id_snapshot: 'ws-team-a',
+        header_quota_plan_type: 'team',
+        response_metadata: {
+          quota: {
+            plan_type: 'team',
+            credits_has_credits: true,
+            credits_unlimited: true,
+            credits_balance: '20',
+            primary: { used_percent: 25, window_minutes: 300 },
+          },
+        },
+      },
+      t
+    );
+    const arbitrated = resolveQuotaDisplayState(activeAtT3, headerAtT2) as CodexQuotaState;
+    expect(arbitrated.creditsBalance).toBe('10');
+    expect(arbitrated.creditsUnlimited).toBe(false);
+    expect(arbitrated.creditsBalanceSource).toBe('workspace_balance_api');
+    expect(arbitrated.creditsBalanceObservedAtMs).toBe(t3);
+
+    // A->B replacement with same filename/auth_index: header from ws-team-a must NOT attach to ws-team-b
+    const replacedFileB = { ...teamFile, account_id: 'ws-team-b' };
+    const staleWorkspaceAHeader = buildObservedCodexQuotaState(
+      replacedFileB,
+      {
+        event_hash: 'ev-ws-a',
+        timestamp_ms: t3 + 1_000,
+        model: 'gpt-5-codex',
+        auth_account_id_snapshot: 'ws-team-a',
+        header_quota_plan_type: 'team',
+        response_metadata: {
+          quota: {
+            plan_type: 'team',
+            credits_has_credits: true,
+            credits_balance: '500',
+            primary: { used_percent: 15, window_minutes: 300 },
+          },
+        },
+      },
+      t
+    );
+    expect(staleWorkspaceAHeader?.creditsBalance).toBeNull();
+    expect(staleWorkspaceAHeader?.creditsBalanceAccountId).toBeNull();
+
+    // Workspace header lacking auth_account_id_snapshot provenance must NOT borrow current file's account_id
+    const missingProvenanceHeader = buildObservedCodexQuotaState(
+      replacedFileB,
+      {
+        event_hash: 'ev-ws-no-prov',
+        timestamp_ms: t3 + 2_000,
+        model: 'gpt-5-codex',
+        header_quota_plan_type: 'team',
+        response_metadata: {
+          quota: {
+            plan_type: 'team',
+            credits_has_credits: true,
+            credits_balance: '500',
+            primary: { used_percent: 15, window_minutes: 300 },
+          },
+        },
+      },
+      t
+    );
+    expect(missingProvenanceHeader?.creditsBalance).toBeNull();
+    expect(missingProvenanceHeader?.creditsBalanceAccountId).toBeNull();
+    expect(missingProvenanceHeader?.creditsHasCredits).toBeNull();
+    expect(missingProvenanceHeader?.creditsUnlimited).toBeNull();
+
+    // Unbound workspace header with credits_unlimited=true or credits_has_credits=false
+    // (even when plan_type is omitted from the header and only known on the Team file)
+    // must be rejected as an entire credits tuple so it cannot emit Unlimited or clear active balance.
+    const teamFileWithPlan = { ...teamFile, id_token: { plan_type: 'team' } };
+    const unboundUnlimitedHeader = buildObservedCodexQuotaState(
+      teamFileWithPlan,
+      {
+        event_hash: 'ev-ws-unbound-unlim',
+        timestamp_ms: t3 + 2_100,
+        model: 'gpt-5-codex',
+        response_metadata: {
+          quota: {
+            credits_has_credits: true,
+            credits_unlimited: true,
+            primary: { used_percent: 15, window_minutes: 300 },
+          },
+        },
+      },
+      t
+    );
+    expect(unboundUnlimitedHeader?.creditsUnlimited).toBeNull();
+    expect(unboundUnlimitedHeader?.creditsHasCredits).toBeNull();
+
+    const unboundNegativeHeader = buildObservedCodexQuotaState(
+      teamFileWithPlan,
+      {
+        event_hash: 'ev-ws-unbound-neg',
+        timestamp_ms: t3 + 2_200,
+        model: 'gpt-5-codex',
+        response_metadata: {
+          quota: {
+            credits_has_credits: false,
+            credits_unlimited: false,
+            primary: { used_percent: 15, window_minutes: 300 },
+          },
+        },
+      },
+      t
+    );
+    const preservedAfterUnboundNeg = resolveQuotaDisplayState(
+      activeAtT3,
+      unboundNegativeHeader
+    ) as CodexQuotaState;
+    expect(preservedAfterUnboundNeg.creditsBalance).toBe('10');
+
+    // Usage-only Team plan (file has NO id_token.plan_type) + newer header lacking
+    // BOTH plan_type and auth_account_id_snapshot must still NOT overwrite or clear
+    // the confirmed workspace balance.
+    const unboundNoPlanUnlimited = buildObservedCodexQuotaState(
+      teamFile,
+      {
+        event_hash: 'ev-usage-team-unbound-unlim',
+        timestamp_ms: t3 + 2_300,
+        model: 'gpt-5-codex',
+        response_metadata: {
+          quota: {
+            credits_has_credits: true,
+            credits_unlimited: true,
+            primary: { used_percent: 15, window_minutes: 300 },
+          },
+        },
+      },
+      t
+    );
+    const preservedAfterUsageTeamUnlim = resolveQuotaDisplayState(
+      activeAtT3,
+      unboundNoPlanUnlimited
+    ) as CodexQuotaState;
+    expect(preservedAfterUsageTeamUnlim.creditsBalance).toBe('10');
+    expect(preservedAfterUsageTeamUnlim.creditsUnlimited).toBe(false);
+
+    const unboundNoPlanNeg = buildObservedCodexQuotaState(
+      teamFile,
+      {
+        event_hash: 'ev-usage-team-unbound-neg',
+        timestamp_ms: t3 + 2_400,
+        model: 'gpt-5-codex',
+        response_metadata: {
+          quota: {
+            credits_has_credits: false,
+            credits_unlimited: false,
+            primary: { used_percent: 15, window_minutes: 300 },
+          },
+        },
+      },
+      t
+    );
+    const preservedAfterUsageTeamNeg = resolveQuotaDisplayState(
+      activeAtT3,
+      unboundNoPlanNeg
+    ) as CodexQuotaState;
+    expect(preservedAfterUsageTeamNeg.creditsBalance).toBe('10');
+
+    // Reverse transition: active Unlimited -> newer explicit finite balance with omitted
+    // credits_unlimited must replace unlimited=true with false atomically.
+    const activeUnlimited: CodexQuotaState = {
+      ...activeAtT3,
+      creditsUnlimited: true,
+      creditsBalance: null,
+      creditsBalanceObservedAtMs: t1,
+    };
+    const newerFiniteHeader = buildObservedCodexQuotaState(
+      teamFile,
+      {
+        event_hash: 'ev-finite-override',
+        timestamp_ms: t3 + 2_500,
+        model: 'gpt-5-codex',
+        auth_account_id_snapshot: 'ws-team-a',
+        header_quota_plan_type: 'team',
+        response_metadata: {
+          quota: {
+            plan_type: 'team',
+            credits_balance: '25',
+            primary: { used_percent: 20, window_minutes: 300 },
+          },
+        },
+      },
+      t
+    );
+    const afterFiniteOverride = resolveQuotaDisplayState(
+      activeUnlimited,
+      newerFiniteHeader
+    ) as CodexQuotaState;
+    expect(afterFiniteOverride.creditsUnlimited).toBe(false);
+    expect(afterFiniteOverride.creditsBalance).toBe('25');
+
+    // Scoped-only (Spark) header arriving alone must NOT emit account-level credits balance
+    const sparkOnlyHeader = buildObservedCodexQuotaState(
+      teamFile,
+      {
+        event_hash: 'ev-spark-only',
+        timestamp_ms: t3 + 3_000,
+        model: CODEX_SPARK_MODEL_ID,
+        auth_account_id_snapshot: 'ws-team-a',
+        header_quota_plan_type: 'team',
+        response_metadata: {
+          quota: {
+            plan_type: 'team',
+            credits_has_credits: true,
+            credits_balance: '777',
+            primary: { used_percent: 15, window_minutes: 300 },
+          },
+        },
+      },
+      t
+    );
+    expect(sparkOnlyHeader?.creditsBalance).toBeNull();
+    expect(sparkOnlyHeader?.creditsHasCredits).toBeNull();
   });
 });

@@ -16,6 +16,7 @@ import type {
 import { obfuscatedStorage } from '@/services/storage/secureStorage';
 import { STORAGE_KEY_QUOTA_CACHE } from '@/utils/constants';
 import { stripTrustedAntigravityActionUrls } from '@/utils/antigravityErrorLinks';
+import { clearCodexWorkspaceBalanceCache } from '@/utils/quota/codexCredits';
 
 type QuotaUpdater<T> = T | ((prev: T) => T);
 
@@ -86,23 +87,51 @@ const quotaStateForScope = (cacheScope: string, cacheGeneration: number) => ({
   ...emptyQuotaState,
 });
 
+const stripLiveOnlyCodexCreditFields = (
+  item: CodexQuotaState & { authFileKey: string }
+): CodexQuotaState & { authFileKey: string } => {
+  if (
+    item.creditsHasCredits === undefined &&
+    item.creditsUnlimited === undefined &&
+    item.creditsBalance === undefined &&
+    item.creditsBalanceScope === undefined &&
+    item.creditsBalanceSource === undefined &&
+    item.creditsBalanceObservedAtMs === undefined &&
+    item.creditsBalanceAccountId === undefined &&
+    item.creditsBalanceNeedsWorkspaceLookup === undefined
+  ) {
+    return item;
+  }
+  const rest = { ...item };
+  delete rest.creditsHasCredits;
+  delete rest.creditsUnlimited;
+  delete rest.creditsBalance;
+  delete rest.creditsBalanceScope;
+  delete rest.creditsBalanceSource;
+  delete rest.creditsBalanceObservedAtMs;
+  delete rest.creditsBalanceAccountId;
+  delete rest.creditsBalanceNeedsWorkspaceLookup;
+  return rest;
+};
+
 const normalizePersistedCodexQuotaState = (
   item: CodexQuotaState & { authFileKey: string }
 ): CodexQuotaState & { authFileKey: string } => {
+  const base = stripLiveOnlyCodexCreditFields(item);
   const rawLimit = (
-    item as unknown as {
+    base as unknown as {
       spendControlIndividualLimit?: unknown;
     }
   ).spendControlIndividualLimit;
-  if (typeof rawLimit !== 'number' && typeof rawLimit !== 'string') return item;
+  if (typeof rawLimit !== 'number' && typeof rawLimit !== 'string') return base;
 
   const limit = String(rawLimit).trim();
   if (!limit || !Number.isFinite(Number(limit))) {
-    return { ...item, spendControlIndividualLimit: null };
+    return { ...base, spendControlIndividualLimit: null };
   }
 
   return {
-    ...item,
+    ...base,
     spendControlIndividualLimit: {
       source: null,
       unit: null,
@@ -263,9 +292,13 @@ export const useQuotaStore = create<QuotaStoreState>()(
         set((state) => {
           const nextScope = scope.trim();
           if (state.cacheScope === nextScope) return state;
+          clearCodexWorkspaceBalanceCache();
           return quotaStateForScope(nextScope, state.cacheGeneration + 1);
         }),
-      clearQuotaCache: () => set((state) => quotaStateForScope('', state.cacheGeneration + 1)),
+      clearQuotaCache: () => {
+        clearCodexWorkspaceBalanceCache();
+        set((state) => quotaStateForScope('', state.cacheGeneration + 1));
+      },
     }),
     {
       name: STORAGE_KEY_QUOTA_CACHE,

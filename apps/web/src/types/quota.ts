@@ -529,6 +529,13 @@ export interface CodexQuotaWindow {
   providerWindowAliases?: string[];
 }
 
+export type CodexCreditsBalanceScope = 'workspace' | 'personal' | 'unknown';
+
+export type CodexCreditsBalanceSource =
+  | 'usage_api'
+  | 'workspace_balance_api'
+  | 'response_header';
+
 export interface CodexQuotaState extends CredentialScopedQuotaState {
   status: 'idle' | 'loading' | 'success' | 'error';
   windows: CodexQuotaWindow[];
@@ -538,6 +545,11 @@ export interface CodexQuotaState extends CredentialScopedQuotaState {
   creditsHasCredits?: boolean | null;
   creditsUnlimited?: boolean | null;
   creditsBalance?: string | null;
+  creditsBalanceScope?: CodexCreditsBalanceScope | null;
+  creditsBalanceSource?: CodexCreditsBalanceSource | null;
+  creditsBalanceObservedAtMs?: number | null;
+  creditsBalanceAccountId?: string | null;
+  creditsBalanceNeedsWorkspaceLookup?: boolean;
   creditsOverageLimitReached?: boolean | null;
   creditsApproxLocalMessages?: number | null;
   creditsApproxCloudMessages?: number | null;

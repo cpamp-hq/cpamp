@@ -28,7 +28,7 @@ func TestCodexAPIQueryResetAfterSecondsJSONPassthrough(t *testing.T) {
 	ctx := context.Background()
 	st := openQuotaSnapshotTestStore(t)
 
-	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
 	svc := quotasnapshot.New(st)
 
 	// Host clock is 120s behind OpenAI, so cycle_start_ms > observed_at_ms,
@@ -124,7 +124,8 @@ func TestWriteCodexAPIQueryQuotaClosesExpiredCycleAndPersistsFreshFullQuota(t *t
 	st := openQuotaSnapshotTestStore(t)
 	svc := quotasnapshot.New(st)
 
-	tExhausted := time.Date(2027, 1, 2, 10, 0, 0, 0, time.UTC)
+	tRecovered := time.Now().UTC().Truncate(time.Second)
+	tExhausted := tRecovered.Add(-35 * time.Minute)
 	oldEnd := tExhausted.Add(30 * time.Minute).UnixMilli()
 	oldStart := oldEnd - 18_000*1000
 	duration5h := int64(18_000)
@@ -174,7 +175,6 @@ func TestWriteCodexAPIQueryQuotaClosesExpiredCycleAndPersistsFreshFullQuota(t *t
 	}
 
 	// Simulate post-recovery FetchCodexUsagePayload (with json.Number values!).
-	tRecovered := tExhausted.Add(35 * time.Minute)
 	rawUsage := []byte(fmt.Sprintf(`{
 		"plan_type": "pro",
 		"rate_limit": {

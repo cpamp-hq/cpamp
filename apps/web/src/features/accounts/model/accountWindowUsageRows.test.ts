@@ -4,6 +4,7 @@ import {
   accountWindowUsageRequestKey,
   buildAccountWindowUsageByKey,
   buildAccountWindowUsageTargetEntries,
+  buildOnDemandObservedTargetEntries,
   filterAccountWindowUsageByTargetRanges,
 } from './accountWindowUsageRows';
 import type { AccountQuotaWindowDefinition } from './accountQuotaWindowDefinitions';
@@ -736,5 +737,189 @@ describe('accountWindowUsageRows', () => {
     const filtered = filterAccountWindowUsageByTargetRanges(entries, forged);
     expect(filtered.get(currentEntry.requestKey)?.total_requests).toBe(10);
     expect(filtered.get(segmentEntry.requestKey)).toBeUndefined();
+  });
+
+  it('builds Round 2 on-demand observed targets only for lagging continuous windows within freshness cap', () => {
+    const startMs = Date.UTC(2026, 3, 1, 0, 0, 0);
+    const endMs = startMs + 5 * 3_600_000;
+    const obsMs = startMs + 60 * 60_000;
+    const codexRow: AccountRow = {
+      selectionKey: 'codex-1',
+      fileName: 'codex-1.json',
+      provider: 'codex',
+      label: 'codex-1',
+      account: 'codex@example.com',
+      status: 'active',
+      raw: { name: 'codex-1.json', type: 'codex', auth_index: 'auth-1' },
+      quota: { status: 'ready', windows: [] },
+    } as unknown as AccountRow;
+    const antigravityRow: AccountRow = {
+      selectionKey: 'ag-1',
+      fileName: 'ag-1.json',
+      provider: 'antigravity',
+      label: 'ag-1',
+      account: 'ag@example.com',
+      status: 'active',
+      raw: { name: 'ag-1.json', type: 'antigravity', auth_index: 'auth-2' },
+      quota: { status: 'ready', windows: [] },
+    } as unknown as AccountRow;
+
+    const makeContinuousDef = (
+      provider: 'codex' | 'antigravity',
+      winId: string
+    ): AccountQuotaWindowDefinition => ({
+      key: winId,
+      providerWindowId: winId,
+      provider,
+      label: winId,
+      kind: 'five_hour',
+      windowMode: 'fixed',
+      modelScope: { kind: 'all', complete: true },
+      observationSource: 'api_query',
+      observedAtMs: obsMs,
+      quotaProgressObservedAtMs: obsMs,
+      boundaryAccuracy: 'exact',
+      cycleStartMs: startMs,
+      cycleEndMs: endMs,
+      durationSeconds: 5 * 3600,
+      remainingPercent: 75,
+      usedPercent: 25,
+      stale: false,
+      availability: 'active',
+      forecastPolicy: {
+        mode: 'continuous',
+        transitionKind: 'scheduled',
+        observedAtMs: obsMs,
+        usedPercent: 25,
+        cycleStartMs: startMs,
+        cycleEndMs: endMs,
+        cleanPreviousEligible: false,
+      },
+      display: {
+        key: winId,
+        label: winId,
+        remainingPercent: 75,
+        usedPercent: 25,
+        resetLabel: '-',
+        resetAtMs: endMs,
+        resetAccuracy: 'exact',
+        limitWindowSeconds: 5 * 3600,
+        fromMs: startMs,
+        toMs: endMs,
+      },
+    });
+
+    const defs = new Map<string, AccountQuotaWindowDefinition[]>([
+      [codexRow.selectionKey, [makeContinuousDef('codex', 'five-hour')]],
+      [antigravityRow.selectionKey, [makeContinuousDef('antigravity', 'gemini:weekly')]],
+    ]);
+    const codexKey = accountWindowUsageRequestKey(codexRow.selectionKey, 'five-hour', 'current', {
+      kind: 'all',
+      complete: true,
+    });
+    const agKey = accountWindowUsageRequestKey(antigravityRow.selectionKey, 'gemini:weekly', 'current', {
+      kind: 'all',
+      complete: true,
+    });
+
+    // 1. Aligned Round 1 (last_seen_ms <= obsMs): ZERO on-demand observed targets.
+    const alignedMap = new Map([
+      [
+        codexKey,
+        {
+          request_key: codexKey,
+          row_key: codexRow.selectionKey,
+          window_key: 'five-hour',
+          provider_window_id: 'five-hour',
+          period: 'current' as const,
+          from_ms: startMs,
+          to_ms: obsMs + 15_000,
+          matched: true,
+          total_requests: 10,
+          success_calls: 10,
+          failure_calls: 0,
+          total_tokens: 100_000,
+          total_cost: 1,
+          success_rate: 1,
+          last_seen_ms: obsMs,
+          sync_status: 'ready',
+          scope_match_status: 'complete',
+        },
+      ],
+    ]);
+    expect(
+      buildOnDemandObservedTargetEntries([codexRow], defs, alignedMap, obsMs + 15_000)
+    ).toEqual([]);
+
+    // 2. Lagging 15s (within 30m cap): emits exactly 1 observed target [startMs, obsMs + 1].
+    const lagging15sMap = new Map([
+      [
+        codexKey,
+        {
+          ...alignedMap.get(codexKey)!,
+          last_seen_ms: obsMs + 15_000,
+        },
+      ],
+    ]);
+    const laggingTargets = buildOnDemandObservedTargetEntries(
+      [codexRow],
+      defs,
+      lagging15sMap,
+      obsMs + 15_000
+    );
+    expect(laggingTargets).toHaveLength(1);
+    expect(laggingTargets[0].variant).toBe('observed');
+    expect(laggingTargets[0].target.from_ms).toBe(startMs);
+    expect(laggingTargets[0].target.to_ms).toBe(obsMs + 1);
+
+    // 3. Lagging 45m: Codex (>30m cap) skipped; Antigravity (<=2h cap) emitted.
+    const now45m = obsMs + 45 * 60_000;
+    const lag45mMap = new Map([
+      [
+        codexKey,
+        {
+          ...alignedMap.get(codexKey)!,
+          to_ms: now45m,
+          last_seen_ms: now45m - 1_000,
+        },
+      ],
+      [
+        agKey,
+        {
+          request_key: agKey,
+          row_key: antigravityRow.selectionKey,
+          window_key: 'gemini:weekly',
+          provider_window_id: 'gemini:weekly',
+          period: 'current' as const,
+          from_ms: startMs,
+          to_ms: now45m,
+          matched: true,
+          total_requests: 20,
+          success_calls: 20,
+          failure_calls: 0,
+          total_tokens: 200_000,
+          total_cost: 2,
+          success_rate: 1,
+          last_seen_ms: now45m - 1_000,
+          sync_status: 'ready',
+          scope_match_status: 'complete',
+        },
+      ],
+    ]);
+    const capTargets = buildOnDemandObservedTargetEntries(
+      [codexRow, antigravityRow],
+      defs,
+      lag45mMap,
+      now45m
+    );
+    expect(capTargets.map((entry) => entry.rowKey)).toEqual([antigravityRow.selectionKey]);
+
+    // 4. Non-ready sync_status is skipped.
+    const syncingMap = new Map([
+      [codexKey, { ...lagging15sMap.get(codexKey)!, sync_status: 'syncing' }],
+    ]);
+    expect(
+      buildOnDemandObservedTargetEntries([codexRow], defs, syncingMap, obsMs + 15_000)
+    ).toEqual([]);
   });
 });

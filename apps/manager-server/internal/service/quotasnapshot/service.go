@@ -199,9 +199,12 @@ type Window struct {
 	PreviousCycle         *Cycle                             `json:"previous_cycle,omitempty"`
 	AccountingCycle       *model.AccountQuotaAccountingCycle `json:"accounting_cycle,omitempty"`
 	ForecastSegment       *model.AccountQuotaForecastSegment `json:"forecast_segment,omitempty"`
-	ScopeFingerprint      string                             `json:"-"`
-	quotaSnapshotID       int64
-	projectionQuery       quotasnapshotrepo.QuotaProjectionQuery
+	ForecastPolicy                 *model.AccountQuotaForecastPolicy `json:"forecast_policy,omitempty"`
+	ScopeFingerprint               string                            `json:"-"`
+	quotaSnapshotID                int64
+	projectionQuery                quotasnapshotrepo.QuotaProjectionQuery
+	previousCycleFromAncestor      bool
+	accountingPreviousFromAncestor bool
 }
 
 type Cycle struct {
@@ -743,6 +746,7 @@ func (s *Service) Query(ctx context.Context, req QueryRequest) (QueryResponse, e
 			}
 		}
 	}
+	attachQuotaForecastPolicies(items, nowMS)
 	return QueryResponse{GeneratedAtMS: nowMS, Items: items}, nil
 }
 
@@ -797,6 +801,9 @@ func (s *Service) projectQuotaWindows(ctx context.Context, items []QueryItem, no
 				copy := *cycle
 				copy.PreviousStartMS, copy.PreviousEndMS = &prev.ActualStartMS, prev.ActualEndMS
 				w.AccountingCycle = &copy
+				if w.previousCycleFromAncestor {
+					w.accountingPreviousFromAncestor = true
+				}
 			}
 			if cycle := w.AccountingCycle; cycle != nil && cycle.PreviousPeriod != nil {
 				previous := cycle.PreviousPeriod

@@ -2787,7 +2787,11 @@
     "detail_forecast_remaining": "Оценка остатка: {{cost}} / токенов: {{tokens}} / запросов: {{requests}}",
     "detail_forecast_incomplete": "История неполная: показан только подтверждённый расход",
     "detail_quota_previous_incomplete": "История предыдущего периода неполная: показан только подтверждённый расход",
+    "detail_forecast_state_approximate": "Приблизительная оценка (на момент снимка; остаток скрыт)",
     "detail_forecast_state_recalibrating": "Калибровка: ожидаются согласованные данные о квоте и расходе",
+    "detail_forecast_state_recalibrating_awaiting_delta": "Калибровка: ожидание расхода квоты не менее чем на 1 п.п. выше базового уровня сегмента",
+    "detail_forecast_state_recalibrating_boundary": "Калибровка: ожидается подтверждение границ текущего периода",
+    "detail_forecast_state_recalibrating_counter_conflict": "Калибровка: обнаружено расхождение данных квоты, ожидается согласованный снимок",
     "detail_forecast_state_insufficient_evidence": "Недостаточно данных наблюдения или они не согласованы; прогноз не показывается"
   },
   "auth_files": {

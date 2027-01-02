@@ -135,6 +135,55 @@ type AccountQuotaForecastSegment struct {
 	Reason               string  `json:"reason,omitempty"`
 }
 
+// Quota forecast policy modes describe backend quota-evidence authority only.
+// Consumers combine this policy with monitoring usage alignment, coverage, and
+// pricing state to determine the final presentation.
+const (
+	QuotaForecastPolicyModeContinuous    = "continuous"
+	QuotaForecastPolicyModeSegmentDelta  = "segment_delta"
+	QuotaForecastPolicyModePreviousOnly  = "previous_only"
+	QuotaForecastPolicyModeRecalibrating = "recalibrating"
+	QuotaForecastPolicyModeUnavailable   = "unavailable"
+)
+
+// Quota forecast policy reasons provide machine-readable explanations for
+// policy mode selection or blocking without coupling to monitoring state.
+const (
+	QuotaForecastPolicyReasonWindowInactive         = "window_inactive"
+	QuotaForecastPolicyReasonWindowStale            = "window_stale"
+	QuotaForecastPolicyReasonUnsupportedWindow      = "unsupported_window"
+	QuotaForecastPolicyReasonMissingCounter         = "missing_counter"
+	QuotaForecastPolicyReasonObservationInFuture    = "observation_in_future"
+	QuotaForecastPolicyReasonUnconfirmedBoundary    = "unconfirmed_boundary"
+	QuotaForecastPolicyReasonCycleIncomplete        = "cycle_incomplete"
+	QuotaForecastPolicyReasonConflictingCounter     = "conflicting_or_unconfirmed_counter"
+	QuotaForecastPolicyReasonUnconfirmedBaseline    = "unconfirmed_baseline"
+	QuotaForecastPolicyReasonAwaitingCounterDelta   = "awaiting_counter_delta"
+	QuotaForecastPolicyReasonProgressBelowThreshold = "progress_below_threshold"
+	QuotaForecastPolicyReasonCleanPreviousAvailable = "clean_previous_available"
+	QuotaForecastPolicyReasonIdleZeroPrevious       = "idle_zero_previous_available"
+)
+
+// AccountQuotaForecastPolicy summarizes read-only backend quota-evidence
+// authority for a queried window. It is never persisted and never depends on
+// monitoring usage or pricing queries. Consumers still enforce cross-response
+// identity/plugin binding checks, monitoring coverage/alignment, and pricing
+// decoupling.
+type AccountQuotaForecastPolicy struct {
+	Mode                  string   `json:"mode"`
+	Reason                string   `json:"reason,omitempty"`
+	TransitionKind        string   `json:"transition_kind,omitempty"`
+	ObservedAtMS          int64    `json:"observed_at_ms,omitempty"`
+	UsedPercent           *float64 `json:"used_percent,omitempty"`
+	CycleStartMS          *int64   `json:"cycle_start_ms,omitempty"`
+	CycleEndMS            *int64   `json:"cycle_end_ms,omitempty"`
+	BaselineObservedAtMS  *int64   `json:"baseline_observed_at_ms,omitempty"`
+	BaselineUsedPercent   *float64 `json:"baseline_used_percent,omitempty"`
+	CleanPreviousEligible bool     `json:"clean_previous_eligible"`
+	CleanPreviousStartMS  *int64   `json:"clean_previous_start_ms,omitempty"`
+	CleanPreviousEndMS    *int64   `json:"clean_previous_end_ms,omitempty"`
+}
+
 // QuotaSnapshotContentHash is the existing snapshot write fingerprint. Read
 // projections also use it to tell original timing evidence from geometry the
 // lifecycle writer inherited from another observation. Keep the payload stable.

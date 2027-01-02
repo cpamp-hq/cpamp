@@ -255,6 +255,7 @@ func (s *Service) bridgeLineageQuotaHistory(
 	}
 	canonicalSelectedIndexByKey := make(map[string]int, len(canonicalSelected))
 	knownKeys := make(map[string]struct{}, len(canonicalStates)+len(canonicalSelected))
+	ancestorPrevKeys := make(map[string]struct{})
 	for key := range canonicalStateIndexByKey {
 		knownKeys[key] = struct{}{}
 	}
@@ -392,7 +393,11 @@ func (s *Service) bridgeLineageQuotaHistory(
 			for key, ancState := range ancStateByKey {
 				_, hasBounded := maxObservedByKey[key]
 				if idx, ok := canonicalStateIndexByKey[key]; ok {
+					hadPrev := canonicalStates[idx].PreviousCycle != nil
 					enrichStateFromAncestor(&canonicalStates[idx], ancState, latestClosedByWindow, hasBounded, anc)
+					if !hadPrev && canonicalStates[idx].PreviousCycle != nil {
+						ancestorPrevKeys[key] = struct{}{}
+					}
 					continue
 				}
 				if idx, ok := bridgedStateIndexByKey[key]; ok {
@@ -490,8 +495,21 @@ func (s *Service) bridgeLineageQuotaHistory(
 	}
 
 	merged := mergeLifecycleWindows(canonicalSelected, canonicalStates, nowMS, includeInactive)
+	if len(ancestorPrevKeys) > 0 {
+		for i := range merged {
+			if _, ok := ancestorPrevKeys[quotaWindowKey(merged[i])]; ok {
+				merged[i].previousCycleFromAncestor = true
+			}
+		}
+	}
 	if len(bridgedSelected) > 0 {
-		merged = append(merged, mergeLifecycleWindows(bridgedSelected, bridgedStates, nowMS, includeInactive)...)
+		bridgedMerged := mergeLifecycleWindows(bridgedSelected, bridgedStates, nowMS, includeInactive)
+		for i := range bridgedMerged {
+			if bridgedMerged[i].PreviousCycle != nil {
+				bridgedMerged[i].previousCycleFromAncestor = true
+			}
+		}
+		merged = append(merged, bridgedMerged...)
 		sortWindows(merged)
 	}
 	return merged, nil

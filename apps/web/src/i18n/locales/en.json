@@ -2781,7 +2781,11 @@
     "detail_forecast_remaining": "Estimated remaining: {{cost}} / {{tokens}} tokens / {{requests}} requests",
     "detail_forecast_incomplete": "Partial history: only confirmed usage is shown",
     "detail_quota_previous_incomplete": "Previous period history is incomplete; only confirmed usage is shown",
+    "detail_forecast_state_approximate": "Approximate estimate (as of snapshot; live remaining omitted)",
     "detail_forecast_state_recalibrating": "Calibrating: waiting for consistent quota and usage readings",
+    "detail_forecast_state_recalibrating_awaiting_delta": "Calibrating: waiting for at least 1 percentage point of quota usage above the segment baseline",
+    "detail_forecast_state_recalibrating_boundary": "Calibrating: waiting for confirmed cycle boundaries",
+    "detail_forecast_state_recalibrating_counter_conflict": "Calibrating: waiting for consistent quota readings after conflict",
     "detail_forecast_state_insufficient_evidence": "Observation evidence is insufficient or misaligned; no forecast is shown"
   },
   "auth_files": {

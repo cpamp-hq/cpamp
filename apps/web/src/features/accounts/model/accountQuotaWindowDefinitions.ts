@@ -70,6 +70,29 @@ export interface AccountQuotaForecastSegmentDefinition {
   eligible: boolean;
   reason?: string;
 }
+
+export type AccountQuotaForecastPolicyMode =
+  | 'continuous'
+  | 'segment_delta'
+  | 'previous_only'
+  | 'recalibrating'
+  | 'unavailable';
+
+export interface AccountQuotaForecastPolicyDefinition {
+  mode: AccountQuotaForecastPolicyMode;
+  reason?: string;
+  transitionKind?: AccountQuotaForecastTransitionKind;
+  observedAtMs?: number | null;
+  usedPercent?: number | null;
+  cycleStartMs?: number | null;
+  cycleEndMs?: number | null;
+  baselineObservedAtMs?: number | null;
+  baselineUsedPercent?: number | null;
+  cleanPreviousEligible: boolean;
+  cleanPreviousStartMs?: number | null;
+  cleanPreviousEndMs?: number | null;
+}
+
 export interface AccountQuotaCycleDefinition {
   id: number;
   activationId: number;
@@ -119,6 +142,7 @@ export interface AccountQuotaWindowDefinition {
   previousCycle?: AccountQuotaCycleDefinition | null;
   accountingCycle?: AccountQuotaAccountingCycleDefinition | null;
   forecastSegment?: AccountQuotaForecastSegmentDefinition | null;
+  forecastPolicy?: AccountQuotaForecastPolicyDefinition | null;
   snapshotUnavailable?: boolean;
   display: AccountQuotaDisplayWindow;
 }
@@ -144,6 +168,75 @@ export const isForecastTransitionKind = (
 ): value is AccountQuotaForecastTransitionKind =>
   typeof value === 'string' &&
   Object.prototype.hasOwnProperty.call(FORECAST_TRANSITION_KINDS, value);
+
+const FORECAST_POLICY_MODES: Record<AccountQuotaForecastPolicyMode, true> = {
+  continuous: true,
+  segment_delta: true,
+  previous_only: true,
+  recalibrating: true,
+  unavailable: true,
+};
+
+export const isForecastPolicyMode = (value: unknown): value is AccountQuotaForecastPolicyMode =>
+  typeof value === 'string' &&
+  Object.prototype.hasOwnProperty.call(FORECAST_POLICY_MODES, value);
+
+export const isValidForecastPolicy = (
+  policy: AccountQuotaForecastPolicyDefinition | null | undefined
+): policy is AccountQuotaForecastPolicyDefinition => {
+  if (!policy || !isForecastPolicyMode(policy.mode)) return false;
+  if (typeof policy.cleanPreviousEligible !== 'boolean') return false;
+  if (policy.transitionKind !== undefined && !isForecastTransitionKind(policy.transitionKind)) {
+    return false;
+  }
+  if (
+    policy.observedAtMs !== undefined &&
+    policy.observedAtMs !== null &&
+    !isPositiveFiniteMs(policy.observedAtMs)
+  ) {
+    return false;
+  }
+  if (
+    policy.usedPercent !== undefined &&
+    policy.usedPercent !== null &&
+    !isValidPercent(policy.usedPercent)
+  ) {
+    return false;
+  }
+  if (
+    (policy.cycleStartMs !== undefined && policy.cycleStartMs !== null && !isPositiveFiniteMs(policy.cycleStartMs)) ||
+    (policy.cycleEndMs !== undefined && policy.cycleEndMs !== null && !isPositiveFiniteMs(policy.cycleEndMs)) ||
+    (isPositiveFiniteMs(policy.cycleStartMs) &&
+      isPositiveFiniteMs(policy.cycleEndMs) &&
+      policy.cycleStartMs >= policy.cycleEndMs)
+  ) {
+    return false;
+  }
+  if (
+    policy.baselineObservedAtMs !== undefined &&
+    policy.baselineObservedAtMs !== null &&
+    !isPositiveFiniteMs(policy.baselineObservedAtMs)
+  ) {
+    return false;
+  }
+  if (
+    policy.baselineUsedPercent !== undefined &&
+    policy.baselineUsedPercent !== null &&
+    !isValidPercent(policy.baselineUsedPercent)
+  ) {
+    return false;
+  }
+  if (policy.cleanPreviousEligible) {
+    if (
+      !isPositiveFiniteMs(policy.cleanPreviousStartMs) ||
+      !isPositiveFiniteMs(policy.cleanPreviousEndMs) ||
+      policy.cleanPreviousStartMs >= policy.cleanPreviousEndMs
+    ) {
+      return false;
+    }
+  }
+  return true;
+};
 
 const PREVIOUS_PERIOD_END_REASONS: Record<AccountQuotaPreviousPeriodEndReason, true> = {
   scheduled: true,
@@ -466,6 +559,108 @@ export const buildAccountQuotaWindowDefinitions = (
       return left.providerWindowId.localeCompare(right.providerWindowId);
     });
 
+/**
+ * Resolves the observation timestamp and cycle start for an eligible continuous
+ * window whose `observed` cutoff slice can be fetched on demand only if Round 1
+ * `current` usage turns out to lag behind the quota observation (`last_seen_ms > obsAtMs`).
+ */
+export const resolveOnDemandObservedCutoff = (
+  definition: AccountQuotaWindowDefinition
+): { fromMs: number; observedAtMs: number; endMs: number } | null => {
+  if (
+    definition.stale ||
+    definition.snapshotUnavailable === true ||
+    (definition.availability !== undefined && definition.availability !== 'active')
+  ) {
+    return null;
+  }
+  if (definition.windowMode !== 'fixed' && definition.windowMode !== 'calendar') {
+    return null;
+  }
+  if (definition.forecastPolicy !== undefined) {
+    if (!isValidForecastPolicy(definition.forecastPolicy)) return null;
+    const policy = definition.forecastPolicy;
+    if (
+      policy.mode !== 'continuous' ||
+      !isPositiveFiniteMs(policy.observedAtMs) ||
+      !isPositiveFiniteMs(policy.cycleStartMs) ||
+      !isPositiveFiniteMs(policy.cycleEndMs)
+    ) {
+      return null;
+    }
+    return {
+      fromMs: policy.cycleStartMs,
+      observedAtMs: policy.observedAtMs,
+      endMs: policy.cycleEndMs,
+    };
+  }
+
+  // Legacy path when backend forecastPolicy is absent.
+  const hasAccountingCycleField = definition.accountingCycle !== undefined;
+  const accountingCycleObj = isValidAccountingCycle(definition.accountingCycle)
+    ? definition.accountingCycle
+    : null;
+  const currentCycle = definition.currentCycle ?? null;
+  const fallbackEndMs =
+    currentCycle?.scheduledEndMs ??
+    (isReliableBoundary(definition.boundaryAccuracy) ? definition.cycleEndMs : null);
+  const accountingConsistent =
+    !hasAccountingCycleField ||
+    (accountingCycleObj !== null &&
+      currentCycle !== null &&
+      isAccountingCycleConsistentWithCurrentCycle(accountingCycleObj, currentCycle, fallbackEndMs));
+  if (!accountingConsistent) return null;
+
+  const startMs = accountingCycleObj?.startMs ?? currentCycle?.actualStartMs ?? definition.cycleStartMs;
+  const endMs = accountingCycleObj?.endMs ?? fallbackEndMs;
+  if (!isPositiveFiniteMs(startMs) || !isPositiveFiniteMs(endMs) || startMs >= endMs) {
+    return null;
+  }
+  if (hasAccountingCycleField && !accountingCycleObj?.complete) return null;
+  if (hasLifecycleEvidence(definition)) {
+    if (
+      !currentCycle ||
+      currentCycle.state !== 'active' ||
+      currentCycle.actualEndMs !== null ||
+      !isReliableBoundary(currentCycle.boundaryAccuracy) ||
+      currentCycle.forecastEligible !== true
+    ) {
+      return null;
+    }
+  } else if (!isReliableBoundary(definition.boundaryAccuracy)) {
+    return null;
+  }
+
+  if (definition.forecastSegment !== undefined) {
+    const seg = definition.forecastSegment;
+    if (
+      !isValidForecastSegment(seg) ||
+      !seg.eligible ||
+      !isInclusiveStartForecastSegment(seg, startMs) ||
+      !isForecastDeltaPercentUsable(seg.baselineUsedPercent, seg.usedPercent) ||
+      !isForecastSegmentConsistentWithAccounting(seg, startMs, endMs, accountingCycleObj)
+    ) {
+      return null;
+    }
+    return { fromMs: startMs, observedAtMs: seg.observedAtMs, endMs };
+  }
+
+  const obsAtMs = definition.quotaProgressObservedAtMs;
+  const usedPercent = definition.usedPercent;
+  if (
+    !isPositiveFiniteMs(obsAtMs) ||
+    typeof usedPercent !== 'number' ||
+    !Number.isFinite(usedPercent) ||
+    usedPercent < MIN_QUOTA_PROJECTION_USED_PERCENT ||
+    usedPercent > 100 ||
+    obsAtMs < startMs ||
+    obsAtMs >= endMs
+  ) {
+    return null;
+  }
+  return { fromMs: startMs, observedAtMs: obsAtMs, endMs };
+};
+
 const appendForecastAlignedRanges = (
   ranges: AccountQuotaUsageRange[],
   definition: AccountQuotaWindowDefinition,
@@ -476,6 +671,46 @@ const appendForecastAlignedRanges = (
   hasAccountingCycleField: boolean,
   currentForecastEligible: boolean
 ): void => {
+  // Phase 3 two-slice first pass: continuous windows request only `current` +
+  // `previous` in Round 1 and fetch `observed` on demand only when live usage
+  // lags behind the snapshot. Only `segment_delta` windows require `observed`
+  // and `segment` upfront.
+  if (definition.forecastPolicy !== undefined) {
+    const policy = isValidForecastPolicy(definition.forecastPolicy)
+      ? definition.forecastPolicy
+      : null;
+    if (
+      !policy ||
+      policy.mode !== 'segment_delta' ||
+      !isPositiveFiniteMs(policy.observedAtMs) ||
+      !isPositiveFiniteMs(policy.baselineObservedAtMs) ||
+      !isPositiveFiniteMs(policy.cycleStartMs) ||
+      !isPositiveFiniteMs(policy.cycleEndMs)
+    ) {
+      return;
+    }
+    const obsToMs = policy.observedAtMs + 1;
+    const segFromMs = policy.baselineObservedAtMs + 1;
+    if (!Number.isSafeInteger(obsToMs) || !Number.isSafeInteger(segFromMs)) return;
+    if (currentStartMs < obsToMs && obsToMs !== currentRangeToMs) {
+      ranges.push({
+        period: 'current',
+        fromMs: currentStartMs,
+        toMs: obsToMs,
+        variant: 'observed',
+      });
+    }
+    if (segFromMs < obsToMs && !(segFromMs === currentStartMs && obsToMs === currentRangeToMs)) {
+      ranges.push({
+        period: 'current',
+        fromMs: segFromMs,
+        toMs: obsToMs,
+        variant: 'segment',
+      });
+    }
+    return;
+  }
+
   if (hasAccountingCycleField && (!accountingCycleObj || !accountingCycleObj.complete)) {
     return;
   }
@@ -483,12 +718,16 @@ const appendForecastAlignedRanges = (
     return;
   }
 
+  // Legacy path (server without forecast_policy): still only pre-emit
+  // `observed` + `segment` for non-inclusive `segment_delta` segments;
+  // continuous windows use the 2-slice first pass + on-demand `observed`.
   if (definition.forecastSegment !== undefined) {
     const segment = definition.forecastSegment;
     if (
       !isValidForecastSegment(segment) ||
       !segment.eligible ||
       segment.transitionKind === 'provisional' ||
+      isInclusiveStartForecastSegment(segment, currentStartMs) ||
       !isForecastDeltaPercentUsable(segment.baselineUsedPercent, segment.usedPercent) ||
       !isForecastSegmentConsistentWithAccounting(
         segment,
@@ -500,10 +739,9 @@ const appendForecastAlignedRanges = (
       return;
     }
     const obsToMs = segment.observedAtMs + 1;
-    if (!Number.isSafeInteger(obsToMs) || currentStartMs >= obsToMs) {
-      return;
-    }
-    if (obsToMs !== currentRangeToMs) {
+    const segFromMs = segment.baselineObservedAtMs + 1;
+    if (!Number.isSafeInteger(obsToMs) || !Number.isSafeInteger(segFromMs)) return;
+    if (currentStartMs < obsToMs && obsToMs !== currentRangeToMs) {
       ranges.push({
         period: 'current',
         fromMs: currentStartMs,
@@ -511,47 +749,14 @@ const appendForecastAlignedRanges = (
         variant: 'observed',
       });
     }
-    if (!isInclusiveStartForecastSegment(segment, currentStartMs)) {
-      const segFromMs = segment.baselineObservedAtMs + 1;
-      if (
-        Number.isSafeInteger(segFromMs) &&
-        segFromMs < obsToMs &&
-        !(segFromMs === currentStartMs && obsToMs === currentRangeToMs)
-      ) {
-        ranges.push({
-          period: 'current',
-          fromMs: segFromMs,
-          toMs: obsToMs,
-          variant: 'segment',
-        });
-      }
+    if (segFromMs < obsToMs && !(segFromMs === currentStartMs && obsToMs === currentRangeToMs)) {
+      ranges.push({
+        period: 'current',
+        fromMs: segFromMs,
+        toMs: obsToMs,
+        variant: 'segment',
+      });
     }
-    return;
-  }
-
-  const obsAtMs = definition.quotaProgressObservedAtMs;
-  const usedPercent = definition.usedPercent;
-  if (
-    !isPositiveFiniteMs(obsAtMs) ||
-    typeof usedPercent !== 'number' ||
-    !Number.isFinite(usedPercent) ||
-    usedPercent < MIN_QUOTA_PROJECTION_USED_PERCENT ||
-    usedPercent > 100 ||
-    obsAtMs < currentStartMs ||
-    obsAtMs >= currentEndMs
-  ) {
-    return;
-  }
-  const obsToMs = obsAtMs + 1;
-  // On the ordinary path without forecastSegment, emit an observed cutoff only
-  // when the snapshot lags currentRangeToMs (preserves rc.4 when aligned).
-  if (Number.isSafeInteger(obsToMs) && currentStartMs < obsToMs && obsToMs < currentRangeToMs) {
-    ranges.push({
-      period: 'current',
-      fromMs: currentStartMs,
-      toMs: obsToMs,
-      variant: 'observed',
-    });
   }
 };
 

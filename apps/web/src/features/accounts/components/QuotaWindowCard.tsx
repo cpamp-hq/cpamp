@@ -607,26 +607,38 @@ export const QuotaWindowCard = ({
       : q.forecastState === 'insufficient_evidence'
         ? t('accounts.quota_forecast_state_insufficient_evidence')
         : '';
+  const recalibratingMessage =
+    q.forecastReason === 'awaiting_counter_delta'
+      ? t('accounts.detail_forecast_state_recalibrating_awaiting_delta')
+      : q.forecastReason === 'conflicting_or_unconfirmed_counter'
+        ? t('accounts.detail_forecast_state_recalibrating_counter_conflict')
+        : q.forecastReason === 'unconfirmed_boundary' ||
+            q.forecastReason === 'cycle_incomplete' ||
+            q.forecastReason === 'unconfirmed_baseline'
+          ? t('accounts.detail_forecast_state_recalibrating_boundary')
+          : t('accounts.detail_forecast_state_recalibrating');
   const forecastStateMessage =
     q.forecastState === 'recalibrating'
-      ? t('accounts.detail_forecast_state_recalibrating')
+      ? recalibratingMessage
       : q.forecastState === 'insufficient_evidence'
         ? t('accounts.detail_forecast_state_insufficient_evidence')
         : '';
   const forecastSubtitle =
-    q.forecast?.basis === 'previous'
-      ? t('accounts.detail_forecast_basis_previous', {
-          defaultValue: '基于上个窗口实际值',
-        })
-      : q.forecast?.basis === 'quota'
-        ? t('accounts.detail_forecast_basis_quota', {
-            defaultValue: '基于 Provider 已用额度比例',
+    q.forecast && q.forecastState === 'approximate'
+      ? t('accounts.detail_forecast_state_approximate')
+      : q.forecast?.basis === 'previous'
+        ? t('accounts.detail_forecast_basis_previous', {
+            defaultValue: '基于上个窗口实际值',
           })
-        : q.forecast?.basis === 'segment_delta'
-          ? t('accounts.detail_forecast_basis_segment')
-          : !q.forecast && forecastStateShortLabel
-            ? forecastStateShortLabel
-            : '';
+        : q.forecast?.basis === 'quota'
+          ? t('accounts.detail_forecast_basis_quota', {
+              defaultValue: '基于 Provider 已用额度比例',
+            })
+          : q.forecast?.basis === 'segment_delta'
+            ? t('accounts.detail_forecast_basis_segment')
+            : !q.forecast && forecastStateShortLabel
+              ? forecastStateShortLabel
+              : '';
   const forecastEmptyMessage =
     forecastStateMessage ||
     t('accounts.detail_forecast_unavailable', {

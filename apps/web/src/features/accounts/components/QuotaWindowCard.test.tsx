@@ -1028,6 +1028,33 @@ describe('QuotaWindowCard', () => {
     expect(insufficient.root.findAllByProps({ 'data-quota-usage-forecast': 'true' })).toHaveLength(
       0
     );
+
+    const approximate = renderCard(
+      makeWindow({
+        forecast: { basis: 'quota', requests: 200, tokens: 100_000_000, cost: 200 },
+        forecastState: 'approximate',
+        forecastRemaining: null,
+        forecastObservedAtMs: 2_000,
+      })
+    );
+    const approxCol = approximate.root.findByProps({
+      'data-quota-forecast-state': 'approximate',
+    });
+    expect(readText(approxCol)).toContain('accounts.detail_forecast_state_approximate');
+    const approxCardText = readText(approximate.root);
+    expect(approxCardText).toContain('accounts.detail_forecast_observed');
+    expect(approxCardText).not.toContain('accounts.detail_forecast_remaining');
+
+    const awaitingDelta = renderCard(
+      makeWindow({
+        forecast: null,
+        forecastState: 'recalibrating',
+        forecastReason: 'awaiting_counter_delta',
+      })
+    );
+    expect(readText(awaitingDelta.root)).toContain(
+      'accounts.detail_forecast_state_recalibrating_awaiting_delta'
+    );
   });
 
   it('binds previous history range, reset notice, planned tooltip, and refill count to accountingCycle.previousPeriod even after current refills', () => {

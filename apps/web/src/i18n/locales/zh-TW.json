@@ -3233,6 +3233,7 @@
     "primary_window": "5 小時限額",
     "secondary_window": "週限額",
     "monthly_window": "月限額",
+    "image_daily_window": "繪圖額度（24 小時）",
     "generic_window": "{{duration}} 限額",
     "code_review_primary_window": "程式碼審查 5 小時限額",
     "code_review_secondary_window": "程式碼審查週限額",

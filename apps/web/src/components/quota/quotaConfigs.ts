@@ -538,6 +538,7 @@ export const buildObservedCodexQuotaState = (
 ): CodexQuotaState | undefined => {
   if (!hasUsageHeaderQuotaSignal(snapshot)) return undefined;
   const observedQuota = buildObservedCodexQuotaFromHeaderSnapshot(snapshot);
+  if (observedQuota?.activeLimitConflict) return undefined;
   const observedScope =
     observedQuota?.quotaScope ??
     resolveCodexUsageQuotaScope({
@@ -545,6 +546,8 @@ export const buildObservedCodexQuotaState = (
       analyticsModel: snapshot?.analytics_model,
       requestedModel: snapshot?.requested_model,
       resolvedModel: snapshot?.resolved_model,
+      activeLimit: snapshot?.response_metadata?.quota?.active_limit,
+      activeLimitConflict: snapshot?.response_metadata?.quota?.active_limit_conflict,
     });
   const usedPercent = getHeaderSnapshotUsedPercent(snapshot);
   const recoverAtMS = getHeaderSnapshotRecoverAtMs(snapshot);

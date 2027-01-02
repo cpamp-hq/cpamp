@@ -4,16 +4,44 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usageidentity"
 )
 
 const (
 	MainScopeKey              = "codex_main"
+	ImageScopeKey             = usage.CodexImageGenActiveLimit
+	ImageProviderWindowPrefix = "imagegen-premium"
+	MainInventoryScopeKey     = "codex:rate-limits"
+	ImageInventoryScopeKey    = "codex:imagegen"
 	SparkModelID              = "gpt-5.3-codex-spark"
 	CodeReviewScopeKey        = "code_review"
 	UnknownRequestScopeKey    = "request_scope_unknown"
 	SparkProviderWindowPrefix = "spark"
+
+	QuotaAttributionNone             = ""
+	QuotaAttributionMain             = usage.CodexMainActiveLimit
+	QuotaAttributionImage            = usage.CodexImageGenActiveLimit
+	QuotaAttributionUnknown          = "unknown"
+	QuotaAttributionConflict         = "conflict"
+	QuotaAttributionMalformed        = "malformed"
+	QuotaAttributionMissingImagePath = "missing_image_path"
+	QuotaAttributionArchivedMissing  = "archived_missing"
+
+	maxActiveLimitIdentifierLength = 128
+)
+
+type ActiveLimitStatus string
+
+const (
+	ActiveLimitMissing   ActiveLimitStatus = "missing"
+	ActiveLimitMain      ActiveLimitStatus = "premium"
+	ActiveLimitImage     ActiveLimitStatus = "imagegen_premium"
+	ActiveLimitUnknown   ActiveLimitStatus = "unknown"
+	ActiveLimitConflict  ActiveLimitStatus = "conflict"
+	ActiveLimitMalformed ActiveLimitStatus = "malformed"
 )
 
 type ModelScope struct {
@@ -62,6 +90,80 @@ var sparkLegacyProviderWindowPrefixes = []string{
 
 func MainScope() ModelScope {
 	return ModelScope{Kind: "family", Key: MainScopeKey, Complete: true}
+}
+
+func ImageScope() ModelScope {
+	return ModelScope{Kind: "family", Key: ImageScopeKey, Complete: true}
+}
+
+func ClassifyActiveLimit(activeLimit string, conflict bool) ActiveLimitStatus {
+	if conflict {
+		return ActiveLimitConflict
+	}
+	if strings.ContainsFunc(activeLimit, unicode.IsControl) {
+		return ActiveLimitMalformed
+	}
+	trimmed := strings.TrimSpace(activeLimit)
+	if trimmed == "" {
+		return ActiveLimitMissing
+	}
+	if usage.IsCodexImageGenActiveLimit(trimmed) {
+		return ActiveLimitImage
+	}
+	if usage.IsCodexMainActiveLimit(trimmed) {
+		return ActiveLimitMain
+	}
+	if !isWellFormedActiveLimitIdentifier(trimmed) {
+		return ActiveLimitMalformed
+	}
+	return ActiveLimitUnknown
+}
+
+func isWellFormedActiveLimitIdentifier(value string) bool {
+	if value == "" || len(value) > maxActiveLimitIdentifierLength {
+		return false
+	}
+	for index, r := range value {
+		isAlphaNum := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+		if index == 0 {
+			if !isAlphaNum {
+				return false
+			}
+			continue
+		}
+		if isAlphaNum || r == '_' || r == '-' || r == '.' || r == '/' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func IsImageLimit(activeLimit string) bool {
+	return usage.IsCodexImageGenActiveLimit(activeLimit)
+}
+
+func IsMainLimit(activeLimit string) bool {
+	return usage.IsCodexMainActiveLimit(activeLimit)
+}
+
+func IsImageScope(kind, key string) bool {
+	return strings.EqualFold(strings.TrimSpace(kind), "family") && usage.IsCodexImageGenActiveLimit(key)
+}
+
+func IsImagePath(path string) bool {
+	normalized := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(path)), "post ")
+	switch strings.TrimSpace(normalized) {
+	case "/v1/images/generations", "/v1/images/edits", "/v1/images/variations":
+		return true
+	default:
+		return false
+	}
+}
+
+func IsImageModel(name string) bool {
+	model := NormalizeModelID(name)
+	return model == "gpt-image" || strings.HasPrefix(model, "gpt-image-")
 }
 
 func SparkScope() ModelScope {
@@ -133,6 +235,9 @@ func ResolveProviderWindowScope(providerWindowID, windowKind string, provided Mo
 	if canonical == "code-review" || strings.HasPrefix(canonical, "code-review-") {
 		return CodeReviewScope()
 	}
+	if canonical == ImageProviderWindowPrefix || strings.HasPrefix(canonical, ImageProviderWindowPrefix+"-") {
+		return ImageScope()
+	}
 	// An arbitrary additional ID is not enough evidence to establish an
 	// account-wide usage mapping. Legacy rows that omitted scope information
 	// therefore fail closed as an incomplete feature scope; the lifecycle layer
@@ -197,6 +302,12 @@ func ResolveAdditionalScope(input AdditionalScopeInput) AdditionalScopeResolutio
 	if key == "" {
 		key = NormalizeFeatureKey(input.AnonymousIdentity)
 	}
+	if IsImageLimit(key) {
+		return AdditionalScopeResolution{
+			Scope:                ImageScope(),
+			ProviderWindowPrefix: ImageProviderWindowPrefix,
+		}
+	}
 	prefix := NormalizeProviderWindowPrefix(input.LimitName)
 	if featureKey != "" && isSparkQuotaIdentifier(nameKey) {
 		prefix = NormalizeProviderWindowPrefix(input.MeteredFeature)
@@ -230,6 +341,92 @@ func ResolveUsageScope(model, analyticsModel, requestedModel, resolvedModel stri
 		}
 	}
 	return usageScopeForModel(identity)
+}
+
+// ResolveUsageScopeWithActiveLimit applies explicit X-Codex-Active-Limit pool
+// evidence ahead of model/path heuristics. Conflicting or malformed active
+// limits fail closed (ok=false) so untrusted headers never pollute either pool.
+func ResolveUsageScopeWithActiveLimit(
+	activeLimit string,
+	activeLimitConflict bool,
+	path, endpoint, model, analyticsModel, requestedModel, resolvedModel string,
+) (UsageScopeResolution, string, bool) {
+	switch ClassifyActiveLimit(activeLimit, activeLimitConflict) {
+	case ActiveLimitConflict, ActiveLimitMalformed:
+		return UsageScopeResolution{}, "", false
+	case ActiveLimitImage:
+		return UsageScopeResolution{
+			Scope:                ImageScope(),
+			ProviderWindowPrefix: ImageProviderWindowPrefix,
+		}, ImageInventoryScopeKey, true
+	case ActiveLimitMain:
+		return UsageScopeResolution{Scope: MainScope()}, MainInventoryScopeKey, true
+	case ActiveLimitUnknown:
+		modelScope := ResolveUsageScope(model, analyticsModel, requestedModel, resolvedModel)
+		if IsSparkScope(modelScope.Scope) {
+			return modelScope, MainInventoryScopeKey, true
+		}
+		featureKey := NormalizeFeatureKey(activeLimit)
+		prefix := NormalizeProviderWindowPrefix(activeLimit)
+		if featureKey == "" || prefix == "" {
+			return UsageScopeResolution{}, "", false
+		}
+		if featureKey == CodeReviewScopeKey {
+			return UsageScopeResolution{
+				Scope:                CodeReviewScope(),
+				ProviderWindowPrefix: "code-review",
+			}, MainInventoryScopeKey, true
+		}
+		return UsageScopeResolution{
+			Scope:                FeatureScope(featureKey),
+			ProviderWindowPrefix: prefix,
+		}, MainInventoryScopeKey, true
+	default:
+		// An unproven image-shaped request without X-Codex-Active-Limit must not
+		// write authoritative main-pool or image-pool quota snapshots.
+		if IsImagePath(path) ||
+			IsImagePath(endpoint) ||
+			IsImageModel(model) ||
+			IsImageModel(analyticsModel) ||
+			IsImageModel(requestedModel) ||
+			IsImageModel(resolvedModel) {
+			return UsageScopeResolution{}, "", false
+		}
+		return ResolveUsageScope(model, analyticsModel, requestedModel, resolvedModel), MainInventoryScopeKey, true
+	}
+}
+
+// ClassifyEventQuotaPoolAttribution returns one of the bounded canonical quota
+// pool attribution tokens using the exact #1666 cross-source ActiveLimit parser.
+func ClassifyEventQuotaPoolAttribution(responseMetadataJSON, rawJSON, path, endpoint string) string {
+	isImgPath := IsImagePath(path) || IsImagePath(endpoint)
+	if strings.TrimSpace(responseMetadataJSON) == "" && strings.TrimSpace(rawJSON) == "" {
+		if isImgPath {
+			return QuotaAttributionMissingImagePath
+		}
+		return QuotaAttributionNone
+	}
+	activeLimit, conflict := usage.ResolveCodexEventActiveLimit(usage.Event{
+		ResponseMetadataJSON: responseMetadataJSON,
+		RawJSON:              rawJSON,
+	})
+	switch ClassifyActiveLimit(activeLimit, conflict) {
+	case ActiveLimitConflict:
+		return QuotaAttributionConflict
+	case ActiveLimitMalformed:
+		return QuotaAttributionMalformed
+	case ActiveLimitImage:
+		return QuotaAttributionImage
+	case ActiveLimitMain:
+		return QuotaAttributionMain
+	case ActiveLimitUnknown:
+		return QuotaAttributionUnknown
+	default:
+		if isImgPath {
+			return QuotaAttributionMissingImagePath
+		}
+		return QuotaAttributionNone
+	}
 }
 
 func usageScopeForModel(model string) UsageScopeResolution {
@@ -295,6 +492,121 @@ func MatchMainUsage(requestModel, billingModel string) (matched bool, unmatched 
 		return false, false
 	}
 	return true, false
+}
+
+// MatchCodexPoolUsage matches one usage aggregate row against Codex main,
+// imagegen_premium, or Spark scopes using normalized quota pool attribution.
+// Explicit active_limit takes precedence over model/path; conflicts, malformed
+// values, unknown non-Spark pools, and image-shaped events missing active_limit
+// fail closed as unmatched so they stay in account-wide totals without
+// contaminating either pool's window metrics or forecasts.
+func MatchCodexPoolUsage(
+	scope ModelScope,
+	attribution string,
+	requestModel, billingModel string,
+) (matched bool, unmatched bool) {
+	isMain := IsMainScope(scope.Kind, scope.Key)
+	isImage := IsImageScope(scope.Kind, scope.Key)
+	isSpark := IsSparkScope(scope)
+
+	modelID := NormalizeModelID(billingModel)
+	if modelID == "" {
+		modelID = NormalizeModelID(requestModel)
+	}
+	sparkRow := modelID != "" && IsSparkModel(modelID)
+
+	resolveStatus := func(raw string) (ActiveLimitStatus, bool) {
+		switch raw {
+		case QuotaAttributionArchivedMissing:
+			return ActiveLimitConflict, false
+		case QuotaAttributionConflict:
+			return ActiveLimitConflict, false
+		case QuotaAttributionMalformed:
+			return ActiveLimitMalformed, false
+		case QuotaAttributionImage:
+			return ActiveLimitImage, false
+		case QuotaAttributionMain:
+			return ActiveLimitMain, false
+		case QuotaAttributionUnknown:
+			return ActiveLimitUnknown, false
+		case QuotaAttributionMissingImagePath:
+			return ActiveLimitMissing, true
+		case QuotaAttributionNone:
+			return ActiveLimitMissing, false
+		default:
+			return ClassifyActiveLimit(raw, false), false
+		}
+	}
+
+	status, missingImagePath := resolveStatus(attribution)
+	switch status {
+	case ActiveLimitConflict, ActiveLimitMalformed:
+		if isSpark {
+			if sparkRow || modelID == "" {
+				return false, true
+			}
+			return false, false
+		}
+		return false, true
+	case ActiveLimitImage:
+		if isImage {
+			return true, false
+		}
+		return false, false
+	case ActiveLimitMain:
+		if isMain {
+			if sparkRow {
+				return false, false
+			}
+			return true, false
+		}
+		if isImage {
+			return false, false
+		}
+		if isSpark {
+			return MatchModelScope(requestModel, billingModel, scope.Models)
+		}
+		return false, false
+	case ActiveLimitUnknown:
+		if sparkRow {
+			if isSpark {
+				return true, false
+			}
+			return false, false
+		}
+		if isSpark {
+			return false, false
+		}
+		return false, true
+	case ActiveLimitMissing:
+		if missingImagePath {
+			if isSpark {
+				return false, false
+			}
+			return false, true
+		}
+		if modelID == "" {
+			return false, true
+		}
+		if sparkRow {
+			if isSpark {
+				return true, false
+			}
+			return false, false
+		}
+		if IsImageModel(billingModel) || IsImageModel(requestModel) {
+			if isSpark {
+				return false, false
+			}
+			return false, true
+		}
+		if isMain {
+			return true, false
+		}
+		return false, false
+	default:
+		return false, true
+	}
 }
 
 func MatchModelScope(rowModel, billingModel string, models []string) (matched bool, unmatched bool) {
@@ -411,6 +723,9 @@ func InferScopeFromProviderWindowID(providerWindowID string) ModelScope {
 	}
 	if id == "code-review" || strings.HasPrefix(id, "code-review-") {
 		return CodeReviewScope()
+	}
+	if id == ImageProviderWindowPrefix || strings.HasPrefix(id, ImageProviderWindowPrefix+"-") {
+		return ImageScope()
 	}
 	return FeatureScope(additionalProviderWindowFamily(id))
 }

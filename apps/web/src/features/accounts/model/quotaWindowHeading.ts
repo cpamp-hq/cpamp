@@ -1,4 +1,5 @@
 import type { TFunction } from 'i18next';
+import { isCodexImageQuotaWindow } from '@/utils/quota/codexQuota';
 import type { AccountDetailQuotaWindow } from './accountDetailViewModel';
 
 type Period = 'five_hour' | 'daily' | 'weekly' | 'monthly';
@@ -83,6 +84,14 @@ export const getQuotaWindowHeading = (
   if (!group && q.kind === 'product') group = label;
 
   const kind = q.kind;
+  if (
+    q.source === 'codex' &&
+    isCodexImageQuotaWindow(q) &&
+    kind === 'daily' &&
+    q.limitWindowSeconds === 86_400
+  ) {
+    return { title: t('codex_quota.image_daily_window'), group: '' };
+  }
   if (kind === 'five_hour' || kind === 'weekly' || kind === 'daily' || kind === 'monthly') {
     const { seconds, key } = periods[kind];
     const duration = q.limitWindowSeconds;

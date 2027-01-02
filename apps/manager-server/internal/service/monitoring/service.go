@@ -371,6 +371,7 @@ type AccountLatestRequest struct {
 	HeaderErrorKind string `json:"header_error_kind,omitempty"`
 	HeaderErrorCode string `json:"header_error_code,omitempty"`
 	HeaderTraceID   string `json:"header_trace_id,omitempty"`
+	QuotaPool       string `json:"quota_pool,omitempty"`
 }
 
 type AccountWindowUsageRequest struct {
@@ -2433,19 +2434,32 @@ func (s *Service) accountWindowUsage(ctx context.Context, req AccountWindowUsage
 		if !valid {
 			return AccountWindowUsageResponse{}, errors.New("account target credential identity is required")
 		}
+		windowProvider := strings.ToLower(strings.TrimSpace(window.AuthProviderSnapshot))
+		isCodexWindow := windowProvider == "codex" ||
+			strings.HasPrefix(strings.ToLower(strings.TrimSpace(accountKey)), "file:codex:") ||
+			strings.HasPrefix(strings.ToLower(strings.TrimSpace(accountKey)), "codex:")
+		includeQuotaAttribution := isCodexWindow && (codexquota.IsMainScope(window.ModelScope.Kind, window.ModelScope.Key) ||
+			codexquota.IsImageScope(window.ModelScope.Kind, window.ModelScope.Key) ||
+			codexquota.IsSparkScope(codexquota.ModelScope{
+				Kind:     window.ModelScope.Kind,
+				Key:      window.ModelScope.Key,
+				Models:   window.ModelScope.Models,
+				Complete: window.ModelScope.Complete,
+			}))
 		queries = append(queries, store.AccountWindowUsageQuery{
-			RequestIndex:          index,
-			FromMS:                window.FromMS,
-			ToMS:                  window.ToMS,
-			AccountKey:            accountKey,
-			AccountSnapshot:       window.AccountSnapshot,
-			AuthLabelSnapshot:     window.AuthLabelSnapshot,
-			AuthFileSnapshot:      window.AuthFileSnapshot,
-			AuthProviderSnapshot:  window.AuthProviderSnapshot,
-			AuthAccountIDSnapshot: window.AuthAccountIDSnapshot,
-			AuthProjectIDSnapshot: window.AuthProjectIDSnapshot,
-			Source:                window.Source,
-			AuthIndex:             window.AuthIndex,
+			RequestIndex:            index,
+			FromMS:                  window.FromMS,
+			ToMS:                    window.ToMS,
+			AccountKey:              accountKey,
+			AccountSnapshot:         window.AccountSnapshot,
+			AuthLabelSnapshot:       window.AuthLabelSnapshot,
+			AuthFileSnapshot:        window.AuthFileSnapshot,
+			AuthProviderSnapshot:    window.AuthProviderSnapshot,
+			AuthAccountIDSnapshot:   window.AuthAccountIDSnapshot,
+			AuthProjectIDSnapshot:   window.AuthProjectIDSnapshot,
+			Source:                  window.Source,
+			AuthIndex:               window.AuthIndex,
+			IncludeQuotaAttribution: includeQuotaAttribution,
 		})
 		scopeTargets[index] = lineageTarget(usageidentity.Fields{
 			AuthProviderSnapshot: window.AuthProviderSnapshot, AuthIndex: window.AuthIndex,
@@ -2472,7 +2486,13 @@ func (s *Service) accountWindowUsage(ctx context.Context, req AccountWindowUsage
 					continue
 				}
 				loc := historyEvidenceScope(anc)
-				queries = append(queries, store.AccountWindowUsageQuery{RequestIndex: index, FromMS: fromMS, ToMS: toMS, HistoryScope: &loc})
+				queries = append(queries, store.AccountWindowUsageQuery{
+					RequestIndex:            index,
+					FromMS:                  fromMS,
+					ToMS:                    toMS,
+					HistoryScope:            &loc,
+					IncludeQuotaAttribution: canonical.IncludeQuotaAttribution,
+				})
 				continue
 			}
 			key, valid := anc.AccountKey()
@@ -2487,6 +2507,7 @@ func (s *Service) accountWindowUsage(ctx context.Context, req AccountWindowUsage
 				AuthFileSnapshot: fields.AuthFileSnapshot, AuthIndex: fields.AuthIndex,
 				AuthProviderSnapshot: fields.AuthProviderSnapshot, AuthAccountIDSnapshot: fields.AuthAccountIDSnapshot,
 				AuthProjectIDSnapshot: fields.AuthProjectIDSnapshot, AccountSnapshot: fields.AccountSnapshot,
+				IncludeQuotaAttribution: canonical.IncludeQuotaAttribution,
 			})
 		}
 	}
@@ -2635,10 +2656,10 @@ func accountWindowCoverageIncomplete(windows []AccountWindowUsageTarget, coverag
 		incomplete[index] = missing
 	}
 	if projected {
-		// History-only slices still read raw events even with a projection.
+		// History-only and quota-attributed slices still join raw events even with a projection.
 		for i := range queries {
 			q := &queries[i]
-			if q.HistoryScope != nil {
+			if q.HistoryScope != nil || q.IncludeQuotaAttribution {
 				check(q.RequestIndex, q.FromMS, q.ToMS)
 			}
 		}
@@ -5299,6 +5320,7 @@ func accountLatestRequestFromStore(request store.LatestAccountRequest) *AccountL
 		HeaderErrorKind: request.HeaderErrorKind,
 		HeaderErrorCode: request.HeaderErrorCode,
 		HeaderTraceID:   request.HeaderTraceID,
+		QuotaPool:       strings.TrimSpace(request.QuotaPool),
 	}
 }
 
@@ -5589,8 +5611,16 @@ func accountWindowStatMatchesScope(row store.AccountWindowModelStat, scope Accou
 	if scope.Kind == "all" {
 		return true, false
 	}
-	if codexquota.IsMainScope(scope.Kind, scope.Key) {
-		return codexquota.MatchMainUsage(row.Model, row.BillingModel)
+	codexScope := codexquota.ModelScope{
+		Kind:     scope.Kind,
+		Key:      scope.Key,
+		Models:   scope.Models,
+		Complete: scope.Complete,
+	}
+	if codexquota.IsMainScope(scope.Kind, scope.Key) ||
+		codexquota.IsImageScope(scope.Kind, scope.Key) ||
+		codexquota.IsSparkScope(codexScope) {
+		return codexquota.MatchCodexPoolUsage(codexScope, row.QuotaPoolAttribution, row.Model, row.BillingModel)
 	}
 	if len(scope.Models) > 0 {
 		return codexquota.MatchModelScope(row.Model, row.BillingModel, scope.Models)

@@ -12,6 +12,7 @@ import {
   getHeaderSnapshotUsedPercent,
   getHeaderSnapshotWindowUsedPercent,
   hasUsageHeaderQuotaSignal,
+  isCodexImageQuotaHeaderSnapshot,
 } from '@/utils/usageHeaderSnapshots';
 import {
   isCodexMainQuotaModelScope,
@@ -368,6 +369,8 @@ const isMainCodexHeaderQuota = (snapshot: UsageHeaderSnapshot | undefined): bool
       analyticsModel: snapshot.analytics_model,
       requestedModel: snapshot.requested_model,
       resolvedModel: snapshot.resolved_model,
+      activeLimit: snapshot.response_metadata?.quota?.active_limit,
+      activeLimitConflict: snapshot.response_metadata?.quota?.active_limit_conflict,
     }).modelScope
   );
 };
@@ -1135,15 +1138,18 @@ export const getFreshAuthFileCodexStatusSources = (
   )
     ? undefined
     : matchedInspection;
+  const isImageHeader = isCodexImageQuotaHeaderSnapshot(sanitizedHeaderSnapshot);
   const quotaForHeaderFreshness =
-    quota?.status === 'success' && quota.quotaInventoryObserved === false ? undefined : quota;
+    isImageHeader || (quota?.status === 'success' && quota.quotaInventoryObserved === false)
+      ? undefined
+      : quota;
   return {
     inspection: effectiveInspection,
     headerSnapshot: shouldSuppressOlderCodexStatusSource(
       file,
       quotaForHeaderFreshness,
       sanitizedHeaderSnapshot?.timestamp_ms,
-      isQualifiedInspectionCredentialStatusSource(effectiveInspection)
+      !isImageHeader && isQualifiedInspectionCredentialStatusSource(effectiveInspection)
         ? effectiveInspection?.inspectionAtMs
         : undefined
     )

@@ -1355,6 +1355,7 @@ export interface MonitoringAccountLatestRequest {
   header_error_kind?: string;
   header_error_code?: string;
   header_trace_id?: string;
+  quota_pool?: string;
 }
 
 export interface MonitoringAccountRecentBucket {
@@ -2056,6 +2057,7 @@ export interface ResponseHeaderQuotaWindow {
 export interface ResponseHeaderQuotaMetadata {
   plan_type?: string;
   active_limit?: string;
+  active_limit_conflict?: boolean;
   rate_limit_reached_type?: string;
   summary_window_kind?: string;
   summary_window_source?: string;

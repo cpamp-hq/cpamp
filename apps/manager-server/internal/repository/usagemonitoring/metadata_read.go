@@ -404,6 +404,18 @@ func (r *repository) LoadHeaderSnapshots(ctx context.Context, sinceMS int64, lim
 	if err := mergeStoredHeaderRows(ctx, tx, sinceMS, limit, grouped); err != nil {
 		return nil, state, false, err
 	}
+	var compatStatus string
+	var compatCov int64
+	compatErr := tx.QueryRowContext(ctx, `select status, coverage_event_id from usage_monitoring_rollup_state where rollup_name = ?`, codexImageHeaderPoolCompatRollupName).Scan(&compatStatus, &compatCov)
+	if state.CoverageEventID > 0 && (compatErr != nil || compatStatus != "ready" || compatCov < state.CoverageEventID) {
+		afterCompatID := int64(0)
+		if compatErr == nil && compatCov > 0 {
+			afterCompatID = compatCov
+		}
+		if err := mergePreUpgradeCodexImageHeaderRows(ctx, tx, sinceMS, afterCompatID, state.CoverageEventID, limit, grouped); err != nil {
+			return nil, state, false, err
+		}
+	}
 	if err := mergeRawHeaderRows(ctx, tx, sinceMS, state.CoverageEventID, limit, grouped); err != nil {
 		return nil, state, false, err
 	}
@@ -415,7 +427,7 @@ func (r *repository) LoadHeaderSnapshots(ctx context.Context, sinceMS int64, lim
 
 func mergeStoredHeaderRows(ctx context.Context, tx *sql.Tx, sinceMS int64, limit int, grouped map[string]headerRow) error {
 	rows, err := tx.QueryContext(ctx, `select
-		`+usageevent.HeaderSnapshotKeySQL("stored.", "''")+`, stored.event_id, stored.event_hash, stored.timestamp_ms,
+		`+usageevent.HeaderSnapshotKeyWithEventSQL("stored.", "usage_event.", "coalesce(usage_event.provider, '')")+`, stored.event_id, stored.event_hash, stored.timestamp_ms,
 		coalesce(usage_event.model, ''),
 		`+usageidentity.SQLRequestAnalyticsModelExpression("usage_event.model", "usage_event.requested_model")+`,
 		coalesce(usage_event.requested_model, ''), coalesce(usage_event.resolved_model, ''),
@@ -435,6 +447,177 @@ func mergeStoredHeaderRows(ctx context.Context, tx *sql.Tx, sinceMS int64, limit
 	}
 	defer rows.Close()
 	return scanHeaderRows(rows, grouped)
+}
+
+// mergePreUpgradeCodexImageHeaderRows recovers bounded Codex imagegen_premium
+// headers from usage_events below CoverageEventID when an upgraded database's
+// usage_monitoring_header_latest_v1 table still holds only the single-slot text
+// header row written before per-pool snapshot keys were introduced.
+func mergePreUpgradeCodexImageHeaderRows(ctx context.Context, tx *sql.Tx, sinceMS, afterID, throughID int64, limit int, grouped map[string]headerRow) error {
+	if throughID <= afterID {
+		return nil
+	}
+	// 1. Scan strictly inside the witness gap (afterID, throughID] for Codex imagegen_premium headers.
+	baseKeyExpr := usageevent.BaseHeaderSnapshotKeySQL("", "provider")
+	imageQuery := fmt.Sprintf(`with candidates as (
+		select
+			id, event_hash, timestamp_ms,
+			coalesce(model, '') as model,
+			`+usageidentity.SQLRequestAnalyticsModelExpression("model", "requested_model")+` as analytics_model,
+			coalesce(requested_model, '') as requested_model,
+			coalesce(resolved_model, '') as resolved_model,
+			coalesce(auth_file_snapshot, '') as auth_file_snapshot,
+			coalesce(auth_index, '') as auth_index,
+			coalesce(account_snapshot, '') as account_snapshot,
+			coalesce(auth_label_snapshot, '') as auth_label_snapshot,
+			coalesce(auth_provider_snapshot, '') as auth_provider_snapshot,
+			coalesce(auth_account_id_snapshot, '') as auth_account_id_snapshot,
+			coalesce(auth_project_id_snapshot, '') as auth_project_id_snapshot,
+			coalesce(source, '') as source,
+			coalesce(source_hash, '') as source_hash,
+			coalesce(response_metadata_json, '') as response_metadata_json,
+			header_quota_recover_at_ms,
+			header_quota_used_percent,
+			coalesce(header_quota_plan_type, '') as header_quota_plan_type,
+			coalesce(header_error_kind, '') as header_error_kind,
+			coalesce(header_error_code, '') as header_error_code,
+			coalesce(header_trace_id, '') as header_trace_id,
+			%s as snapshot_key
+		from usage_events
+		where timestamp_ms >= ? and id > ? and id <= ?
+		and lower(trim(coalesce(nullif(auth_provider_snapshot, ''), provider, ''))) = 'codex'
+		and (
+			instr(lower(coalesce(response_metadata_json, '')), 'imagegen_premium') > 0
+			or instr(lower(coalesce(raw_json, '')), 'imagegen_premium') > 0
+		)
+		and %s = 'imagegen_premium'
+		and (
+			coalesce(auth_file_snapshot, '') <> ''
+			or coalesce(auth_index, '') <> ''
+			or coalesce(account_snapshot, '') <> ''
+			or coalesce(source_hash, '') <> ''
+		)
+	), ranked as (
+		select *, row_number() over (
+			partition by snapshot_key order by timestamp_ms desc, id desc
+		) as rn
+		from candidates
+	)
+	select
+		snapshot_key, id, event_hash, timestamp_ms,
+		model, analytics_model, requested_model, resolved_model,
+		auth_file_snapshot,
+		auth_index, account_snapshot, auth_label_snapshot,
+		auth_provider_snapshot, auth_account_id_snapshot, auth_project_id_snapshot, source, source_hash,
+		response_metadata_json, header_quota_recover_at_ms,
+		header_quota_used_percent, header_quota_plan_type, header_error_kind,
+		header_error_code, header_trace_id
+	from ranked where rn = 1
+	order by timestamp_ms desc, id desc
+		limit ?`, usageevent.HeaderSnapshotKeySQL("", "provider"), usageevent.QuotaPoolAttributionSQLExpr(""))
+	rows, err := tx.QueryContext(ctx, imageQuery, sinceMS, afterID, throughID, limit)
+	if err != nil {
+		return err
+	}
+	if err := scanHeaderRows(rows, grouped); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	// 2. For any Codex credential whose base slot was overwritten by an imagegen_premium
+	// header (including pre-witness text t1 overwritten by post-witness image t2), do a
+	// bounded indexed LIMIT 1 seek per affected credential via idx_usage_events_latest_request_auth_file
+	// or idx_usage_events_latest_request_source (for source-backed credentials without auth_file_snapshot).
+	type affectedCredential struct {
+		authFile  string
+		source    string
+		authIndex string
+	}
+	affected := map[string]affectedCredential{}
+	for key, row := range grouped {
+		if !strings.HasSuffix(key, "|pool:imagegen") {
+			continue
+		}
+		baseKey := strings.TrimSuffix(key, "|pool:imagegen")
+		if _, exists := grouped[baseKey]; exists {
+			continue
+		}
+		if row.Item.AuthFileSnapshot != "" || row.Item.Source != "" {
+			affected[baseKey] = affectedCredential{
+				authFile:  row.Item.AuthFileSnapshot,
+				source:    row.Item.Source,
+				authIndex: row.Item.AuthIndex,
+			}
+		}
+	}
+	if len(affected) == 0 {
+		return nil
+	}
+	buildPairedQuery := func(keyCol string) string {
+		return fmt.Sprintf(`select
+			%s as snapshot_key, id, event_hash, timestamp_ms,
+			coalesce(model, '') as model,
+			`+usageidentity.SQLRequestAnalyticsModelExpression("model", "requested_model")+` as analytics_model,
+			coalesce(requested_model, '') as requested_model,
+			coalesce(resolved_model, '') as resolved_model,
+			coalesce(auth_file_snapshot, '') as auth_file_snapshot,
+			coalesce(auth_index, '') as auth_index,
+			coalesce(account_snapshot, '') as account_snapshot,
+			coalesce(auth_label_snapshot, '') as auth_label_snapshot,
+			coalesce(auth_provider_snapshot, '') as auth_provider_snapshot,
+			coalesce(auth_account_id_snapshot, '') as auth_account_id_snapshot,
+			coalesce(auth_project_id_snapshot, '') as auth_project_id_snapshot,
+			coalesce(source, '') as source,
+			coalesce(source_hash, '') as source_hash,
+			coalesce(response_metadata_json, '') as response_metadata_json,
+			header_quota_recover_at_ms,
+			header_quota_used_percent,
+			coalesce(header_quota_plan_type, '') as header_quota_plan_type,
+			coalesce(header_error_kind, '') as header_error_kind,
+			coalesce(header_error_code, '') as header_error_code,
+			coalesce(header_trace_id, '') as header_trace_id
+		from usage_events
+		where %s collate nocase = ?
+		  and auth_index collate nocase = ?
+		  and (%s || '') = ?
+		  and (auth_index || '') = ?
+		  and timestamp_ms >= ? and (id + 0) <= ?
+		  and lower(trim(coalesce(nullif(auth_provider_snapshot, ''), provider, ''))) = 'codex'
+		  and %s = ?
+		  and %s <> 'imagegen_premium'
+		  and (
+			coalesce(response_metadata_json, '') <> ''
+			or header_quota_recover_at_ms is not null
+			or header_quota_used_percent is not null
+			or coalesce(header_quota_plan_type, '') <> ''
+			or coalesce(header_error_kind, '') <> ''
+			or coalesce(header_error_code, '') <> ''
+			or coalesce(header_trace_id, '') <> ''
+		  )
+		order by timestamp_ms desc, id desc
+		limit 1`, usageevent.HeaderSnapshotKeySQL("", "provider"), keyCol, keyCol, baseKeyExpr, usageevent.QuotaPoolAttributionSQLExpr(""))
+	}
+	pairedByFileQuery := buildPairedQuery("auth_file_snapshot")
+	pairedBySourceQuery := buildPairedQuery("source")
+	for baseKey, cred := range affected {
+		var pRows *sql.Rows
+		var err error
+		if cred.authFile != "" {
+			pRows, err = tx.QueryContext(ctx, pairedByFileQuery, cred.authFile, cred.authIndex, cred.authFile, cred.authIndex, sinceMS, throughID, baseKey)
+		} else {
+			pRows, err = tx.QueryContext(ctx, pairedBySourceQuery, cred.source, cred.authIndex, cred.source, cred.authIndex, sinceMS, throughID, baseKey)
+		}
+		if err != nil {
+			return err
+		}
+		if err := scanHeaderRows(pRows, grouped); err != nil {
+			_ = pRows.Close()
+			return err
+		}
+		_ = pRows.Close()
+	}
+	return nil
 }
 
 func mergeRawHeaderRows(ctx context.Context, tx *sql.Tx, sinceMS, afterID int64, limit int, grouped map[string]headerRow) error {

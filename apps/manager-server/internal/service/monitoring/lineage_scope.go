@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/codexquota"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/credentiallineage"
 	usageeventrepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageevent"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
@@ -543,24 +544,41 @@ func (s *Service) lineageHeaderSnapshots(ctx context.Context, graph *credentiall
 	}
 }
 
-type lineageHeaderKey struct{ provider, file, index string }
+type lineageHeaderKey struct{ provider, file, index, pool string }
+
+func headerSnapshotPool(row store.HeaderSnapshot) string {
+	if credentiallineage.CanonicalScopeProvider(row.AuthProviderSnapshot) == "codex" &&
+		row.ResponseMetadata != nil &&
+		row.ResponseMetadata.Quota != nil &&
+		!row.ResponseMetadata.Quota.ActiveLimitConflict &&
+		codexquota.IsImageLimit(row.ResponseMetadata.Quota.ActiveLimit) {
+		return codexquota.ImageScopeKey
+	}
+	return ""
+}
 
 func headerLocator(row store.HeaderSnapshot) lineageHeaderKey {
 	file := row.AuthFileSnapshot
 	if file == "" && row.AuthIndex != "" {
 		file = row.Source
 	}
-	return lineageHeaderKey{credentiallineage.CanonicalScopeProvider(row.AuthProviderSnapshot), file, strings.ToLower(strings.TrimSpace(row.AuthIndex))}
+	return lineageHeaderKey{
+		provider: credentiallineage.CanonicalScopeProvider(row.AuthProviderSnapshot),
+		file:     file,
+		index:    strings.ToLower(strings.TrimSpace(row.AuthIndex)),
+		pool:     headerSnapshotPool(row),
+	}
 }
 
 func missingLineageHeaderScopes(graph *credentiallineage.ActiveLineageGraph, rows []store.HeaderSnapshot, sinceMS int64) (scopes, history usageeventrepo.CredentialScopeFilter) {
 	observed := make(map[lineageHeaderKey]bool, len(rows))
 	for _, row := range rows {
-		observed[headerLocator(row)] = true
+		loc := headerLocator(row)
+		observed[lineageHeaderKey{provider: loc.provider, file: loc.file, index: loc.index}] = true
 	}
 	seen := make(map[lineageHeaderKey]bool)
 	add := func(loc credentiallineage.ScopeLocator) {
-		key := lineageHeaderKey{loc.Provider, loc.FileName, loc.AuthIndex}
+		key := lineageHeaderKey{provider: loc.Provider, file: loc.FileName, index: loc.AuthIndex}
 		if seen[key] || (loc.ValidUntilMS != nil && *loc.ValidUntilMS < sinceMS) {
 			return
 		}
@@ -572,7 +590,7 @@ func missingLineageHeaderScopes(graph *credentiallineage.ActiveLineageGraph, row
 		if era.Ancestor.ExactProvider != "" && era.Ancestor.ValidUntilMS != nil && *era.Ancestor.ValidUntilMS >= sinceMS {
 			history = append(history, historyEvidenceScope(era.Ancestor))
 		}
-		if observed[lineageHeaderKey{era.Head.Provider, era.Head.FileName, era.Head.AuthIndex}] {
+		if observed[lineageHeaderKey{provider: era.Head.Provider, file: era.Head.FileName, index: era.Head.AuthIndex}] {
 			continue
 		}
 		// The canonical row may exist outside the initial page or under a

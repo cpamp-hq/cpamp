@@ -35,13 +35,28 @@ func (r *repository) LoadAccountWindowStats(ctx context.Context, windows []Accou
 	ordinary, history := usageevent.SplitHistoryAccountWindows(windows)
 	grouped := make(usageevent.AccountWindowStatsAccumulator)
 	for batch := range slices.Chunk(usageevent.CoalesceLineageAccountWindows(ordinary), usageevent.AccountWindowTargetBatchSize) {
-		if dailyAvailable {
-			if err := mergeStoredAccountWindowStats(ctx, tx, revision, batch, grouped); err != nil {
+		var regular, attributed []AccountWindowUsageQuery
+		for _, window := range batch {
+			if window.IncludeQuotaAttribution {
+				attributed = append(attributed, window)
+			} else {
+				regular = append(regular, window)
+			}
+		}
+		if len(regular) > 0 {
+			if dailyAvailable {
+				if err := mergeStoredAccountWindowStats(ctx, tx, revision, regular, grouped); err != nil {
+					return nil, state, false, err
+				}
+			}
+			if err := mergeProjectedAccountWindowStats(ctx, tx, regular, state.CoverageEventID, projectionComplete, statsState.CoverageEventID, dailyAvailable, grouped); err != nil {
 				return nil, state, false, err
 			}
 		}
-		if err := mergeProjectedAccountWindowStats(ctx, tx, batch, state.CoverageEventID, projectionComplete, statsState.CoverageEventID, dailyAvailable, grouped); err != nil {
-			return nil, state, false, err
+		if len(attributed) > 0 {
+			if err := mergeProjectedAttributedAccountWindowStats(ctx, tx, attributed, state.CoverageEventID, projectionComplete, grouped); err != nil {
+				return nil, state, false, err
+			}
 		}
 	}
 	if err := usageevent.MergeHistoryAccountWindowStats(ctx, tx, history, ordinary, grouped); err != nil {
@@ -56,7 +71,7 @@ func (r *repository) LoadAccountWindowStats(ctx context.Context, windows []Accou
 func mergeProjectedAccountWindowStats(ctx context.Context, tx *sql.Tx, windows []AccountWindowUsageQuery, projectionCoverageEventID int64, projectionComplete bool, statsCoverageEventID int64, dailyAvailable bool, grouped usageevent.AccountWindowStatsAccumulator) error {
 	source, args := accountWindowEventSourceSQL(windows, projectionCoverageEventID, projectionComplete, statsCoverageEventID, dailyAvailable)
 	query := fmt.Sprintf(`%s
-		select request_index, analytics_model, billing_model_value, pricing_model_value,
+		select request_index, analytics_model, billing_model_value, '', pricing_model_value,
 		context_threshold_tokens_value, coalesce(service_tier, ''), count(*),
 		coalesce(sum(case when failed = 0 then 1 else 0 end), 0),
 		coalesce(sum(case when failed = 1 then 1 else 0 end), 0),
@@ -72,6 +87,75 @@ func mergeProjectedAccountWindowStats(ctx context.Context, tx *sql.Tx, windows [
 		coalesce(sum(total_tokens), 0), 0, max(timestamp_ms)
 	from banded_events
 	group by request_index, analytics_model, billing_model_value, pricing_model_value,
+		context_threshold_tokens_value, coalesce(service_tier, '')`, monitoringBandedProjectedEventsCTE(source))
+	args = appendLongContextThresholdArgs(args)
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	return grouped.Scan(rows)
+}
+
+// mergeProjectedAttributedAccountWindowStats uses the projection's
+// (account_key, timestamp_ms, event_id) index to seek only the requested
+// account windows, then performs integer primary-key lookups against
+// usage_events for normalized quota pool attribution.
+func mergeProjectedAttributedAccountWindowStats(ctx context.Context, tx *sql.Tx, windows []AccountWindowUsageQuery, projectionCoverageEventID int64, projectionComplete bool, grouped usageevent.AccountWindowStatsAccumulator) error {
+	values := make([]string, 0, len(windows))
+	args := make([]any, 0, len(windows)*4+2)
+	for _, window := range windows {
+		accountKey, legacyAccountKey := accountWindowKeys(window)
+		if accountKey != "" {
+			values = append(values, "(?, ?, ?, ?)")
+			args = append(args, window.RequestIndex, window.FromMS, window.ToMS, accountKey)
+		}
+		if legacyAccountKey != "" && legacyAccountKey != accountKey {
+			values = append(values, "(?, ?, ?, ?)")
+			args = append(args, window.RequestIndex, window.FromMS, window.ToMS, legacyAccountKey)
+		}
+	}
+	if len(values) == 0 {
+		return nil
+	}
+	attrExpr := usageevent.QuotaPoolAttributionSQLExpr("e")
+	// Use exact equality on p.account_key = w.account_key so SQLite seeks
+	// idx_usage_monitoring_event_projection_account_window directly instead of
+	// falling back to a rowid range scan.
+	source := `with window_targets(request_index, from_ms, to_ms, account_key) as (values ` + strings.Join(values, ",") + `)
+	select w.request_index, p.requested_model as model, p.analytics_model, p.resolved_model, p.service_tier, p.failed,
+		p.normalized_total_input_tokens, p.output_tokens, p.reasoning_tokens, p.cached_tokens, p.cache_tokens, p.cache_read_tokens, p.cache_creation_tokens, p.total_tokens, p.timestamp_ms,
+		case when e.id is null then 'archived_missing' else ` + attrExpr + ` end as quota_pool_attribution
+	from window_targets w
+	join usage_monitoring_event_projection_v1 p
+		on p.account_key = w.account_key
+		and p.timestamp_ms >= w.from_ms and p.timestamp_ms < w.to_ms
+		and p.event_id <= ?
+	left join usage_events e on e.id = p.event_id`
+	args = append(args, projectionCoverageEventID)
+	if !projectionComplete {
+		rawIdentity := usageidentity.SQLAccountKeyExpression("e")
+		source += ` union all select w.request_index, ` + usageidentity.SQLEffectiveRequestedModelExpression("e.model", "e.requested_model") + `, ` + usageidentity.SQLRequestAnalyticsModelExpression("e.model", "e.requested_model") + `, coalesce(e.resolved_model, ''), coalesce(e.service_tier, ''), coalesce(e.failed, 0), coalesce(e.normalized_total_input_tokens, e.input_tokens, 0), coalesce(e.output_tokens, 0), coalesce(e.reasoning_tokens, 0), coalesce(e.cached_tokens, 0), coalesce(e.cache_tokens, 0), coalesce(e.cache_read_tokens, 0), coalesce(e.cache_creation_tokens, 0), coalesce(e.total_tokens, 0), e.timestamp_ms, ` + attrExpr + ` as quota_pool_attribution
+		from window_targets w join usage_events e on e.id > ? and e.timestamp_ms >= w.from_ms and e.timestamp_ms < w.to_ms and ` + rawIdentity + ` = w.account_key`
+		args = append(args, projectionCoverageEventID)
+	}
+	query := fmt.Sprintf(`%s
+		select request_index, analytics_model, billing_model_value, quota_pool_attribution, pricing_model_value,
+		context_threshold_tokens_value, coalesce(service_tier, ''), count(*),
+		coalesce(sum(case when failed = 0 then 1 else 0 end), 0),
+		coalesce(sum(case when failed = 1 then 1 else 0 end), 0),
+		coalesce(sum(normalized_total_input_tokens), 0), coalesce(sum(output_tokens), 0),
+		coalesce(sum(reasoning_tokens), 0),
+		coalesce(sum(compatible_cached_tokens_value), 0), coalesce(sum(cache_read_tokens), 0),
+		coalesce(sum(cache_creation_tokens), 0),
+		coalesce(sum(case when normalized_total_input_tokens > ? then normalized_total_input_tokens else 0 end), 0),
+		coalesce(sum(case when normalized_total_input_tokens > ? then output_tokens else 0 end), 0),
+		coalesce(sum(case when normalized_total_input_tokens > ? then compatible_cached_tokens_value else 0 end), 0),
+		coalesce(sum(case when normalized_total_input_tokens > ? then cache_read_tokens else 0 end), 0),
+		coalesce(sum(case when normalized_total_input_tokens > ? then cache_creation_tokens else 0 end), 0),
+		coalesce(sum(total_tokens), 0), 0, max(timestamp_ms)
+	from banded_events
+	group by request_index, analytics_model, billing_model_value, quota_pool_attribution, pricing_model_value,
 		context_threshold_tokens_value, coalesce(service_tier, '')`, monitoringBandedProjectedEventsCTE(source))
 	args = appendLongContextThresholdArgs(args)
 	rows, err := tx.QueryContext(ctx, query, args...)
@@ -129,7 +213,7 @@ func mergeStoredAccountWindowStats(ctx context.Context, tx *sql.Tx, revision str
 	request_index, full_start_ms, full_end_ms, auth_file_snapshot, auth_index,
 	account_key, legacy_account_key, match_by_key
 ) as (values `+strings.Join(values, ",")+`)
-	select w.request_index, d.model, d.billing_model, d.pricing_model, d.context_threshold_tokens,
+	select w.request_index, d.model, d.billing_model, '', d.pricing_model, d.context_threshold_tokens,
 		coalesce(d.service_tier, ''), coalesce(sum(d.calls), 0),
 		coalesce(sum(case when d.failed = 0 then d.calls else 0 end), 0),
 		coalesce(sum(case when d.failed = 1 then d.calls else 0 end), 0),

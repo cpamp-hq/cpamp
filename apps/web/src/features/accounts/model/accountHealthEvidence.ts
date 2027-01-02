@@ -47,6 +47,7 @@ export interface AccountRequestHealthEvidence {
   request: MonitoringAccountLatestRequest;
   consecutiveTransientFailures: number;
   credentialEvidence: AccountRequestCredentialEvidence | null;
+  quotaRecoveryRequest?: MonitoringAccountLatestRequest | null;
 }
 
 export interface AccountRequestQuotaEvidence {
@@ -147,6 +148,9 @@ const matchesAnyPattern = (value: string, patterns: readonly RegExp[]): boolean 
 
 const isCredentialFailureText = (value: string): boolean =>
   matchesAnyPattern(value, CREDENTIAL_FAILURE_PATTERNS);
+
+export const isAccountQuotaLimitErrorText = (value: string): boolean =>
+  matchesAnyPattern(normalizeText(value), QUOTA_FAILURE_PATTERNS);
 
 const isQuotaFailureText = (value: string): boolean =>
   matchesAnyPattern(value, QUOTA_FAILURE_PATTERNS);
@@ -815,6 +819,10 @@ const hasUnknownConflictingCredentialState = (
   );
 };
 
+const isScopedCodexImageRequest = (
+  request: MonitoringAccountLatestRequest | null | undefined
+): boolean => (request?.quota_pool ?? '').trim().toLowerCase() === 'imagegen_premium';
+
 export const classifyAccountRequestEvidence = (
   request: MonitoringAccountLatestRequest
 ): AccountRequestEvidenceKind => {
@@ -822,13 +830,16 @@ export const classifyAccountRequestEvidence = (
 
   const statusCode = request.fail_status_code ?? null;
   const failureText = getRequestFailureText(request);
+  const scopedImageQuota = isScopedCodexImageRequest(request);
   if (statusCode === 499) return 'neutral';
   if (statusCode === 401) return 'credential_failure';
   if (statusCode === 429 || statusCode === 402) {
-    return 'quota';
+    return scopedImageQuota ? 'neutral' : 'quota';
   }
   if (isCredentialFailureText(failureText)) return 'credential_failure';
-  if (isQuotaFailureText(failureText)) return 'quota';
+  if (isQuotaFailureText(failureText)) {
+    return scopedImageQuota ? 'neutral' : 'quota';
+  }
   if (
     (statusCode !== null && NEUTRAL_HTTP_STATUS_CODES.has(statusCode)) ||
     isNeutralTransportFailureText(failureText) ||
@@ -941,12 +952,25 @@ const resolveAccountRequestCredentialEvidenceFromOrderedRequests = (
   return null;
 };
 
+const resolveLatestNonImageQuotaRecoveryRequest = (
+  requests: readonly MonitoringAccountLatestRequest[]
+): MonitoringAccountLatestRequest | null => {
+  for (const request of requests) {
+    if (isScopedCodexImageRequest(request)) continue;
+    const kind = classifyAccountRequestEvidence(request);
+    if (kind === 'success') return request;
+    if (kind === 'quota' || kind === 'credential_failure') return null;
+  }
+  return null;
+};
+
 export const resolveAccountRequestHealthEvidence = (
   input: AccountRequestEvidenceInput = {}
 ): AccountRequestHealthEvidence | null => {
   const orderedRequests = orderAccountRequestEvidence(input);
   const credentialEvidence =
     resolveAccountRequestCredentialEvidenceFromOrderedRequests(orderedRequests);
+  const quotaRecoveryRequest = resolveLatestNonImageQuotaRecoveryRequest(orderedRequests);
   let latestTransientFailure: MonitoringAccountLatestRequest | null = null;
   let consecutiveTransientFailures = 0;
 
@@ -962,6 +986,7 @@ export const resolveAccountRequestHealthEvidence = (
         request,
         consecutiveTransientFailures: 0,
         credentialEvidence,
+        quotaRecoveryRequest,
       };
     }
     if (kind === 'success') {
@@ -971,6 +996,7 @@ export const resolveAccountRequestHealthEvidence = (
         request,
         consecutiveTransientFailures: 0,
         credentialEvidence,
+        quotaRecoveryRequest,
       };
     }
     if (kind === 'credential_failure') {
@@ -980,6 +1006,7 @@ export const resolveAccountRequestHealthEvidence = (
         request,
         consecutiveTransientFailures: 0,
         credentialEvidence,
+        quotaRecoveryRequest,
       };
     }
 
@@ -1015,8 +1042,14 @@ const getPositiveRequestCredentialEvidenceAtMs = (
 const getPositiveRequestQuotaRecoveryEvidenceAtMs = (
   evidence: AccountRequestHealthEvidence | null
 ): number => {
+  if (!evidence) return 0;
+  if (evidence.quotaRecoveryRequest !== undefined) {
+    return evidence.quotaRecoveryRequest?.timestamp_ms ?? 0;
+  }
   const credentialEvidence = getAccountRequestCredentialEvidence(evidence);
-  return credentialEvidence?.kind === 'success' ? credentialEvidence.request.timestamp_ms : 0;
+  if (credentialEvidence?.kind !== 'success') return 0;
+  if (isScopedCodexImageRequest(credentialEvidence.request)) return 0;
+  return credentialEvidence.request.timestamp_ms;
 };
 
 const getPositiveInspectionQuotaRecoveryObservedAtMs = (row: AccountRow): number => {
@@ -1027,16 +1060,19 @@ const getPositiveInspectionQuotaRecoveryObservedAtMs = (row: AccountRow): number
 export const resolveAccountRequestQuotaEvidence = (
   input: AccountRequestEvidenceInput = {}
 ): AccountRequestQuotaEvidence | null => {
-  const quotaRequest = orderAccountRequestEvidence(input).find(
+  const ordered = orderAccountRequestEvidence(input);
+  const quotaRequest = ordered.find(
     (request) => classifyAccountRequestEvidence(request) === 'quota'
   );
   if (!quotaRequest) return null;
 
-  const healthEvidence = resolveAccountRequestHealthEvidence(input);
+  const newerNonImageHealthEvidence = resolveAccountRequestHealthEvidence({
+    recentRequests: ordered.filter((request) => !isScopedCodexImageRequest(request)),
+  });
   if (
-    healthEvidence &&
-    healthEvidence.request !== quotaRequest &&
-    healthEvidence.request.timestamp_ms > quotaRequest.timestamp_ms
+    newerNonImageHealthEvidence &&
+    newerNonImageHealthEvidence.request !== quotaRequest &&
+    newerNonImageHealthEvidence.request.timestamp_ms > quotaRequest.timestamp_ms
   ) {
     return null;
   }
@@ -1124,18 +1160,23 @@ export const isAccountQuotaRefreshEvidenceSuperseded = (
 ): boolean => {
   const refreshAtMs = getAccountQuotaRefreshEvidenceAtMs(row);
   if (refreshAtMs <= 0) return false;
+  const refreshKind = classifyAccountQuotaRefreshEvidence(row);
   if (
-    classifyAccountQuotaRefreshEvidence(row) === 'credential_failure' &&
+    refreshKind === 'credential_failure' &&
     row.authenticationAtMs > 0 &&
     refreshAtMs <= row.authenticationAtMs
   ) {
     return true;
   }
+  const requestPositiveAtMs =
+    refreshKind === 'quota'
+      ? getPositiveRequestQuotaRecoveryEvidenceAtMs(requestEvidence)
+      : getPositiveRequestCredentialEvidenceAtMs(requestEvidence);
   const newerPositiveEvidenceAtMs = Math.max(
     getConfirmedQuotaEvidenceObservedAtMs(row),
     getPositiveObservedDiagnosticAtMs(row),
     getPositiveInspectionObservedAtMs(row),
-    getPositiveRequestCredentialEvidenceAtMs(requestEvidence)
+    requestPositiveAtMs
   );
   return newerPositiveEvidenceAtMs > refreshAtMs;
 };

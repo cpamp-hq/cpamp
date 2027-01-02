@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/codexquota"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageprojection"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
@@ -295,15 +296,19 @@ type AccountWindowUsageQuery struct {
 	// lookup.
 	LegacyAccountKey        string
 	LegacyAccountKeyChecked bool
+	// IncludeQuotaAttribution preserves normalized quota pool attribution
+	// before aggregation so same-model requests in different pools stay separate.
+	IncludeQuotaAttribution bool
 }
 
 type AccountWindowModelStat struct {
 	usage.LongContextTokens
 	usage.PricingBand
-	RequestIndex        int
-	Model               string
-	BillingModel        string
-	ServiceTier         string
+	RequestIndex         int
+	Model                string
+	BillingModel         string
+	QuotaPoolAttribution string
+	ServiceTier          string
 	Calls               int64
 	SuccessCalls        int64
 	FailureCalls        int64
@@ -1865,12 +1870,19 @@ func (r *repository) AccountWindowModelStats(ctx context.Context, windows []Acco
 	return grouped.Rows(), nil
 }
 
+// QuotaPoolAttributionSQLExpr returns a bounded, canonical Codex quota pool
+// attribution token via the deterministic Go scalar function backed by the
+// exact #1666 cross-source ActiveLimit parser.
+func QuotaPoolAttributionSQLExpr(alias string) string {
+	return codexquota.QuotaPoolAttributionSQLExpr(alias)
+}
+
 func mergeRawAccountWindowStats(ctx context.Context, tx *sql.Tx, windows []AccountWindowUsageQuery, grouped AccountWindowStatsAccumulator) error {
 	values := make([]string, 0, len(windows))
-	args := make([]any, 0, len(windows)*6)
+	args := make([]any, 0, len(windows)*7)
 	for _, window := range windows {
 		accountKey, legacyAccountKey := accountWindowQueryKeys(window)
-		values = append(values, "(?, ?, ?, ?, ?, ?)")
+		values = append(values, "(?, ?, ?, ?, ?, ?, ?)")
 		args = append(
 			args,
 			window.RequestIndex,
@@ -1879,10 +1891,11 @@ func mergeRawAccountWindowStats(ctx context.Context, tx *sql.Tx, windows []Accou
 			accountKey,
 			legacyAccountKey,
 			window.IncludeRawFirstSeen,
+			window.IncludeQuotaAttribution,
 		)
 	}
 
-	targets := `, window_targets(request_index, from_ms, to_ms, account_key, legacy_account_key, include_first_seen) as (
+	targets := `, window_targets(request_index, from_ms, to_ms, account_key, legacy_account_key, include_first_seen, include_quota_attribution) as (
 		values ` + strings.Join(values, ",") + `
 	)`
 	join := `from window_targets w join banded_usage_events e
@@ -1895,8 +1908,9 @@ func scanRawAccountWindowStats(ctx context.Context, tx *sql.Tx, targets, join st
 	rows, err := tx.QueryContext(ctx, pricingBandedUsageEventsCTE+targets+`
 select
 	w.request_index,
-		e.analytics_model_value as model,
+	e.analytics_model_value as model,
 	e.billing_model_value as billing_model,
+	case when w.include_quota_attribution then `+QuotaPoolAttributionSQLExpr("e")+` else '' end as quota_pool_attribution,
 	e.pricing_model_value,
 	e.context_threshold_tokens_value,
 	coalesce(e.service_tier, '') as service_tier,
@@ -1917,7 +1931,7 @@ select
 	coalesce(sum(e.total_tokens), 0),
 	min(case when w.include_first_seen then e.timestamp_ms else 0 end), max(e.timestamp_ms)
 `+join+`
-	group by w.request_index, e.analytics_model_value, billing_model, e.pricing_model_value, e.context_threshold_tokens_value, coalesce(e.service_tier, '')
+	group by w.request_index, e.analytics_model_value, billing_model, quota_pool_attribution, e.pricing_model_value, e.context_threshold_tokens_value, coalesce(e.service_tier, '')
 order by w.request_index, max(e.timestamp_ms) desc`, args...)
 	if err != nil {
 		return err
@@ -1968,7 +1982,7 @@ func MergeHistoryAccountWindowStats(ctx context.Context, tx *sql.Tx, history, or
 		s := w.HistoryScope
 		targets = append(targets, []any{w.RequestIndex, w.FromMS, w.ToMS, w.IncludeRawFirstSeen,
 			s.AuthFile, s.AuthIndex, s.Provider, s.HistoryKey, s.MinTimestampMS, s.MaxTimestampMS,
-			w.ExcludedAccountKeys, normal[w.RequestIndex]})
+			w.ExcludedAccountKeys, normal[w.RequestIndex], w.IncludeQuotaAttribution})
 	}
 	encoded, _ := json.Marshal(targets)
 	accountKey := usageidentity.SQLAccountKeyExpression("e")
@@ -1983,12 +1997,14 @@ func MergeHistoryAccountWindowStats(ctx context.Context, tx *sql.Tx, history, or
 	select value ->> '$[0]' as request_index, value ->> '$[1]' as from_ms, value ->> '$[2]' as to_ms,
 		value ->> '$[3]' as include_first_seen, value ->> '$[4]' as file, value ->> '$[5]' as idx,
 		value ->> '$[6]' as provider, value ->> '$[7]' as pair_key, value ->> '$[8]' as old_first_ms,
-		value ->> '$[9]' as old_last_ms, value -> '$[10]' as excluded, value -> '$[11]' as ordinary
+		value ->> '$[9]' as old_last_ms, value -> '$[10]' as excluded, value -> '$[11]' as ordinary,
+		value ->> '$[12]' as include_quota_attribution
 	from json_each(?)
 ), matched_events as (
 	select
 		t.request_index,
 		t.include_first_seen,
+		case when t.include_quota_attribution then `+QuotaPoolAttributionSQLExpr("e")+` else '' end as quota_pool_attribution,
 		e.timestamp_ms,
 		e.failed,
 		e.service_tier,
@@ -2042,6 +2058,7 @@ select
 	e.request_index,
 	e.analytics_model_value as model,
 	e.billing_model_value as billing_model,
+	e.quota_pool_attribution,
 	e.pricing_model_value,
 	e.context_threshold_tokens_value,
 	coalesce(e.service_tier, '') as service_tier,
@@ -2063,7 +2080,7 @@ select
 	min(case when e.include_first_seen then e.timestamp_ms else 0 end),
 	max(e.timestamp_ms)
 from banded e
-group by e.request_index, e.analytics_model_value, billing_model, e.pricing_model_value, e.context_threshold_tokens_value, coalesce(e.service_tier, '')
+group by e.request_index, e.analytics_model_value, billing_model, e.quota_pool_attribution, e.pricing_model_value, e.context_threshold_tokens_value, coalesce(e.service_tier, '')
 order by e.request_index, max(e.timestamp_ms) desc`,
 			usageidentity.SQLEffectiveRequestedModelExpression("e.model", "e.requested_model"),
 			usageidentity.SQLRequestAnalyticsModelExpression("e.model", "e.requested_model"),
@@ -2081,10 +2098,12 @@ order by e.request_index, max(e.timestamp_ms) desc`,
 		select value ->> '$[0]' as request_index, value ->> '$[1]' as from_ms, value ->> '$[2]' as to_ms,
 			value ->> '$[3]' as include_first_seen, value ->> '$[4]' as file, value ->> '$[5]' as idx,
 			value ->> '$[6]' as provider, value ->> '$[7]' as pair_key, value ->> '$[8]' as old_first_ms,
-			value ->> '$[9]' as old_last_ms, value -> '$[10]' as excluded, value -> '$[11]' as ordinary
+			value ->> '$[9]' as old_last_ms, value -> '$[10]' as excluded, value -> '$[11]' as ordinary,
+			value ->> '$[12]' as include_quota_attribution
 		from json_each(?)
 	), history_events as (
-		select t.request_index, e.id, max(t.include_first_seen) as include_first_seen
+		select t.request_index, e.id, max(t.include_first_seen) as include_first_seen,
+			max(t.include_quota_attribution) as include_quota_attribution
 		from history_targets t join usage_events e
 			on e.timestamp_ms >= t.from_ms and e.timestamp_ms < t.to_ms
 			and e.timestamp_ms >= t.old_first_ms and e.timestamp_ms <= t.old_last_ms
@@ -3305,11 +3324,27 @@ const headerSnapshotResultColumns = `
 // HeaderSnapshotKeySQL keeps exact filenames while coalescing equivalent index
 // and provider spellings. Rows without file evidence keep their existing key.
 func HeaderSnapshotKeySQL(prefix, fallbackProvider string) string {
+	return HeaderSnapshotKeyWithEventSQL(prefix, prefix, fallbackProvider)
+}
+
+// BaseHeaderSnapshotKeySQL returns the pool-agnostic credential header key used
+// by HeaderSnapshotKeySQL / HeaderSnapshotKeyWithEventSQL.
+func BaseHeaderSnapshotKeySQL(prefix, fallbackProvider string) string {
 	file := "coalesce(nullif(" + prefix + "auth_file_snapshot, ''), " + prefix + "source, '')"
 	index := "lower(trim(coalesce(" + prefix + "auth_index, '')))"
 	provider := NormalizedProviderCaseSQL("coalesce(nullif(trim(" + prefix + "auth_provider_snapshot), ''), " + fallbackProvider + ", '')")
-	return "case when " + file + " <> '' and (" + index + " <> '' or coalesce(" + prefix + "auth_file_snapshot, '') <> '')" +
-		" then json_array(" + file + ", " + index + ", " + provider + ") else " + usageprojection.SnapshotKeyExpression(prefix) + " end"
+	return "(case when " + file + " <> '' and (" + index + " <> '' or coalesce(" + prefix + "auth_file_snapshot, '') <> '')" +
+		" then json_array(" + file + ", " + index + ", " + provider + ") else " + usageprojection.BaseSnapshotKeyExpression(prefix) + " end)"
+}
+
+// HeaderSnapshotKeyWithEventSQL preserves per-credential header keys while
+// isolating Codex imagegen_premium headers into their own pool slot so a newer
+// text header never evicts an unexpired image observation.
+func HeaderSnapshotKeyWithEventSQL(prefix, eventPrefix, fallbackProvider string) string {
+	provider := NormalizedProviderCaseSQL("coalesce(nullif(trim(" + prefix + "auth_provider_snapshot), ''), " + fallbackProvider + ", '')")
+	poolExpr := "case when " + provider + " = 'codex' and " +
+		codexquota.CodexQuotaPoolAttrSQLFunc + `(coalesce(` + prefix + `response_metadata_json, ''), coalesce(` + eventPrefix + `raw_json, ''), coalesce(` + eventPrefix + `path, ''), coalesce(` + eventPrefix + `endpoint, '')) = 'imagegen_premium' then '|pool:imagegen' else '' end`
+	return BaseHeaderSnapshotKeySQL(prefix, fallbackProvider) + " || " + poolExpr
 }
 
 // LatestHeaderSnapshotsForScopes applies inclusive era bounds before picking
@@ -3329,8 +3364,11 @@ func (r *repository) LatestHeaderSnapshotsForScopes(ctx context.Context, fromMS 
 		fence := historyReadFenceSQL("t.file", "t.history_key", "t.old_first_ms", "t.until_ms")
 		snapshotMatch = `(case when t.history_key is not null then ` + exact + ` and ` + fence + ` else ` + compatible + ` end)`
 	}
-	match := ` and e.timestamp_ms >= t.from_ms and e.timestamp_ms <= t.until_ms
-		and ` + headerBearingSQL + ` order by e.timestamp_ms desc, e.id desc limit 1)`
+	isImagePoolExpr := `(` + NormalizedEventProviderSQL("e.") + ` = 'codex' and ` + QuotaPoolAttributionSQLExpr("e") + ` = 'imagegen_premium')`
+	matchDefault := ` and e.timestamp_ms >= t.from_ms and e.timestamp_ms <= t.until_ms
+		and ` + headerBearingSQL + ` and not ` + isImagePoolExpr + ` order by e.timestamp_ms desc, e.id desc limit 1)`
+	matchImage := ` and e.timestamp_ms >= t.from_ms and e.timestamp_ms <= t.until_ms
+		and ` + headerBearingSQL + ` and ` + isImagePoolExpr + ` order by e.timestamp_ms desc, e.id desc limit 1)`
 	rows, err := r.db.QueryContext(ctx, `with scope_targets as (
 		select key as scope_id, value ->> '$.file' as file, value ->> '$.index' as auth_index,
 			case when value ->> '$.history_key' is not null then value ->> '$.provider'
@@ -3341,18 +3379,29 @@ func (r *repository) LatestHeaderSnapshotsForScopes(ctx context.Context, fromMS 
 			coalesce(value ->> '$.max_ms', 9223372036854775807) as until_ms
 		from json_each(?)
 	), candidates as (
-		select t.scope_id, (select e.id from usage_events e
+		select t.scope_id, 0 as pool_slot, (select e.id from usage_events e
 			where e.auth_file_snapshot collate nocase = t.file and e.auth_file_snapshot collate binary = t.file
-			and `+snapshotMatch+match+` as id
+			and `+snapshotMatch+matchDefault+` as id
 		from scope_targets t
 		union all
-		select t.scope_id, (select e.id from usage_events e
+		select t.scope_id, 1 as pool_slot, (select e.id from usage_events e
+			where e.auth_file_snapshot collate nocase = t.file and e.auth_file_snapshot collate binary = t.file
+			and `+snapshotMatch+matchImage+` as id
+		from scope_targets t
+		union all
+		select t.scope_id, 0 as pool_slot, (select e.id from usage_events e
 			where e.source collate nocase = t.file and e.source = t.file
 			and t.history_key is null and t.legacy_source = 1
-			and coalesce(e.auth_file_snapshot, '') = '' and `+compatible+match+` as id
+			and coalesce(e.auth_file_snapshot, '') = '' and `+compatible+matchDefault+` as id
+		from scope_targets t
+		union all
+		select t.scope_id, 1 as pool_slot, (select e.id from usage_events e
+			where e.source collate nocase = t.file and e.source = t.file
+			and t.history_key is null and t.legacy_source = 1
+			and coalesce(e.auth_file_snapshot, '') = '' and `+compatible+matchImage+` as id
 		from scope_targets t
 	), ranked as (
-		select e.id, row_number() over (partition by c.scope_id order by e.timestamp_ms desc, e.id desc) as rn
+		select e.id, row_number() over (partition by c.scope_id, c.pool_slot order by e.timestamp_ms desc, e.id desc) as rn
 		from candidates c join usage_events e on e.id = c.id
 	)
 	select `+headerSnapshotColumns+` from usage_events

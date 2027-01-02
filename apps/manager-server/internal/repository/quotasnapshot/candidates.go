@@ -4,6 +4,9 @@ import (
 	"context"
 	"strconv"
 	"strings"
+
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/codexquota"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usageidentity"
 )
 
 // CandidateIndexName identifies the managed index used for bounded quota
@@ -73,7 +76,7 @@ func candidateExcludeStaleCodexHeaderSQL(alias string) string {
 	)`
 }
 
-const candidateHydrationColumns = `
+var candidateHydrationColumns = `
 		s.id, coalesce(s.observation_id, 0), coalesce(s.logical_window_id, 0),
 		coalesce(s.activation_id, 0), coalesce(s.cycle_id, 0),
 		s.account_key, s.provider, s.provider_window_id, s.window_kind, s.window_mode,
@@ -85,7 +88,52 @@ const candidateHydrationColumns = `
 		coalesce(s.quota_unit, ''), s.reset_credits_available,
 		coalesce(s.reset_credits_json, ''), coalesce(s.plan_type, ''),
 		coalesce(s.window_label, ''), coalesce(s.description, ''), s.created_at_ms,
-		coalesce(window.inventory_scope_key, '')`
+		coalesce(window.inventory_scope_key, ''),
+		case when s.provider = 'codex'
+			and s.provider_window_id = 'window-1d-0'
+			and ((s.model_scope_kind = 'family' and s.model_scope_key = 'codex_main') or s.model_scope_kind = 'all')
+			and s.source = 'response_header'
+			and coalesce(s.source_observation_id, '') <> ''
+		then (
+			select case
+				when count(*) = 1
+					and max(case
+						when ` + codexquota.QuotaPoolAttributionSQLExpr("e") + ` = 'imagegen_premium'
+							and (
+								s.used_percent is null
+								or not json_valid(e.response_metadata_json)
+								or json_extract(e.response_metadata_json, '$.quota.primary.used_percent') is null
+								or abs(s.used_percent - cast(json_extract(e.response_metadata_json, '$.quota.primary.used_percent') as real)) < 0.01
+							)
+							and (
+								s.cycle_end_ms is null
+								or not json_valid(e.response_metadata_json)
+								or coalesce(cast(json_extract(e.response_metadata_json, '$.quota.primary.reset_at_ms') as integer), 0) <= 0
+								or abs(s.cycle_end_ms - cast(json_extract(e.response_metadata_json, '$.quota.primary.reset_at_ms') as integer)) <= 65000
+							)
+						then 1 else 0
+					end) = 1
+				then 1 else 0
+			end
+			from usage_events e
+			where e.timestamp_ms = s.observed_at_ms
+			  and lower(trim(coalesce(nullif(e.auth_provider_snapshot, ''), e.provider, ''))) = 'codex'
+			  and ` + usageidentity.SQLAccountKeyExpression("e") + ` = s.account_key
+			  and (
+				e.event_hash = s.source_observation_id
+				or (
+					(
+						s.account_key like 'usage-account-history:` + usageidentity.FormatVersion + `:file-index:%'
+						or s.account_key like 'usage-account-history:` + usageidentity.FormatVersion + `:file:%'
+						or s.account_key like 'usage-account-history:` + usageidentity.FormatVersion + `:auth-index:%'
+					)
+					and s.source_observation_id = coalesce(
+						nullif(trim(e.request_id), ''),
+						case when json_valid(e.response_metadata_json) then json_extract(e.response_metadata_json, '$.trace.primary_trace_id') else '' end
+					)
+				)
+			  )
+		) else 0 end`
 
 const candidateAvailabilityOrderExpr = `case when coalesce(s.observation_id, 0) = 0 then 0 else case coalesce(window.availability, 'inactive') when 'active' then 0 when 'pending_absent' then 1 else 2 end end`
 

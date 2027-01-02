@@ -22,6 +22,8 @@ const (
 // snapshotLatestRequestByFileAndIndexSQL is the indexed Top-N path for a
 // credential with a non-empty auth_index. EXPLAIN tests pin this to the
 // composite latest-request auth-file index, including auth_index.
+const latestRequestCodexQuotaPoolSelectSQL = `case when lower(trim(coalesce(nullif(e.auth_provider_snapshot, ''), e.provider, ''))) = 'codex' then cpamp_codex_quota_pool_attr(coalesce(e.response_metadata_json, ''), coalesce(e.raw_json, ''), coalesce(e.path, ''), coalesce(e.endpoint, '')) else '' end`
+
 const snapshotLatestRequestByFileAndIndexSQL = `select
 	e.id,
 	e.timestamp_ms,
@@ -30,7 +32,8 @@ const snapshotLatestRequestByFileAndIndexSQL = `select
 	coalesce(e.fail_summary, ''),
 	coalesce(e.header_error_kind, ''),
 	coalesce(e.header_error_code, ''),
-	coalesce(e.header_trace_id, '')
+	coalesce(e.header_trace_id, ''),
+	` + latestRequestCodexQuotaPoolSelectSQL + `
 from usage_events e
 where e.auth_file_snapshot collate nocase = ?
 	and e.auth_index collate nocase = ?
@@ -48,7 +51,8 @@ const snapshotLatestRequestByFileAndEmptyIndexSQL = `select
 	coalesce(e.fail_summary, ''),
 	coalesce(e.header_error_kind, ''),
 	coalesce(e.header_error_code, ''),
-	coalesce(e.header_trace_id, '')
+	coalesce(e.header_trace_id, ''),
+	` + latestRequestCodexQuotaPoolSelectSQL + `
 from usage_events e
 where e.auth_file_snapshot collate nocase = ?
 	and e.auth_index collate nocase = ''
@@ -89,6 +93,7 @@ type LatestAccountRequest struct {
 	HeaderErrorKind string
 	HeaderErrorCode string
 	HeaderTraceID   string
+	QuotaPool       string
 }
 
 type AccountRecentBucketRow struct {
@@ -524,6 +529,7 @@ func (r *repository) recentAccountRequestsByPredicate(
 			&request.HeaderErrorKind,
 			&request.HeaderErrorCode,
 			&request.HeaderTraceID,
+			&request.QuotaPool,
 		); err != nil {
 			return nil, err
 		}
@@ -543,7 +549,8 @@ func latestRequestByPredicateSQL(predicate latestRequestPredicate) string {
 	coalesce(e.fail_summary, ''),
 	coalesce(e.header_error_kind, ''),
 	coalesce(e.header_error_code, ''),
-	coalesce(e.header_trace_id, '')
+	coalesce(e.header_trace_id, ''),
+	` + latestRequestCodexQuotaPoolSelectSQL + `
 from usage_events e
 where ` + predicate.sql + `
 order by e.timestamp_ms desc, e.id desc
@@ -891,6 +898,7 @@ func (r *repository) recentAccountRequestsScan(
 		coalesce(header_error_kind, ''),
 		coalesce(header_error_code, ''),
 		coalesce(header_trace_id, ''),
+		case when lower(trim(coalesce(nullif(auth_provider_snapshot, ''), provider, ''))) = 'codex' then cpamp_codex_quota_pool_attr(coalesce(response_metadata_json, ''), coalesce(raw_json, ''), coalesce(path, ''), coalesce(endpoint, '')) else '' end,
 		coalesce(auth_file_snapshot, ''),
 		coalesce(source, ''),
 		coalesce(auth_index, ''),
@@ -947,6 +955,7 @@ scanLoop:
 			&req.HeaderErrorKind,
 			&req.HeaderErrorCode,
 			&req.HeaderTraceID,
+			&req.QuotaPool,
 			&authFileSnapshot,
 			&source,
 			&authIndex,
@@ -1073,7 +1082,8 @@ func (r *repository) recentAccountRequestsBatch(ctx context.Context, targets []L
 		coalesce(e.fail_summary, '') as fail_summary,
 		coalesce(e.header_error_kind, '') as header_error_kind,
 		coalesce(e.header_error_code, '') as header_error_code,
-		coalesce(e.header_trace_id, '') as header_trace_id
+		coalesce(e.header_trace_id, '') as header_trace_id,
+		`+latestRequestCodexQuotaPoolSelectSQL+` as quota_pool
 	from credential_targets t
 	join usage_events e
 		on t.auth_file_snapshot <> ''
@@ -1089,7 +1099,8 @@ func (r *repository) recentAccountRequestsBatch(ctx context.Context, targets []L
 		coalesce(e.fail_summary, '') as fail_summary,
 		coalesce(e.header_error_kind, '') as header_error_kind,
 		coalesce(e.header_error_code, '') as header_error_code,
-		coalesce(e.header_trace_id, '') as header_trace_id
+		coalesce(e.header_trace_id, '') as header_trace_id,
+		`+latestRequestCodexQuotaPoolSelectSQL+` as quota_pool
 	from credential_targets t
 	join usage_events e
 		on t.auth_file_snapshot <> ''
@@ -1108,7 +1119,8 @@ func (r *repository) recentAccountRequestsBatch(ctx context.Context, targets []L
 		coalesce(e.fail_summary, '') as fail_summary,
 		coalesce(e.header_error_kind, '') as header_error_kind,
 		coalesce(e.header_error_code, '') as header_error_code,
-		coalesce(e.header_trace_id, '') as header_trace_id
+		coalesce(e.header_trace_id, '') as header_trace_id,
+		`+latestRequestCodexQuotaPoolSelectSQL+` as quota_pool
 	from credential_targets t
 	join usage_events e
 		on t.auth_file_snapshot = ''
@@ -1136,6 +1148,7 @@ func (r *repository) recentAccountRequestsBatch(ctx context.Context, targets []L
 		header_error_kind,
 		header_error_code,
 		header_trace_id,
+		quota_pool,
 		row_number() over (
 			partition by request_index
 			order by timestamp_ms desc, id desc
@@ -1151,7 +1164,8 @@ select
 	fail_summary,
 	header_error_kind,
 	header_error_code,
-	header_trace_id
+	header_trace_id,
+	quota_pool
 from ranked
 where row_number <= ?
 order by request_index, row_number`, encoded, limit)
@@ -1174,6 +1188,7 @@ order by request_index, row_number`, encoded, limit)
 			&request.HeaderErrorKind,
 			&request.HeaderErrorCode,
 			&request.HeaderTraceID,
+			&request.QuotaPool,
 		); err != nil {
 			return nil, err
 		}

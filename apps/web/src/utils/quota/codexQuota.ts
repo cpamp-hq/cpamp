@@ -22,11 +22,24 @@ const MAX_MONTH_SECONDS = 31 * 24 * 60 * 60;
 export const CODEX_QUOTA_BOUNDARY_JITTER_MS = 60_000;
 
 export const CODEX_MAIN_QUOTA_SCOPE_KEY = 'codex_main';
+export const CODEX_MAIN_ACTIVE_LIMIT = 'premium';
+export const CODEX_IMAGE_QUOTA_SCOPE_KEY = 'imagegen_premium';
+export const CODEX_IMAGE_INVENTORY_SCOPE_KEY = 'codex:imagegen';
+export const CODEX_MAIN_INVENTORY_SCOPE_KEY = 'codex:rate-limits';
 export const CODEX_SPARK_MODEL_ID = 'gpt-5.3-codex-spark';
 export const CODEX_CODE_REVIEW_SCOPE_KEY = 'code_review';
 export const CODEX_UNKNOWN_REQUEST_SCOPE_KEY = 'request_scope_unknown';
 
+const CODEX_IMAGE_PROVIDER_WINDOW_PREFIX = 'imagegen-premium';
 const CODEX_SPARK_PROVIDER_WINDOW_PREFIX = 'spark';
+const CODEX_ACTIVE_LIMIT_IDENTIFIER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_./-]{0,127}$/;
+const hasControlChar = (value: string): boolean => {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+};
 const CODEX_SPARK_QUOTA_IDENTIFIERS = new Set(['spark', 'codex_spark', 'gpt_5_3_codex_spark']);
 const CODEX_SPARK_PROVIDER_WINDOW_PREFIXES = [
   'gpt-5-3-codex-spark',
@@ -90,7 +103,17 @@ export type CodexUsageModelIdentity = {
   analyticsModel?: string | null;
   requestedModel?: string | null;
   resolvedModel?: string | null;
+  activeLimit?: string | null;
+  activeLimitConflict?: boolean | null;
 };
+
+export type CodexActiveLimitStatus =
+  | 'missing'
+  | 'premium'
+  | 'imagegen_premium'
+  | 'unknown'
+  | 'conflict'
+  | 'malformed';
 
 export type CodexQuotaWindowBuildOptions = {
   planType?: string | null;
@@ -176,6 +199,66 @@ const mainCodexQuotaScope = (): QuotaModelScope => ({
   key: CODEX_MAIN_QUOTA_SCOPE_KEY,
   complete: true,
 });
+
+const imageCodexQuotaScope = (): QuotaModelScope => ({
+  kind: 'family',
+  key: CODEX_IMAGE_QUOTA_SCOPE_KEY,
+  complete: true,
+});
+
+export const classifyCodexActiveLimit = (
+  activeLimit: string | null | undefined,
+  activeLimitConflict?: boolean | null
+): CodexActiveLimitStatus => {
+  if (activeLimitConflict === true) return 'conflict';
+  if (typeof activeLimit !== 'string') return 'missing';
+  if (hasControlChar(activeLimit)) return 'malformed';
+  const trimmed = activeLimit.trim();
+  if (!trimmed) return 'missing';
+  const lower = trimmed.toLowerCase();
+  if (lower === CODEX_IMAGE_QUOTA_SCOPE_KEY) return 'imagegen_premium';
+  if (lower === CODEX_MAIN_ACTIVE_LIMIT) return 'premium';
+  if (!CODEX_ACTIVE_LIMIT_IDENTIFIER_PATTERN.test(trimmed)) return 'malformed';
+  return 'unknown';
+};
+
+export const isCodexImageModel = (value: string | null | undefined): boolean => {
+  const normalized = normalizeCodexModelId(value);
+  return normalized === 'gpt-image' || normalized.startsWith('gpt-image-');
+};
+
+export const isCodexImageQuotaLimit = (value: string | null | undefined): boolean =>
+  classifyCodexActiveLimit(value, false) === 'imagegen_premium';
+
+export const isCodexMainQuotaLimit = (value: string | null | undefined): boolean =>
+  classifyCodexActiveLimit(value, false) === 'premium';
+
+export const isCodexImageQuotaModelScope = (scope: QuotaModelScope | null | undefined): boolean =>
+  scope?.kind === 'family' &&
+  isCodexImageQuotaLimit(scope.key) &&
+  scope.complete !== false;
+
+const isCodexImageProviderWindowId = (value: string): boolean => {
+  const id = canonicalizeCodexProviderWindowId(value);
+  return (
+    id === CODEX_IMAGE_PROVIDER_WINDOW_PREFIX ||
+    id.startsWith(`${CODEX_IMAGE_PROVIDER_WINDOW_PREFIX}-`)
+  );
+};
+
+export const isCodexImageQuotaWindow = (window: {
+  id?: string;
+  key?: string;
+  providerWindowId?: string;
+  modelScope?: QuotaModelScope;
+}): boolean => {
+  if (isCodexImageQuotaModelScope(window.modelScope)) return true;
+  if (window.modelScope && window.modelScope.kind !== 'all') return false;
+  const providerWindowId = canonicalizeCodexProviderWindowId(
+    window.providerWindowId ?? window.id ?? window.key ?? ''
+  );
+  return isCodexImageProviderWindowId(providerWindowId);
+};
 
 const sparkCodexQuotaScope = (): QuotaModelScope => ({
   kind: 'models',
@@ -548,6 +631,13 @@ export const resolveCodexAdditionalQuotaScope = (
   const anonymousIdentity = anonymousCodexAdditionalIdentity(limitItem);
   const key =
     featureKey || nameKey || normalizeFeatureKey(anonymousIdentity) || 'additional_unknown';
+  if (isCodexImageQuotaLimit(key)) {
+    return {
+      modelScope: imageCodexQuotaScope(),
+      providerWindowIdPrefix: CODEX_IMAGE_PROVIDER_WINDOW_PREFIX,
+      labelName: limitName ?? meteredFeature ?? CODEX_IMAGE_QUOTA_SCOPE_KEY,
+    };
+  }
   const conflictingKnownName = Boolean(featureKey && CODEX_SPARK_QUOTA_IDENTIFIERS.has(nameKey));
   return {
     modelScope: incompleteCodexFeatureScope(key),
@@ -564,6 +654,28 @@ export const resolveCodexAdditionalQuotaScope = (
 export const resolveCodexUsageQuotaScope = (
   identity: CodexUsageModelIdentity
 ): CodexQuotaScopeResolution => {
+  const activeLimitStatus = classifyCodexActiveLimit(
+    identity.activeLimit,
+    identity.activeLimitConflict
+  );
+  if (activeLimitStatus === 'conflict' || activeLimitStatus === 'malformed') {
+    return {
+      modelScope: incompleteCodexFeatureScope(CODEX_UNKNOWN_REQUEST_SCOPE_KEY),
+      providerWindowIdPrefix: 'request-scope-unknown',
+      labelName: CODEX_UNKNOWN_REQUEST_SCOPE_KEY,
+    };
+  }
+  if (activeLimitStatus === 'imagegen_premium') {
+    return {
+      modelScope: imageCodexQuotaScope(),
+      providerWindowIdPrefix: CODEX_IMAGE_PROVIDER_WINDOW_PREFIX,
+      labelName: CODEX_IMAGE_QUOTA_SCOPE_KEY,
+    };
+  }
+  if (activeLimitStatus === 'premium') {
+    return { modelScope: mainCodexQuotaScope(), providerWindowIdPrefix: '' };
+  }
+
   const resolvedModel = normalizeCodexModelId(identity.resolvedModel);
   const effectiveModel =
     resolvedModel ||
@@ -578,7 +690,25 @@ export const resolveCodexUsageQuotaScope = (
       labelName: CODEX_SPARK_MODEL_ID,
     };
   }
-  if (!effectiveModel) {
+  if (activeLimitStatus === 'unknown') {
+    const rawLimit = identity.activeLimit?.trim() ?? '';
+    const featureKey = normalizeFeatureKey(rawLimit) || CODEX_UNKNOWN_REQUEST_SCOPE_KEY;
+    const prefix = normalizeWindowId(rawLimit) || 'request-scope-unknown';
+    if (featureKey === CODEX_CODE_REVIEW_SCOPE_KEY) {
+      return {
+        modelScope: incompleteCodexFeatureScope(CODEX_CODE_REVIEW_SCOPE_KEY),
+        providerWindowIdPrefix: 'code-review',
+        labelName: rawLimit,
+      };
+    }
+    return {
+      modelScope: incompleteCodexFeatureScope(featureKey),
+      providerWindowIdPrefix: prefix,
+      labelName: rawLimit || CODEX_UNKNOWN_REQUEST_SCOPE_KEY,
+    };
+  }
+  const isImageShapedModel = isCodexImageModel(effectiveModel);
+  if (!effectiveModel || isImageShapedModel) {
     return {
       modelScope: incompleteCodexFeatureScope(CODEX_UNKNOWN_REQUEST_SCOPE_KEY),
       providerWindowIdPrefix: 'request-scope-unknown',
@@ -601,6 +731,9 @@ export const inferCodexQuotaScopeFromProviderWindowId = (
   if (id === 'code-review' || id.startsWith('code-review-')) {
     return incompleteCodexFeatureScope(CODEX_CODE_REVIEW_SCOPE_KEY);
   }
+  if (isCodexImageProviderWindowId(id)) {
+    return imageCodexQuotaScope();
+  }
   const familyMatch = id.match(/^(.*)-(?:five-hour|weekly|monthly)-(\d+)$/);
   const genericMatch = id.match(/^(.*)-window-/);
   return incompleteCodexFeatureScope(familyMatch?.[1] ?? genericMatch?.[1] ?? id);
@@ -611,6 +744,7 @@ export const isCodexKnownScopedProviderWindowId = (providerWindowId: string): bo
   const id = canonicalizeCodexProviderWindowId(raw);
   return (
     isCodexSparkProviderWindowId(raw) ||
+    isCodexImageProviderWindowId(id) ||
     id === 'code-review' ||
     id.startsWith('code-review-') ||
     CODEX_SPARK_LEGACY_PROVIDER_WINDOW_PREFIXES.some(
@@ -651,6 +785,7 @@ const pickClassifiedWindows = (
   monthlyWindow: CodexUsageWindow | null;
   longWindow: CodexUsageWindow | null;
   windows: CodexUsageWindow[];
+  windowSlots: Array<{ window: CodexUsageWindow; slotIndex: number }>;
 } => {
   const allowOrderFallback = options?.allowOrderFallback ?? true;
   const teamPlan = options?.teamPlan ?? false;
@@ -663,10 +798,13 @@ const pickClassifiedWindows = (
   let monthlyWindow: CodexUsageWindow | null = null;
   let genericLongWindow: CodexUsageWindow | null = null;
   const windows: CodexUsageWindow[] = [];
+  const windowSlots: Array<{ window: CodexUsageWindow; slotIndex: number }> = [];
 
-  for (const window of rawWindows) {
+  for (let slotIndex = 0; slotIndex < rawWindows.length; slotIndex += 1) {
+    const window = rawWindows[slotIndex];
     if (!window) continue;
     windows.push(window);
+    windowSlots.push({ window, slotIndex });
     const seconds = getWindowSeconds(window);
     if (seconds === FIVE_HOUR_SECONDS && !fiveHourWindow) {
       fiveHourWindow = window;
@@ -705,6 +843,7 @@ const pickClassifiedWindows = (
     monthlyWindow,
     longWindow: weeklyWindow ?? monthlyWindow ?? genericLongWindow,
     windows,
+    windowSlots,
   };
 };
 
@@ -758,16 +897,21 @@ const addCodexWindowInfo = (
   const aliases = Array.from(
     new Set([...(providerWindowAliases ?? []), ...codexMainProviderWindowAliases(id, modelScope)])
   ).sort();
+  const limitWindowSeconds = getWindowSeconds(window);
+  const resolvedLabelKey =
+    isCodexImageQuotaModelScope(modelScope) && limitWindowSeconds === 86_400
+      ? 'codex_quota.image_daily_window'
+      : labelKey;
 
   windows.push({
     id,
-    labelKey,
+    labelKey: resolvedLabelKey,
     labelParams,
     usedPercent,
     resetLabel,
     resetAtMs: reset.resetAtMs,
     resetAccuracy: reset.resetAccuracy,
-    limitWindowSeconds: getWindowSeconds(window),
+    limitWindowSeconds,
     modelScope,
     ...(aliases.length ? { providerWindowAliases: aliases } : {}),
   });
@@ -851,19 +995,19 @@ const addCodexRateLimitWindows = (
   );
   if (classified.monthlyWindow) added.add(classified.monthlyWindow);
 
-  classified.windows.forEach((window, index) => {
+  classified.windowSlots.forEach(({ window, slotIndex }) => {
     if (added.has(window)) return;
     const seconds = getWindowSeconds(window);
     const duration = formatWindowDuration(seconds);
     const genericIdPrefix = normalizeWindowId(options?.genericIdPrefix ?? '');
     addCodexWindowInfo(
       windows,
-      `${genericIdPrefix ? `${genericIdPrefix}-` : ''}window-${duration}-${index}`,
+      `${genericIdPrefix ? `${genericIdPrefix}-` : ''}window-${duration}-${slotIndex}`,
       genericLabelKey,
       { ...genericLabelParams, duration },
       options?.modelScope ?? incompleteCodexFeatureScope('scope_unknown'),
       aliasesForWindow(
-        `${genericIdPrefix ? `${genericIdPrefix}-` : ''}window-${duration}-${index}`
+        `${genericIdPrefix ? `${genericIdPrefix}-` : ''}window-${duration}-${slotIndex}`
       ),
       window,
       limitReached,

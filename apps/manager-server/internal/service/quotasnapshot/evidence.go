@@ -129,16 +129,44 @@ func (s *Service) WriteCodexInspectionResult(ctx context.Context, result model.C
 		return nil
 	}
 	applyCodexWindowRelationships(windows)
-	return s.writeEvidenceEntries(ctx, []WriteEntry{{
-		Provider: "codex",
-		Account:  account,
-		Observation: &ObservationInput{
-			Source: "inspection", SourceObservationID: inspectionObservationID(result),
-			ObservedAtMS: observedAtMS, InventoryScopeKey: "codex:rate-limits",
-			InventoryMode: inventoryMode,
-		},
-		Windows: windows,
-	}})
+	mainWindows := make([]WindowInput, 0, len(windows))
+	imageWindows := make([]WindowInput, 0, 1)
+	for _, w := range windows {
+		if codexquota.IsImageScope(w.ModelScopeKind, w.ModelScopeKey) {
+			imageWindows = append(imageWindows, w)
+			continue
+		}
+		mainWindows = append(mainWindows, w)
+	}
+	entries := make([]WriteEntry, 0, 2)
+	if len(mainWindows) > 0 || inventoryMode == "complete" {
+		entries = append(entries, WriteEntry{
+			Provider: "codex",
+			Account:  account,
+			Observation: &ObservationInput{
+				Source: "inspection", SourceObservationID: inspectionObservationID(result),
+				ObservedAtMS: observedAtMS, InventoryScopeKey: codexquota.MainInventoryScopeKey,
+				InventoryMode: inventoryMode,
+			},
+			Windows: mainWindows,
+		})
+	}
+	if len(imageWindows) > 0 {
+		entries = append(entries, WriteEntry{
+			Provider: "codex",
+			Account:  account,
+			Observation: &ObservationInput{
+				Source: "inspection", SourceObservationID: inspectionObservationID(result),
+				ObservedAtMS: observedAtMS, InventoryScopeKey: codexquota.ImageInventoryScopeKey,
+				InventoryMode: "partial",
+			},
+			Windows: imageWindows,
+		})
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+	return s.writeEvidenceEntries(ctx, entries)
 }
 
 func codexInspectionInventoryComplete(result model.CodexInspectionResult) bool {
@@ -208,12 +236,20 @@ func quotaSnapshotEntryFromUsageEvent(event usage.Event) (WriteEntry, bool) {
 			return WriteEntry{}, false
 		}
 		quota := event.ResponseMetadata.Quota
-		quotaScope := codexquota.ResolveUsageScope(
+		activeLimit, activeLimitConflict := usage.ResolveCodexEventActiveLimit(event)
+		quotaScope, inventoryScope, ok := codexquota.ResolveUsageScopeWithActiveLimit(
+			activeLimit,
+			activeLimitConflict,
+			event.Path,
+			event.Endpoint,
 			event.Model,
 			event.AnalyticsModel,
 			event.RequestedModel,
 			event.ResolvedModel,
 		)
+		if !ok {
+			return WriteEntry{}, false
+		}
 		windows := make([]WindowInput, 0, 2)
 		for index, item := range []*usage.HeaderQuotaWindow{quota.Primary, quota.Secondary} {
 			if window, ok := codexHeaderWindowInput(item, index, event.TimestampMS, quota.PlanType, observationID, quotaScope); ok {
@@ -228,7 +264,7 @@ func quotaSnapshotEntryFromUsageEvent(event usage.Event) (WriteEntry, bool) {
 			Provider: provider, Account: account,
 			Observation: &ObservationInput{
 				Source: "response_header", SourceObservationID: observationID,
-				ObservedAtMS: event.TimestampMS, InventoryScopeKey: "codex:rate-limits",
+				ObservedAtMS: event.TimestampMS, InventoryScopeKey: inventoryScope,
 				InventoryMode: "partial",
 			},
 			Windows: windows,

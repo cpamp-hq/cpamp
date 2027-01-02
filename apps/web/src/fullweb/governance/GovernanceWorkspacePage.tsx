@@ -1,70 +1,70 @@
-// Gateway governance workspace mounted at the retained `/policies` route.
-// Loads the governance capability once, then gates the three panels on the
-// installation mode: External installs get an explanatory canvas with zero
-// write requests, incomplete installs wait for setup, a disabled gateway shows
-// read-only status, and an enabled gateway gets the full tabbed console.
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { PageControlBar } from '@/components/common/PageControlBar';
-import { DrawerStatusPill } from '@/components/common/WorkspaceDrawer';
+import { DrawerNotice } from '@/components/common/WorkspaceDrawer';
 import { Button } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/EmptyState';
-import { LoadingSpinner } from '@/components/ui/LoadingSpinner';
-import { Modal } from '@/components/ui/Modal';
-import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/SegmentedTabs';
-import { IconRefreshCw } from '@/components/ui/icons';
-import { useNotificationStore } from '@/stores/useNotificationStore';
-import { useHeaderRefresh } from '../../hooks/useHeaderRefresh';
-import { governanceText as g } from '../../i18n/governanceWorkspace';
+import { SegmentedTabs } from '@/components/ui/SegmentedTabs';
+import { Skeleton } from '@/components/ui/Skeleton';
+import { IconInfo, IconPlus, IconRefreshCw, IconTriangleAlert } from '@/components/ui/icons';
+import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
+import { governanceText } from '@/i18n/governanceWorkspace';
+import { useNotificationStore } from '@/stores';
 import { useFullWebLanguage } from '../useFullWebLanguage';
+import type { Key } from '../freshKeyMetadata';
+import type { FullWebCredential, PublicApiClient } from '../publicApi';
 import {
   createGovernanceApi,
   deriveGovernanceCapability,
   formatGovernanceError,
-  type GovernanceApi,
-  type GovernanceCapabilityState,
+  type GlobalConfigView,
+  type GovernanceStatusView,
+  type PolicyView,
+  type PoolView,
+  type UsageWatermarkView,
 } from '../governanceApi';
-import { PublicApiError, type PublicApiClient } from '../publicApi';
-import { GlobalGovernancePanel } from './GlobalGovernancePanel';
-import { GovernancePoliciesPanel } from './GovernancePoliciesPanel';
-import { SharedQuotaPoolsPanel } from './SharedQuotaPoolsPanel';
+import { PoliciesTab } from './PoliciesTab';
+import { PolicyDetailDrawer, type PolicyDetailTab } from './PolicyDetailDrawer';
+import { PolicyEditorDrawer, type PolicyEditorMode } from './PolicyEditorDrawer';
+import { PoolsTab } from './PoolsTab';
+import { PoolDetailDrawer, PoolEditorDrawer, type PoolDetailTab, type PoolEditorMode } from './PoolDrawers';
+import { GlobalProtectionTab } from './GlobalProtectionTab';
 import styles from './governance.module.scss';
+
+export type GovernanceWorkspaceTab = 'policies' | 'pools' | 'global';
 
 export interface GovernanceWorkspacePageProps {
   client: PublicApiClient;
-  credential: string;
-  /** Retires the admin session when any governance call answers 401/403. */
-  onUnauthorized?: () => void;
-  /** Whether `/policies` is the currently active retained route (wires useHeaderRefresh). */
+  credential: FullWebCredential | string;
+  onUnauthorized: () => void;
   visible?: boolean;
-  /** Shell-level reload token (incremented by shell refresh). */
   reloadToken?: number;
-  /** Bubbles Global config unsaved dirty state up to shell navigation guard. */
   onDirtyChange?: (dirty: boolean) => void;
 }
 
-type WorkspaceTab = 'policies' | 'pools' | 'global';
+function parseTabParam(search: string): GovernanceWorkspaceTab | null {
+  const params = new URLSearchParams(search);
+  const raw = params.get('tab');
+  if (raw === 'policies' || raw === 'pools' || raw === 'global') return raw;
+  if (params.get('pool')) return 'pools';
+  if (params.get('policy')) return 'policies';
+  return null;
+}
 
-function parseWorkspaceSearch(params: URLSearchParams): {
-  hasExplicit: boolean;
-  tab: WorkspaceTab;
-  policyId: string | null;
-  poolId: string | null;
-} {
-  const tabParamRaw = params.get('tab');
-  const policyId = params.get('policy');
-  const poolId = params.get('pool');
-  const validTabParam =
-    tabParamRaw === 'pools' || tabParamRaw === 'global' || tabParamRaw === 'policies'
-      ? tabParamRaw
-      : null;
-  const hasExplicit = Boolean(policyId || poolId || validTabParam);
-  const tab: WorkspaceTab = policyId
-    ? 'policies'
-    : poolId
-      ? 'pools'
-      : (validTabParam ?? 'policies');
-  return { hasExplicit, tab, policyId, poolId };
+function formatWatermarkNotice(watermark: UsageWatermarkView | undefined, lang: string): string | null {
+  if (!watermark || watermark.state === 'current') return null;
+  switch (watermark.state) {
+    case 'lagging':
+      return governanceText(lang, 'watermarkLagging');
+    case 'warming':
+      return governanceText(lang, 'watermarkWarming');
+    case 'disconnected':
+      return governanceText(lang, 'watermarkDisconnected');
+    case 'gap':
+      return governanceText(lang, 'watermarkGap');
+    default:
+      return governanceText(lang, 'watermarkUnknown');
+  }
 }
 
 export function GovernanceWorkspacePage({
@@ -76,574 +76,948 @@ export function GovernanceWorkspacePage({
   onDirtyChange,
 }: GovernanceWorkspacePageProps) {
   const lang = useFullWebLanguage();
+  const location = useLocation();
   const navigate = useNavigate();
-  const [searchParams, setSearchParams] = useSearchParams();
+  const showConfirmation = useNotificationStore((s) => s.showConfirmation);
+  const showNotification = useNotificationStore((s) => s.showNotification);
 
-  const onUnauthorizedRef = useRef(onUnauthorized);
-  useEffect(() => {
-    onUnauthorizedRef.current = onUnauthorized;
-  }, [onUnauthorized]);
-
-  const mountedRef = useRef(true);
-  const scopeGenRef = useRef(0);
-
-  const guardedClient = useMemo<PublicApiClient>(() => {
-    // Bind scope generation to both client and credential so credential-only swaps retire old guards.
-    void credential;
-    const scopeGen = ++scopeGenRef.current;
-    const guard = <T,>(promise: Promise<T>): Promise<T> =>
-      promise.catch((err: unknown) => {
-        if (
-          err instanceof PublicApiError &&
-          err.kind === 'authentication' &&
-          mountedRef.current &&
-          scopeGenRef.current === scopeGen
-        ) {
-          onUnauthorizedRef.current?.();
-        }
-        throw err;
-      });
-    return {
-      get: (resource, auth) => guard(client.get(resource, auth)),
-      post: (resource, body, auth) => guard(client.post(resource, body, auth)),
-      put: (resource, body, auth) => guard(client.put(resource, body, auth)),
-      ...(client.delete
-        ? { delete: (resource, options) => guard(client.delete!(resource, options)) }
-        : {}),
-      ...(client.uploadArtifact
-        ? { uploadArtifact: (body, auth) => guard(client.uploadArtifact!(body, auth)) }
-        : {}),
-    };
-    // onUnauthorizedRef is synced in an effect; the guard is bound to a
-    // monotonic scope generation so even A -> B -> A swaps ignore stale auth errors.
-  }, [client, credential]);
-  const api = useMemo<GovernanceApi>(
-    () => createGovernanceApi(guardedClient, { kind: 'admin', value: credential }),
-    [guardedClient, credential]
+  const resolvedCredential = useMemo<FullWebCredential>(
+    () => (typeof credential === 'string' ? { kind: 'admin', value: credential } : credential),
+    [credential]
   );
-  const activeApiRef = useRef<GovernanceApi>(api);
-  activeApiRef.current = api;
+  const api = useMemo(
+    () => createGovernanceApi(client, resolvedCredential),
+    [client, resolvedCredential]
+  );
 
-  const [capability, setCapability] = useState<GovernanceCapabilityState>({ kind: 'loading' });
-  const [statusRefreshError, setStatusRefreshError] = useState<unknown>(null);
-  const [refreshing, setRefreshing] = useState(false);
-  const [refreshTrigger, setRefreshTrigger] = useState(0);
-  const requestSeq = useRef(0);
-  const capabilityRef = useRef<GovernanceCapabilityState>(capability);
-  capabilityRef.current = capability;
-  const langRef = useRef(lang);
-  langRef.current = lang;
+  const [activeTab, setActiveTab] = useState<GovernanceWorkspaceTab>(
+    () => parseTabParam(location.search) ?? 'policies'
+  );
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
+  // Capability & status (keep last-known-good status mounted on transient refresh errors)
+  const [status, setStatus] = useState<GovernanceStatusView | null>(null);
+  const [statusError, setStatusError] = useState<unknown>(null);
+  const [statusRefreshError, setStatusRefreshError] = useState<string | null>(null);
+  const [statusLoading, setStatusLoading] = useState(false);
 
-  const loadStatus = useCallback(
-    async (options?: { silent?: boolean }) => {
-      const targetApi = api;
-      if (!mountedRef.current || activeApiRef.current !== targetApi) return;
-      const seq = ++requestSeq.current;
-      if (!options?.silent) {
-        setCapability({ kind: 'loading' });
-        setStatusRefreshError(null);
-      }
-      setRefreshing(true);
-      try {
-        const status = await targetApi.getStatus();
-        if (
-          !mountedRef.current ||
-          activeApiRef.current !== targetApi ||
-          requestSeq.current !== seq
-        ) {
-          return;
-        }
-        setStatusRefreshError(null);
-        setCapability(deriveGovernanceCapability(status));
-      } catch (err) {
-        if (
-          !mountedRef.current ||
-          activeApiRef.current !== targetApi ||
-          requestSeq.current !== seq
-        ) {
-          return;
-        }
-        const derived = deriveGovernanceCapability(null, err);
-        const currentKind = capabilityRef.current.kind;
-        const isLoadedWorkspace =
-          currentKind === 'embedded_enabled' || currentKind === 'embedded_disabled';
-        const isAuthFailure =
-          err instanceof PublicApiError && err.kind === 'authentication';
-        if (
-          options?.silent &&
-          isLoadedWorkspace &&
-          derived.kind === 'error' &&
-          !isAuthFailure
-        ) {
-          // Preserve the loaded workspace and any unsaved form state during
-          // transient status revalidation failures; surface non-blocking feedback.
-          setStatusRefreshError(err);
-          const activeLang = langRef.current;
-          useNotificationStore
-            .getState()
-            .showNotification(
-              g(activeLang, 'uxStatusRefreshStaleToast', {
-                detail: formatGovernanceError(err, activeLang),
-              }),
-              'warning'
-            );
-          return;
-        }
-        setStatusRefreshError(null);
-        setCapability(derived);
-      } finally {
-        if (
-          mountedRef.current &&
-          activeApiRef.current === targetApi &&
-          requestSeq.current === seq
-        ) {
-          setRefreshing(false);
-        }
-      }
+  // Per-tab atomic snapshots (keep last-known-good visible on refresh!)
+  const [policies, setPolicies] = useState<PolicyView[] | null>(null);
+  const [policiesLoading, setPoliciesLoading] = useState(false);
+  const [policiesError, setPoliciesError] = useState<string | null>(null);
+
+  const [pools, setPools] = useState<PoolView[] | null>(null);
+  const [poolsLoading, setPoolsLoading] = useState(false);
+  const [poolsError, setPoolsError] = useState<string | null>(null);
+
+  const [globalConfig, setGlobalConfig] = useState<GlobalConfigView | null>(null);
+  const [globalLoading, setGlobalLoading] = useState(false);
+  const [globalError, setGlobalError] = useState<string | null>(null);
+
+  // Available keys for Pool Member picker (loaded lazily when Pools tab is opened)
+  const [availableKeys, setAvailableKeys] = useState<Key[] | null>(null);
+  const [keysLoading, setKeysLoading] = useState(false);
+  const [keysError, setKeysError] = useState<string | null>(null);
+
+  // Drawers & mutation states
+  const [mutatingId, setMutatingId] = useState<string | null>(null);
+  const [inspectedPolicyId, setInspectedPolicyId] = useState<string | null>(null);
+  const [inspectedPolicyTab, setInspectedPolicyTab] = useState<PolicyDetailTab>('overview');
+  const [policyEditor, setPolicyEditor] = useState<PolicyEditorMode | null>(null);
+
+  const [inspectedPoolId, setInspectedPoolId] = useState<string | null>(null);
+  const [inspectedPoolTab, setInspectedPoolTab] = useState<PoolDetailTab>('members');
+  const [poolEditor, setPoolEditor] = useState<PoolEditorMode | null>(null);
+
+  // Dirty tracking across editors + global config
+  const dirtyFlagsRef = useRef({ policyEditor: false, poolEditor: false, global: false });
+  const syncDirty = useCallback(
+    (part: 'policyEditor' | 'poolEditor' | 'global', dirty: boolean) => {
+      if (dirtyFlagsRef.current[part] === dirty) return;
+      dirtyFlagsRef.current[part] = dirty;
+      onDirtyChange?.(
+        dirtyFlagsRef.current.policyEditor ||
+          dirtyFlagsRef.current.poolEditor ||
+          dirtyFlagsRef.current.global
+      );
     },
-    [api]
+    [onDirtyChange]
   );
 
+  // Monotonic request sequence counters per domain to discard stale/out-of-order responses
+  const statusSeqRef = useRef(0);
+  const policiesSeqRef = useRef(0);
+  const poolsSeqRef = useRef(0);
+  const globalSeqRef = useRef(0);
+  const keysSeqRef = useRef(0);
+  const scopeEpochRef = useRef(0);
+  const statusRef = useRef<GovernanceStatusView | null>(null);
+  statusRef.current = status;
+
+  // Reset snapshots when client/credential scope changes
   useEffect(() => {
-    const targetApi = api;
-    const seq = ++requestSeq.current;
-    setRefreshing(false);
+    scopeEpochRef.current += 1;
+    statusSeqRef.current += 1;
+    policiesSeqRef.current += 1;
+    poolsSeqRef.current += 1;
+    globalSeqRef.current += 1;
+    keysSeqRef.current += 1;
+    setStatus(null);
+    setStatusError(null);
     setStatusRefreshError(null);
-    setCapability({ kind: 'loading' });
-    void targetApi
-      .getStatus()
-      .then((next) => {
-        if (
-          !mountedRef.current ||
-          activeApiRef.current !== targetApi ||
-          requestSeq.current !== seq
-        ) {
-          return;
-        }
-        setStatusRefreshError(null);
-        setCapability(deriveGovernanceCapability(next));
-      })
-      .catch((err) => {
-        if (
-          !mountedRef.current ||
-          activeApiRef.current !== targetApi ||
-          requestSeq.current !== seq
-        ) {
-          return;
-        }
-        setStatusRefreshError(null);
-        setCapability(deriveGovernanceCapability(null, err));
-      });
+    setPolicies(null);
+    setPoliciesError(null);
+    setPools(null);
+    setPoolsError(null);
+    setGlobalConfig(null);
+    setGlobalError(null);
+    setAvailableKeys(null);
+    setKeysError(null);
+    setInspectedPolicyId(null);
+    setPolicyEditor(null);
+    setInspectedPoolId(null);
+    setPoolEditor(null);
   }, [api]);
 
-  // Deep-link parsing: ?tab=..., ?policy=<id>, ?pool=<id>. While hidden,
-  // freeze local tab/deep-link state so foreign routes' search params are
-  // ignored and never mutated.
-  const searchKey = searchParams.toString();
-  const visibleRef = useRef(visible);
-  visibleRef.current = visible;
-  const searchParamsRef = useRef(searchParams);
-  searchParamsRef.current = searchParams;
-  const prevVisibleRef = useRef(visible);
-  const lastVisibleSearchRef = useRef<string | null>(visible ? searchKey : null);
-
-  const [tab, setTab] = useState<WorkspaceTab>(() =>
-    visible ? parseWorkspaceSearch(searchParams).tab : 'policies'
-  );
-  const [initialPolicyId, setInitialPolicyId] = useState<string | null>(() =>
-    visible ? parseWorkspaceSearch(searchParams).policyId : null
-  );
-  const [initialPoolId, setInitialPoolId] = useState<string | null>(() =>
-    visible ? parseWorkspaceSearch(searchParams).poolId : null
-  );
-  const [globalDirty, setGlobalDirty] = useState(false);
-  const [pendingAction, setPendingAction] = useState<
-    { kind: 'tab'; tab: WorkspaceTab } | { kind: 'refresh' } | null
-  >(null);
-
+  // Honor URL query deep-links without opening two drawers or silently dropping dirty Global drafts.
   useEffect(() => {
-    const wasVisible = prevVisibleRef.current;
-    prevVisibleRef.current = visible;
-    if (!visible) {
-      setPendingAction(null);
-      return;
-    }
-
-    const parsed = parseWorkspaceSearch(searchParamsRef.current);
-    if (!wasVisible) {
-      // Returning to `/policies`: only override the preserved tab when the URL
-      // explicitly specifies ?tab=, ?policy=, or ?pool=.
-      lastVisibleSearchRef.current = searchKey;
-      if (parsed.hasExplicit) {
-        setTab(parsed.tab);
-        setInitialPolicyId(parsed.policyId);
-        setInitialPoolId(parsed.poolId);
-      }
-      return;
-    }
-
-    if (lastVisibleSearchRef.current === searchKey) return;
-    lastVisibleSearchRef.current = searchKey;
-    setTab(parsed.tab);
-    setInitialPolicyId(parsed.policyId);
-    setInitialPoolId(parsed.poolId);
-  }, [visible, searchKey]);
-
-  const applyTabChange = useCallback(
-    (next: WorkspaceTab) => {
-      setTab(next);
-      setInitialPolicyId(null);
-      setInitialPoolId(null);
-      const params = new URLSearchParams(searchParamsRef.current);
-      params.delete('policy');
-      params.delete('pool');
-      if (next === 'policies') {
-        params.delete('tab');
+    if (!visible) return;
+    const requestedTab = parseTabParam(location.search);
+    if (requestedTab && requestedTab !== activeTab) {
+      if (activeTab === 'global' && dirtyFlagsRef.current.global) {
+        showConfirmation({
+          title: governanceText(lang, 'discardTabSwitchTitle'),
+          message: governanceText(lang, 'discardTabSwitchMsg'),
+          confirmText: governanceText(lang, 'discardChangesConfirm'),
+          cancelText: governanceText(lang, 'keepEditing'),
+          variant: 'danger',
+          onConfirm: () => {
+            syncDirty('global', false);
+            setActiveTab(requestedTab);
+          },
+          onCancel: () => {
+            navigate(`${location.pathname}?tab=global`, { replace: true });
+          },
+        });
       } else {
-        params.set('tab', next);
+        setActiveTab(requestedTab);
       }
-      lastVisibleSearchRef.current = params.toString();
-      setSearchParams(params, { replace: true });
-    },
-    [setSearchParams]
-  );
-
-  const handleTabChange = useCallback(
-    (next: WorkspaceTab) => {
-      if (tab === 'global' && globalDirty && next !== 'global') {
-        setPendingAction({ kind: 'tab', tab: next });
-        return;
+    }
+    const params = new URLSearchParams(location.search);
+    const policyParam = params.get('policy');
+    const poolParam = params.get('pool');
+    if (policyParam) {
+      const openPolicyDeepLink = () => {
+        setInspectedPoolId(null);
+        setPoolEditor(null);
+        setInspectedPolicyId(policyParam);
+        setInspectedPolicyTab('overview');
+      };
+      if (dirtyFlagsRef.current.poolEditor || dirtyFlagsRef.current.policyEditor) {
+        showConfirmation({
+          title: governanceText(lang, 'discardChangesTitle'),
+          message: governanceText(lang, 'discardChangesMsg'),
+          confirmText: governanceText(lang, 'discardChangesConfirm'),
+          cancelText: governanceText(lang, 'keepEditing'),
+          variant: 'danger',
+          onConfirm: () => {
+            syncDirty('poolEditor', false);
+            syncDirty('policyEditor', false);
+            setPolicyEditor(null);
+            openPolicyDeepLink();
+          },
+          onCancel: () => {
+            clearDeepLinkParams();
+          },
+        });
+      } else {
+        openPolicyDeepLink();
       }
-      applyTabChange(next);
-    },
-    [tab, globalDirty, applyTabChange]
-  );
+    } else if (poolParam) {
+      const openPoolDeepLink = () => {
+        setInspectedPolicyId(null);
+        setPolicyEditor(null);
+        setInspectedPoolId(poolParam);
+        setInspectedPoolTab('members');
+      };
+      if (dirtyFlagsRef.current.policyEditor || dirtyFlagsRef.current.poolEditor) {
+        showConfirmation({
+          title: governanceText(lang, 'discardChangesTitle'),
+          message: governanceText(lang, 'discardChangesMsg'),
+          confirmText: governanceText(lang, 'discardChangesConfirm'),
+          cancelText: governanceText(lang, 'keepEditing'),
+          variant: 'danger',
+          onConfirm: () => {
+            syncDirty('policyEditor', false);
+            syncDirty('poolEditor', false);
+            setPoolEditor(null);
+            openPoolDeepLink();
+          },
+          onCancel: () => {
+            clearDeepLinkParams();
+          },
+        });
+      } else {
+        openPoolDeepLink();
+      }
+    }
+  }, [visible, location.search]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const clearPolicyParam = useCallback(() => {
-    if (!visibleRef.current) return;
-    setInitialPolicyId(null);
-    if (!searchParamsRef.current.has('policy')) return;
-    const params = new URLSearchParams(searchParamsRef.current);
+  const clearDeepLinkParams = useCallback(() => {
+    if (!location.search) return;
+    const params = new URLSearchParams(location.search);
+    if (!params.has('policy') && !params.has('pool')) return;
     params.delete('policy');
-    lastVisibleSearchRef.current = params.toString();
-    setSearchParams(params, { replace: true });
-  }, [setSearchParams]);
-
-  const clearPoolParam = useCallback(() => {
-    if (!visibleRef.current) return;
-    setInitialPoolId(null);
-    if (!searchParamsRef.current.has('pool')) return;
-    const params = new URLSearchParams(searchParamsRef.current);
     params.delete('pool');
-    if (!params.has('tab')) {
-      params.set('tab', 'pools');
-    }
-    lastVisibleSearchRef.current = params.toString();
-    setSearchParams(params, { replace: true });
-  }, [setSearchParams]);
+    const nextSearch = params.toString();
+    navigate(`${location.pathname}${nextSearch ? `?${nextSearch}` : ''}`, { replace: true });
+  }, [location.pathname, location.search, navigate]);
 
-  const onNavigateToKey = useCallback(
-    (apiKeyId: string) => {
-      navigate(`/api-keys?key=${encodeURIComponent(apiKeyId)}`);
+  const handleAuthOrError = useCallback(
+    (err: unknown): string | null => {
+      if (err && typeof err === 'object' && 'kind' in err && err.kind === 'authentication') {
+        onUnauthorized();
+        return null;
+      }
+      return formatGovernanceError(err, lang);
     },
-    [navigate]
+    [lang, onUnauthorized]
   );
 
-  const refreshStatus = useCallback(() => {
-    void loadStatus({ silent: true });
-  }, [loadStatus]);
+  const loadStatus = useCallback(
+    async (expectedEpoch?: number) => {
+      const epoch = expectedEpoch ?? scopeEpochRef.current;
+      if (epoch !== scopeEpochRef.current) return null;
+      const seq = ++statusSeqRef.current;
+      setStatusLoading(true);
+      try {
+        const next = await api.getStatus();
+        if (seq !== statusSeqRef.current || epoch !== scopeEpochRef.current) return null;
+        setStatus(next);
+        setStatusError(null);
+        setStatusRefreshError(null);
+        return next;
+      } catch (err: unknown) {
+        if (seq !== statusSeqRef.current || epoch !== scopeEpochRef.current) return null;
+        if (err && typeof err === 'object' && 'kind' in err && err.kind === 'authentication') {
+          onUnauthorized();
+          return null;
+        }
+        // Preserve last-known-good status & dirty forms on transient status refresh failures.
+        if (statusRef.current !== null) {
+          setStatusRefreshError(formatGovernanceError(err, lang));
+        } else {
+          setStatusError(err);
+        }
+        return null;
+      } finally {
+        if (seq === statusSeqRef.current && epoch === scopeEpochRef.current) {
+          setStatusLoading(false);
+        }
+      }
+    },
+    [api, lang, onUnauthorized]
+  );
 
-  const executeWorkspaceRefresh = useCallback(() => {
-    if (capability.kind === 'embedded_enabled' || capability.kind === 'embedded_disabled') {
-      void loadStatus({ silent: true });
-      setRefreshTrigger((n) => n + 1);
-      return;
-    }
-    void loadStatus();
-  }, [capability.kind, loadStatus]);
+  const loadPolicies = useCallback(
+    async (expectedEpoch?: number) => {
+      const epoch = expectedEpoch ?? scopeEpochRef.current;
+      if (epoch !== scopeEpochRef.current) return;
+      const seq = ++policiesSeqRef.current;
+      setPoliciesLoading(true);
+      setPoliciesError(null);
+      try {
+        const list = await api.listPolicies();
+        if (seq !== policiesSeqRef.current || epoch !== scopeEpochRef.current) return;
+        setPolicies(list);
+      } catch (err: unknown) {
+        if (seq !== policiesSeqRef.current || epoch !== scopeEpochRef.current) return;
+        const msg = handleAuthOrError(err);
+        if (msg) setPoliciesError(msg);
+      } finally {
+        if (seq === policiesSeqRef.current && epoch === scopeEpochRef.current) {
+          setPoliciesLoading(false);
+        }
+      }
+    },
+    [api, handleAuthOrError]
+  );
 
-  const handleWorkspaceRefresh = useCallback(() => {
-    if (tab === 'global' && globalDirty) {
-      setPendingAction({ kind: 'refresh' });
-      return;
-    }
-    executeWorkspaceRefresh();
-  }, [tab, globalDirty, executeWorkspaceRefresh]);
+  const loadPools = useCallback(
+    async (expectedEpoch?: number) => {
+      const epoch = expectedEpoch ?? scopeEpochRef.current;
+      if (epoch !== scopeEpochRef.current) return;
+      const seq = ++poolsSeqRef.current;
+      setPoolsLoading(true);
+      setPoolsError(null);
+      try {
+        const list = await api.listPools();
+        if (seq !== poolsSeqRef.current || epoch !== scopeEpochRef.current) return;
+        setPools(list);
+      } catch (err: unknown) {
+        if (seq !== poolsSeqRef.current || epoch !== scopeEpochRef.current) return;
+        const msg = handleAuthOrError(err);
+        if (msg) setPoolsError(msg);
+      } finally {
+        if (seq === poolsSeqRef.current && epoch === scopeEpochRef.current) {
+          setPoolsLoading(false);
+        }
+      }
+    },
+    [api, handleAuthOrError]
+  );
 
-  // Global shell refresh: only delegate while the retained route is visible.
-  useHeaderRefresh(handleWorkspaceRefresh, visible);
+  const loadAvailableKeys = useCallback(
+    async (expectedEpoch?: number) => {
+      const epoch = expectedEpoch ?? scopeEpochRef.current;
+      if (epoch !== scopeEpochRef.current) return;
+      const seq = ++keysSeqRef.current;
+      setKeysLoading(true);
+      setKeysError(null);
+      try {
+        const res = await client.get<{ keys?: Key[] }>('api-keys', resolvedCredential);
+        if (seq !== keysSeqRef.current || epoch !== scopeEpochRef.current) return;
+        setAvailableKeys(Array.isArray(res?.keys) ? res.keys : []);
+      } catch (err: unknown) {
+        if (seq === keysSeqRef.current && epoch === scopeEpochRef.current) {
+          setKeysError(formatGovernanceError(err, lang));
+        }
+      } finally {
+        if (seq === keysSeqRef.current && epoch === scopeEpochRef.current) {
+          setKeysLoading(false);
+        }
+      }
+    },
+    [client, lang, resolvedCredential]
+  );
 
-  // Shell-level reload token (e.g. after a rebind re-verifies the admin session).
-  const lastReloadTokenRef = useRef(reloadToken);
+  const loadGlobalConfig = useCallback(
+    async (expectedEpoch?: number) => {
+      const epoch = expectedEpoch ?? scopeEpochRef.current;
+      if (epoch !== scopeEpochRef.current) return;
+      const seq = ++globalSeqRef.current;
+      setGlobalLoading(true);
+      setGlobalError(null);
+      try {
+        const cfg = await api.getGlobalConfig();
+        if (seq !== globalSeqRef.current || epoch !== scopeEpochRef.current) return;
+        setGlobalConfig(cfg);
+      } catch (err: unknown) {
+        if (seq !== globalSeqRef.current || epoch !== scopeEpochRef.current) return;
+        const msg = handleAuthOrError(err);
+        if (msg) setGlobalError(msg);
+      } finally {
+        if (seq === globalSeqRef.current && epoch === scopeEpochRef.current) {
+          setGlobalLoading(false);
+        }
+      }
+    },
+    [api, handleAuthOrError]
+  );
+
+  const capability = useMemo(
+    () => deriveGovernanceCapability(status, statusError),
+    [status, statusError]
+  );
+
+  const isSupported =
+    capability.kind === 'embedded_enabled' || capability.kind === 'embedded_disabled';
+  const canWrite = capability.kind === 'embedded_enabled';
+  const writeGenRef = useRef(0);
+  const prevCanWriteRef = useRef(canWrite);
+  if (prevCanWriteRef.current !== canWrite) {
+    prevCanWriteRef.current = canWrite;
+    writeGenRef.current += 1;
+  }
+
+  // If enforcement transitions from enabled to disabled, close open write editors immediately.
   useEffect(() => {
-    if (lastReloadTokenRef.current === reloadToken) return;
-    lastReloadTokenRef.current = reloadToken;
-    executeWorkspaceRefresh();
-  }, [reloadToken, executeWorkspaceRefresh]);
+    if (!canWrite) {
+      setPolicyEditor(null);
+      setPoolEditor(null);
+      syncDirty('policyEditor', false);
+      syncDirty('poolEditor', false);
+      syncDirty('global', false);
+    }
+  }, [canWrite, syncDirty]);
 
-  // Reset the shell dirty flag when the Global tab is left (or the page unmounts).
-  const onDirtyChangeRef = useRef(onDirtyChange);
-  useEffect(() => {
-    onDirtyChangeRef.current = onDirtyChange;
-  }, [onDirtyChange]);
-
-  const handleGlobalDirtyChange = useCallback((dirty: boolean) => {
-    setGlobalDirty(dirty);
-    onDirtyChangeRef.current?.(dirty);
-  }, []);
-
-  const confirmPendingAction = useCallback(() => {
-    const action = pendingAction;
-    setPendingAction(null);
-    if (!action) return;
-    if (action.kind === 'tab') {
-      setGlobalDirty(false);
-      onDirtyChangeRef.current?.(false);
-      applyTabChange(action.tab);
+  const refreshActiveTab = useCallback(async () => {
+    const epoch = scopeEpochRef.current;
+    const latestStatus = await loadStatus(epoch);
+    if (epoch !== scopeEpochRef.current) return;
+    const supported = latestStatus ? latestStatus.supported : isSupported;
+    if (!supported) return;
+    if (activeTab === 'policies') {
+      await loadPolicies(epoch);
+    } else if (activeTab === 'pools') {
+      await Promise.all([loadPools(epoch), loadAvailableKeys(epoch)]);
     } else {
-      executeWorkspaceRefresh();
+      await loadGlobalConfig(epoch);
     }
-  }, [pendingAction, applyTabChange, executeWorkspaceRefresh]);
+  }, [activeTab, isSupported, loadAvailableKeys, loadGlobalConfig, loadPolicies, loadPools, loadStatus]);
 
+  // Initial load on visibility or reloadToken bump
   useEffect(() => {
-    if (tab === 'global') return;
-    setGlobalDirty(false);
-    onDirtyChangeRef.current?.(false);
-  }, [tab]);
+    if (!visible) return;
+    void loadStatus();
+  }, [visible, reloadToken, loadStatus]);
 
+  // Load current tab data once capability is confirmed supported
   useEffect(() => {
-    return () => {
-      onDirtyChangeRef.current?.(false);
-    };
-  }, []);
-  const status =
-    capability.kind === 'loading' || capability.kind === 'error'
-      ? null
-      : capability.kind === 'external_unsupported' && !capability.status
-        ? null
-        : capability.status;
+    if (!visible || !isSupported) return;
+    if (activeTab === 'policies') {
+      void loadPolicies();
+    } else if (activeTab === 'pools') {
+      void loadPools();
+      void loadAvailableKeys();
+    } else {
+      void loadGlobalConfig();
+    }
+  }, [visible, isSupported, activeTab, reloadToken, loadPolicies, loadPools, loadAvailableKeys, loadGlobalConfig]);
 
-  const tabs = useMemo<ReadonlyArray<SegmentedTabItem<WorkspaceTab>>>(
-    () => [
-      { id: 'policies', label: g(lang, 'tabPolicies'), testId: 'governance-tab-policies' },
-      { id: 'pools', label: g(lang, 'tabPools'), testId: 'governance-tab-pools' },
-      { id: 'global', label: g(lang, 'uxTabGlobalShort'), testId: 'governance-tab-global' },
-    ],
-    [lang]
+  useHeaderRefresh(refreshActiveTab, visible);
+
+  // --- Guarded Inner Tab Switching ---
+
+  function handleSelectTab(nextTab: GovernanceWorkspaceTab) {
+    if (nextTab === activeTab) return;
+    if (activeTab === 'global' && dirtyFlagsRef.current.global) {
+      showConfirmation({
+        title: governanceText(lang, 'discardTabSwitchTitle'),
+        message: governanceText(lang, 'discardTabSwitchMsg'),
+        confirmText: governanceText(lang, 'discardChangesConfirm'),
+        cancelText: governanceText(lang, 'keepEditing'),
+        variant: 'danger',
+        onConfirm: () => {
+          syncDirty('global', false);
+          setActiveTab(nextTab);
+        },
+      });
+      return;
+    }
+    setActiveTab(nextTab);
+  }
+
+  // --- Policy Actions ---
+
+  async function handleTogglePolicyState(policy: PolicyView) {
+    if (mutatingId) return;
+    const epoch = scopeEpochRef.current;
+    const nextState = policy.state === 'active' ? 'disabled' : 'active';
+    setMutatingId(policy.id);
+    try {
+      const updated = await api.setPolicyState(policy.id, {
+        expectedRevision: policy.revision,
+        state: nextState,
+      });
+      if (epoch !== scopeEpochRef.current) return;
+      policiesSeqRef.current += 1;
+      setPolicies((prev) =>
+        prev ? prev.map((p) => (p.id === updated.id ? updated : p)) : prev
+      );
+      showNotification(
+        governanceText(
+          lang,
+          nextState === 'active' ? 'policyEnabledToast' : 'policyDisabledToast',
+          { name: updated.name }
+        ),
+        'success'
+      );
+    } catch (err: unknown) {
+      if (epoch !== scopeEpochRef.current) return;
+      const msg = handleAuthOrError(err);
+      if (msg) showNotification(msg, 'error');
+    } finally {
+      if (epoch === scopeEpochRef.current) setMutatingId(null);
+    }
+  }
+
+  function handleDeletePolicy(policy: PolicyView) {
+    if (!canWrite) return;
+    const epoch = scopeEpochRef.current;
+    const writeGen = writeGenRef.current;
+    showConfirmation({
+      title: governanceText(lang, 'confirmDeletePolicyTitle'),
+      message: governanceText(lang, 'confirmDeletePolicyMsg', { name: policy.name }),
+      confirmText: governanceText(lang, 'delete'),
+      cancelText: governanceText(lang, 'cancel'),
+      variant: 'danger',
+      onConfirm: async () => {
+        if (epoch !== scopeEpochRef.current || writeGen !== writeGenRef.current) return;
+        setMutatingId(policy.id);
+        try {
+          await api.deletePolicy(policy.id, policy.revision);
+          if (epoch !== scopeEpochRef.current) return;
+          policiesSeqRef.current += 1;
+          setPolicies((prev) => (prev ? prev.filter((p) => p.id !== policy.id) : prev));
+          if (inspectedPolicyId === policy.id) {
+            setInspectedPolicyId(null);
+            clearDeepLinkParams();
+          }
+          showNotification(
+            governanceText(lang, 'policyDeletedToast', { name: policy.name }),
+            'success'
+          );
+        } catch (err: unknown) {
+          if (epoch !== scopeEpochRef.current) return;
+          const msg = handleAuthOrError(err);
+          if (msg) showNotification(msg, 'error');
+        } finally {
+          if (epoch === scopeEpochRef.current) setMutatingId(null);
+        }
+      },
+    });
+  }
+
+  // --- Pool Actions ---
+
+  async function handleTogglePoolState(pool: PoolView) {
+    if (mutatingId) return;
+    const epoch = scopeEpochRef.current;
+    const nextState = pool.state === 'active' ? 'disabled' : 'active';
+    setMutatingId(pool.id);
+    try {
+      const updated = await api.setPoolState(pool.id, {
+        expectedRevision: pool.revision,
+        state: nextState,
+      });
+      if (epoch !== scopeEpochRef.current) return;
+      poolsSeqRef.current += 1;
+      setPools((prev) => (prev ? prev.map((p) => (p.id === updated.id ? updated : p)) : prev));
+      showNotification(
+        governanceText(lang, nextState === 'active' ? 'poolEnabledToast' : 'poolDisabledToast', {
+          name: updated.name,
+        }),
+        'success'
+      );
+    } catch (err: unknown) {
+      if (epoch !== scopeEpochRef.current) return;
+      const msg = handleAuthOrError(err);
+      if (msg) showNotification(msg, 'error');
+    } finally {
+      if (epoch === scopeEpochRef.current) setMutatingId(null);
+    }
+  }
+
+  function handleDeletePool(pool: PoolView) {
+    if (!canWrite) return;
+    const epoch = scopeEpochRef.current;
+    const writeGen = writeGenRef.current;
+    showConfirmation({
+      title: governanceText(lang, 'confirmDeletePoolTitle'),
+      message: governanceText(lang, 'confirmDeletePoolMsg', { name: pool.name }),
+      confirmText: governanceText(lang, 'delete'),
+      cancelText: governanceText(lang, 'cancel'),
+      variant: 'danger',
+      onConfirm: async () => {
+        if (epoch !== scopeEpochRef.current || writeGen !== writeGenRef.current) return;
+        setMutatingId(pool.id);
+        try {
+          await api.deletePool(pool.id, pool.revision);
+          if (epoch !== scopeEpochRef.current) return;
+          poolsSeqRef.current += 1;
+          setPools((prev) => (prev ? prev.filter((p) => p.id !== pool.id) : prev));
+          if (inspectedPoolId === pool.id) {
+            setInspectedPoolId(null);
+            clearDeepLinkParams();
+          }
+          showNotification(
+            governanceText(lang, 'poolDeletedToast', { name: pool.name }),
+            'success'
+          );
+        } catch (err: unknown) {
+          if (epoch !== scopeEpochRef.current) return;
+          const msg = handleAuthOrError(err);
+          if (msg) showNotification(msg, 'error');
+        } finally {
+          if (epoch === scopeEpochRef.current) setMutatingId(null);
+        }
+      },
+    });
+  }
+
+  const inspectedPolicy = useMemo(
+    () => (inspectedPolicyId && policies ? policies.find((p) => p.id === inspectedPolicyId) ?? null : null),
+    [inspectedPolicyId, policies]
   );
 
-  const refreshButton = (
-    <Button
-      variant="secondary"
-      size="sm"
-      loading={refreshing}
-      onClick={handleWorkspaceRefresh}
-      data-testid="governance-refresh-btn"
-    >
-      <IconRefreshCw size={15} />
-      <span>{g(lang, 'refresh')}</span>
-    </Button>
+  const inspectedPool = useMemo(
+    () => (inspectedPoolId && pools ? pools.find((p) => p.id === inspectedPoolId) ?? null : null),
+    [inspectedPoolId, pools]
   );
 
-  const workspaceBarLeading: ReactNode = (
-    <SegmentedTabs<WorkspaceTab>
-      size="md"
-      idBase="governance-workspace-tabs"
-      ariaLabel={g(lang, 'title')}
-      items={tabs}
-      activeTab={tab}
-      onChange={handleTabChange}
-    />
-  );
+  const isRefreshing =
+    statusLoading ||
+    (activeTab === 'policies' && policiesLoading) ||
+    (activeTab === 'pools' && poolsLoading) ||
+    (activeTab === 'global' && globalLoading);
 
-  const readOnly = capability.kind === 'embedded_disabled';
-  const workspaceBarActions: ReactNode = (
-    <>
-      {readOnly ? (
-        <DrawerStatusPill
-          tone="warning"
-          dot
-          testId="governance-embedded-disabled-banner"
-          title={g(lang, 'statusEmbeddedDisabledHelp')}
-        >
-          {g(lang, 'statusEmbeddedDisabled')}
-        </DrawerStatusPill>
-      ) : null}
-      {statusRefreshError ? (
-        <button
-          type="button"
-          className={styles.staleStatusButton}
-          data-testid="governance-status-stale-pill"
-          disabled={refreshing}
-          title={formatGovernanceError(statusRefreshError, lang)}
-          aria-label={`${g(lang, 'retry')}: ${g(lang, 'uxStatusRefreshStale')} — ${formatGovernanceError(statusRefreshError, lang)}`}
-          onClick={refreshStatus}
-        >
-          <span className={styles.staleStatusDot} aria-hidden="true" />
-          <span>{g(lang, 'uxStatusRefreshStale')}</span>
-        </button>
-      ) : null}
-      {refreshButton}
-    </>
-  );
+  const watermarkNotice = isSupported
+    ? formatWatermarkNotice(status?.usageWatermark, lang)
+    : null;
+
+  const activeTabError =
+    activeTab === 'policies'
+      ? policiesError
+      : activeTab === 'pools'
+        ? poolsError
+        : globalError;
 
   return (
-    <section className={styles.workspace} data-testid="governance-workspace">
-      <h1 className="sr-only">{g(lang, 'title')}</h1>
-
-      {capability.kind === 'loading' && (
-        <>
-          <PageControlBar testId="governance-control-bar" actions={refreshButton} />
-          <div className="card">
-            <div
-              className={styles.loadingState}
-              role="status"
-              data-testid="governance-status-loading"
-            >
-              <LoadingSpinner />
-              <span>{g(lang, 'statusLoading')}</span>
-            </div>
-          </div>
-        </>
-      )}
-
-      {capability.kind === 'external_unsupported' && (
-        <>
-          <PageControlBar testId="governance-control-bar" actions={refreshButton} />
-          <div className="card" data-testid="governance-external-unsupported">
-            <EmptyState
-              variant="canvas"
-              title={g(lang, 'statusExternalUnsupported')}
-              description={g(lang, 'statusExternalUnsupportedHelp')}
-            />
-          </div>
-        </>
-      )}
-
-      {capability.kind === 'incomplete' && (
-        <>
-          <PageControlBar testId="governance-control-bar" actions={refreshButton} />
-          <div className="card" data-testid="governance-incomplete">
-            <EmptyState
-              variant="canvas"
-              title={g(lang, 'statusIncomplete')}
-              description={g(lang, 'statusIncompleteHelp')}
-              action={
-                <Button variant="secondary" size="sm" onClick={handleWorkspaceRefresh}>
-                  <IconRefreshCw size={15} />
-                  <span>{g(lang, 'refresh')}</span>
-                </Button>
-              }
-            />
-          </div>
-        </>
-      )}
-
-      {capability.kind === 'error' && (
-        <>
-          <PageControlBar testId="governance-control-bar" actions={refreshButton} />
-          <div className="card" data-testid="governance-error">
-            <EmptyState
-              variant="canvas"
-              title={g(lang, 'statusError')}
-              description={formatGovernanceError(capability.error, lang)}
-              action={
-                <Button variant="primary" size="sm" onClick={() => void loadStatus()}>
-                  {g(lang, 'retry')}
-                </Button>
-              }
-            />
-          </div>
-        </>
-      )}
-
-      {(capability.kind === 'embedded_enabled' || capability.kind === 'embedded_disabled') && (
-        <>
-          {tab === 'policies' && (
-            <GovernancePoliciesPanel
-              api={api}
-              lang={lang}
-              readOnly={readOnly}
-              workspaceBarLeading={workspaceBarLeading}
-              workspaceBarActions={workspaceBarActions}
-              refreshTrigger={refreshTrigger}
-              onNavigateToKey={onNavigateToKey}
-              onStatusRefreshNeeded={refreshStatus}
-              initialPolicyId={initialPolicyId}
-              onInitialPolicyConsumed={clearPolicyParam}
-            />
-          )}
-          {tab === 'pools' && (
-            <SharedQuotaPoolsPanel
-              api={api}
-              client={guardedClient}
-              credential={credential}
-              lang={lang}
-              readOnly={readOnly}
-              workspaceBarLeading={workspaceBarLeading}
-              workspaceBarActions={workspaceBarActions}
-              refreshTrigger={refreshTrigger}
-              onNavigateToKey={onNavigateToKey}
-              onStatusRefreshNeeded={refreshStatus}
-              initialPoolId={initialPoolId}
-              onInitialPoolConsumed={clearPoolParam}
-            />
-          )}
-          {tab === 'global' && (
-            <GlobalGovernancePanel
-              api={api}
-              lang={lang}
-              readOnly={readOnly}
-              status={status}
-              workspaceBarLeading={workspaceBarLeading}
-              workspaceBarActions={workspaceBarActions}
-              refreshTrigger={refreshTrigger}
-              onStatusRefreshNeeded={refreshStatus}
-              onDirtyChange={handleGlobalDirtyChange}
-            />
-          )}
-        </>
-      )}
-
-      <Modal
-        open={visible && Boolean(pendingAction)}
-        width={440}
-        title={g(lang, 'uxUnsavedGlobalTitle')}
-        onClose={() => setPendingAction(null)}
-        footer={
-          <div className={styles.inlineActions}>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              data-testid="governance-unsaved-confirm-cancel"
-              onClick={() => setPendingAction(null)}
-            >
-              {g(lang, 'cancel')}
-            </Button>
-            <Button
-              type="button"
-              variant="danger"
-              size="sm"
-              data-testid="governance-unsaved-confirm-continue"
-              onClick={confirmPendingAction}
-            >
-              {g(lang, 'uxUnsavedGlobalContinue')}
-            </Button>
-          </div>
+    <div className={styles.workspace} data-testid="governance-workspace">
+      {/* Layer 1: Permanent PageControlBar — zero layout shift across tabs and states */}
+      <PageControlBar
+        testId="governance-control-bar"
+        leading={
+          <SegmentedTabs
+            ariaLabel={governanceText(lang, 'tabAriaLabel')}
+            activeTab={activeTab}
+            onChange={handleSelectTab}
+            items={[
+              {
+                id: 'policies',
+                label: governanceText(lang, 'tabPolicies'),
+                testId: 'gov-tab-policies',
+              },
+              {
+                id: 'pools',
+                label: governanceText(lang, 'tabPools'),
+                testId: 'gov-tab-pools',
+              },
+              {
+                id: 'global',
+                label: governanceText(lang, 'tabGlobal'),
+                testId: 'gov-tab-global',
+              },
+            ]}
+          />
         }
-      >
-        <div className={styles.subViewStack} data-testid="governance-unsaved-confirm-modal">
-          <p>{g(lang, 'uxUnsavedGlobalBody')}</p>
+        actions={
+          <>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              loading={isRefreshing}
+              disabled={isRefreshing}
+              onClick={() => void refreshActiveTab()}
+              data-testid="gov-refresh-btn"
+            >
+              {!isRefreshing ? <IconRefreshCw size={15} /> : null}
+              {governanceText(lang, 'refresh')}
+            </Button>
+            {canWrite && activeTab === 'policies' ? (
+              <Button
+                type="button"
+                variant="primary"
+                size="sm"
+                onClick={() => {
+                  setInspectedPolicyId(null);
+                  setPolicyEditor({ kind: 'create' });
+                }}
+                data-testid="gov-create-policy-btn"
+              >
+                <IconPlus size={15} />
+                {governanceText(lang, 'createPolicy')}
+              </Button>
+            ) : null}
+            {canWrite && activeTab === 'pools' ? (
+              <Button
+                type="button"
+                variant="primary"
+                size="sm"
+                onClick={() => {
+                  setInspectedPoolId(null);
+                  setPoolEditor({ kind: 'create' });
+                }}
+                data-testid="gov-create-pool-btn"
+              >
+                <IconPlus size={15} />
+                {governanceText(lang, 'createPool')}
+              </Button>
+            ) : null}
+          </>
+        }
+      />
+
+      {/* Capability Gating & Quiet Conditional Notices (Strictly Below PageControlBar) */}
+      {capability.kind === 'loading' ? (
+        <div className={styles.configCard} data-testid="governance-bootstrap-skeleton">
+          <div className={styles.skeletonSurface}>
+            <Skeleton height={44} />
+            <Skeleton height={44} />
+            <Skeleton height={44} />
+          </div>
         </div>
-      </Modal>
-    </section>
+      ) : capability.kind === 'external_unsupported' ? (
+        <div className={styles.configCard} data-testid="governance-external-unsupported">
+          <EmptyState
+            variant="canvas"
+            title={governanceText(lang, 'externalUnsupportedTitle')}
+            description={governanceText(lang, 'externalUnsupportedDesc')}
+          />
+        </div>
+      ) : capability.kind === 'incomplete' ? (
+        <div className={styles.configCard} data-testid="governance-incomplete">
+          <EmptyState
+            variant="canvas"
+            title={governanceText(lang, 'incompleteCapabilityTitle')}
+            description={governanceText(lang, 'incompleteCapabilityDesc', {
+              reason: capability.status.reason || 'unavailable',
+            })}
+            action={
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={() => void refreshActiveTab()}
+              >
+                {governanceText(lang, 'retry')}
+              </Button>
+            }
+          />
+        </div>
+      ) : capability.kind === 'error' ? (
+        <div className={styles.configCard} data-testid="governance-status-error">
+          <EmptyState
+            variant="canvas"
+            title={governanceText(lang, 'statusLoadFailedTitle')}
+            description={formatGovernanceError(capability.error, lang)}
+            action={
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={() => void refreshActiveTab()}
+              >
+                {governanceText(lang, 'retry')}
+              </Button>
+            }
+          />
+        </div>
+      ) : (
+        <>
+          {capability.kind === 'embedded_disabled' ||
+          watermarkNotice ||
+          statusRefreshError ||
+          activeTabError ? (
+            <div className={styles.bannerStack}>
+              {capability.kind === 'embedded_disabled' ? (
+                <DrawerNotice
+                  tone="info"
+                  icon={<IconInfo size={16} />}
+                  title={governanceText(lang, 'enforcementDisabledTitle')}
+                  testId="governance-enforcement-disabled-notice"
+                >
+                  {governanceText(lang, 'enforcementDisabledDesc')}
+                </DrawerNotice>
+              ) : null}
+
+              {watermarkNotice ? (
+                <DrawerNotice
+                  tone="warning"
+                  icon={<IconTriangleAlert size={16} />}
+                  testId="governance-watermark-notice"
+                >
+                  {watermarkNotice}
+                </DrawerNotice>
+              ) : null}
+
+              {statusRefreshError ? (
+                <DrawerNotice
+                  tone="warning"
+                  icon={<IconTriangleAlert size={16} />}
+                  testId="governance-status-refresh-error"
+                  action={
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="xs"
+                      onClick={() => void refreshActiveTab()}
+                    >
+                      {governanceText(lang, 'retry')}
+                    </Button>
+                  }
+                >
+                  {statusRefreshError}
+                </DrawerNotice>
+              ) : null}
+
+              {activeTabError ? (
+                <DrawerNotice
+                  tone="danger"
+                  icon={<IconTriangleAlert size={16} />}
+                  testId="governance-tab-error"
+                  action={
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="xs"
+                      onClick={() => void refreshActiveTab()}
+                    >
+                      {governanceText(lang, 'retry')}
+                    </Button>
+                  }
+                >
+                  {activeTabError}
+                </DrawerNotice>
+              ) : null}
+            </div>
+          ) : null}
+
+          {activeTab === 'policies' ? (
+            <PoliciesTab
+              lang={lang}
+              policies={policies}
+              loading={policiesLoading}
+              canWrite={canWrite}
+              mutatingId={mutatingId}
+              onCreate={() => {
+                setInspectedPolicyId(null);
+                setPolicyEditor({ kind: 'create' });
+              }}
+              onInspect={(policy, tab = 'overview') => {
+                setPolicyEditor(null);
+                setInspectedPolicyId(policy.id);
+                setInspectedPolicyTab(tab);
+              }}
+              onEdit={(policy) => {
+                setInspectedPolicyId(null);
+                setPolicyEditor({ kind: 'edit', policy });
+              }}
+              onDuplicate={(policy) => {
+                setInspectedPolicyId(null);
+                setPolicyEditor({ kind: 'duplicate', source: policy });
+              }}
+              onToggleState={(policy) => void handleTogglePolicyState(policy)}
+              onDelete={handleDeletePolicy}
+            />
+          ) : activeTab === 'pools' ? (
+            <PoolsTab
+              lang={lang}
+              pools={pools}
+              loading={poolsLoading}
+              canWrite={canWrite}
+              mutatingId={mutatingId}
+              onCreate={() => {
+                setInspectedPoolId(null);
+                setPoolEditor({ kind: 'create' });
+              }}
+              onInspect={(pool, tab = 'members') => {
+                setPoolEditor(null);
+                setInspectedPoolId(pool.id);
+                setInspectedPoolTab(tab);
+              }}
+              onEdit={(pool) => {
+                setInspectedPoolId(null);
+                setPoolEditor({ kind: 'edit', pool });
+              }}
+              onToggleState={(pool) => void handleTogglePoolState(pool)}
+              onDelete={handleDeletePool}
+            />
+          ) : (
+            <GlobalProtectionTab
+              lang={lang}
+              api={api}
+              config={globalConfig}
+              status={status}
+              loading={globalLoading}
+              canWrite={canWrite}
+              onSaved={(updated) => {
+                globalSeqRef.current += 1;
+                setGlobalLoading(false);
+                setGlobalError(null);
+                setGlobalConfig((prev) =>
+                  prev && prev.revision > updated.revision ? prev : updated
+                );
+              }}
+              onRestoreEpochBumped={() => void loadStatus(scopeEpochRef.current)}
+              onDirtyChange={(dirty) => syncDirty('global', dirty)}
+              onUnauthorized={onUnauthorized}
+            />
+          )}
+
+          {/* Single active drawer at a time, gated by route visibility — never stack business drawers */}
+          <PolicyDetailDrawer
+            open={visible && Boolean(inspectedPolicy) && !policyEditor}
+            policy={inspectedPolicy}
+            canWrite={canWrite}
+            initialTab={inspectedPolicyTab}
+            api={api}
+            lang={lang}
+            onClose={() => {
+              setInspectedPolicyId(null);
+              clearDeepLinkParams();
+            }}
+            onEdit={(policy) => {
+              setInspectedPolicyId(null);
+              setPolicyEditor({ kind: 'edit', policy });
+            }}
+            onDuplicate={(policy) => {
+              setInspectedPolicyId(null);
+              setPolicyEditor({ kind: 'duplicate', source: policy });
+            }}
+            onToggleState={(policy) => void handleTogglePolicyState(policy)}
+            onDelete={handleDeletePolicy}
+            onBindingsChanged={() => void loadPolicies()}
+            onUnauthorized={onUnauthorized}
+          />
+
+          <PolicyEditorDrawer
+            open={visible && Boolean(policyEditor) && canWrite}
+            mode={policyEditor}
+            api={api}
+            lang={lang}
+            onClose={() => setPolicyEditor(null)}
+            onSaved={() => {
+              const epoch = scopeEpochRef.current;
+              setPolicyEditor(null);
+              void loadPolicies(epoch);
+            }}
+            onDirtyChange={(dirty) => syncDirty('policyEditor', dirty)}
+            onUnauthorized={onUnauthorized}
+          />
+
+          <PoolDetailDrawer
+            open={visible && Boolean(inspectedPool) && !poolEditor}
+            pool={inspectedPool}
+            canWrite={canWrite}
+            initialTab={inspectedPoolTab}
+            api={api}
+            availableKeys={availableKeys}
+            keysLoading={keysLoading}
+            keysError={keysError}
+            onRetryKeys={() => void loadAvailableKeys()}
+            lang={lang}
+            onClose={() => {
+              setInspectedPoolId(null);
+              clearDeepLinkParams();
+            }}
+            onEdit={(pool) => {
+              setInspectedPoolId(null);
+              setPoolEditor({ kind: 'edit', pool });
+            }}
+            onToggleState={(pool) => void handleTogglePoolState(pool)}
+            onDelete={handleDeletePool}
+            onPoolUpdated={() => void loadPools()}
+            onUnauthorized={onUnauthorized}
+          />
+
+          <PoolEditorDrawer
+            open={visible && Boolean(poolEditor) && canWrite}
+            mode={poolEditor}
+            api={api}
+            lang={lang}
+            onClose={() => setPoolEditor(null)}
+            onSaved={() => {
+              const epoch = scopeEpochRef.current;
+              setPoolEditor(null);
+              void loadPools(epoch);
+            }}
+            onDirtyChange={(dirty) => syncDirty('poolEditor', dirty)}
+            onUnauthorized={onUnauthorized}
+          />
+        </>
+      )}
+    </div>
   );
 }

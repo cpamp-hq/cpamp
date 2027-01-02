@@ -63,6 +63,35 @@ func TestHandleWriteAndQueryQuotaSnapshots(t *testing.T) {
 	if len(response.Items) != 1 || len(response.Items[0].Windows) != 1 || response.Items[0].Windows[0].ProviderWindowID != "five-hour" {
 		t.Fatalf("query response = %#v", response)
 	}
+	if policy := response.Items[0].Windows[0].ForecastPolicy; policy == nil || policy.Mode != "unavailable" || policy.Reason != "window_stale" {
+		t.Fatalf("stale query forecast_policy = %#v", policy)
+	}
+
+	activeQuery := executeQuotaSnapshotRequest(t, handler, "/v0/management/quota-snapshots/query", `{
+		"now_ms": 5000,
+		"accounts":[{
+			"row_key":"row-1",
+			"provider":"codex",
+			"account":{"auth_file_snapshot":"codex.json","auth_index":"auth-1"}
+		}]
+	}`)
+	if activeQuery.Code != http.StatusOK {
+		t.Fatalf("active query status = %d body = %s", activeQuery.Code, activeQuery.Body.String())
+	}
+	var activeResp quotasnapshotsvc.QueryResponse
+	if err := json.Unmarshal(activeQuery.Body.Bytes(), &activeResp); err != nil {
+		t.Fatalf("decode active query response: %v", err)
+	}
+	if policy := activeResp.Items[0].Windows[0].ForecastPolicy; policy == nil ||
+		policy.Mode != "continuous" ||
+		policy.TransitionKind != "scheduled" ||
+		policy.ObservedAtMS != 1000 ||
+		policy.UsedPercent == nil || *policy.UsedPercent != 20 ||
+		policy.CycleStartMS == nil || *policy.CycleStartMS != 1000 ||
+		policy.CycleEndMS == nil || *policy.CycleEndMS != 19000000 ||
+		policy.CleanPreviousEligible {
+		t.Fatalf("active query forecast_policy = %#v", policy)
+	}
 }
 
 func TestHandleQuotaSnapshotsRejectsUnknownFields(t *testing.T) {

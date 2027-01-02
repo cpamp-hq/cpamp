@@ -432,14 +432,25 @@ export function PoolDetailDrawer({
                       const isBusy = removingId === keyId;
                       return (
                         <div key={keyId} className={styles.entityRow}>
-                          <div className={styles.entityRowMain}>
-                            <div className={styles.entityRowTitle}>
-                              <IconKey size={14} />
-                              <span>{info?.name || governanceText(lang, 'unknownKeyName')}</span>
-                            </div>
-                            <span className={styles.entityRowMeta}>
-                              {info?.maskedPreview || keyId.slice(0, 12)}
+                          <div className={styles.identityCell}>
+                            <span
+                              className={[
+                                styles.entityIconTile,
+                                styles.entityIconTileSm,
+                                styles.iconTileInfo,
+                              ].join(' ')}
+                              aria-hidden="true"
+                            >
+                              <IconKey size={13} />
                             </span>
+                            <div className={styles.entityRowMain}>
+                              <div className={styles.entityRowTitle}>
+                                <span>{info?.name || governanceText(lang, 'unknownKeyName')}</span>
+                              </div>
+                              <span className={styles.entityRowMeta}>
+                                {info?.maskedPreview || keyId.slice(0, 12)}
+                              </span>
+                            </div>
                           </div>
                           {canWrite ? (
                             <div className={styles.rowActions}>
@@ -486,10 +497,46 @@ export function PoolDetailDrawer({
             </DrawerTabPanel>
 
             <DrawerTabPanel hidden={activeTab !== 'rules'}>
+              <div className={styles.drawerHeroCard}>
+                <div className={styles.drawerHeroTop}>
+                  <span
+                    className={[
+                      styles.entityIconTile,
+                      styles.entityIconTileLg,
+                      current.state === 'active' ? styles.iconTileSuccess : styles.iconTileNeutral,
+                    ].join(' ')}
+                    aria-hidden="true"
+                  >
+                    <IconDatabaseZap size={19} />
+                  </span>
+                  <div className={styles.drawerHeroText}>
+                    <div className={styles.drawerHeroTitleRow}>
+                      <h4 className={styles.drawerHeroTitle}>{current.name}</h4>
+                      <DrawerStatusPill
+                        tone={current.state === 'active' ? 'success' : 'neutral'}
+                        dot
+                      >
+                        {governanceText(
+                          lang,
+                          current.state === 'active' ? 'stateActive' : 'stateDisabled'
+                        )}
+                      </DrawerStatusPill>
+                    </div>
+                    <div className={styles.drawerHeroMeta}>
+                      <span>#{current.revision}</span>
+                      <span>
+                        {governanceText(lang, 'boundKeysCount', { count: memberIds.length })}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
               <DrawerSectionCard title={governanceText(lang, 'drawerRulesTab')}>
-                <div className={styles.entityList}>
+                <div className={styles.specRuleList}>
                   {current.rules.map((rule, idx) => (
-                    <div key={rule.id ?? idx} className={styles.entityRow}>
+                    <div key={rule.id ?? idx} className={styles.specRuleCard}>
+                      <span className={styles.specRuleIndex}>#{idx + 1}</span>
                       <div className={styles.entityRowMain}>
                         <span className={styles.entityRowTitle}>
                           {summarizeQuotaRule(rule, lang, 'soft')}

@@ -34,6 +34,8 @@ interface SelectProps {
   fullWidth?: boolean;
   id?: string;
   size?: 'sm' | 'md';
+  testId?: string;
+  matchTriggerWidth?: boolean;
 }
 
 const VIEWPORT_MARGIN = 8;
@@ -45,7 +47,10 @@ const SELECT_OPEN_EVENT = 'cpamp-select-open';
 
 const clamp = (value: number, min: number, max: number) => Math.min(Math.max(value, min), max);
 
-const resolveDropdownStyle = (element: HTMLElement): CSSProperties => {
+const resolveDropdownStyle = (
+  element: HTMLElement,
+  matchTriggerWidth = false
+): CSSProperties => {
   const rect = element.getBoundingClientRect();
   const viewportWidth = window.innerWidth;
   const viewportHeight = window.innerHeight;
@@ -56,7 +61,10 @@ const resolveDropdownStyle = (element: HTMLElement): CSSProperties => {
     VIEWPORT_MARGIN,
     Math.max(VIEWPORT_MARGIN, viewportWidth - minWidth - VIEWPORT_MARGIN)
   );
-  const maxWidth = Math.max(minWidth, viewportWidth - left - VIEWPORT_MARGIN);
+  const maxWidth = matchTriggerWidth
+    ? minWidth
+    : Math.max(minWidth, viewportWidth - left - VIEWPORT_MARGIN);
+  const width: CSSProperties['width'] = matchTriggerWidth ? minWidth : 'max-content';
   const spaceBelow = viewportHeight - rect.bottom - VIEWPORT_MARGIN - DROPDOWN_OFFSET;
   const spaceAbove = rect.top - VIEWPORT_MARGIN - DROPDOWN_OFFSET;
   const direction = spaceBelow >= DROPDOWN_MAX_HEIGHT || spaceBelow >= spaceAbove ? 'down' : 'up';
@@ -69,7 +77,7 @@ const resolveDropdownStyle = (element: HTMLElement): CSSProperties => {
         top: rect.bottom + DROPDOWN_OFFSET,
         left,
         minWidth,
-        width: 'max-content',
+        width,
         maxWidth,
         maxHeight,
         zIndex: DROPDOWN_Z_INDEX,
@@ -79,7 +87,7 @@ const resolveDropdownStyle = (element: HTMLElement): CSSProperties => {
         bottom: viewportHeight - rect.top + DROPDOWN_OFFSET,
         left,
         minWidth,
-        width: 'max-content',
+        width,
         maxWidth,
         maxHeight,
         zIndex: DROPDOWN_Z_INDEX,
@@ -101,6 +109,8 @@ export function Select({
   fullWidth = true,
   id,
   size = 'md',
+  testId,
+  matchTriggerWidth = false,
 }: SelectProps) {
   const generatedId = useId();
   const selectId = id ?? generatedId;
@@ -232,8 +242,8 @@ export function Select({
 
   const updateDropdownStyle = useCallback(() => {
     if (!wrapRef.current) return;
-    setDropdownStyle(resolveDropdownStyle(wrapRef.current));
-  }, []);
+    setDropdownStyle(resolveDropdownStyle(wrapRef.current, matchTriggerWidth));
+  }, [matchTriggerWidth]);
 
   const scheduleDropdownStyleUpdate = useCallback(() => {
     if (typeof window === 'undefined') return;
@@ -274,17 +284,51 @@ export function Select({
 
     window.addEventListener('resize', handleViewportChange);
     window.addEventListener('scroll', handleViewportChange, true);
+    window.addEventListener('animationend', handleViewportChange, true);
+    window.addEventListener('transitionend', handleViewportChange, true);
+
+    // Track CSS transform animations (e.g. Modal / Drawer entrance) that do not
+    // trigger ResizeObserver, stopping as soon as the trigger rect stabilizes.
+    let settleRafId: number | null = null;
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      let lastKey = '';
+      let stableFrames = 0;
+      const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const trackSettle = () => {
+        if (!wrapRef.current) return;
+        const rect = wrapRef.current.getBoundingClientRect();
+        const key = `${rect.left.toFixed(1)},${rect.top.toFixed(1)},${rect.width.toFixed(1)},${rect.height.toFixed(1)}`;
+        if (key !== lastKey) {
+          lastKey = key;
+          stableFrames = 0;
+          setDropdownStyle(resolveDropdownStyle(wrapRef.current, matchTriggerWidth));
+        } else {
+          stableFrames += 1;
+        }
+        const elapsed =
+          (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt;
+        if (stableFrames < 3 && elapsed < 450) {
+          settleRafId = window.requestAnimationFrame(trackSettle);
+        }
+      };
+      settleRafId = window.requestAnimationFrame(trackSettle);
+    }
 
     return () => {
       window.removeEventListener('resize', handleViewportChange);
       window.removeEventListener('scroll', handleViewportChange, true);
+      window.removeEventListener('animationend', handleViewportChange, true);
+      window.removeEventListener('transitionend', handleViewportChange, true);
       resizeObserver?.disconnect();
+      if (settleRafId !== null) {
+        window.cancelAnimationFrame(settleRafId);
+      }
       if (rafRef.current !== null) {
         window.cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
     };
-  }, [isOpen, scheduleDropdownStyleUpdate, updateDropdownStyle]);
+  }, [isOpen, matchTriggerWidth, scheduleDropdownStyleUpdate, updateDropdownStyle]);
 
   const resolvedHighlightedIndex =
     highlightedIndex >= 0
@@ -412,6 +456,7 @@ export function Select({
               type="button"
               role="option"
               aria-selected={active}
+              title={opt.label}
               className={`${styles.option} ${active ? styles.optionActive : ''} ${highlighted ? styles.optionHighlighted : ''}`.trim()}
               onMouseEnter={() => setHighlightedIndex(index)}
               onKeyDown={handleKeyDown}
@@ -433,6 +478,7 @@ export function Select({
         <button
           ref={triggerRef}
           id={selectId}
+          data-testid={testId}
           type="button"
           className={[
             styles.trigger,

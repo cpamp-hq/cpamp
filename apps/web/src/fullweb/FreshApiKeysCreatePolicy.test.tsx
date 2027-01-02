@@ -265,15 +265,17 @@ describe('FreshApiKeys optional policy binding on create', () => {
     await flush();
     await openCreateModal();
 
-    const select = renderer!.root.findByProps({ 'data-testid': 'create-key-policy-select' });
-    const options = select.findAllByType('option');
-    expect(options.map((o) => o.props.value)).toEqual(['', activePolicyId]);
+    const select = renderer!.root.findByProps({ testId: 'create-key-policy-select' });
+    expect(select.props.options.map((o: { value: string }) => o.value)).toEqual([
+      '',
+      activePolicyId,
+    ]);
 
     await act(async () => {
       renderer!.root
         .findByProps({ 'data-testid': 'create-key-name-input' })
         .props.onChange({ target: { value: 'New Bound Key' } });
-      select.props.onChange({ target: { value: activePolicyId } });
+      select.props.onChange(activePolicyId);
     });
 
     const form = renderer!.root.findByProps({ id: 'create-key-form' });
@@ -326,9 +328,9 @@ describe('FreshApiKeys optional policy binding on create', () => {
     await flush();
     await openCreateModal();
 
-    const select = renderer!.root.findByProps({ 'data-testid': 'create-key-policy-select' });
+    const select = renderer!.root.findByProps({ testId: 'create-key-policy-select' });
     await act(async () => {
-      select.props.onChange({ target: { value: activePolicyId } });
+      select.props.onChange(activePolicyId);
     });
 
     const form = renderer!.root.findByProps({ id: 'create-key-form' });
@@ -465,8 +467,8 @@ describe('FreshApiKeys optional policy binding on create', () => {
 
     await act(async () => {
       renderer!.root
-        .findByProps({ 'data-testid': 'create-key-policy-select' })
-        .props.onChange({ target: { value: activePolicyId } });
+        .findByProps({ testId: 'create-key-policy-select' })
+        .props.onChange(activePolicyId);
     });
     await act(async () => {
       renderer!.root.findByProps({ id: 'create-key-form' }).props.onSubmit({ preventDefault: vi.fn() });
@@ -520,8 +522,8 @@ describe('FreshApiKeys optional policy binding on create', () => {
 
     await act(async () => {
       renderer!.root
-        .findByProps({ 'data-testid': 'create-key-policy-select' })
-        .props.onChange({ target: { value: activePolicyId } });
+        .findByProps({ testId: 'create-key-policy-select' })
+        .props.onChange(activePolicyId);
     });
     await act(async () => {
       renderer!.root.findByProps({ id: 'create-key-form' }).props.onSubmit({ preventDefault: vi.fn() });
@@ -579,8 +581,8 @@ describe('FreshApiKeys optional policy binding on create', () => {
 
     await act(async () => {
       renderer!.root
-        .findByProps({ 'data-testid': 'create-key-policy-select' })
-        .props.onChange({ target: { value: activePolicyId } });
+        .findByProps({ testId: 'create-key-policy-select' })
+        .props.onChange(activePolicyId);
     });
     await act(async () => {
       renderer!.root.findByProps({ id: 'create-key-form' }).props.onSubmit({ preventDefault: vi.fn() });

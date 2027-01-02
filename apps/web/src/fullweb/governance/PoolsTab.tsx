@@ -1,18 +1,28 @@
 import { useMemo, useState } from 'react';
-import { MetricSummaryCard } from '@/components/common/MetricSummaryCard';
 import { WorkspaceListPanel } from '@/components/common/WorkspaceListPanel';
+import { DrawerStatusPill } from '@/components/common/WorkspaceDrawer';
 import { Button } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/EmptyState';
-import { Input } from '@/components/ui/Input';
-import { SegmentedTabs } from '@/components/ui/SegmentedTabs';
 import { Skeleton } from '@/components/ui/Skeleton';
-import { IconKey, IconPencil, IconPlus, IconSearch, IconTrash2, IconX } from '@/components/ui/icons';
+import type { SortDirection } from '@/components/ui/SortControl';
+import {
+  IconBan,
+  IconCheck,
+  IconKey,
+  IconPencil,
+  IconPlus,
+} from '@/components/ui/icons';
 import { governanceText } from '@/i18n/governanceWorkspace';
 import type { PoolView } from '../governanceApi';
-import { summarizeQuotaRule } from './governanceModel';
+import {
+  summarizePoolCardRows,
+  summarizeQuotaRule,
+  type PolicyHighlightTone,
+} from './governanceModel';
 import styles from './governance.module.scss';
 
-type StateFilter = 'all' | 'active' | 'disabled';
+export type PoolStateFilter = 'all' | 'active' | 'disabled';
+export type PoolSortKey = 'updated' | 'members' | 'name';
 
 export interface PoolsTabProps {
   lang: string;
@@ -20,14 +30,60 @@ export interface PoolsTabProps {
   loading: boolean;
   canWrite: boolean;
   mutatingId: string | null;
+  filter: PoolStateFilter;
+  search: string;
+  sortKey: PoolSortKey;
+  sortDirection: SortDirection;
+  onResetFilters: () => void;
   onCreate: () => void;
   onInspect: (pool: PoolView, tab?: 'members' | 'rules') => void;
   onEdit: (pool: PoolView) => void;
   onToggleState: (pool: PoolView) => void;
-  onDelete: (pool: PoolView) => void;
 }
 
-const PAGE_SIZE_OPTIONS = [10, 20, 50] as const;
+function poolRuleTone(enforcementMode: string | undefined): PolicyHighlightTone {
+  if (enforcementMode === 'hard') return 'danger';
+  if (enforcementMode === 'observed') return 'neutral';
+  return 'info';
+}
+
+function chipToneClass(tone: PolicyHighlightTone): string {
+  switch (tone) {
+    case 'info':
+      return styles.summaryChipInfo;
+    case 'success':
+      return styles.summaryChipSuccess;
+    case 'warning':
+      return styles.summaryChipWarning;
+    case 'danger':
+      return styles.summaryChipDanger;
+    default:
+      return styles.summaryChipNeutral;
+  }
+}
+
+function dotToneClass(tone: PolicyHighlightTone): string {
+  switch (tone) {
+    case 'info':
+      return styles.entityCardRuleDotInfo;
+    case 'success':
+      return styles.entityCardRuleDotSuccess;
+    case 'warning':
+      return styles.entityCardRuleDotWarning;
+    case 'danger':
+      return styles.entityCardRuleDotDanger;
+    default:
+      return styles.entityCardRuleDotNeutral;
+  }
+}
+
+function formatCompactTimestamp(ms: number | undefined): string {
+  if (!ms || !Number.isFinite(ms)) return '--';
+  const parsed = new Date(ms);
+  if (Number.isNaN(parsed.getTime())) return '--';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${parsed.getFullYear()}/${pad(parsed.getMonth() + 1)}/${pad(parsed.getDate())} ${pad(parsed.getHours())}:${pad(parsed.getMinutes())}`;
+}
 
 export function PoolsTab({
   lang,
@@ -35,358 +91,326 @@ export function PoolsTab({
   loading,
   canWrite,
   mutatingId,
+  filter,
+  search,
+  sortKey,
+  sortDirection,
+  onResetFilters,
   onCreate,
   onInspect,
   onEdit,
   onToggleState,
-  onDelete,
 }: PoolsTabProps) {
-  const [filter, setFilter] = useState<StateFilter>('all');
-  const [search, setSearch] = useState('');
+  const [viewMode, setViewMode] = useState<'table' | 'cards'>('table');
   const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState<number>(20);
-
-  const stats = useMemo(() => {
-    if (!pools) return null;
-    let active = 0;
-    let members = 0;
-    for (const p of pools) {
-      if (p.state === 'active') active += 1;
-      members += p.memberCount;
-    }
-    return { total: pools.length, active, disabled: pools.length - active, members };
-  }, [pools]);
+  const [pageSize, setPageSize] = useState(20);
 
   const filtered = useMemo(() => {
     if (!pools) return [];
     const q = search.trim().toLowerCase();
-    return pools.filter((p) => {
-      if (filter !== 'all' && p.state !== filter) return false;
+    const matched = pools.filter((pool) => {
+      if (filter !== 'all' && pool.state !== filter) return false;
       if (!q) return true;
-      if (p.name.toLowerCase().includes(q)) return true;
-      return p.rules.some((r) => summarizeQuotaRule(r, lang, 'soft').toLowerCase().includes(q));
+      if (pool.name.toLowerCase().includes(q)) return true;
+      return pool.rules.some((rule) => summarizeQuotaRule(rule, lang, 'soft').toLowerCase().includes(q));
     });
-  }, [pools, filter, search, lang]);
+
+    const dir = sortDirection === 'asc' ? 1 : -1;
+    return [...matched].sort((a, b) => {
+      if (sortKey === 'name') {
+        return a.name.localeCompare(b.name) * dir;
+      }
+      if (sortKey === 'members') {
+        const diff = a.memberCount - b.memberCount;
+        if (diff !== 0) return diff * dir;
+      }
+      const aTime = a.updatedAtMs || a.createdAtMs || 0;
+      const bTime = b.updatedAtMs || b.createdAtMs || 0;
+      if (aTime !== bTime) return (aTime - bTime) * dir;
+      return a.name.localeCompare(b.name);
+    });
+  }, [pools, filter, search, sortKey, sortDirection, lang]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const safePage = Math.min(page, totalPages);
-  const pageItems = useMemo(
-    () => filtered.slice((safePage - 1) * pageSize, safePage * pageSize),
-    [filtered, safePage, pageSize]
+  const startIdx = (safePage - 1) * pageSize;
+  const pagedPools = useMemo(
+    () => filtered.slice(startIdx, startIdx + pageSize),
+    [filtered, startIdx, pageSize]
   );
 
+  const isInitialLoading = loading && pools === null;
   const hasFilters = filter !== 'all' || search.trim().length > 0;
-  const isColdLoading = pools === null && loading;
 
   return (
-    <>
-      {isColdLoading ? (
-        <div className={styles.kpiGrid} data-testid="pools-kpi-skeleton">
-          <Skeleton height={112} />
-          <Skeleton height={112} />
-          <Skeleton height={112} />
+    <WorkspaceListPanel<'table' | 'cards'>
+      testId="pools-list-panel"
+      showHeader={!isInitialLoading && Boolean(pools && pools.length > 0)}
+      summary={governanceText(lang, 'listCountTotal', { count: filtered.length })}
+      viewMode={{
+        idBase: 'pools-view-mode',
+        value: viewMode,
+        onChange: setViewMode,
+        tableId: 'table',
+        cardsId: 'cards',
+        tableLabel: governanceText(lang, 'viewTable'),
+        cardsLabel: governanceText(lang, 'viewCards'),
+        ariaLabel: governanceText(lang, 'viewModeAria'),
+        tableTestId: 'pools-view-table',
+        cardsTestId: 'pools-view-cards',
+      }}
+      loading={isInitialLoading}
+      loadingFallback={
+        <div className={styles.skeletonCardRows} data-testid="pools-loading-skeleton">
+          <div className={styles.skeletonCardRow}>
+            <Skeleton height={22} width="24%" />
+            <Skeleton height={22} width="46%" />
+            <Skeleton height={22} width="18%" />
+          </div>
+          <div className={styles.skeletonCardRow}>
+            <Skeleton height={22} width="28%" />
+            <Skeleton height={22} width="42%" />
+            <Skeleton height={22} width="18%" />
+          </div>
+          <div className={styles.skeletonCardRow}>
+            <Skeleton height={22} width="22%" />
+            <Skeleton height={22} width="48%" />
+            <Skeleton height={22} width="18%" />
+          </div>
         </div>
-      ) : stats ? (
-        <div className={styles.kpiGrid} data-testid="pools-kpi-strip">
-          <MetricSummaryCard
-            label={governanceText(lang, 'kpiTotalPools')}
-            value={String(stats.total)}
-            meta={governanceText(lang, 'kpiPolicyMeta', {
-              active: stats.active,
-              disabled: stats.disabled,
-            })}
-            icon="cache"
-            accent="cyan"
-          />
-          <MetricSummaryCard
-            label={governanceText(lang, 'kpiActivePools')}
-            value={String(stats.active)}
-            meta={governanceText(lang, 'kpiActivePoolsMeta')}
-            icon="available"
-            accent="green"
-          />
-          <MetricSummaryCard
-            label={governanceText(lang, 'kpiTotalMembers')}
-            value={String(stats.members)}
-            meta={governanceText(lang, 'kpiPoolMeta')}
-            icon="key"
-            accent="blue"
-          />
-        </div>
-      ) : null}
-
-      <WorkspaceListPanel
-        testId="pools-list-panel"
-        headerLeading={
-          <div className={styles.toolbarRow}>
-            <div className={styles.searchField}>
-              <Input
-                type="text"
-                value={search}
-                placeholder={governanceText(lang, 'searchPoolsPlaceholder')}
-                aria-label={governanceText(lang, 'searchPoolsPlaceholder')}
-                onChange={(e) => {
-                  setSearch(e.target.value);
+      }
+      empty={!isInitialLoading && filtered.length === 0}
+      emptyFallback={
+        <EmptyState
+          variant="inline"
+          title={
+            hasFilters
+              ? governanceText(lang, 'poolsNoMatchTitle')
+              : governanceText(lang, 'poolsEmptyTitle')
+          }
+          description={
+            hasFilters
+              ? governanceText(lang, 'poolsNoMatchDesc')
+              : governanceText(lang, 'poolsEmptyDesc')
+          }
+          action={
+            hasFilters ? (
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={() => {
+                  onResetFilters();
                   setPage(1);
                 }}
-                rightElement={
-                  search ? (
-                    <button
-                      type="button"
-                      className={styles.tagRemoveBtn}
-                      aria-label={governanceText(lang, 'clearSearch')}
-                      onClick={() => {
-                        setSearch('');
-                        setPage(1);
-                      }}
-                    >
-                      <IconX size={14} />
-                    </button>
-                  ) : (
-                    <IconSearch size={15} />
-                  )
-                }
-              />
-            </div>
-
-            <SegmentedTabs
-              variant="joined"
-              size="sm"
-              responsiveFullWidth={false}
-              ariaLabel={governanceText(lang, 'colPolicyState')}
-              activeTab={filter}
-              onChange={(next) => {
-                setFilter(next);
+              >
+                {governanceText(lang, 'clearFilters')}
+              </Button>
+            ) : canWrite ? (
+              <Button type="button" variant="primary" size="sm" onClick={onCreate}>
+                <IconPlus size={15} />
+                {governanceText(lang, 'createPool')}
+              </Button>
+            ) : undefined
+          }
+        />
+      }
+      pagination={
+        !isInitialLoading && filtered.length > 0
+          ? {
+              currentPage: safePage,
+              totalPages,
+              infoText: governanceText(lang, 'paginationInfo', {
+                current: safePage,
+                total: totalPages,
+                count: filtered.length,
+              }),
+              pageSize,
+              pageSizeOptions: [10, 20, 50],
+              pageSizeLabel: governanceText(lang, 'paginationPerPageLabel'),
+              formatPageSizeOption: (size) =>
+                governanceText(lang, 'paginationPerPage', { size }),
+              onPageChange: (next) => setPage(next),
+              onPageSizeChange: (nextSize) => {
+                setPageSize(nextSize);
                 setPage(1);
-              }}
-              items={[
-                {
-                  id: 'all',
-                  label: `${governanceText(lang, 'filterAll')}${stats ? ` (${stats.total})` : ''}`,
-                },
-                {
-                  id: 'active',
-                  label: `${governanceText(lang, 'filterActive')}${stats ? ` (${stats.active})` : ''}`,
-                },
-                {
-                  id: 'disabled',
-                  label: `${governanceText(lang, 'filterDisabled')}${stats ? ` (${stats.disabled})` : ''}`,
-                },
-              ]}
-            />
-
-            {stats && stats.total > 0 ? (
-              <span className={styles.toolbarMeta}>
-                {governanceText(lang, 'poolsSummary', {
-                  shown: filtered.length,
-                  total: stats.total,
-                })}
-              </span>
-            ) : null}
-          </div>
-        }
-        loading={isColdLoading}
-        loadingFallback={
-          <div className={styles.skeletonSurface} data-testid="pools-table-skeleton">
-            <Skeleton height={44} />
-            <Skeleton height={44} />
-            <Skeleton height={44} />
-          </div>
-        }
-        empty={Boolean(pools && filtered.length === 0)}
-        emptyFallback={
-          hasFilters ? (
-            <EmptyState
-              variant="canvas"
-              title={governanceText(lang, 'poolsNoMatchTitle')}
-              description={governanceText(lang, 'poolsNoMatchDesc')}
-              action={
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => {
-                    setSearch('');
-                    setFilter('all');
-                    setPage(1);
-                  }}
-                >
-                  {governanceText(lang, 'clearFilters')}
-                </Button>
-              }
-            />
-          ) : (
-            <EmptyState
-              variant="canvas"
-              title={governanceText(lang, 'poolsEmptyTitle')}
-              description={governanceText(lang, 'poolsEmptyDesc')}
-              action={
-                canWrite ? (
-                  <Button type="button" variant="primary" size="sm" onClick={onCreate}>
-                    <IconPlus size={15} />
-                    {governanceText(lang, 'createPool')}
-                  </Button>
-                ) : undefined
-              }
-            />
-          )
-        }
-        pagination={
-          pools
-            ? {
-                variant: 'flush',
-                currentPage: safePage,
-                totalPages,
-                infoText: governanceText(lang, 'paginationInfo', {
-                  current: safePage,
-                  total: totalPages,
-                  count: filtered.length,
-                }),
-                prevLabel: governanceText(lang, 'paginationPrev'),
-                nextLabel: governanceText(lang, 'paginationNext'),
-                onPageChange: setPage,
-                pageSize,
-                pageSizeOptions: PAGE_SIZE_OPTIONS,
-                formatPageSizeOption: (s) =>
-                  governanceText(lang, 'paginationPerPage', { size: s }),
-                onPageSizeChange: (nextSize) => {
-                  setPageSize(nextSize);
-                  setPage(1);
-                },
-              }
-            : null
-        }
-      >
+              },
+              prevLabel: governanceText(lang, 'paginationPrev'),
+              nextLabel: governanceText(lang, 'paginationNext'),
+              showPageJump: true,
+              jumpPrefixLabel: governanceText(lang, 'paginationJumpPrefix'),
+              jumpSuffixLabel: governanceText(lang, 'paginationJumpSuffix'),
+              jumpInputAriaLabel: governanceText(lang, 'paginationJumpAria'),
+            }
+          : null
+      }
+    >
+      {viewMode === 'table' ? (
         <div className={styles.tableWrap}>
-          <table className={styles.table} data-testid="pools-table">
+          <table
+            className={[styles.cardRowTable, styles.poolsCols].join(' ')}
+            data-testid="pools-table"
+          >
             <thead>
               <tr>
                 <th>{governanceText(lang, 'colPoolName')}</th>
+                <th className={styles.colCenter}>{governanceText(lang, 'colPolicyState')}</th>
                 <th>{governanceText(lang, 'colPoolRules')}</th>
                 <th>{governanceText(lang, 'colPoolMembers')}</th>
-                <th>{governanceText(lang, 'colPolicyState')}</th>
+                <th>{governanceText(lang, 'colTime')}</th>
                 <th className={styles.colRight}>{governanceText(lang, 'colActions')}</th>
               </tr>
             </thead>
             <tbody>
-              {pageItems.map((pool) => {
-                const summaries = pool.rules.map((r) => summarizeQuotaRule(r, lang, 'soft'));
-                const visible = summaries.slice(0, 3);
-                const extra = Math.max(0, summaries.length - 3);
-                const isBusy = mutatingId === pool.id;
-
+              {pagedPools.map((pool) => {
+                const rules = pool.rules;
+                const memberCount = pool.memberCount;
+                const isMutating = mutatingId === pool.id;
+                const isActive = pool.state === 'active';
                 return (
-                  <tr key={pool.id} data-testid={`pool-row-${pool.id}`}>
+                  <tr
+                    key={pool.id}
+                    data-testid={`pool-row-${pool.id}`}
+                    className={!isActive ? styles.rowDisabled : undefined}
+                    tabIndex={0}
+                    onClick={() => onInspect(pool, 'members')}
+                    onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onInspect(pool, 'members');
+                      }
+                    }}
+                  >
                     <td>
                       <div className={styles.nameCell}>
                         <button
                           type="button"
                           className={styles.nameButton}
-                          onClick={() => onInspect(pool, 'members')}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onInspect(pool, 'members');
+                          }}
+                          title={pool.name}
                         >
                           {pool.name}
                         </button>
+                        <span className={styles.metaSub}>
+                          {governanceText(lang, 'rulesCountLabel', { count: rules.length })}
+                        </span>
                       </div>
                     </td>
+
+                    <td className={styles.colCenter}>
+                      <DrawerStatusPill tone={isActive ? 'success' : 'neutral'} dot>
+                        {governanceText(lang, isActive ? 'stateActive' : 'stateDisabled')}
+                      </DrawerStatusPill>
+                    </td>
+
                     <td>
-                      <div className={styles.summaryList}>
-                        {visible.map((text, idx) => (
-                          <span key={idx} className={styles.summaryChip} title={text}>
-                            {text}
-                          </span>
-                        ))}
-                        {extra > 0 ? (
-                          <span className={[styles.summaryChip, styles.summaryChipMore].join(' ')}>
-                            {governanceText(lang, 'moreCount', { count: extra })}
-                          </span>
-                        ) : null}
-                      </div>
+                      {rules.length > 0 ? (
+                        <div className={styles.summaryList}>
+                          {rules.slice(0, 2).map((rule, idx) => (
+                            <span
+                              key={rule.id || idx}
+                              className={[
+                                styles.summaryChip,
+                                chipToneClass(poolRuleTone(rule.enforcement)),
+                              ].join(' ')}
+                            >
+                              {summarizeQuotaRule(rule, lang, 'soft')}
+                            </span>
+                          ))}
+                          {rules.length > 2 ? (
+                            <span className={[styles.summaryChip, styles.summaryChipNeutral].join(' ')}>
+                              {governanceText(lang, 'moreCount', { count: rules.length - 2 })}
+                            </span>
+                          ) : null}
+                        </div>
+                      ) : (
+                        <span className={styles.mutedText}>--</span>
+                      )}
                     </td>
-                    <td className={styles.colNumeric}>
+
+                    <td>
                       <button
                         type="button"
                         className={styles.countLink}
-                        onClick={() => onInspect(pool, 'members')}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          e.currentTarget.blur();
+                          onInspect(pool, 'members');
+                        }}
+                        data-testid={`pool-members-link-${pool.id}`}
                       >
                         <IconKey size={13} />
-                        {pool.memberCount === 1 && !lang.startsWith('zh')
-                          ? '1 key'
-                          : governanceText(lang, 'boundKeysCount', { count: pool.memberCount })}
+                        {governanceText(lang, 'boundKeysCount', { count: memberCount })}
                       </button>
                     </td>
+
                     <td>
-                      <span
-                        className={[
-                          styles.statusPill,
-                          pool.state === 'active' ? styles.toneSuccess : styles.toneNeutral,
-                        ].join(' ')}
-                      >
-                        <span className={styles.statusDot} aria-hidden="true" />
-                        {governanceText(
-                          lang,
-                          pool.state === 'active' ? 'stateActive' : 'stateDisabled'
-                        )}
-                      </span>
+                      <div className={styles.timeCell}>
+                        <div className={styles.timeRow}>
+                          <span className={styles.timePrefix}>
+                            {governanceText(lang, 'timeUpdatedShort')}
+                          </span>
+                          <span className={styles.timeValue}>
+                            {formatCompactTimestamp(pool.updatedAtMs)}
+                          </span>
+                        </div>
+                        <div className={styles.timeRow}>
+                          <span className={styles.timePrefix}>
+                            {governanceText(lang, 'timeCreatedShort')}
+                          </span>
+                          <span className={styles.timeValue}>
+                            {formatCompactTimestamp(pool.createdAtMs)}
+                          </span>
+                        </div>
+                      </div>
                     </td>
+
                     <td className={styles.colRight}>
-                      <div className={styles.rowActions}>
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="xs"
-                          disabled={isBusy}
-                          onClick={() => onInspect(pool, 'members')}
-                        >
-                          {governanceText(
-                            lang,
-                            canWrite ? 'manageMembers' : 'drawerMembersTab'
-                          )}
-                        </Button>
+                      <div
+                        className={styles.rowActionsCell}
+                        onClick={(e) => e.stopPropagation()}
+                      >
                         {canWrite ? (
                           <>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="xs"
-                              disabled={isBusy}
-                              aria-label={governanceText(lang, 'edit')}
-                              title={governanceText(lang, 'edit')}
-                              onClick={() => onEdit(pool)}
-                            >
-                              <IconPencil size={14} />
-                            </Button>
-                            <Button
-                              type="button"
-                              variant="secondary"
-                              size="xs"
-                              loading={isBusy}
-                              disabled={isBusy}
-                              onClick={() => onToggleState(pool)}
-                            >
-                              {governanceText(
-                                lang,
-                                pool.state === 'active' ? 'disable' : 'enable'
-                              )}
-                            </Button>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="xs"
-                              disabled={isBusy || pool.memberCount > 0}
-                              title={
-                                pool.memberCount > 0
-                                  ? governanceText(lang, 'poolInUseHint', {
-                                      count: pool.memberCount,
-                                    })
-                                  : governanceText(lang, 'delete')
-                              }
-                              aria-label={governanceText(lang, 'delete')}
-                              onClick={() => onDelete(pool)}
-                            >
-                              <IconTrash2 size={14} />
-                            </Button>
+                            <div className={styles.quickActionsGroup}>
+                              <button
+                                type="button"
+                                className={styles.quickIconBtn}
+                                title={governanceText(lang, 'edit')}
+                                aria-label={governanceText(lang, 'edit')}
+                                disabled={isMutating}
+                                onClick={() => onEdit(pool)}
+                                data-testid={`pool-edit-${pool.id}`}
+                              >
+                                <IconPencil size={13} />
+                              </button>
+                              <button
+                                type="button"
+                                className={styles.quickIconBtn}
+                                title={governanceText(lang, isActive ? 'disable' : 'enable')}
+                                aria-label={governanceText(lang, isActive ? 'disable' : 'enable')}
+                                disabled={isMutating}
+                                onClick={() => onToggleState(pool)}
+                                data-testid={`pool-toggle-${pool.id}`}
+                              >
+                                {isActive ? <IconBan size={13} /> : <IconCheck size={13} />}
+                              </button>
+                            </div>
+                            <span className={styles.actionDivider} aria-hidden="true" />
                           </>
                         ) : null}
+                        <button
+                          type="button"
+                          className={styles.rowDetailBtn}
+                          onClick={() => onInspect(pool, 'members')}
+                          data-testid={`pool-view-${pool.id}`}
+                        >
+                          {governanceText(lang, 'details')}
+                        </button>
                       </div>
                     </td>
                   </tr>
@@ -395,7 +419,197 @@ export function PoolsTab({
             </tbody>
           </table>
         </div>
-      </WorkspaceListPanel>
-    </>
+      ) : (
+        <div className={styles.entityCardGrid} data-testid="pools-cards">
+          {pagedPools.map((pool) => {
+            const ruleRows = summarizePoolCardRows(pool, lang);
+            const visibleRows = ruleRows.slice(0, 4);
+            const extraCount = Math.max(0, ruleRows.length - visibleRows.length);
+            const memberCount = pool.memberCount;
+            const isMutating = mutatingId === pool.id;
+            const isActive = pool.state === 'active';
+            return (
+              <article
+                key={pool.id}
+                className={[styles.entityCard, !isActive ? styles.entityCardDisabled : '']
+                  .filter(Boolean)
+                  .join(' ')}
+                data-testid={`pool-row-${pool.id}`}
+                tabIndex={0}
+                onClick={() => onInspect(pool, 'members')}
+                onKeyDown={(e) => {
+                  if (e.target !== e.currentTarget) return;
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onInspect(pool, 'members');
+                  }
+                }}
+              >
+                <div className={styles.entityCardHeader}>
+                  <div className={styles.entityCardIdentity}>
+                    <button
+                      type="button"
+                      className={styles.entityCardTitleBtn}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onInspect(pool, 'members');
+                      }}
+                      title={pool.name}
+                    >
+                      {pool.name}
+                    </button>
+                    <span className={styles.entityCardSubtitle}>
+                      {governanceText(lang, 'timeUpdatedShort')}{' '}
+                      {formatCompactTimestamp(pool.updatedAtMs)}
+                    </span>
+                  </div>
+                  <div className={styles.entityCardHeadRight}>
+                    <span
+                      className={[
+                        styles.entityCardStatusBadge,
+                        isActive
+                          ? styles.entityCardStatusActive
+                          : styles.entityCardStatusDisabled,
+                      ].join(' ')}
+                    >
+                      {governanceText(lang, isActive ? 'stateActive' : 'stateDisabled')}
+                    </span>
+                  </div>
+                </div>
+
+                <div className={styles.entityCardMetaRow}>
+                  <span
+                    className={[
+                      styles.entityCardMetaBadge,
+                      isActive ? styles.entityCardMetaBadgePrimary : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' ')}
+                  >
+                    {governanceText(lang, 'cardSharedBudgetBadge')}
+                  </span>
+                  <button
+                    type="button"
+                    className={[styles.entityCardMetaBadge, styles.entityCardMetaBtn].join(' ')}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      e.currentTarget.blur();
+                      onInspect(pool, 'members');
+                    }}
+                    data-testid={`pool-members-link-${pool.id}`}
+                  >
+                    {governanceText(lang, 'boundKeysCount', { count: memberCount })}
+                  </button>
+                  <span className={styles.entityCardMetaBadge}>
+                    {governanceText(lang, 'rulesCountLabel', { count: ruleRows.length })}
+                  </span>
+                </div>
+
+                <div className={styles.entityCardRulesSurface}>
+                  <div className={styles.entityCardSectionHeader}>
+                    <span className={styles.entityCardSectionTitle}>
+                      {governanceText(lang, 'cardPoolRulesHeading')}
+                    </span>
+                    {extraCount > 0 ? (
+                      <span className={styles.entityCardSectionCount}>
+                        {governanceText(lang, 'cardMoreRules', { count: extraCount })}
+                      </span>
+                    ) : null}
+                  </div>
+                  {visibleRows.length > 0 ? (
+                    <div className={styles.entityCardRuleRows}>
+                      {visibleRows.map((row, idx) => (
+                        <div key={`${row.label}-${idx}`} className={styles.entityCardRuleRow}>
+                          <span className={styles.entityCardRuleLabelWrap}>
+                            <span
+                              className={[
+                                styles.entityCardRuleDot,
+                                dotToneClass(isActive ? row.tone : 'neutral'),
+                              ].join(' ')}
+                              aria-hidden="true"
+                            />
+                            <span className={styles.entityCardRuleLabel} title={row.label}>
+                              {row.label}
+                            </span>
+                          </span>
+                          <span className={styles.entityCardRuleValueWrap}>
+                            {row.sub ? (
+                              <span className={styles.entityCardRuleSub}>{row.sub}</span>
+                            ) : null}
+                            <span className={styles.entityCardRuleValue} title={row.value}>
+                              {row.value}
+                            </span>
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className={styles.entityCardRuleEmpty}>--</div>
+                  )}
+                </div>
+
+                <div
+                  className={styles.entityCardFooter}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className={styles.entityCardFooterLeft}>
+                    {canWrite ? (
+                      <button
+                        type="button"
+                        className={[
+                          styles.entityCardSoftBtn,
+                          isActive
+                            ? styles.entityCardSoftBtnWarn
+                            : styles.entityCardSoftBtnSuccess,
+                        ].join(' ')}
+                        title={governanceText(lang, isActive ? 'disable' : 'enable')}
+                        aria-label={governanceText(lang, isActive ? 'disable' : 'enable')}
+                        disabled={isMutating}
+                        onClick={() => onToggleState(pool)}
+                        data-testid={`pool-toggle-${pool.id}`}
+                      >
+                        {isActive ? <IconBan size={13} /> : <IconCheck size={13} />}
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className={styles.entityCardSoftBtn}
+                      title={governanceText(lang, 'drawerMembersTab')}
+                      aria-label={governanceText(lang, 'drawerMembersTab')}
+                      onClick={() => onInspect(pool, 'members')}
+                    >
+                      <IconKey size={13} />
+                    </button>
+                  </div>
+                  <div className={styles.entityCardFooterRight}>
+                    {canWrite ? (
+                      <button
+                        type="button"
+                        className={[styles.entityCardSoftBtn, styles.entityCardSoftBtnPrimary].join(' ')}
+                        title={governanceText(lang, 'edit')}
+                        aria-label={governanceText(lang, 'edit')}
+                        disabled={isMutating}
+                        onClick={() => onEdit(pool)}
+                        data-testid={`pool-edit-${pool.id}`}
+                      >
+                        <IconPencil size={13} />
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className={styles.entityCardDetailBtn}
+                      onClick={() => onInspect(pool, 'members')}
+                      data-testid={`pool-view-${pool.id}`}
+                    >
+                      {governanceText(lang, 'details')}
+                    </button>
+                  </div>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
+    </WorkspaceListPanel>
   );
 }

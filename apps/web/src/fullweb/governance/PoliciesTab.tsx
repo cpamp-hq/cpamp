@@ -1,29 +1,29 @@
 import { useMemo, useState } from 'react';
-import { MetricSummaryCard } from '@/components/common/MetricSummaryCard';
 import { WorkspaceListPanel } from '@/components/common/WorkspaceListPanel';
+import { DrawerStatusPill } from '@/components/common/WorkspaceDrawer';
 import { Button } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/EmptyState';
-import { Input } from '@/components/ui/Input';
-import { SegmentedTabs } from '@/components/ui/SegmentedTabs';
 import { Skeleton } from '@/components/ui/Skeleton';
+import type { SortDirection } from '@/components/ui/SortControl';
 import {
-  IconCopy,
+  IconBan,
+  IconCheck,
   IconKey,
   IconPencil,
   IconPlus,
-  IconSearch,
-  IconTrash2,
-  IconX,
 } from '@/components/ui/icons';
 import { governanceText } from '@/i18n/governanceWorkspace';
 import type { PolicyView } from '../governanceApi';
 import {
+  summarizePolicyCardRows,
   summarizePolicyEnforcementMode,
-  summarizePolicyHighlights,
+  summarizePolicyHighlightItems,
+  type PolicyHighlightTone,
 } from './governanceModel';
 import styles from './governance.module.scss';
 
-type StateFilter = 'all' | 'active' | 'disabled';
+export type PolicyStateFilter = 'all' | 'active' | 'disabled';
+export type PolicySortKey = 'updated' | 'bound' | 'name';
 
 export interface PoliciesTabProps {
   lang: string;
@@ -31,15 +31,54 @@ export interface PoliciesTabProps {
   loading: boolean;
   canWrite: boolean;
   mutatingId: string | null;
+  filter: PolicyStateFilter;
+  search: string;
+  sortKey: PolicySortKey;
+  sortDirection: SortDirection;
+  onResetFilters: () => void;
   onCreate: () => void;
   onInspect: (policy: PolicyView, tab?: 'overview' | 'bindings') => void;
   onEdit: (policy: PolicyView) => void;
-  onDuplicate: (policy: PolicyView) => void;
   onToggleState: (policy: PolicyView) => void;
-  onDelete: (policy: PolicyView) => void;
 }
 
-const PAGE_SIZE_OPTIONS = [10, 20, 50] as const;
+function chipToneClass(tone: PolicyHighlightTone): string {
+  switch (tone) {
+    case 'info':
+      return styles.summaryChipInfo;
+    case 'success':
+      return styles.summaryChipSuccess;
+    case 'warning':
+      return styles.summaryChipWarning;
+    case 'danger':
+      return styles.summaryChipDanger;
+    default:
+      return styles.summaryChipNeutral;
+  }
+}
+
+function dotToneClass(tone: PolicyHighlightTone): string {
+  switch (tone) {
+    case 'info':
+      return styles.entityCardRuleDotInfo;
+    case 'success':
+      return styles.entityCardRuleDotSuccess;
+    case 'warning':
+      return styles.entityCardRuleDotWarning;
+    case 'danger':
+      return styles.entityCardRuleDotDanger;
+    default:
+      return styles.entityCardRuleDotNeutral;
+  }
+}
+
+function formatCompactTimestamp(ms: number | undefined): string {
+  if (!ms || !Number.isFinite(ms)) return '--';
+  const parsed = new Date(ms);
+  if (Number.isNaN(parsed.getTime())) return '--';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${parsed.getFullYear()}/${pad(parsed.getMonth() + 1)}/${pad(parsed.getDate())} ${pad(parsed.getHours())}:${pad(parsed.getMinutes())}`;
+}
 
 export function PoliciesTab({
   lang,
@@ -47,288 +86,242 @@ export function PoliciesTab({
   loading,
   canWrite,
   mutatingId,
+  filter,
+  search,
+  sortKey,
+  sortDirection,
+  onResetFilters,
   onCreate,
   onInspect,
   onEdit,
-  onDuplicate,
   onToggleState,
-  onDelete,
 }: PoliciesTabProps) {
-  const [filter, setFilter] = useState<StateFilter>('all');
-  const [search, setSearch] = useState('');
+  const [viewMode, setViewMode] = useState<'table' | 'cards'>('table');
   const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState<number>(20);
-
-  const stats = useMemo(() => {
-    if (!policies) return null;
-    let active = 0;
-    let disabled = 0;
-    let boundKeys = 0;
-    for (const p of policies) {
-      if (p.state === 'active') active += 1;
-      else disabled += 1;
-      boundKeys += p.boundKeyCount;
-    }
-    return { total: policies.length, active, disabled, boundKeys };
-  }, [policies]);
+  const [pageSize, setPageSize] = useState(20);
 
   const filtered = useMemo(() => {
     if (!policies) return [];
     const q = search.trim().toLowerCase();
-    return policies.filter((p) => {
-      if (filter !== 'all' && p.state !== filter) return false;
+    const matched = policies.filter((policy) => {
+      if (filter !== 'all' && policy.state !== filter) return false;
       if (!q) return true;
-      if (p.name.toLowerCase().includes(q)) return true;
-      const summary = summarizePolicyHighlights(p, lang).join(' ').toLowerCase();
-      return summary.includes(q);
+      if (policy.name.toLowerCase().includes(q)) return true;
+      const items = summarizePolicyHighlightItems(policy, lang);
+      return items.some((item) => item.text.toLowerCase().includes(q));
     });
-  }, [policies, filter, search, lang]);
+
+    const dir = sortDirection === 'asc' ? 1 : -1;
+    return [...matched].sort((a, b) => {
+      if (sortKey === 'name') {
+        return a.name.localeCompare(b.name) * dir;
+      }
+      if (sortKey === 'bound') {
+        const diff = a.boundKeyCount - b.boundKeyCount;
+        if (diff !== 0) return diff * dir;
+      }
+      const aTime = a.updatedAtMs || a.createdAtMs || 0;
+      const bTime = b.updatedAtMs || b.createdAtMs || 0;
+      if (aTime !== bTime) return (aTime - bTime) * dir;
+      return a.name.localeCompare(b.name);
+    });
+  }, [policies, filter, search, sortKey, sortDirection, lang]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const safePage = Math.min(page, totalPages);
-  const pageItems = useMemo(
-    () => filtered.slice((safePage - 1) * pageSize, safePage * pageSize),
-    [filtered, safePage, pageSize]
+  const startIdx = (safePage - 1) * pageSize;
+  const pagedPolicies = useMemo(
+    () => filtered.slice(startIdx, startIdx + pageSize),
+    [filtered, startIdx, pageSize]
   );
 
+  const isInitialLoading = loading && policies === null;
   const hasFilters = filter !== 'all' || search.trim().length > 0;
-  const isColdLoading = policies === null && loading;
 
   return (
-    <>
-      {/* KPI strip: reserve height while cold-loading; never flash false zeros */}
-      {isColdLoading ? (
-        <div className={styles.kpiGrid} data-testid="policies-kpi-skeleton">
-          <Skeleton height={112} />
-          <Skeleton height={112} />
-          <Skeleton height={112} />
+    <WorkspaceListPanel<'table' | 'cards'>
+      testId="policies-list-panel"
+      showHeader={!isInitialLoading && Boolean(policies && policies.length > 0)}
+      summary={governanceText(lang, 'listCountTotal', { count: filtered.length })}
+      viewMode={{
+        idBase: 'policies-view-mode',
+        value: viewMode,
+        onChange: setViewMode,
+        tableId: 'table',
+        cardsId: 'cards',
+        tableLabel: governanceText(lang, 'viewTable'),
+        cardsLabel: governanceText(lang, 'viewCards'),
+        ariaLabel: governanceText(lang, 'viewModeAria'),
+        tableTestId: 'policies-view-table',
+        cardsTestId: 'policies-view-cards',
+      }}
+      loading={isInitialLoading}
+      loadingFallback={
+        <div className={styles.skeletonCardRows} data-testid="policies-loading-skeleton">
+          <div className={styles.skeletonCardRow}>
+            <Skeleton height={22} width="24%" />
+            <Skeleton height={22} width="46%" />
+            <Skeleton height={22} width="18%" />
+          </div>
+          <div className={styles.skeletonCardRow}>
+            <Skeleton height={22} width="28%" />
+            <Skeleton height={22} width="42%" />
+            <Skeleton height={22} width="18%" />
+          </div>
+          <div className={styles.skeletonCardRow}>
+            <Skeleton height={22} width="22%" />
+            <Skeleton height={22} width="48%" />
+            <Skeleton height={22} width="18%" />
+          </div>
         </div>
-      ) : stats ? (
-        <div className={styles.kpiGrid} data-testid="policies-kpi-strip">
-          <MetricSummaryCard
-            label={governanceText(lang, 'kpiTotalPolicies')}
-            value={String(stats.total)}
-            meta={governanceText(lang, 'kpiPolicyMeta', {
-              active: stats.active,
-              disabled: stats.disabled,
-            })}
-            icon="credential"
-            accent="blue"
-          />
-          <MetricSummaryCard
-            label={governanceText(lang, 'kpiActivePolicies')}
-            value={String(stats.active)}
-            meta={governanceText(lang, 'kpiActiveMeta')}
-            icon="available"
-            accent="green"
-          />
-          <MetricSummaryCard
-            label={governanceText(lang, 'kpiBoundKeys')}
-            value={String(stats.boundKeys)}
-            meta={governanceText(lang, 'kpiBoundMeta')}
-            icon="key"
-            accent="indigo"
-          />
-        </div>
-      ) : null}
-
-      <WorkspaceListPanel
-        testId="policies-list-panel"
-        headerLeading={
-          <div className={styles.toolbarRow}>
-            <div className={styles.searchField}>
-              <Input
-                type="text"
-                value={search}
-                placeholder={governanceText(lang, 'searchPoliciesPlaceholder')}
-                aria-label={governanceText(lang, 'searchPoliciesPlaceholder')}
-                onChange={(e) => {
-                  setSearch(e.target.value);
+      }
+      empty={!isInitialLoading && filtered.length === 0}
+      emptyFallback={
+        <EmptyState
+          variant="inline"
+          title={
+            hasFilters
+              ? governanceText(lang, 'policiesNoMatchTitle')
+              : governanceText(lang, 'policiesEmptyTitle')
+          }
+          description={
+            hasFilters
+              ? governanceText(lang, 'policiesNoMatchDesc')
+              : governanceText(lang, 'policiesEmptyDesc')
+          }
+          action={
+            hasFilters ? (
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={() => {
+                  onResetFilters();
                   setPage(1);
                 }}
-                rightElement={
-                  search ? (
-                    <button
-                      type="button"
-                      className={styles.tagRemoveBtn}
-                      aria-label={governanceText(lang, 'clearSearch')}
-                      onClick={() => {
-                        setSearch('');
-                        setPage(1);
-                      }}
-                    >
-                      <IconX size={14} />
-                    </button>
-                  ) : (
-                    <IconSearch size={15} />
-                  )
-                }
-              />
-            </div>
-
-            <SegmentedTabs
-              variant="joined"
-              size="sm"
-              responsiveFullWidth={false}
-              ariaLabel={governanceText(lang, 'colPolicyState')}
-              activeTab={filter}
-              onChange={(next) => {
-                setFilter(next);
+              >
+                {governanceText(lang, 'clearFilters')}
+              </Button>
+            ) : canWrite ? (
+              <Button type="button" variant="primary" size="sm" onClick={onCreate}>
+                <IconPlus size={15} />
+                {governanceText(lang, 'createPolicy')}
+              </Button>
+            ) : undefined
+          }
+        />
+      }
+      pagination={
+        !isInitialLoading && filtered.length > 0
+          ? {
+              currentPage: safePage,
+              totalPages,
+              infoText: governanceText(lang, 'paginationInfo', {
+                current: safePage,
+                total: totalPages,
+                count: filtered.length,
+              }),
+              pageSize,
+              pageSizeOptions: [10, 20, 50],
+              pageSizeLabel: governanceText(lang, 'paginationPerPageLabel'),
+              formatPageSizeOption: (size) =>
+                governanceText(lang, 'paginationPerPage', { size }),
+              onPageChange: (next) => setPage(next),
+              onPageSizeChange: (nextSize) => {
+                setPageSize(nextSize);
                 setPage(1);
-              }}
-              items={[
-                {
-                  id: 'all',
-                  label: `${governanceText(lang, 'filterAll')}${stats ? ` (${stats.total})` : ''}`,
-                },
-                {
-                  id: 'active',
-                  label: `${governanceText(lang, 'filterActive')}${stats ? ` (${stats.active})` : ''}`,
-                },
-                {
-                  id: 'disabled',
-                  label: `${governanceText(lang, 'filterDisabled')}${stats ? ` (${stats.disabled})` : ''}`,
-                },
-              ]}
-            />
-
-            {stats && stats.total > 0 ? (
-              <span className={styles.toolbarMeta}>
-                {governanceText(lang, 'policiesSummary', {
-                  shown: filtered.length,
-                  total: stats.total,
-                })}
-              </span>
-            ) : null}
-          </div>
-        }
-        loading={isColdLoading}
-        loadingFallback={
-          <div className={styles.skeletonSurface} data-testid="policies-table-skeleton">
-            <Skeleton height={44} />
-            <Skeleton height={44} />
-            <Skeleton height={44} />
-            <Skeleton height={44} />
-          </div>
-        }
-        empty={Boolean(policies && filtered.length === 0)}
-        emptyFallback={
-          hasFilters ? (
-            <EmptyState
-              variant="canvas"
-              title={governanceText(lang, 'policiesNoMatchTitle')}
-              description={governanceText(lang, 'policiesNoMatchDesc')}
-              action={
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => {
-                    setSearch('');
-                    setFilter('all');
-                    setPage(1);
-                  }}
-                >
-                  {governanceText(lang, 'clearFilters')}
-                </Button>
-              }
-            />
-          ) : (
-            <EmptyState
-              variant="canvas"
-              title={governanceText(lang, 'policiesEmptyTitle')}
-              description={governanceText(lang, 'policiesEmptyDesc')}
-              action={
-                canWrite ? (
-                  <Button type="button" variant="primary" size="sm" onClick={onCreate}>
-                    <IconPlus size={15} />
-                    {governanceText(lang, 'createPolicy')}
-                  </Button>
-                ) : undefined
-              }
-            />
-          )
-        }
-        pagination={
-          policies
-            ? {
-                variant: 'flush',
-                currentPage: safePage,
-                totalPages,
-                infoText: governanceText(lang, 'paginationInfo', {
-                  current: safePage,
-                  total: totalPages,
-                  count: filtered.length,
-                }),
-                prevLabel: governanceText(lang, 'paginationPrev'),
-                nextLabel: governanceText(lang, 'paginationNext'),
-                onPageChange: setPage,
-                pageSize,
-                pageSizeOptions: PAGE_SIZE_OPTIONS,
-                formatPageSizeOption: (s) =>
-                  governanceText(lang, 'paginationPerPage', { size: s }),
-                onPageSizeChange: (nextSize) => {
-                  setPageSize(nextSize);
-                  setPage(1);
-                },
-              }
-            : null
-        }
-      >
+              },
+              prevLabel: governanceText(lang, 'paginationPrev'),
+              nextLabel: governanceText(lang, 'paginationNext'),
+              showPageJump: true,
+              jumpPrefixLabel: governanceText(lang, 'paginationJumpPrefix'),
+              jumpSuffixLabel: governanceText(lang, 'paginationJumpSuffix'),
+              jumpInputAriaLabel: governanceText(lang, 'paginationJumpAria'),
+            }
+          : null
+      }
+    >
+      {viewMode === 'table' ? (
         <div className={styles.tableWrap}>
-          <table className={styles.table} data-testid="policies-table">
+          <table
+            className={[styles.cardRowTable, styles.policiesCols].join(' ')}
+            data-testid="policies-table"
+          >
             <thead>
               <tr>
                 <th>{governanceText(lang, 'colPolicyName')}</th>
+                <th className={styles.colCenter}>{governanceText(lang, 'colPolicyState')}</th>
                 <th>{governanceText(lang, 'colPolicyRules')}</th>
-                <th>{governanceText(lang, 'colPolicyMode')}</th>
                 <th>{governanceText(lang, 'colPolicyBound')}</th>
-                <th>{governanceText(lang, 'colPolicyState')}</th>
+                <th>{governanceText(lang, 'colTime')}</th>
                 <th className={styles.colRight}>{governanceText(lang, 'colActions')}</th>
               </tr>
             </thead>
             <tbody>
-              {pageItems.map((policy) => {
-                const highlights = summarizePolicyHighlights(policy, lang);
-                const visibleHighlights = highlights.slice(0, 3);
-                const extraCount = Math.max(0, highlights.length - 3);
-                const enf = summarizePolicyEnforcementMode(policy, lang);
-                const isBusy = mutatingId === policy.id;
-                const enfClass =
-                  enf.tone === 'danger'
-                    ? styles.toneDanger
-                    : enf.tone === 'warning'
-                      ? styles.toneWarning
-                      : enf.tone === 'info'
-                        ? styles.toneInfo
-                        : styles.toneNeutral;
-
+              {pagedPolicies.map((policy) => {
+                const highlightItems = summarizePolicyHighlightItems(policy, lang);
+                const visibleHighlights = highlightItems.slice(0, 3);
+                const extraCount = Math.max(0, highlightItems.length - visibleHighlights.length);
+                const boundCount = policy.boundKeyCount;
+                const isMutating = mutatingId === policy.id;
+                const isActive = policy.state === 'active';
                 return (
-                  <tr key={policy.id} data-testid={`policy-row-${policy.id}`}>
+                  <tr
+                    key={policy.id}
+                    data-testid={`policy-row-${policy.id}`}
+                    className={!isActive ? styles.rowDisabled : undefined}
+                    tabIndex={0}
+                    onClick={() => onInspect(policy, 'overview')}
+                    onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onInspect(policy, 'overview');
+                      }
+                    }}
+                  >
                     <td>
                       <div className={styles.nameCell}>
                         <button
                           type="button"
                           className={styles.nameButton}
-                          onClick={() => onInspect(policy, 'overview')}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onInspect(policy, 'overview');
+                          }}
+                          title={policy.name}
                         >
                           {policy.name}
                         </button>
+                        <span className={styles.metaSub}>
+                          {highlightItems.length > 0
+                            ? governanceText(lang, 'rulesCountLabel', {
+                                count: highlightItems.length,
+                              })
+                            : governanceText(lang, 'noRestrictionsConfigured')}
+                        </span>
                       </div>
                     </td>
+
+                    <td className={styles.colCenter}>
+                      <DrawerStatusPill tone={isActive ? 'success' : 'neutral'} dot>
+                        {governanceText(lang, isActive ? 'stateActive' : 'stateDisabled')}
+                      </DrawerStatusPill>
+                    </td>
+
                     <td>
                       {visibleHighlights.length > 0 ? (
                         <div className={styles.summaryList}>
-                          {visibleHighlights.map((text, idx) => (
-                            <span key={idx} className={styles.summaryChip} title={text}>
-                              {text}
+                          {visibleHighlights.map((item, idx) => (
+                            <span
+                              key={idx}
+                              className={[styles.summaryChip, chipToneClass(item.tone)].join(' ')}
+                            >
+                              {item.text}
                             </span>
                           ))}
                           {extraCount > 0 ? (
-                            <span
-                              className={[styles.summaryChip, styles.summaryChipMore].join(' ')}
-                              title={highlights.slice(3).join(' · ')}
-                            >
+                            <span className={[styles.summaryChip, styles.summaryChipNeutral].join(' ')}>
                               {governanceText(lang, 'moreCount', { count: extraCount })}
                             </span>
                           ) : null}
@@ -339,104 +332,86 @@ export function PoliciesTab({
                         </span>
                       )}
                     </td>
+
                     <td>
-                      <span className={[styles.statusPill, enfClass].join(' ')}>
-                        {enf.label}
-                      </span>
-                    </td>
-                    <td className={styles.colNumeric}>
                       <button
                         type="button"
                         className={styles.countLink}
-                        onClick={() => onInspect(policy, 'bindings')}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          e.currentTarget.blur();
+                          onInspect(policy, 'bindings');
+                        }}
+                        data-testid={`policy-bindings-link-${policy.id}`}
                       >
                         <IconKey size={13} />
-                        {policy.boundKeyCount === 1 && !lang.startsWith('zh')
-                          ? '1 key'
-                          : governanceText(lang, 'boundKeysCount', { count: policy.boundKeyCount })}
+                        {governanceText(lang, 'boundKeysCount', { count: boundCount })}
                       </button>
                     </td>
+
                     <td>
-                      <span
-                        className={[
-                          styles.statusPill,
-                          policy.state === 'active' ? styles.toneSuccess : styles.toneNeutral,
-                        ].join(' ')}
-                      >
-                        <span className={styles.statusDot} aria-hidden="true" />
-                        {governanceText(
-                          lang,
-                          policy.state === 'active' ? 'stateActive' : 'stateDisabled'
-                        )}
-                      </span>
+                      <div className={styles.timeCell}>
+                        <div className={styles.timeRow}>
+                          <span className={styles.timePrefix}>
+                            {governanceText(lang, 'timeUpdatedShort')}
+                          </span>
+                          <span className={styles.timeValue}>
+                            {formatCompactTimestamp(policy.updatedAtMs)}
+                          </span>
+                        </div>
+                        <div className={styles.timeRow}>
+                          <span className={styles.timePrefix}>
+                            {governanceText(lang, 'timeCreatedShort')}
+                          </span>
+                          <span className={styles.timeValue}>
+                            {formatCompactTimestamp(policy.createdAtMs)}
+                          </span>
+                        </div>
+                      </div>
                     </td>
+
                     <td className={styles.colRight}>
-                      <div className={styles.rowActions}>
+                      <div
+                        className={styles.rowActionsCell}
+                        onClick={(e) => e.stopPropagation()}
+                      >
                         {canWrite ? (
                           <>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="xs"
-                              disabled={isBusy}
-                              onClick={() => onEdit(policy)}
-                              title={governanceText(lang, 'edit')}
-                              aria-label={governanceText(lang, 'edit')}
-                            >
-                              <IconPencil size={14} />
-                            </Button>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="xs"
-                              disabled={isBusy}
-                              onClick={() => onDuplicate(policy)}
-                              title={governanceText(lang, 'duplicate')}
-                              aria-label={governanceText(lang, 'duplicate')}
-                            >
-                              <IconCopy size={14} />
-                            </Button>
-                            <Button
-                              type="button"
-                              variant="secondary"
-                              size="xs"
-                              loading={isBusy}
-                              disabled={isBusy}
-                              onClick={() => onToggleState(policy)}
-                            >
-                              {governanceText(
-                                lang,
-                                policy.state === 'active' ? 'disable' : 'enable'
-                              )}
-                            </Button>
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="xs"
-                              disabled={isBusy || policy.boundKeyCount > 0}
-                              title={
-                                policy.boundKeyCount > 0
-                                  ? governanceText(lang, 'policyInUseHint', {
-                                      count: policy.boundKeyCount,
-                                    })
-                                  : governanceText(lang, 'delete')
-                              }
-                              aria-label={governanceText(lang, 'delete')}
-                              onClick={() => onDelete(policy)}
-                            >
-                              <IconTrash2 size={14} />
-                            </Button>
+                            <div className={styles.quickActionsGroup}>
+                              <button
+                                type="button"
+                                className={styles.quickIconBtn}
+                                title={governanceText(lang, 'edit')}
+                                aria-label={governanceText(lang, 'edit')}
+                                disabled={isMutating}
+                                onClick={() => onEdit(policy)}
+                                data-testid={`policy-edit-${policy.id}`}
+                              >
+                                <IconPencil size={13} />
+                              </button>
+                              <button
+                                type="button"
+                                className={styles.quickIconBtn}
+                                title={governanceText(lang, isActive ? 'disable' : 'enable')}
+                                aria-label={governanceText(lang, isActive ? 'disable' : 'enable')}
+                                disabled={isMutating}
+                                onClick={() => onToggleState(policy)}
+                                data-testid={`policy-toggle-${policy.id}`}
+                              >
+                                {isActive ? <IconBan size={13} /> : <IconCheck size={13} />}
+                              </button>
+                            </div>
+                            <span className={styles.actionDivider} aria-hidden="true" />
                           </>
-                        ) : (
-                          <Button
-                            type="button"
-                            variant="secondary"
-                            size="xs"
-                            onClick={() => onInspect(policy, 'overview')}
-                          >
-                            {governanceText(lang, 'drawerOverviewTab')}
-                          </Button>
-                        )}
+                        ) : null}
+                        <button
+                          type="button"
+                          className={styles.rowDetailBtn}
+                          onClick={() => onInspect(policy, 'overview')}
+                          data-testid={`policy-view-${policy.id}`}
+                        >
+                          {governanceText(lang, 'details')}
+                        </button>
                       </div>
                     </td>
                   </tr>
@@ -445,7 +420,199 @@ export function PoliciesTab({
             </tbody>
           </table>
         </div>
-      </WorkspaceListPanel>
-    </>
+      ) : (
+        <div className={styles.entityCardGrid} data-testid="policies-cards">
+          {pagedPolicies.map((policy) => {
+            const enforcementBadge = summarizePolicyEnforcementMode(policy, lang);
+            const ruleRows = summarizePolicyCardRows(policy, lang, enforcementBadge.label);
+            const visibleRows = ruleRows.slice(0, 4);
+            const extraCount = Math.max(0, ruleRows.length - visibleRows.length);
+            const boundCount = policy.boundKeyCount;
+            const isMutating = mutatingId === policy.id;
+            const isActive = policy.state === 'active';
+            const modeBadgeClass =
+              !isActive || enforcementBadge.tone === 'neutral' || enforcementBadge.tone === 'info'
+                ? styles.entityCardMetaBadge
+                : enforcementBadge.tone === 'danger'
+                  ? styles.entityCardMetaBadgeDanger
+                  : styles.entityCardMetaBadgePrimary;
+            return (
+              <article
+                key={policy.id}
+                className={[styles.entityCard, !isActive ? styles.entityCardDisabled : '']
+                  .filter(Boolean)
+                  .join(' ')}
+                data-testid={`policy-row-${policy.id}`}
+                tabIndex={0}
+                onClick={() => onInspect(policy, 'overview')}
+                onKeyDown={(e) => {
+                  if (e.target !== e.currentTarget) return;
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onInspect(policy, 'overview');
+                  }
+                }}
+              >
+                <div className={styles.entityCardHeader}>
+                  <div className={styles.entityCardIdentity}>
+                    <button
+                      type="button"
+                      className={styles.entityCardTitleBtn}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onInspect(policy, 'overview');
+                      }}
+                      title={policy.name}
+                    >
+                      {policy.name}
+                    </button>
+                    <span className={styles.entityCardSubtitle}>
+                      {governanceText(lang, 'timeUpdatedShort')}{' '}
+                      {formatCompactTimestamp(policy.updatedAtMs)}
+                    </span>
+                  </div>
+                  <div className={styles.entityCardHeadRight}>
+                    <span
+                      className={[
+                        styles.entityCardStatusBadge,
+                        isActive
+                          ? styles.entityCardStatusActive
+                          : styles.entityCardStatusDisabled,
+                      ].join(' ')}
+                    >
+                      {governanceText(lang, isActive ? 'stateActive' : 'stateDisabled')}
+                    </span>
+                  </div>
+                </div>
+
+                <div className={styles.entityCardMetaRow}>
+                  <span className={[styles.entityCardMetaBadge, modeBadgeClass].join(' ')}>
+                    {enforcementBadge.label}
+                  </span>
+                  <button
+                    type="button"
+                    className={[styles.entityCardMetaBadge, styles.entityCardMetaBtn].join(' ')}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      e.currentTarget.blur();
+                      onInspect(policy, 'bindings');
+                    }}
+                    data-testid={`policy-bindings-link-${policy.id}`}
+                  >
+                    {governanceText(lang, 'boundKeysCount', { count: boundCount })}
+                  </button>
+                  <span className={styles.entityCardMetaBadge}>
+                    {governanceText(lang, 'rulesCountLabel', { count: ruleRows.length })}
+                  </span>
+                </div>
+
+                <div className={styles.entityCardRulesSurface}>
+                  <div className={styles.entityCardSectionHeader}>
+                    <span className={styles.entityCardSectionTitle}>
+                      {governanceText(lang, 'cardRulesHeading')}
+                    </span>
+                    {extraCount > 0 ? (
+                      <span className={styles.entityCardSectionCount}>
+                        {governanceText(lang, 'cardMoreRules', { count: extraCount })}
+                      </span>
+                    ) : null}
+                  </div>
+                  {visibleRows.length > 0 ? (
+                    <div className={styles.entityCardRuleRows}>
+                      {visibleRows.map((row, idx) => (
+                        <div key={`${row.label}-${idx}`} className={styles.entityCardRuleRow}>
+                          <span className={styles.entityCardRuleLabelWrap}>
+                            <span
+                              className={[
+                                styles.entityCardRuleDot,
+                                dotToneClass(isActive ? row.tone : 'neutral'),
+                              ].join(' ')}
+                              aria-hidden="true"
+                            />
+                            <span className={styles.entityCardRuleLabel} title={row.label}>
+                              {row.label}
+                            </span>
+                          </span>
+                          <span className={styles.entityCardRuleValueWrap}>
+                            {row.sub ? (
+                              <span className={styles.entityCardRuleSub}>{row.sub}</span>
+                            ) : null}
+                            <span className={styles.entityCardRuleValue} title={row.value}>
+                              {row.value}
+                            </span>
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className={styles.entityCardRuleEmpty}>
+                      {governanceText(lang, 'noRestrictionsConfigured')}
+                    </div>
+                  )}
+                </div>
+
+                <div
+                  className={styles.entityCardFooter}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className={styles.entityCardFooterLeft}>
+                    {canWrite ? (
+                      <button
+                        type="button"
+                        className={[
+                          styles.entityCardSoftBtn,
+                          isActive
+                            ? styles.entityCardSoftBtnWarn
+                            : styles.entityCardSoftBtnSuccess,
+                        ].join(' ')}
+                        title={governanceText(lang, isActive ? 'disable' : 'enable')}
+                        aria-label={governanceText(lang, isActive ? 'disable' : 'enable')}
+                        disabled={isMutating}
+                        onClick={() => onToggleState(policy)}
+                        data-testid={`policy-toggle-${policy.id}`}
+                      >
+                        {isActive ? <IconBan size={13} /> : <IconCheck size={13} />}
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className={styles.entityCardSoftBtn}
+                      title={governanceText(lang, 'drawerBindingsTab')}
+                      aria-label={governanceText(lang, 'drawerBindingsTab')}
+                      onClick={() => onInspect(policy, 'bindings')}
+                    >
+                      <IconKey size={13} />
+                    </button>
+                  </div>
+                  <div className={styles.entityCardFooterRight}>
+                    {canWrite ? (
+                      <button
+                        type="button"
+                        className={[styles.entityCardSoftBtn, styles.entityCardSoftBtnPrimary].join(' ')}
+                        title={governanceText(lang, 'edit')}
+                        aria-label={governanceText(lang, 'edit')}
+                        disabled={isMutating}
+                        onClick={() => onEdit(policy)}
+                        data-testid={`policy-edit-${policy.id}`}
+                      >
+                        <IconPencil size={13} />
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className={styles.entityCardDetailBtn}
+                      onClick={() => onInspect(policy, 'overview')}
+                      data-testid={`policy-view-${policy.id}`}
+                    >
+                      {governanceText(lang, 'details')}
+                    </button>
+                  </div>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
+    </WorkspaceListPanel>
   );
 }

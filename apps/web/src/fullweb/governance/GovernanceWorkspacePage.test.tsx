@@ -181,16 +181,17 @@ describe('GovernanceWorkspacePage', () => {
     });
     await flush(4);
 
-    // Control bar mounted; KPI skeleton shown instead of false zeros while loading
+    // Control bar mounted; loading skeleton shown instead of empty table while loading
     expect(renderer!.root.findAllByProps({ 'data-testid': 'governance-control-bar' })).toHaveLength(1);
-    expect(renderer!.root.findAllByProps({ 'data-testid': 'policies-kpi-skeleton' })).toHaveLength(1);
-    expect(renderer!.root.findAllByProps({ 'data-testid': 'policies-kpi-strip' })).toHaveLength(0);
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'policies-loading-skeleton' })).toHaveLength(1);
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'policies-table' })).toHaveLength(0);
 
-    // Resolve policies -> atomic publish of KPI strip + table
+    // Resolve policies -> atomic publish of toolbar + card-row table
     resolvePolicies({ policies: [samplePolicy] });
     await flush(6);
 
-    expect(renderer!.root.findAllByProps({ 'data-testid': 'policies-kpi-strip' })).toHaveLength(1);
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'policies-table' })).toHaveLength(1);
+    expect(renderer!.root.findAllByProps({ 'data-testid': 'policies-filter-toolbar' })).toHaveLength(1);
     expect(renderer!.root.findAllByProps({ 'data-testid': `policy-row-${POLICY_ID}` })).toHaveLength(1);
   });
 

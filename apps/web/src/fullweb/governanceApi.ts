@@ -8,6 +8,7 @@ import {
   type PublicApiErrorKind,
 } from './publicApi';
 import { governanceText } from '../i18n/governanceWorkspace';
+import { normalizeModelList, type ModelInfo } from '../utils/models';
 
 export type GovernanceState = 'active' | 'disabled';
 export type GovernanceEnforcement = 'observed' | 'soft' | 'hard';
@@ -433,6 +434,7 @@ export interface GovernanceApi {
   addPoolMember(poolId: string, keyId: string): Promise<PoolMembershipView>;
   removePoolMember(poolId: string, keyId: string): Promise<void>;
   bumpRestoreEpoch(minRestoreEpoch?: number): Promise<RestoreEpochView>;
+  listGatewayModels?: () => Promise<ModelInfo[]>;
 }
 
 const ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
@@ -847,6 +849,10 @@ export function createGovernanceApi(
         throw new PublicApiError('http', 502);
       }
       return value as unknown as RestoreEpochView;
+    },
+    listGatewayModels: async () => {
+      const payload = await client.get<unknown>('cpamp/v1/models', auth);
+      return normalizeModelList(payload, { dedupe: true });
     },
   };
 }

@@ -4,9 +4,17 @@ import { PageControlBar } from '@/components/common/PageControlBar';
 import { DrawerNotice } from '@/components/common/WorkspaceDrawer';
 import { Button } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/EmptyState';
+import { Input } from '@/components/ui/Input';
 import { SegmentedTabs } from '@/components/ui/SegmentedTabs';
 import { Skeleton } from '@/components/ui/Skeleton';
-import { IconInfo, IconPlus, IconRefreshCw, IconTriangleAlert } from '@/components/ui/icons';
+import { SortControl, type SortDirection } from '@/components/ui/SortControl';
+import {
+  IconInfo,
+  IconPlus,
+  IconRefreshCw,
+  IconSearch,
+  IconTriangleAlert,
+} from '@/components/ui/icons';
 import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { governanceText } from '@/i18n/governanceWorkspace';
 import { useNotificationStore } from '@/stores';
@@ -23,12 +31,15 @@ import {
   type PoolView,
   type UsageWatermarkView,
 } from '../governanceApi';
-import { PoliciesTab } from './PoliciesTab';
+import { PoliciesTab, type PolicySortKey, type PolicyStateFilter } from './PoliciesTab';
 import { PolicyDetailDrawer, type PolicyDetailTab } from './PolicyDetailDrawer';
 import { PolicyEditorDrawer, type PolicyEditorMode } from './PolicyEditorDrawer';
-import { PoolsTab } from './PoolsTab';
+import { PoolsTab, type PoolSortKey, type PoolStateFilter } from './PoolsTab';
 import { PoolDetailDrawer, PoolEditorDrawer, type PoolDetailTab, type PoolEditorMode } from './PoolDrawers';
-import { GlobalProtectionTab } from './GlobalProtectionTab';
+import {
+  GlobalProtectionTab,
+  type GlobalProtectionTabHandle,
+} from './GlobalProtectionTab';
 import styles from './governance.module.scss';
 
 export type GovernanceWorkspaceTab = 'policies' | 'pools' | 'global';
@@ -94,6 +105,17 @@ export function GovernanceWorkspacePage({
     () => parseTabParam(location.search) ?? 'policies'
   );
 
+  // Unified filter / search / sort bar state (lives in PageControlBar toolbar matching API Keys)
+  const [policyFilter, setPolicyFilter] = useState<PolicyStateFilter>('all');
+  const [policySearch, setPolicySearch] = useState('');
+  const [policySortKey, setPolicySortKey] = useState<PolicySortKey>('updated');
+  const [policySortDir, setPolicySortDir] = useState<SortDirection>('desc');
+
+  const [poolFilter, setPoolFilter] = useState<PoolStateFilter>('all');
+  const [poolSearch, setPoolSearch] = useState('');
+  const [poolSortKey, setPoolSortKey] = useState<PoolSortKey>('updated');
+  const [poolSortDir, setPoolSortDir] = useState<SortDirection>('desc');
+
   // Capability & status (keep last-known-good status mounted on transient refresh errors)
   const [status, setStatus] = useState<GovernanceStatusView | null>(null);
   const [statusError, setStatusError] = useState<unknown>(null);
@@ -129,9 +151,15 @@ export function GovernanceWorkspacePage({
   const [poolEditor, setPoolEditor] = useState<PoolEditorMode | null>(null);
 
   // Dirty tracking across editors + global config
+  const globalTabRef = useRef<GlobalProtectionTabHandle | null>(null);
+  const [globalDirty, setGlobalDirty] = useState(false);
+  const [globalSaving, setGlobalSaving] = useState(false);
   const dirtyFlagsRef = useRef({ policyEditor: false, poolEditor: false, global: false });
   const syncDirty = useCallback(
     (part: 'policyEditor' | 'poolEditor' | 'global', dirty: boolean) => {
+      if (part === 'global') {
+        setGlobalDirty(dirty);
+      }
       if (dirtyFlagsRef.current[part] === dirty) return;
       dirtyFlagsRef.current[part] = dirty;
       onDirtyChange?.(
@@ -150,6 +178,8 @@ export function GovernanceWorkspacePage({
   const globalSeqRef = useRef(0);
   const keysSeqRef = useRef(0);
   const scopeEpochRef = useRef(0);
+  const policiesPrefetchedRef = useRef(false);
+  const poolsPrefetchedRef = useRef(false);
   const statusRef = useRef<GovernanceStatusView | null>(null);
   statusRef.current = status;
 
@@ -161,6 +191,8 @@ export function GovernanceWorkspacePage({
     poolsSeqRef.current += 1;
     globalSeqRef.current += 1;
     keysSeqRef.current += 1;
+    policiesPrefetchedRef.current = false;
+    poolsPrefetchedRef.current = false;
     setStatus(null);
     setStatusError(null);
     setStatusRefreshError(null);
@@ -458,19 +490,39 @@ export function GovernanceWorkspacePage({
   // Initial load on visibility or reloadToken bump
   useEffect(() => {
     if (!visible) return;
+    policiesPrefetchedRef.current = false;
+    poolsPrefetchedRef.current = false;
     void loadStatus();
   }, [visible, reloadToken, loadStatus]);
 
-  // Load current tab data once capability is confirmed supported
+  // Load current tab data once capability is confirmed supported, and prefetch peer tab counts once
   useEffect(() => {
     if (!visible || !isSupported) return;
     if (activeTab === 'policies') {
+      policiesPrefetchedRef.current = true;
       void loadPolicies();
+      if (!poolsPrefetchedRef.current) {
+        poolsPrefetchedRef.current = true;
+        void loadPools();
+      }
     } else if (activeTab === 'pools') {
+      poolsPrefetchedRef.current = true;
       void loadPools();
       void loadAvailableKeys();
+      if (!policiesPrefetchedRef.current) {
+        policiesPrefetchedRef.current = true;
+        void loadPolicies();
+      }
     } else {
       void loadGlobalConfig();
+      if (!policiesPrefetchedRef.current) {
+        policiesPrefetchedRef.current = true;
+        void loadPolicies();
+      }
+      if (!poolsPrefetchedRef.current) {
+        poolsPrefetchedRef.current = true;
+        void loadPools();
+      }
     }
   }, [visible, isSupported, activeTab, reloadToken, loadPolicies, loadPools, loadAvailableKeys, loadGlobalConfig]);
 
@@ -662,9 +714,215 @@ export function GovernanceWorkspacePage({
         ? poolsError
         : globalError;
 
+  const policyCounts = useMemo(() => {
+    if (!policies) return { all: '--', active: '--', disabled: '--' };
+    let active = 0;
+    let disabled = 0;
+    for (const p of policies) {
+      if (p.state === 'active') active += 1;
+      else disabled += 1;
+    }
+    return { all: policies.length, active, disabled };
+  }, [policies]);
+
+  const poolCounts = useMemo(() => {
+    if (!pools) return { all: '--', active: '--', disabled: '--' };
+    let active = 0;
+    let disabled = 0;
+    for (const p of pools) {
+      if (p.state === 'active') active += 1;
+      else disabled += 1;
+    }
+    return { all: pools.length, active, disabled };
+  }, [pools]);
+
+  const policySortOptions = useMemo(
+    () => [
+      { value: 'updated' as const, label: governanceText(lang, 'sortUpdatedAt') },
+      { value: 'bound' as const, label: governanceText(lang, 'sortBoundKeys') },
+      { value: 'name' as const, label: governanceText(lang, 'sortName') },
+    ],
+    [lang]
+  );
+
+  const poolSortOptions = useMemo(
+    () => [
+      { value: 'updated' as const, label: governanceText(lang, 'sortUpdatedAt') },
+      { value: 'members' as const, label: governanceText(lang, 'sortMembers') },
+      { value: 'name' as const, label: governanceText(lang, 'sortName') },
+    ],
+    [lang]
+  );
+
+  const canRenderFilterToolbar =
+    capability.kind === 'embedded_enabled' || capability.kind === 'embedded_disabled';
+
+  const controlBarToolbar =
+    canRenderFilterToolbar && activeTab === 'policies' && policies && policies.length > 0 ? (
+      <div className={styles.filterToolbar} data-testid="policies-filter-toolbar">
+        <div className={styles.filterTabsRow}>
+          <SegmentedTabs<PolicyStateFilter>
+            ariaLabel={governanceText(lang, 'colPolicyState')}
+            idBase="policies-state-tab"
+            className={styles.filterTabs}
+            variant="joined"
+            size="sm"
+            responsiveFullWidth={false}
+            activeTab={policyFilter}
+            onChange={setPolicyFilter}
+            items={[
+              {
+                id: 'all',
+                testId: 'policies-filter-all',
+                label: (
+                  <span className={styles.tabLabel}>
+                    <span>{governanceText(lang, 'filterAll')}</span>
+                    <span className={styles.tabBadge}>{policyCounts.all}</span>
+                  </span>
+                ),
+              },
+              {
+                id: 'active',
+                testId: 'policies-filter-active',
+                label: (
+                  <span className={styles.tabLabel}>
+                    <span>{governanceText(lang, 'filterActive')}</span>
+                    <span className={styles.tabBadge}>{policyCounts.active}</span>
+                  </span>
+                ),
+              },
+              {
+                id: 'disabled',
+                testId: 'policies-filter-disabled',
+                label: (
+                  <span className={styles.tabLabel}>
+                    <span>{governanceText(lang, 'filterDisabled')}</span>
+                    <span className={styles.tabBadge}>{policyCounts.disabled}</span>
+                  </span>
+                ),
+              },
+            ]}
+          />
+        </div>
+        <div className={styles.searchField}>
+          <Input
+            type="search"
+            className={styles.searchInput}
+            placeholder={governanceText(lang, 'searchPoliciesPlaceholder')}
+            aria-label={governanceText(lang, 'searchPoliciesPlaceholder')}
+            value={policySearch}
+            onChange={(e) => setPolicySearch(e.target.value)}
+            rightElement={<IconSearch size={15} />}
+            data-testid="policies-search-input"
+          />
+        </div>
+        <div className={styles.filterToolbarTrailing}>
+          <SortControl<PolicySortKey>
+            options={policySortOptions}
+            value={policySortKey}
+            direction={policySortDir}
+            onChangeValue={(nextKey) => {
+              setPolicySortKey(nextKey);
+              setPolicySortDir(nextKey === 'name' ? 'asc' : 'desc');
+            }}
+            onToggleDirection={() =>
+              setPolicySortDir((prev) => (prev === 'asc' ? 'desc' : 'asc'))
+            }
+            ariaLabel={governanceText(lang, 'sortLabel')}
+            directionLabel={governanceText(
+              lang,
+              policySortDir === 'asc' ? 'sortDirectionAsc' : 'sortDirectionDesc'
+            )}
+            dropdownAlign="right"
+            testId="policies-sort-control"
+          />
+        </div>
+      </div>
+    ) : canRenderFilterToolbar && activeTab === 'pools' && pools && pools.length > 0 ? (
+      <div className={styles.filterToolbar} data-testid="pools-filter-toolbar">
+        <div className={styles.filterTabsRow}>
+          <SegmentedTabs<PoolStateFilter>
+            ariaLabel={governanceText(lang, 'colPolicyState')}
+            idBase="pools-state-tab"
+            className={styles.filterTabs}
+            variant="joined"
+            size="sm"
+            responsiveFullWidth={false}
+            activeTab={poolFilter}
+            onChange={setPoolFilter}
+            items={[
+              {
+                id: 'all',
+                testId: 'pools-filter-all',
+                label: (
+                  <span className={styles.tabLabel}>
+                    <span>{governanceText(lang, 'filterAll')}</span>
+                    <span className={styles.tabBadge}>{poolCounts.all}</span>
+                  </span>
+                ),
+              },
+              {
+                id: 'active',
+                testId: 'pools-filter-active',
+                label: (
+                  <span className={styles.tabLabel}>
+                    <span>{governanceText(lang, 'filterActive')}</span>
+                    <span className={styles.tabBadge}>{poolCounts.active}</span>
+                  </span>
+                ),
+              },
+              {
+                id: 'disabled',
+                testId: 'pools-filter-disabled',
+                label: (
+                  <span className={styles.tabLabel}>
+                    <span>{governanceText(lang, 'filterDisabled')}</span>
+                    <span className={styles.tabBadge}>{poolCounts.disabled}</span>
+                  </span>
+                ),
+              },
+            ]}
+          />
+        </div>
+        <div className={styles.searchField}>
+          <Input
+            type="search"
+            className={styles.searchInput}
+            placeholder={governanceText(lang, 'searchPoolsPlaceholder')}
+            aria-label={governanceText(lang, 'searchPoolsPlaceholder')}
+            value={poolSearch}
+            onChange={(e) => setPoolSearch(e.target.value)}
+            rightElement={<IconSearch size={15} />}
+            data-testid="pools-search-input"
+          />
+        </div>
+        <div className={styles.filterToolbarTrailing}>
+          <SortControl<PoolSortKey>
+            options={poolSortOptions}
+            value={poolSortKey}
+            direction={poolSortDir}
+            onChangeValue={(nextKey) => {
+              setPoolSortKey(nextKey);
+              setPoolSortDir(nextKey === 'name' ? 'asc' : 'desc');
+            }}
+            onToggleDirection={() =>
+              setPoolSortDir((prev) => (prev === 'asc' ? 'desc' : 'asc'))
+            }
+            ariaLabel={governanceText(lang, 'sortLabel')}
+            directionLabel={governanceText(
+              lang,
+              poolSortDir === 'asc' ? 'sortDirectionAsc' : 'sortDirectionDesc'
+            )}
+            dropdownAlign="right"
+            testId="pools-sort-control"
+          />
+        </div>
+      </div>
+    ) : undefined;
+
   return (
     <div className={styles.workspace} data-testid="governance-workspace">
-      {/* Layer 1: Permanent PageControlBar — zero layout shift across tabs and states */}
+      {/* Layer 1: Permanent PageControlBar — unified 2-row filter pattern matching API Keys */}
       <PageControlBar
         testId="governance-control-bar"
         leading={
@@ -672,21 +930,40 @@ export function GovernanceWorkspacePage({
             ariaLabel={governanceText(lang, 'tabAriaLabel')}
             activeTab={activeTab}
             onChange={handleSelectTab}
+            responsiveFullWidth={false}
             items={[
               {
                 id: 'policies',
-                label: governanceText(lang, 'tabPolicies'),
                 testId: 'gov-tab-policies',
+                label: (
+                  <span className={styles.tabLabel}>
+                    <span>{governanceText(lang, 'tabPolicies')}</span>
+                    {policies !== null ? (
+                      <span className={styles.tabBadge}>{policies.length}</span>
+                    ) : null}
+                  </span>
+                ),
               },
               {
                 id: 'pools',
-                label: governanceText(lang, 'tabPools'),
                 testId: 'gov-tab-pools',
+                label: (
+                  <span className={styles.tabLabel}>
+                    <span>{governanceText(lang, 'tabPools')}</span>
+                    {pools !== null ? (
+                      <span className={styles.tabBadge}>{pools.length}</span>
+                    ) : null}
+                  </span>
+                ),
               },
               {
                 id: 'global',
-                label: governanceText(lang, 'tabGlobal'),
                 testId: 'gov-tab-global',
+                label: (
+                  <span className={styles.tabLabel}>
+                    <span>{governanceText(lang, 'tabGlobal')}</span>
+                  </span>
+                ),
               },
             ]}
           />
@@ -735,8 +1012,34 @@ export function GovernanceWorkspacePage({
                 {governanceText(lang, 'createPool')}
               </Button>
             ) : null}
+            {canWrite && activeTab === 'global' && globalConfig ? (
+              <>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={!globalDirty || globalSaving}
+                  onClick={() => globalTabRef.current?.reset()}
+                  data-testid="global-config-reset-btn"
+                >
+                  {governanceText(lang, 'reset')}
+                </Button>
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  loading={globalSaving}
+                  disabled={!globalDirty || globalSaving}
+                  onClick={() => globalTabRef.current?.save()}
+                  data-testid="global-config-save-btn"
+                >
+                  {governanceText(lang, globalSaving ? 'saving' : 'globalSaveBtn')}
+                </Button>
+              </>
+            ) : null}
           </>
         }
+        toolbar={controlBarToolbar}
       />
 
       {/* Capability Gating & Quiet Conditional Notices (Strictly Below PageControlBar) */}
@@ -871,6 +1174,14 @@ export function GovernanceWorkspacePage({
               loading={policiesLoading}
               canWrite={canWrite}
               mutatingId={mutatingId}
+              filter={policyFilter}
+              search={policySearch}
+              sortKey={policySortKey}
+              sortDirection={policySortDir}
+              onResetFilters={() => {
+                setPolicyFilter('all');
+                setPolicySearch('');
+              }}
               onCreate={() => {
                 setInspectedPolicyId(null);
                 setPolicyEditor({ kind: 'create' });
@@ -884,12 +1195,7 @@ export function GovernanceWorkspacePage({
                 setInspectedPolicyId(null);
                 setPolicyEditor({ kind: 'edit', policy });
               }}
-              onDuplicate={(policy) => {
-                setInspectedPolicyId(null);
-                setPolicyEditor({ kind: 'duplicate', source: policy });
-              }}
               onToggleState={(policy) => void handleTogglePolicyState(policy)}
-              onDelete={handleDeletePolicy}
             />
           ) : activeTab === 'pools' ? (
             <PoolsTab
@@ -898,6 +1204,14 @@ export function GovernanceWorkspacePage({
               loading={poolsLoading}
               canWrite={canWrite}
               mutatingId={mutatingId}
+              filter={poolFilter}
+              search={poolSearch}
+              sortKey={poolSortKey}
+              sortDirection={poolSortDir}
+              onResetFilters={() => {
+                setPoolFilter('all');
+                setPoolSearch('');
+              }}
               onCreate={() => {
                 setInspectedPoolId(null);
                 setPoolEditor({ kind: 'create' });
@@ -912,16 +1226,17 @@ export function GovernanceWorkspacePage({
                 setPoolEditor({ kind: 'edit', pool });
               }}
               onToggleState={(pool) => void handleTogglePoolState(pool)}
-              onDelete={handleDeletePool}
             />
           ) : (
             <GlobalProtectionTab
+              ref={globalTabRef}
               lang={lang}
               api={api}
               config={globalConfig}
               status={status}
               loading={globalLoading}
               canWrite={canWrite}
+              visible={visible}
               onSaved={(updated) => {
                 globalSeqRef.current += 1;
                 setGlobalLoading(false);
@@ -932,6 +1247,7 @@ export function GovernanceWorkspacePage({
               }}
               onRestoreEpochBumped={() => void loadStatus(scopeEpochRef.current)}
               onDirtyChange={(dirty) => syncDirty('global', dirty)}
+              onSavingChange={setGlobalSaving}
               onUnauthorized={onUnauthorized}
             />
           )}

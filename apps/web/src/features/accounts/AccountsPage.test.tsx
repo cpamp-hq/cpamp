@@ -27565,6 +27565,21 @@ describe('AccountsPage replacement flows', () => {
         const orderBeforeHeaders = readRenderedOrder();
         expect(orderBeforeHeaders).toEqual([claudeSelectionKey, codexSelectionKey]);
 
+        const claudeUsageCallsBeforeHeaders = mocks.getAccountWindowUsage.mock.calls.filter(
+          (call) =>
+            (call[2]?.windows ?? []).some(
+              (w: { row_key?: string }) => w.row_key === claudeSelectionKey
+            )
+        );
+        // Round 1 fetches current+previous; Round 2 fetches on-demand observed because
+        // last_seen_ms (now-60s) lags ahead of fetchedAtMs (now-120s).
+        expect(claudeUsageCallsBeforeHeaders).toHaveLength(2);
+        expect(
+          (claudeUsageCallsBeforeHeaders[1]?.[2]?.windows ?? []).every(
+            (w: { request_key?: string }) => String(w.request_key).endsWith('\u0000observed')
+          )
+        ).toBe(true);
+
         const claudeCardBefore = findAccountCardByKey(renderer, claudeSelectionKey);
         expect(readText(claudeCardBefore)).toContain('$1.25');
         expect(readText(claudeCardBefore)).toContain('12.5K');
@@ -27607,7 +27622,8 @@ describe('AccountsPage replacement flows', () => {
         const claudeUsageCalls = mocks.getAccountWindowUsage.mock.calls.filter((call) =>
           (call[2]?.windows ?? []).some((w: { row_key?: string }) => w.row_key === claudeSelectionKey)
         );
-        expect(claudeUsageCalls).toHaveLength(1);
+        // Reordering under quota sort must not trigger any additional Claude usage query.
+        expect(claudeUsageCalls).toHaveLength(claudeUsageCallsBeforeHeaders.length);
 
         const claudeCardAfter = findAccountCardByKey(renderer, claudeSelectionKey);
         expect(readText(claudeCardAfter)).toContain('$1.25');
@@ -30386,6 +30402,230 @@ describe('AccountsPage replacement flows', () => {
 
         await act(async () => {
           renderer.unmount();
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('uses two-slice Round 1 and on-demand Round 2 observed with forecast_policy to render approximate in compact list and degrades gracefully when Round 2 fails', async () => {
+      vi.useFakeTimers();
+      try {
+        const nowMs = Date.parse('2026-12-20T12:00:00Z');
+        const fiveHourStartMs = nowMs - 2 * 3600 * 1000;
+        const fiveHourResetAtMs = fiveHourStartMs + 5 * 3600 * 1000;
+        const fiveHourObsMs = nowMs - 30_000; // 30s behind live traffic
+        const sevenDayStartMs = nowMs - 2 * 24 * 3600 * 1000;
+        const sevenDayResetAtMs = sevenDayStartMs + 7 * 24 * 3600 * 1000;
+        const sevenDayObsMs = nowMs - 30_000; // aligned (last_seen <= obs)
+        vi.setSystemTime(fiveHourObsMs);
+        const { selectionKey } = arrangeClaudeListAccount({
+          nowMs: fiveHourObsMs,
+          fiveHourUsedPercent: 25,
+          sevenDayUsedPercent: 20,
+          fiveHourResetAtMs,
+          sevenDayResetAtMs,
+        });
+        vi.setSystemTime(nowMs);
+
+        const snapshotResp: AccountQuotaSnapshotQueryResponse = {
+          generated_at_ms: nowMs,
+          items: [
+            {
+              row_key: selectionKey,
+              account_key: selectionKey,
+              provider: 'claude',
+              windows: [
+                {
+                  provider_window_id: 'five-hour',
+                  window_kind: 'five_hour',
+                  window_mode: 'fixed',
+                  model_scope_kind: 'all',
+                  model_ids: [],
+                  source: 'api_query',
+                  observed_at_ms: fiveHourObsMs,
+                  boundary_accuracy: 'exact',
+                  duration_seconds: 5 * 3600,
+                  cycle_start_ms: fiveHourStartMs,
+                  cycle_end_ms: fiveHourResetAtMs,
+                  remaining_percent: 75,
+                  used_percent: 25,
+                  stale: false,
+                  availability: 'active',
+                  current_cycle: {
+                    id: 41,
+                    activation_id: 1,
+                    state: 'active',
+                    scheduled_start_ms: fiveHourStartMs,
+                    scheduled_end_ms: fiveHourResetAtMs,
+                    actual_start_ms: fiveHourStartMs,
+                    duration_seconds: 5 * 3600,
+                    boundary_accuracy: 'exact',
+                    end_reason: '',
+                    parent_cycle_id: 40,
+                    forecast_eligible: true,
+                  },
+                  forecast_policy: {
+                    mode: 'continuous',
+                    transition_kind: 'scheduled',
+                    observed_at_ms: fiveHourObsMs,
+                    used_percent: 25,
+                    cycle_start_ms: fiveHourStartMs,
+                    cycle_end_ms: fiveHourResetAtMs,
+                    clean_previous_eligible: false,
+                  },
+                },
+                {
+                  provider_window_id: 'seven-day',
+                  window_kind: 'weekly',
+                  window_mode: 'fixed',
+                  model_scope_kind: 'all',
+                  model_ids: [],
+                  source: 'api_query',
+                  observed_at_ms: sevenDayObsMs,
+                  boundary_accuracy: 'exact',
+                  duration_seconds: 7 * 24 * 3600,
+                  cycle_start_ms: sevenDayStartMs,
+                  cycle_end_ms: sevenDayResetAtMs,
+                  remaining_percent: 80,
+                  used_percent: 20,
+                  stale: false,
+                  availability: 'active',
+                  current_cycle: {
+                    id: 42,
+                    activation_id: 1,
+                    state: 'active',
+                    scheduled_start_ms: sevenDayStartMs,
+                    scheduled_end_ms: sevenDayResetAtMs,
+                    actual_start_ms: sevenDayStartMs,
+                    duration_seconds: 7 * 24 * 3600,
+                    boundary_accuracy: 'exact',
+                    end_reason: '',
+                    parent_cycle_id: 41,
+                    forecast_eligible: true,
+                  },
+                  forecast_policy: {
+                    mode: 'continuous',
+                    transition_kind: 'scheduled',
+                    observed_at_ms: sevenDayObsMs,
+                    used_percent: 20,
+                    cycle_start_ms: sevenDayStartMs,
+                    cycle_end_ms: sevenDayResetAtMs,
+                    clean_previous_eligible: false,
+                  },
+                },
+              ],
+            },
+          ],
+        };
+        vi.mocked(accountQuotaSnapshotApi.write).mockResolvedValue({ observed_at_ms: nowMs, items: [] });
+        vi.mocked(accountQuotaSnapshotApi.query).mockResolvedValue(snapshotResp);
+
+        let failRound2 = false;
+        mocks.getAccountWindowUsage.mockImplementation(async (_base, _key, request) => {
+          const isRound2Observed = request.windows.every((w) =>
+            String(w.request_key).endsWith('\u0000observed')
+          );
+          if (isRound2Observed && failRound2) {
+            throw new Error('simulated round 2 timeout');
+          }
+          return {
+            generated_at_ms: nowMs,
+            items: request.windows.map((w) => {
+              if (w.provider_window_id === 'five-hour') {
+                const isObserved = String(w.request_key).endsWith('\u0000observed');
+                return {
+                  request_key: w.request_key,
+                  row_key: w.row_key,
+                  window_key: w.window_key,
+                  provider_window_id: w.provider_window_id,
+                  period: w.period,
+                  from_ms: w.from_ms,
+                  to_ms: w.to_ms,
+                  matched: true,
+                  total_requests: isObserved ? 50 : 55,
+                  success_calls: isObserved ? 50 : 55,
+                  failure_calls: 0,
+                  total_tokens: isObserved ? 25_000_000 : 28_000_000,
+                  total_cost: isObserved ? 50 : 56,
+                  success_rate: 1,
+                  last_seen_ms: isObserved ? fiveHourObsMs : nowMs - 5_000,
+                  sync_status: 'ready',
+                  scope_match_status: 'complete',
+                };
+              }
+              return {
+                request_key: w.request_key,
+                row_key: w.row_key,
+                window_key: w.window_key,
+                provider_window_id: w.provider_window_id,
+                period: w.period,
+                from_ms: w.from_ms,
+                to_ms: w.to_ms,
+                matched: true,
+                total_requests: 40,
+                success_calls: 40,
+                failure_calls: 0,
+                total_tokens: 20_000_000,
+                total_cost: 40,
+                success_rate: 1,
+                last_seen_ms: sevenDayObsMs - 5_000,
+                sync_status: 'ready',
+                scope_match_status: 'complete',
+              };
+            }),
+          };
+        });
+
+        // Case 1: Round 1 has 0 `observed` slices; Round 2 fetches ONLY lagging five-hour `observed`.
+        const renderer = await renderAccountsPage();
+        await flushPromises();
+        await flushPromises();
+
+        expect(mocks.getAccountWindowUsage).toHaveBeenCalledTimes(2);
+        const r1Windows = (mocks.getAccountWindowUsage.mock.calls[0]?.[2]?.windows ?? []) as Array<{
+          request_key: string;
+          provider_window_id: string;
+        }>;
+        const r2Windows = (mocks.getAccountWindowUsage.mock.calls[1]?.[2]?.windows ?? []) as Array<{
+          request_key: string;
+          provider_window_id: string;
+        }>;
+        expect(r1Windows.some((w) => w.request_key.endsWith('\u0000observed'))).toBe(false);
+        expect(r2Windows).toHaveLength(1);
+        expect(r2Windows[0].provider_window_id).toBe('five-hour');
+        expect(r2Windows[0].request_key.endsWith('\u0000observed')).toBe(true);
+
+        const listCard = findAccountCardByKey(renderer, selectionKey);
+        const listFiveHour = listCard.findByProps({ 'data-account-quota-window': 'five-hour' });
+        const listSevenDay = listCard.findByProps({ 'data-account-quota-window': 'seven-day' });
+        expect(listFiveHour.props['data-quota-forecast-state']).toBe('approximate');
+        expect(readText(listFiveHour)).toContain('$56.00');
+        expect(readText(listFiveHour)).toContain('~$200.00');
+        expect(listSevenDay.props['data-quota-forecast-state']).toBe('ready');
+        expect(readText(listSevenDay)).toContain('$200.00');
+        expect(readText(listSevenDay)).not.toContain('~$200.00');
+
+        await act(async () => {
+          renderer.unmount();
+        });
+
+        // Case 2: When Round 2 fails, Round 1 actuals ($56.00) and aligned seven-day forecast still render cleanly.
+        failRound2 = true;
+        mocks.getAccountWindowUsage.mockClear();
+        const rendererFallback = await renderAccountsPage();
+        await flushPromises();
+        await flushPromises();
+
+        const fallbackCard = findAccountCardByKey(rendererFallback, selectionKey);
+        const fallbackFiveHour = fallbackCard.findByProps({ 'data-account-quota-window': 'five-hour' });
+        const fallbackSevenDay = fallbackCard.findByProps({ 'data-account-quota-window': 'seven-day' });
+        expect(fallbackFiveHour.props['data-quota-forecast-state']).toBe('insufficient_evidence');
+        expect(readText(fallbackFiveHour)).toContain('$56.00');
+        expect(fallbackSevenDay.props['data-quota-forecast-state']).toBe('ready');
+
+        await act(async () => {
+          rendererFallback.unmount();
         });
       } finally {
         vi.useRealTimers();

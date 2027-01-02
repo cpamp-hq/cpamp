@@ -2032,40 +2032,57 @@ describe('accountQuotaWindowUsagePresentation', () => {
         cost: 12,
       });
 
-      // Any newer Antigravity usage (last_seen_ms > obsMs) hides the stale forecast cleanly
-      // instead of keeping a frozen value or flipping back into recalibrating.
-      const staleGemini = resolveAccountQuotaWindowUsageAndForecast(
-        row,
-        {
-          key: 'gemini:weekly',
-          providerWindowId: 'gemini:weekly',
-          windowMode: 'fixed',
-          availability: 'active',
-          modelScope,
-          usedPercent: 20,
-          remainingPercent: 80,
+      // Newer Antigravity usage within the 2h freshness cap produces an honest
+      // `approximate` forecast from aligned observed+segment while hiding frozen
+      // live remaining; beyond the 2h cap it degrades to `insufficient_evidence`.
+      const laggingGeminiWindow: AccountQuotaWindowUsagePresentationInput = {
+        key: 'gemini:weekly',
+        providerWindowId: 'gemini:weekly',
+        windowMode: 'fixed',
+        availability: 'active',
+        modelScope,
+        usedPercent: 20,
+        remainingPercent: 80,
+        observedAtMs: obsMs,
+        quotaProgressObservedAtMs: obsMs,
+        currentCycle,
+        accountingCycle: { startMs, endMs: weekEndMs, refillCount: 0, complete: true },
+        forecastSegment: {
+          startMs: refill1AtMs,
+          baselineObservedAtMs: refill1AtMs,
+          baselineUsedPercent: 10,
           observedAtMs: obsMs,
-          quotaProgressObservedAtMs: obsMs,
-          currentCycle,
-          accountingCycle: { startMs, endMs: weekEndMs, refillCount: 0, complete: true },
-          forecastSegment: {
-            startMs: refill1AtMs,
-            baselineObservedAtMs: refill1AtMs,
-            baselineUsedPercent: 10,
-            observedAtMs: obsMs,
-            usedPercent: 20,
-            transitionKind: 'counter_discontinuity',
-            eligible: true,
-          },
+          usedPercent: 20,
+          transitionKind: 'counter_discontinuity',
+          eligible: true,
         },
+      };
+      const approxGemini = resolveAccountQuotaWindowUsageAndForecast(
+        row,
+        laggingGeminiWindow,
         buildMap(false, weekPrevStartMs, nowMs - 1_000)
       );
-      expect(staleGemini.forecast).toBeNull();
-      expect(staleGemini.forecastCost).toBeNull();
-      expect(staleGemini.forecastTokens).toBeNull();
-      expect(staleGemini.forecastState).toBe('insufficient_evidence');
-      expect(staleGemini.currentCost).toBe(6);
-      expect(staleGemini.currentTokens).toBe(600_000);
+      expect(approxGemini.forecastState).toBe('approximate');
+      expect(approxGemini.forecast).toEqual({
+        requests: 170,
+        tokens: 1_700_000,
+        cost: 17,
+        basis: 'segment_delta',
+      });
+      expect(approxGemini.forecastRemaining).toBeNull();
+      expect(approxGemini.forecastObservedAtMs).toBe(obsMs);
+      expect(approxGemini.currentCost).toBe(6);
+      expect(approxGemini.currentTokens).toBe(600_000);
+
+      const expiredGemini = resolveAccountQuotaWindowUsageAndForecast(
+        row,
+        laggingGeminiWindow,
+        buildMap(false, weekPrevStartMs, nowMs - 1_000),
+        obsMs + 3 * 3_600_000
+      );
+      expect(expiredGemini.forecast).toBeNull();
+      expect(expiredGemini.forecastRemaining).toBeNull();
+      expect(expiredGemini.forecastState).toBe('insufficient_evidence');
       // counter_correction with synthetic P0 at accounting start uses inclusive quota basis.
       const correctedP0 = resolveAccountQuotaWindowUsageAndForecast(
         row,
@@ -3629,6 +3646,713 @@ describe('accountQuotaWindowUsagePresentation', () => {
       expect(legacyHugePartialResult.forecast?.requests).toBe(8);
       expect(legacyHugePartialResult.forecastCost).toBeNull();
       expect(legacyHugePartialResult.forecast?.costUnavailable).toBe(true);
+    });
+  });
+
+  describe('Phase 3 backend forecastPolicy authority and approximate D_aligned contract', () => {
+    const startMs = Date.UTC(2026, 4, 1, 0, 0, 0);
+    const endMs = startMs + 5 * 3_600_000;
+    const obsMs = startMs + 60 * 60_000;
+
+    it('A1/B2/B3: serves aligned 2-slice ready, lagging aligned approximate without frozen remaining, and blocks unaligned burst overestimation', () => {
+      const codexRow = makeAccountRow({ provider: 'codex' });
+      const win: AccountQuotaWindowUsagePresentationInput = {
+        key: 'five-hour',
+        providerWindowId: 'five-hour',
+        windowMode: 'fixed',
+        availability: 'active',
+        usedPercent: 25,
+        remainingPercent: 75,
+        observedAtMs: obsMs,
+        quotaProgressObservedAtMs: obsMs,
+        forecastPolicy: {
+          mode: 'continuous',
+          transitionKind: 'scheduled',
+          observedAtMs: obsMs,
+          usedPercent: 25,
+          cycleStartMs: startMs,
+          cycleEndMs: endMs,
+          cleanPreviousEligible: false,
+        },
+      };
+
+      // A1 aligned: 2-slice fast path (no observed slice required) -> ready with remaining.
+      const alignedRes = resolveAccountQuotaWindowUsageAndForecast(
+        codexRow,
+        win,
+        new Map([
+          [
+            accountWindowUsageRequestKey(codexRow.selectionKey, 'five-hour', 'current'),
+            makeUsageItem({
+              row_key: codexRow.selectionKey,
+              window_key: 'five-hour',
+              from_ms: startMs,
+              to_ms: obsMs + 15_000,
+              total_requests: 50,
+              total_tokens: 25_000_000,
+              total_cost: 50,
+              last_seen_ms: obsMs,
+            }),
+          ],
+        ]),
+        obsMs + 15_000
+      );
+      expect(alignedRes.forecastState).toBe('ready');
+      expect(alignedRes.forecast).toEqual({
+        requests: 200,
+        tokens: 100_000_000,
+        cost: 200,
+        basis: 'quota',
+      });
+      expect(alignedRes.forecastRemaining).toEqual({
+        requests: 150,
+        tokens: 75_000_000,
+        cost: 150,
+      });
+
+      // A1 lagging 15s WITHOUT observed slice: fails closed (NEVER unaligned current / p).
+      const laggingNoObs = resolveAccountQuotaWindowUsageAndForecast(
+        codexRow,
+        win,
+        new Map([
+          [
+            accountWindowUsageRequestKey(codexRow.selectionKey, 'five-hour', 'current'),
+            makeUsageItem({
+              row_key: codexRow.selectionKey,
+              window_key: 'five-hour',
+              from_ms: startMs,
+              to_ms: obsMs + 15_000,
+              total_requests: 55,
+              total_tokens: 28_000_000,
+              total_cost: 56,
+              last_seen_ms: obsMs + 15_000,
+            }),
+          ],
+        ]),
+        obsMs + 15_000
+      );
+      expect(laggingNoObs.forecast).toBeNull();
+      expect(laggingNoObs.forecastState).toBe('insufficient_evidence');
+
+      // A1 lagging 15s WITH aligned observed slice -> approximate with hidden frozen remaining.
+      const laggingAligned = resolveAccountQuotaWindowUsageAndForecast(
+        codexRow,
+        win,
+        new Map([
+          [
+            accountWindowUsageRequestKey(codexRow.selectionKey, 'five-hour', 'current'),
+            makeUsageItem({
+              row_key: codexRow.selectionKey,
+              window_key: 'five-hour',
+              from_ms: startMs,
+              to_ms: obsMs + 15_000,
+              total_requests: 55,
+              total_tokens: 28_000_000,
+              total_cost: 56,
+              last_seen_ms: obsMs + 15_000,
+            }),
+          ],
+          [
+            accountWindowUsageRequestKey(codexRow.selectionKey, 'five-hour', 'current', undefined, 'observed'),
+            makeUsageItem({
+              row_key: codexRow.selectionKey,
+              window_key: 'five-hour',
+              from_ms: startMs,
+              to_ms: obsMs + 1,
+              total_requests: 50,
+              total_tokens: 25_000_000,
+              total_cost: 50,
+              last_seen_ms: obsMs,
+            }),
+          ],
+        ]),
+        obsMs + 15_000
+      );
+      expect(laggingAligned.forecastState).toBe('approximate');
+      expect(laggingAligned.forecast).toEqual({
+        requests: 200,
+        tokens: 100_000_000,
+        cost: 200,
+        basis: 'quota',
+      });
+      expect(laggingAligned.forecastRemaining).toBeNull();
+      expect(laggingAligned.forecastObservedAtMs).toBe(obsMs);
+
+      // B3 adversarial burst: 1ms after snapshot at 50%, 10M token burst arrives (current=11M, observed=1M).
+      // Aligned observed gives 2M < current(11M) -> rejected (ZERO +499% unaligned burst inflation!).
+      const burstWin: AccountQuotaWindowUsagePresentationInput = {
+        ...win,
+        usedPercent: 50,
+        remainingPercent: 50,
+        forecastPolicy: { ...win.forecastPolicy!, usedPercent: 50 },
+      };
+      const burstRes = resolveAccountQuotaWindowUsageAndForecast(
+        codexRow,
+        burstWin,
+        new Map([
+          [
+            accountWindowUsageRequestKey(codexRow.selectionKey, 'five-hour', 'current'),
+            makeUsageItem({
+              row_key: codexRow.selectionKey,
+              window_key: 'five-hour',
+              from_ms: startMs,
+              to_ms: obsMs + 5_000,
+              total_requests: 11,
+              total_tokens: 11_000_000,
+              total_cost: 22,
+              last_seen_ms: obsMs + 1,
+            }),
+          ],
+          [
+            accountWindowUsageRequestKey(codexRow.selectionKey, 'five-hour', 'current', undefined, 'observed'),
+            makeUsageItem({
+              row_key: codexRow.selectionKey,
+              window_key: 'five-hour',
+              from_ms: startMs,
+              to_ms: obsMs + 1,
+              total_requests: 10,
+              total_tokens: 1_000_000,
+              total_cost: 2,
+              last_seen_ms: obsMs,
+            }),
+          ],
+        ]),
+        obsMs + 5_000
+      );
+      expect(burstRes.forecast).toBeNull();
+      expect(burstRes.forecastRemaining).toBeNull();
+      expect(burstRes.forecastState).toBe('insufficient_evidence');
+    });
+
+    it('C1/D2/E1/F2: enforces A4 OFF on Claude/Antigravity refill, #1667 conflict guard, and #1668 token decoupling in approximate mode', () => {
+      const claudeRow = makeAccountRow({ provider: 'claude' });
+      const prevStartMs = startMs - 7 * 86_400_000;
+
+      // D2 Claude reset card 100% -> 2% (A4 OFF even when clean prior exists in map).
+      const claudeRefillWait = resolveAccountQuotaWindowUsageAndForecast(
+        claudeRow,
+        {
+          key: 'seven-day',
+          providerWindowId: 'seven-day',
+          windowMode: 'fixed',
+          availability: 'active',
+          usedPercent: 2,
+          remainingPercent: 98,
+          observedAtMs: obsMs,
+          quotaProgressObservedAtMs: obsMs,
+          forecastPolicy: {
+            mode: 'recalibrating',
+            reason: 'awaiting_counter_delta',
+            transitionKind: 'quota_refill',
+            observedAtMs: obsMs,
+            usedPercent: 2,
+            cycleStartMs: startMs,
+            cycleEndMs: endMs,
+            baselineObservedAtMs: obsMs,
+            baselineUsedPercent: 2,
+            cleanPreviousEligible: false,
+          },
+        },
+        new Map([
+          [
+            accountWindowUsageRequestKey(claudeRow.selectionKey, 'seven-day', 'previous'),
+            makeUsageItem({
+              row_key: claudeRow.selectionKey,
+              window_key: 'seven-day',
+              period: 'previous',
+              from_ms: prevStartMs,
+              to_ms: startMs,
+              total_requests: 400,
+              total_tokens: 2_000_000_000,
+              total_cost: 400,
+            }),
+          ],
+        ]),
+        obsMs + 60_000
+      );
+      expect(claudeRefillWait.forecast).toBeNull();
+      expect(claudeRefillWait.forecastState).toBe('recalibrating');
+      expect(claudeRefillWait.forecastReason).toBe('awaiting_counter_delta');
+
+      // E1 Generic plugin #1667 unsupported_window -> unavailable; local progress mismatch -> recalibrating.
+      const genericRow = makeAccountRow({ provider: 'workbuddy' });
+      const genericUnsupported = resolveAccountQuotaWindowUsageAndForecast(
+        genericRow,
+        {
+          key: 'generic:summary:balance',
+          providerWindowId: 'generic:summary:balance',
+          windowMode: 'non_window',
+          availability: 'active',
+          forecastPolicy: {
+            mode: 'unavailable',
+            reason: 'unsupported_window',
+            cleanPreviousEligible: false,
+          },
+        },
+        new Map()
+      );
+      expect(genericUnsupported.forecastState).toBe('unavailable');
+
+      const codexRow = makeAccountRow({ provider: 'codex' });
+      const divergedLocal = resolveAccountQuotaWindowUsageAndForecast(
+        codexRow,
+        {
+          key: 'five-hour',
+          providerWindowId: 'five-hour',
+          windowMode: 'fixed',
+          availability: 'active',
+          usedPercent: 40, // Local override diverges from backend policy (25%).
+          observedAtMs: obsMs,
+          quotaProgressObservedAtMs: obsMs,
+          forecastPolicy: {
+            mode: 'continuous',
+            transitionKind: 'scheduled',
+            observedAtMs: obsMs,
+            usedPercent: 25,
+            cycleStartMs: startMs,
+            cycleEndMs: endMs,
+            cleanPreviousEligible: false,
+          },
+        },
+        new Map()
+      );
+      expect(divergedLocal.forecast).toBeNull();
+      expect(divergedLocal.forecastState).toBe('recalibrating');
+      expect(divergedLocal.forecastReason).toBe('conflicting_or_unconfirmed_counter');
+
+      // F2 #1668 partial pricing in lagging approximate mode: preserves tokens & requests, hides cost & remaining.
+      const partialCostApprox = resolveAccountQuotaWindowUsageAndForecast(
+        codexRow,
+        {
+          key: 'five-hour',
+          providerWindowId: 'five-hour',
+          windowMode: 'fixed',
+          availability: 'active',
+          usedPercent: 25,
+          remainingPercent: 75,
+          observedAtMs: obsMs,
+          quotaProgressObservedAtMs: obsMs,
+          forecastPolicy: {
+            mode: 'continuous',
+            transitionKind: 'scheduled',
+            observedAtMs: obsMs,
+            usedPercent: 25,
+            cycleStartMs: startMs,
+            cycleEndMs: endMs,
+            cleanPreviousEligible: false,
+          },
+        },
+        new Map([
+          [
+            accountWindowUsageRequestKey(codexRow.selectionKey, 'five-hour', 'current'),
+            makeUsageItem({
+              row_key: codexRow.selectionKey,
+              window_key: 'five-hour',
+              from_ms: startMs,
+              to_ms: obsMs + 15_000,
+              total_requests: 55,
+              total_tokens: 28_000_000,
+              total_cost: 0,
+              pricing_partial: true,
+              last_seen_ms: obsMs + 15_000,
+            }),
+          ],
+          [
+            accountWindowUsageRequestKey(codexRow.selectionKey, 'five-hour', 'current', undefined, 'observed'),
+            makeUsageItem({
+              row_key: codexRow.selectionKey,
+              window_key: 'five-hour',
+              from_ms: startMs,
+              to_ms: obsMs + 1,
+              total_requests: 50,
+              total_tokens: 25_000_000,
+              total_cost: 0,
+              pricing_partial: true,
+              last_seen_ms: obsMs,
+            }),
+          ],
+        ]),
+        obsMs + 15_000
+      );
+      expect(partialCostApprox.forecastState).toBe('approximate');
+      expect(partialCostApprox.forecast?.requests).toBe(200);
+      expect(partialCostApprox.forecastTokens).toBe(100_000_000);
+      expect(partialCostApprox.forecast?.costUnavailable).toBe(true);
+      expect(partialCostApprox.forecastCost).toBeNull();
+      expect(partialCostApprox.forecastRemaining).toBeNull();
+    });
+
+    it('fails closed on pre-observation currentUsage, exact obs boundary without observed slice, split-source previous_only mismatch, mixed-slice #1668 segment_delta cost, and unsafe legacy fallbacks', () => {
+      const startMs = Date.parse('2026-04-01T00:00:00Z');
+      const endMs = startMs + 5 * 3_600_000;
+      const prevStartMs = startMs - 5 * 3_600_000;
+      const obsMs = startMs + 2 * 3_600_000;
+      const codexRow = makeAccountRow({
+        selectionKey: 'codex-r2-guard',
+        provider: 'codex',
+        authIndex: 'idx-r2',
+      });
+
+      const mkItem = (
+        period: 'current' | 'previous',
+        fromMs: number,
+        toMs: number,
+        reqs: number,
+        tokens: number,
+        cost: number,
+        lastSeenMs: number,
+        variant?: 'observed' | 'segment',
+        pricingPartial = false
+      ): [string, MonitoringAccountWindowUsageItem] => {
+        const key = accountWindowUsageRequestKey(
+          codexRow.selectionKey,
+          'five-hour',
+          period,
+          undefined,
+          variant
+        );
+        return [
+          key,
+          {
+            request_key: key,
+            row_key: codexRow.selectionKey,
+            window_key: 'five-hour',
+            provider_window_id: 'five-hour',
+            period,
+            from_ms: fromMs,
+            to_ms: toMs,
+            matched: true,
+            total_requests: reqs,
+            success_calls: reqs,
+            failure_calls: 0,
+            total_tokens: tokens,
+            total_cost: cost,
+            success_rate: 1,
+            last_seen_ms: lastSeenMs,
+            sync_status: 'ready',
+            scope_match_status: 'complete',
+            pricing_partial: pricingPartial,
+          },
+        ];
+      };
+
+      // 1) Pre-observation cached currentUsage (toMs < obsMs) MUST NOT divide old numerator by new counter.
+      const preObs = resolveAccountQuotaWindowUsageAndForecast(
+        codexRow,
+        {
+          key: 'five-hour',
+          providerWindowId: 'five-hour',
+          windowMode: 'fixed',
+          usedPercent: 25,
+          remainingPercent: 75,
+          observedAtMs: obsMs,
+          quotaProgressObservedAtMs: obsMs,
+          cycleStartMs: startMs,
+          cycleEndMs: endMs,
+          forecastPolicy: {
+            mode: 'continuous',
+            transitionKind: 'scheduled',
+            observedAtMs: obsMs,
+            usedPercent: 25,
+            cycleStartMs: startMs,
+            cycleEndMs: endMs,
+            cleanPreviousEligible: false,
+          },
+        },
+        new Map([mkItem('current', startMs, obsMs - 60_000, 10, 5_000_000, 10, obsMs - 61_000)]),
+        obsMs + 10_000
+      );
+      expect(preObs.forecast).toBeNull();
+      expect(preObs.forecastState).toBe('insufficient_evidence');
+
+      // 2) Exact half-open boundary (`current.toMs === obsMs`) without inclusive `observed` slice fails closed under policy.
+      const exactBoundaryMissingObs = resolveAccountQuotaWindowUsageAndForecast(
+        codexRow,
+        {
+          key: 'five-hour',
+          providerWindowId: 'five-hour',
+          windowMode: 'fixed',
+          usedPercent: 25,
+          remainingPercent: 75,
+          observedAtMs: obsMs,
+          quotaProgressObservedAtMs: obsMs,
+          cycleStartMs: startMs,
+          cycleEndMs: endMs,
+          forecastPolicy: {
+            mode: 'continuous',
+            transitionKind: 'scheduled',
+            observedAtMs: obsMs,
+            usedPercent: 25,
+            cycleStartMs: startMs,
+            cycleEndMs: endMs,
+            cleanPreviousEligible: false,
+          },
+        },
+        new Map([mkItem('current', startMs, obsMs, 25, 25_000_000, 50, obsMs - 1_000)]),
+        obsMs
+      );
+      expect(exactBoundaryMissingObs.forecast).toBeNull();
+      expect(exactBoundaryMissingObs.forecastState).toBe('insufficient_evidence');
+
+      // 3) Split-source browser override (remainingPercent=75 => used=25%) vs stale snapshot previous_only (used=0%).
+      const splitPrevOnly = resolveAccountQuotaWindowUsageAndForecast(
+        codexRow,
+        {
+          key: 'five-hour',
+          providerWindowId: 'five-hour',
+          windowMode: 'fixed',
+          usedPercent: null,
+          remainingPercent: 75,
+          observedAtMs: obsMs + 10_000,
+          quotaProgressObservedAtMs: obsMs + 10_000,
+          forecastPolicy: {
+            mode: 'previous_only',
+            reason: 'idle_zero_previous_available',
+            transitionKind: 'provisional',
+            observedAtMs: obsMs,
+            usedPercent: 0,
+            cleanPreviousEligible: true,
+            cleanPreviousStartMs: prevStartMs,
+            cleanPreviousEndMs: startMs,
+          },
+        },
+        new Map([mkItem('previous', prevStartMs, startMs, 100, 100_000_000, 200, startMs - 1_000)]),
+        obsMs + 15_000
+      );
+      expect(splitPrevOnly.forecast).toBeNull();
+      expect(splitPrevOnly.forecastState).toBe('recalibrating');
+
+      // 4) #1668 mixed-slice segment_delta: observed+segment complete, current has post-obs partial pricing -> keep R/T approximate, hide forecastCost!
+      const refillAtMs = startMs + 3_600_000;
+      const mixedSeg = resolveAccountQuotaWindowUsageAndForecast(
+        codexRow,
+        {
+          key: 'five-hour',
+          providerWindowId: 'five-hour',
+          windowMode: 'fixed',
+          usedPercent: 20,
+          remainingPercent: 80,
+          observedAtMs: obsMs,
+          quotaProgressObservedAtMs: obsMs,
+          cycleStartMs: startMs,
+          cycleEndMs: endMs,
+          forecastPolicy: {
+            mode: 'segment_delta',
+            transitionKind: 'quota_refill',
+            observedAtMs: obsMs,
+            usedPercent: 20,
+            cycleStartMs: startMs,
+            cycleEndMs: endMs,
+            baselineObservedAtMs: refillAtMs,
+            baselineUsedPercent: 10,
+            cleanPreviousEligible: false,
+          },
+        },
+        new Map([
+          mkItem('current', startMs, obsMs + 30_000, 65, 65_000_000, 65, obsMs + 20_000, undefined, true),
+          mkItem('current', startMs, obsMs + 1, 60, 60_000_000, 60, obsMs, 'observed', false),
+          mkItem('current', refillAtMs + 1, obsMs + 1, 20, 20_000_000, 20, obsMs, 'segment', false),
+        ]),
+        obsMs + 30_000
+      );
+      expect(mixedSeg.forecastState).toBe('approximate');
+      expect(mixedSeg.forecastTokens).toBe(220_000_000);
+      expect(mixedSeg.forecastCost).toBeNull();
+      expect(mixedSeg.forecastRemaining).toBeNull();
+
+      // 5) Legacy Codex provisional idle-zero MUST reject truncated 1h previousCycle for a 5h window.
+      const truncatedIdleZero = resolveAccountQuotaWindowUsageAndForecast(
+        codexRow,
+        {
+          key: 'five-hour',
+          providerWindowId: 'five-hour',
+          windowMode: 'fixed',
+          limitWindowSeconds: 5 * 3600,
+          usedPercent: 0,
+          remainingPercent: 100,
+          observedAtMs: obsMs,
+          quotaProgressObservedAtMs: obsMs,
+          previousCycle: {
+            id: 1,
+            activationId: 1,
+            state: 'closed',
+            scheduledStartMs: startMs - 3_600_000,
+            scheduledEndMs: startMs,
+            actualStartMs: startMs - 3_600_000,
+            actualEndMs: startMs,
+            durationSeconds: 3600,
+            boundaryAccuracy: 'exact',
+            endReason: 'scheduled',
+            parentCycleId: null,
+            forecastEligible: true,
+          },
+          forecastSegment: {
+            startMs: obsMs,
+            baselineObservedAtMs: obsMs,
+            baselineUsedPercent: 0,
+            observedAtMs: obsMs,
+            usedPercent: 0,
+            transitionKind: 'provisional',
+            eligible: false,
+            reason: 'unconfirmed_boundary',
+          },
+        },
+        new Map([mkItem('previous', startMs - 3_600_000, startMs, 50, 50_000_000, 100, startMs - 1_000)]),
+        obsMs + 5_000
+      );
+      expect(truncatedIdleZero.forecast).toBeNull();
+      expect(truncatedIdleZero.forecastState).toBe('insufficient_evidence');
+
+      // 6) Legacy accounting_cycle without forecast_segment MUST NOT extrapolate on refilled or ineligible cycle.
+      const claudeRow = makeAccountRow({
+        selectionKey: 'claude-r2-guard',
+        provider: 'claude',
+        authIndex: 'idx-c',
+      });
+      const legacyRefilledNoSeg = resolveAccountQuotaWindowUsageAndForecast(
+        claudeRow,
+        {
+          key: 'five-hour',
+          providerWindowId: 'five-hour',
+          windowMode: 'fixed',
+          availability: 'active',
+          usedPercent: 20,
+          remainingPercent: 80,
+          observedAtMs: obsMs,
+          quotaProgressObservedAtMs: obsMs,
+          currentCycle: {
+            id: 2,
+            activationId: 1,
+            state: 'active',
+            scheduledStartMs: startMs,
+            scheduledEndMs: endMs,
+            actualStartMs: startMs,
+            actualEndMs: null,
+            durationSeconds: 5 * 3600,
+            boundaryAccuracy: 'exact',
+            endReason: '',
+            parentCycleId: 1,
+            forecastEligible: false,
+          },
+          accountingCycle: { startMs, endMs, refillCount: 1, complete: true },
+        },
+        new Map([
+          [
+            accountWindowUsageRequestKey(claudeRow.selectionKey, 'five-hour', 'current'),
+            {
+              request_key: accountWindowUsageRequestKey(claudeRow.selectionKey, 'five-hour', 'current'),
+              row_key: claudeRow.selectionKey,
+              window_key: 'five-hour',
+              provider_window_id: 'five-hour',
+              period: 'current',
+              from_ms: startMs,
+              to_ms: obsMs + 10_000,
+              matched: true,
+              total_requests: 100,
+              success_calls: 100,
+              failure_calls: 0,
+              total_tokens: 100_000_000,
+              total_cost: 100,
+              success_rate: 1,
+              last_seen_ms: obsMs - 1_000,
+              sync_status: 'ready',
+              scope_match_status: 'complete',
+            },
+          ],
+        ]),
+        obsMs + 10_000
+      );
+      expect(legacyRefilledNoSeg.forecast).toBeNull();
+      expect(legacyRefilledNoSeg.forecastState).toBe('recalibrating');
+      expect(legacyRefilledNoSeg.currentCost).toBe(100);
+
+      // 7) Same-source remaining-only snapshot with matching `quotaObservedAtMs` succeeds under forecastPolicy,
+      // while missing `quotaObservedAtMs` (metadata-only `observedAtMs` only) fails closed.
+      const kimiRow = makeAccountRow({
+        selectionKey: 'kimi-remaining-only',
+        provider: 'kimi',
+        authIndex: 'idx-kimi',
+      });
+      const kimiUsage = new Map<string, MonitoringAccountWindowUsageItem>([
+        [
+          accountWindowUsageRequestKey(kimiRow.selectionKey, 'weekly', 'current'),
+          {
+            request_key: accountWindowUsageRequestKey(kimiRow.selectionKey, 'weekly', 'current'),
+            row_key: kimiRow.selectionKey,
+            window_key: 'weekly',
+            provider_window_id: 'weekly',
+            period: 'current',
+            from_ms: startMs,
+            to_ms: obsMs + 10_000,
+            matched: true,
+            total_requests: 25,
+            success_calls: 25,
+            failure_calls: 0,
+            total_tokens: 25_000_000,
+            total_cost: 50,
+            success_rate: 1,
+            last_seen_ms: obsMs - 1_000,
+            sync_status: 'ready',
+            scope_match_status: 'complete',
+          },
+        ],
+      ]);
+      const remainingOnlyOk = resolveAccountQuotaWindowUsageAndForecast(
+        kimiRow,
+        {
+          key: 'weekly',
+          providerWindowId: 'weekly',
+          windowMode: 'fixed',
+          usedPercent: null,
+          remainingPercent: 75,
+          observedAtMs: obsMs + 5_000,
+          quotaObservedAtMs: obsMs,
+          quotaProgressObservedAtMs: null,
+          cycleStartMs: startMs,
+          cycleEndMs: endMs,
+          forecastPolicy: {
+            mode: 'continuous',
+            observedAtMs: obsMs,
+            usedPercent: 25,
+            cycleStartMs: startMs,
+            cycleEndMs: endMs,
+            cleanPreviousEligible: false,
+          },
+        },
+        kimiUsage,
+        obsMs + 10_000
+      );
+      expect(remainingOnlyOk.forecastState).toBe('ready');
+      expect(remainingOnlyOk.forecastTokens).toBe(100_000_000);
+      expect(remainingOnlyOk.forecastObservedAtMs).toBe(obsMs);
+
+      const remainingOnlyNoQuotaTs = resolveAccountQuotaWindowUsageAndForecast(
+        kimiRow,
+        {
+          key: 'weekly',
+          providerWindowId: 'weekly',
+          windowMode: 'fixed',
+          usedPercent: null,
+          remainingPercent: 75,
+          observedAtMs: obsMs,
+          quotaObservedAtMs: null,
+          quotaProgressObservedAtMs: null,
+          cycleStartMs: startMs,
+          cycleEndMs: endMs,
+          forecastPolicy: {
+            mode: 'continuous',
+            observedAtMs: obsMs,
+            usedPercent: 25,
+            cycleStartMs: startMs,
+            cycleEndMs: endMs,
+            cleanPreviousEligible: false,
+          },
+        },
+        kimiUsage,
+        obsMs + 10_000
+      );
+      expect(remainingOnlyNoQuotaTs.forecast).toBeNull();
+      expect(remainingOnlyNoQuotaTs.forecastState).toBe('recalibrating');
     });
   });
 });

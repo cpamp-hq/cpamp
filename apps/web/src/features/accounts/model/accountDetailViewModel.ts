@@ -47,6 +47,7 @@ import {
   AccountQuotaBoundaryAccuracy,
   AccountQuotaCycleDefinition,
   type AccountQuotaAccountingCycleDefinition,
+  type AccountQuotaForecastPolicyDefinition,
   type AccountQuotaForecastSegmentDefinition,
 } from './accountQuotaWindowDefinitions';
 import type { WindowUsageForecast, WindowUsageForecastMetrics } from './estimateWindowUsage';
@@ -139,6 +140,7 @@ export interface AccountDetailQuotaWindowInput extends Omit<
   previousCycle?: AccountQuotaCycleDefinition | null;
   accountingCycle?: AccountQuotaAccountingCycleDefinition | null;
   forecastSegment?: AccountQuotaForecastSegmentDefinition | null;
+  forecastPolicy?: AccountQuotaForecastPolicyDefinition | null;
   snapshotUnavailable?: boolean;
 }
 
@@ -173,6 +175,7 @@ export interface AccountDetailQuotaWindow extends Omit<
   previousPeriod: 'previous' | 'previous_equal_range' | null;
   forecast: WindowUsageForecast | null;
   forecastState: AccountQuotaForecastState;
+  forecastReason?: string | null;
   forecastRemaining?: WindowUsageForecastMetrics | null;
   forecastObservedAtMs?: number | null;
 }
@@ -396,6 +399,7 @@ export interface BuildAccountDetailViewModelOptions {
   codexStatus?: AuthFileCodexStatusSummary | null;
   quotaWindows?: AccountDetailQuotaWindowInput[];
   windowUsageByKey?: Map<string, MonitoringAccountWindowUsageItem>;
+  windowUsageAsOfMs?: number;
   actionCandidates?: AccountActionCandidate[];
   matchedActionCandidates?: AccountActionCandidate[];
   history?: MonitoringAccountHistoryItem | null;
@@ -677,14 +681,16 @@ const buildValueSummary = (
 const buildQuotaWindows = (
   row: AccountRow,
   quotaWindows: AccountDetailQuotaWindowInput[],
-  windowUsageByKey: Map<string, MonitoringAccountWindowUsageItem>
+  windowUsageByKey: Map<string, MonitoringAccountWindowUsageItem>,
+  windowUsageAsOfMs?: number
 ): AccountDetailQuotaWindow[] =>
   quotaWindows.map((window) => {
     const resetAtMs = isValidQuotaResetAtMs(window.resetAtMs) ? window.resetAtMs : null;
     const usagePresentation = resolveAccountQuotaWindowUsageAndForecast(
       row,
       window,
-      windowUsageByKey
+      windowUsageByKey,
+      windowUsageAsOfMs
     );
     const trustedCurrentUsage =
       window.snapshotUnavailable === true ? null : usagePresentation.currentUsage;
@@ -696,11 +702,12 @@ const buildQuotaWindows = (
       usage: trustedCurrentUsage,
       currentUsage: trustedCurrentUsage,
       previousUsage: usagePresentation.previousUsage,
-      previousPeriod: usagePresentation.previousPeriod,
+      previousPeriod: usagePresentation.previousPeriod ?? null,
       forecast: usagePresentation.forecast,
       forecastRemaining: usagePresentation.forecastRemaining,
       forecastObservedAtMs: usagePresentation.forecastObservedAtMs,
       forecastState: usagePresentation.forecastState,
+      forecastReason: usagePresentation.forecastReason,
     };
   });
 
@@ -1776,7 +1783,12 @@ export const buildAccountDetailViewModel = (
       sourceShortLabelKey: listItem.quota.sourceShortLabelKey,
       fields: buildQuotaFields(row, listItem),
       diagnostics: buildQuotaDiagnostics(row, options.xaiQuota),
-      windows: buildQuotaWindows(row, quotaWindows, options.windowUsageByKey ?? new Map()),
+      windows: buildQuotaWindows(
+        row,
+        quotaWindows,
+        options.windowUsageByKey ?? new Map(),
+        options.windowUsageAsOfMs
+      ),
       cooldown: quotaCooldown,
       resetCreditsAvailableCount: options.codexQuota?.rateLimitResetCreditsAvailableCount ?? null,
       resetCreditExpiries: getSortedCodexResetCreditExpiries(

@@ -6,7 +6,10 @@ import {
   isValidAccountingPreviousPeriod,
   resolveAccountingPreviousUsageRange,
 } from './accountQuotaWindowDefinitions';
-import type { AccountQuotaCycleDefinition } from './accountQuotaWindowDefinitions';
+import type {
+  AccountQuotaCycleDefinition,
+  AccountQuotaWindowDefinition,
+} from './accountQuotaWindowDefinitions';
 
 const makeWindow = (overrides: Partial<AccountQuotaDisplayWindow>): AccountQuotaDisplayWindow => ({
   key: 'five-hour',
@@ -335,13 +338,13 @@ describe('accountQuotaWindowDefinitions', () => {
       eligible: true,
     };
 
+    // Phase 3 two-slice first pass: continuous windows emit only current + previous
+    // upfront; lagging or exact-boundary `observed` cutoffs are fetched on demand.
     expect(buildAccountQuotaUsageRanges(definition, 30_000_000)).toEqual([
       { period: 'current', fromMs: startMs, toMs: 30_000_000 },
-      { period: 'current', fromMs: startMs, toMs: 30_000_001, variant: 'observed' },
       { period: 'previous', fromMs: prevStartMs, toMs: startMs },
     ]);
 
-    // When observedAtMs + 1 === current.toMs, observed is deduplicated away.
     definition.forecastSegment = {
       ...definition.forecastSegment,
       observedAtMs: 29_999_999,
@@ -423,20 +426,93 @@ describe('accountQuotaWindowDefinitions', () => {
       transitionKind: 'counter_correction',
       eligible: true,
     };
+    // Continuous inclusive P0 segments and ordinary windows emit only `current`
+    // (+ `previous`) in Round 1; lagging `observed` cutoffs are fetched on demand.
     expect(buildAccountQuotaUsageRanges(defCorrection, 30_000_000)).toEqual([
       { period: 'current', fromMs: startMs, toMs: 30_000_000 },
-      { period: 'current', fromMs: startMs, toMs: 25_000_001, variant: 'observed' },
     ]);
 
-    // Ordinary path (no forecastSegment) emits observed cutoff when snapshot is behind nowMs.
     const [defOrdinary] = buildAccountQuotaWindowDefinitions(
       [makeWindow({ quotaProgressObservedAtMs: 25_000_000, usedPercent: 25 })],
       30_000_000
     );
     expect(buildAccountQuotaUsageRanges(defOrdinary, 30_000_000)).toEqual([
       { period: 'current', fromMs: startMs, toMs: 30_000_000 },
-      { period: 'current', fromMs: startMs, toMs: 25_000_001, variant: 'observed' },
       { period: 'previous', fromMs: 2_000_000, toMs: startMs },
+    ]);
+  });
+
+  it('respects backend forecastPolicy for two-slice continuous vs segment_delta upfront ranges', () => {
+    const startMs = 20_000_000;
+    const endMs = 38_000_000;
+    const prevStartMs = 2_000_000;
+    const refillAtMs = 24_000_000;
+    const obsMs = 28_000_000;
+    const [base] = buildAccountQuotaWindowDefinitions(
+      [makeWindow({ quotaProgressObservedAtMs: obsMs, usedPercent: 25 })],
+      30_000_000
+    );
+    const continuousDef: AccountQuotaWindowDefinition = {
+      ...base,
+      availability: 'active',
+      currentCycle: {
+        id: 2,
+        activationId: 1,
+        state: 'active',
+        scheduledStartMs: startMs,
+        scheduledEndMs: endMs,
+        actualStartMs: startMs,
+        actualEndMs: null,
+        durationSeconds: 18_000,
+        boundaryAccuracy: 'exact',
+        endReason: '',
+        parentCycleId: 1,
+        forecastEligible: true,
+      },
+      accountingCycle: {
+        startMs,
+        endMs,
+        refillCount: 0,
+        complete: true,
+        previousStartMs: prevStartMs,
+        previousEndMs: startMs,
+      },
+      forecastPolicy: {
+        mode: 'continuous',
+        transitionKind: 'scheduled',
+        observedAtMs: obsMs,
+        usedPercent: 25,
+        cycleStartMs: startMs,
+        cycleEndMs: endMs,
+        cleanPreviousEligible: true,
+        cleanPreviousStartMs: prevStartMs,
+        cleanPreviousEndMs: startMs,
+      },
+    };
+    expect(buildAccountQuotaUsageRanges(continuousDef, 30_000_000)).toEqual([
+      { period: 'current', fromMs: startMs, toMs: 30_000_000 },
+      { period: 'previous', fromMs: prevStartMs, toMs: startMs },
+    ]);
+
+    const segmentDeltaDef: AccountQuotaWindowDefinition = {
+      ...continuousDef,
+      accountingCycle: { startMs, endMs, refillCount: 1, complete: true, lastRefillAtMs: refillAtMs },
+      forecastPolicy: {
+        mode: 'segment_delta',
+        transitionKind: 'quota_refill',
+        observedAtMs: obsMs,
+        usedPercent: 25,
+        cycleStartMs: startMs,
+        cycleEndMs: endMs,
+        baselineObservedAtMs: refillAtMs,
+        baselineUsedPercent: 5,
+        cleanPreviousEligible: false,
+      },
+    };
+    expect(buildAccountQuotaUsageRanges(segmentDeltaDef, 30_000_000)).toEqual([
+      { period: 'current', fromMs: startMs, toMs: 30_000_000 },
+      { period: 'current', fromMs: startMs, toMs: obsMs + 1, variant: 'observed' },
+      { period: 'current', fromMs: refillAtMs + 1, toMs: obsMs + 1, variant: 'segment' },
     ]);
   });
 

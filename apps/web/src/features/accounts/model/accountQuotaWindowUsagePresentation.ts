@@ -1,72 +1,82 @@
 import type {
+  MonitoringAccountWindowModelScope,
   MonitoringAccountWindowUsageItem,
 } from '@/services/api/usageService';
-import type {
-  AccountQuotaDisplayWindow,
-} from './accountQuotaDisplayWindows';
-import { accountWindowUsageRequestKey } from './accountWindowUsageRows';
+import type { AccountQuotaDisplayWindow } from './accountQuotaDisplayWindows';
+import type { AccountRow } from './accountRows';
 import {
-  FORECAST_COST_EPSILON,
   computeRemainingForecastMetrics,
   estimateWindowUsage,
-  isForecastDeltaPercentUsable,
+  FORECAST_COST_EPSILON,
   type WindowUsageForecast,
   type WindowUsageForecastMetrics,
 } from './estimateWindowUsage';
-import type { AccountRow } from './accountRows';
 import {
-  QUOTA_BOUNDARY_JITTER_MS,
-  hasValidAccountingPreviousRange,
-  hasReliablePreviousCycleRange,
-  resolveAccountingPreviousUsageRange,
+  accountWindowUsageRequestKey,
+  maxForecastObservationAgeMs,
+} from './accountWindowUsageRows';
+import {
   isAccountingCycleConsistentWithCurrentCycle,
-  isForecastSegmentConsistentWithAccounting,
-  isInclusiveStartForecastSegment,
   isValidAccountingCycle,
+  isValidAccountingPreviousPeriod,
+  isValidForecastPolicy,
   isValidForecastSegment,
   type AccountQuotaAccountingCycleDefinition,
+  type AccountQuotaBoundaryAccuracy,
   type AccountQuotaCycleDefinition,
+  type AccountQuotaForecastPolicyDefinition,
   type AccountQuotaForecastSegmentDefinition,
 } from './accountQuotaWindowDefinitions';
+import {
+  POLICY_PERCENT_EPSILON,
+  deriveLegacyForecastPolicy,
+  readQuotaProgressObservedAtMs,
+  readWindowUsedPercent,
+  requiresConfirmedQuotaLifecycle,
+} from './accountQuotaLegacyForecastPolicy';
 
-export { FORECAST_COST_EPSILON };
+export { FORECAST_COST_EPSILON, requiresConfirmedQuotaLifecycle };
 
 export type AccountQuotaForecastState =
   | 'ready'
+  | 'approximate'
   | 'recalibrating'
   | 'insufficient_evidence'
   | 'unavailable';
 
 export interface AccountDetailWindowUsageSummary {
+  matched: boolean;
   fromMs: number;
   toMs: number;
-  matched: boolean;
   totalRequests: number;
   successCalls: number;
   failureCalls: number;
   totalTokens: number;
   totalCost: number;
-  pricingUnavailable?: boolean;
-  pricingPartial?: boolean;
   successRate: number | null;
   lastSeenMs: number | null;
   syncStatus: string;
   scopeMatchStatus: string;
   unmatchedRequests: number;
   coverageIncomplete?: boolean;
+  pricingPartial?: boolean;
+  pricingUnavailable?: boolean;
 }
 
 export interface AccountQuotaWindowUsagePresentationInput
   extends Omit<Partial<AccountQuotaDisplayWindow>, 'windowMode'> {
   key: string;
   providerWindowId?: string;
-  availability?: string;
+  modelScope?: MonitoringAccountWindowModelScope;
   windowMode?: AccountQuotaDisplayWindow['windowMode'];
+  boundaryAccuracy?: AccountQuotaBoundaryAccuracy;
+  stale?: boolean;
+  availability?: string;
   currentCycle?: AccountQuotaCycleDefinition | null;
   previousCycle?: AccountQuotaCycleDefinition | null;
   accountingCycle?: AccountQuotaAccountingCycleDefinition | null;
   forecastSegment?: AccountQuotaForecastSegmentDefinition | null;
-  stale?: boolean;
+  forecastPolicy?: AccountQuotaForecastPolicyDefinition | null;
   snapshotUnavailable?: boolean;
 }
 
@@ -74,7 +84,7 @@ export interface AccountQuotaWindowUsagePresentation {
   providerWindowId: string;
   currentUsage: AccountDetailWindowUsageSummary | null;
   previousUsage: AccountDetailWindowUsageSummary | null;
-  previousPeriod: 'previous' | 'previous_equal_range' | null;
+  previousPeriod?: 'previous_equal_range';
   forecast: WindowUsageForecast | null;
   forecastRemaining: WindowUsageForecastMetrics | null;
   forecastObservedAtMs: number | null;
@@ -84,86 +94,110 @@ export interface AccountQuotaWindowUsagePresentation {
   forecastCost: number | null;
   forecastTokens: number | null;
   forecastState: AccountQuotaForecastState;
+  forecastReason: string | null;
 }
+
+const MIN_FORECAST_USED_PERCENT = 1;
+const MIN_SEGMENT_DELTA_PERCENT = 1;
 
 export const toWindowUsageSummary = (
   item: MonitoringAccountWindowUsageItem | undefined
 ): AccountDetailWindowUsageSummary | null => {
   if (!item) return null;
+  const pricingUnavailable = item.pricing_unavailable === true;
+  const pricingPartial = item.pricing_partial === true;
   return {
+    matched: item.matched,
     fromMs: item.from_ms,
     toMs: item.to_ms,
-    matched: item.matched,
     totalRequests: item.total_requests,
     successCalls: item.success_calls,
     failureCalls: item.failure_calls,
     totalTokens: item.total_tokens,
     totalCost: item.total_cost,
-    ...(item.pricing_unavailable === true ? { pricingUnavailable: true } : {}),
-    ...(item.pricing_partial === true ? { pricingPartial: true } : {}),
-    successRate: item.success_rate === null ? null : item.success_rate * 100,
-    lastSeenMs: item.last_seen_ms,
+    successRate: item.success_rate ?? null,
+    lastSeenMs: item.last_seen_ms ?? null,
     syncStatus: item.sync_status,
     scopeMatchStatus: item.scope_match_status ?? 'complete',
     unmatchedRequests: item.unmatched_requests ?? 0,
-    ...(item.coverage_incomplete === true ? { coverageIncomplete: true } : {}),
+    coverageIncomplete: item.coverage_incomplete === true,
+    pricingPartial,
+    pricingUnavailable,
   };
 };
 
-const isTrustedCostSummary = (
-  item: AccountDetailWindowUsageSummary | null | undefined
-): boolean =>
+const isPositiveMs = (value: number | null | undefined): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0;
+
+const isTrustedCostSummary = (item: AccountDetailWindowUsageSummary | null): boolean =>
+  item !== null && item.pricingUnavailable !== true && item.pricingPartial !== true;
+
+const summaryToMetrics = (item: AccountDetailWindowUsageSummary): WindowUsageForecastMetrics => ({
+  requests: item.totalRequests,
+  tokens: item.totalTokens,
+  cost: item.totalCost,
+});
+
+const isUsableActual = (m: WindowUsageForecastMetrics): boolean =>
+  Number.isFinite(m.requests) &&
+  Number.isFinite(m.tokens) &&
+  Number.isFinite(m.cost) &&
+  m.requests >= 0 &&
+  m.tokens >= 0 &&
+  m.cost >= 0;
+
+const isTrustedUsageSlice = (
+  item: AccountDetailWindowUsageSummary | null,
+  expectedFromMs?: number | null,
+  expectedToMs?: number | null
+): item is AccountDetailWindowUsageSummary =>
   item !== null &&
-  item !== undefined &&
-  item.pricingUnavailable !== true &&
-  item.pricingPartial !== true;
+  item.matched === true &&
+  item.syncStatus === 'ready' &&
+  item.scopeMatchStatus === 'complete' &&
+  item.coverageIncomplete !== true &&
+  (expectedFromMs === undefined || expectedFromMs === null || item.fromMs === expectedFromMs) &&
+  (expectedToMs === undefined || expectedToMs === null || item.toMs === expectedToMs) &&
+  isUsableActual(summaryToMetrics(item));
 
-const isReliableLifecycleAccuracy = (accuracy: string | undefined): boolean =>
-  accuracy === 'exact' || accuracy === 'derived';
+const isMonotonicSuperset = (
+  superset: AccountDetailWindowUsageSummary,
+  subset: AccountDetailWindowUsageSummary
+): boolean =>
+  superset.totalRequests >= subset.totalRequests &&
+  superset.totalTokens >= subset.totalTokens &&
+  (!isTrustedCostSummary(superset) ||
+    !isTrustedCostSummary(subset) ||
+    superset.totalCost + FORECAST_COST_EPSILON >= subset.totalCost);
 
-const isEarlyResetTransition = (endReason: string | undefined): boolean =>
-  endReason === 'early_reset' || endReason === 'provider_reset';
+const isTotalConsistentWithActual = (
+  forecast: WindowUsageForecastMetrics,
+  actual: WindowUsageForecastMetrics,
+  checkCost = true
+): boolean =>
+  forecast.requests >= actual.requests &&
+  forecast.tokens >= actual.tokens &&
+  (!checkCost || forecast.cost + FORECAST_COST_EPSILON >= actual.cost);
 
-export const requiresConfirmedQuotaLifecycle = (provider: string | undefined): boolean =>
-  provider === 'claude' || provider === 'antigravity';
+const computeRemainingMetrics = (
+  forecast: WindowUsageForecastMetrics,
+  actual: WindowUsageForecastMetrics,
+  costUnavailable: boolean
+): WindowUsageForecastMetrics => {
+  const remaining = computeRemainingForecastMetrics(forecast, actual);
+  return costUnavailable ? { ...remaining, cost: 0, costUnavailable: true } : remaining;
+};
 
-const isUsableActual = (
-  actual: { requests: number; tokens: number; cost: number } | null
-): actual is { requests: number; tokens: number; cost: number } =>
-  actual !== null &&
-  Number.isFinite(actual.requests) &&
-  actual.requests >= 0 &&
-  Number.isFinite(actual.tokens) &&
-  actual.tokens >= 0 &&
-  Number.isFinite(actual.cost) &&
-  actual.cost >= 0;
-
-/**
- * Resolves the current quota window's actual usage and forecast projection.
- *
- * `forecastEligible` describes whether the quota lifecycle boundary is
- * trustworthy; `forecastInputAligned` describes whether the usage range,
- * model scope, progress observation and cycle generation all belong to the
- * same cycle. Only both together allow a percentage or segment-delta projection.
- */
 export const resolveAccountQuotaWindowUsageAndForecast = (
   row: AccountRow,
   window: AccountQuotaWindowUsagePresentationInput,
-  windowUsageByKey: Map<string, MonitoringAccountWindowUsageItem>
+  windowUsageByKey: Map<string, MonitoringAccountWindowUsageItem>,
+  asOfMs?: number
 ): AccountQuotaWindowUsagePresentation => {
   const providerWindowId = window.providerWindowId ?? window.key;
-  const modelScope = window.modelScope
-    ? {
-        kind: window.modelScope.kind,
-        key: window.modelScope.key,
-        models: window.modelScope.models,
-        complete: window.modelScope.complete,
-      }
-    : undefined;
-  const scopeAllowsUsage = modelScope?.complete !== false;
   const currentUsage = toWindowUsageSummary(
     windowUsageByKey.get(
-      accountWindowUsageRequestKey(row.selectionKey, providerWindowId, 'current', modelScope)
+      accountWindowUsageRequestKey(row.selectionKey, providerWindowId, 'current', window.modelScope)
     )
   );
   const observedUsage = toWindowUsageSummary(
@@ -172,7 +206,7 @@ export const resolveAccountQuotaWindowUsageAndForecast = (
         row.selectionKey,
         providerWindowId,
         'current',
-        modelScope,
+        window.modelScope,
         'observed'
       )
     )
@@ -183,847 +217,554 @@ export const resolveAccountQuotaWindowUsageAndForecast = (
         row.selectionKey,
         providerWindowId,
         'current',
-        modelScope,
+        window.modelScope,
         'segment'
       )
     )
   );
-  const previousPeriod =
-    window.windowMode === 'rolling'
-      ? ('previous_equal_range' as const)
-      : window.windowMode === 'fixed' || window.windowMode === 'calendar'
-        ? ('previous' as const)
-        : null;
-  const rawPreviousUsage = previousPeriod
-    ? toWindowUsageSummary(
-        windowUsageByKey.get(
-          accountWindowUsageRequestKey(
-            row.selectionKey,
-            providerWindowId,
-            previousPeriod,
-            modelScope
-          )
-        )
+  const previousUsagePeriodKey =
+    window.windowMode === 'rolling' ? 'previous_equal_range' : 'previous';
+  const rawPreviousUsage = toWindowUsageSummary(
+    windowUsageByKey.get(
+      accountWindowUsageRequestKey(
+        row.selectionKey,
+        providerWindowId,
+        previousUsagePeriodKey,
+        window.modelScope
       )
-    : null;
-  const hasAccountingCycleField = window.accountingCycle !== undefined;
-  const hasForecastSegmentField = window.forecastSegment !== undefined;
+    )
+  );
+
+  const scopeAllowsUsage = window.modelScope?.complete !== false;
+  const hasFiniteWindowMode =
+    window.windowMode === undefined ||
+    window.windowMode === 'fixed' ||
+    window.windowMode === 'calendar';
+  const lifecycleActive =
+    window.availability === undefined ||
+    (window.availability !== 'inactive' && window.availability !== 'pending_absent');
   const hasLifecycleEvidence =
-    window.availability !== undefined ||
     window.currentCycle !== undefined ||
     window.previousCycle !== undefined ||
-    hasAccountingCycleField ||
-    hasForecastSegmentField;
-  const lifecycleActive = window.availability === undefined || window.availability === 'active';
+    window.availability !== undefined;
   const currentCycle = window.currentCycle ?? null;
   const previousCycle = window.previousCycle ?? null;
-  const lifecyclePreviousCycle = previousCycle?.historyOnly === true ? null : previousCycle;
-  const accountingPreviousRange = hasAccountingCycleField
-    ? resolveAccountingPreviousUsageRange(window.accountingCycle, currentCycle, previousCycle)
-    : null;
-  const previousUsage =
-    previousPeriod === 'previous' && hasAccountingCycleField
-      ? accountingPreviousRange !== null &&
-        rawPreviousUsage !== null &&
-        rawPreviousUsage.fromMs === accountingPreviousRange.fromMs &&
-        rawPreviousUsage.toMs === accountingPreviousRange.toMs
-        ? rawPreviousUsage
-        : null
-      : previousPeriod === 'previous' && window.previousCycle === null
-        ? null
-        : previousPeriod === 'previous' && previousCycle?.historyOnly === true
-          ? hasReliablePreviousCycleRange(previousCycle) &&
-            rawPreviousUsage !== null &&
-            rawPreviousUsage.fromMs === previousCycle.actualStartMs &&
-            rawPreviousUsage.toMs === previousCycle.actualEndMs
-            ? rawPreviousUsage
-            : null
-          : rawPreviousUsage;
+  const hasAccountingField = window.accountingCycle !== undefined;
   const accountingCycleObj = isValidAccountingCycle(window.accountingCycle)
     ? window.accountingCycle
     : null;
-  const accountingCycleMalformed = hasAccountingCycleField && accountingCycleObj === null;
-  const forecastSegmentObj = isValidForecastSegment(window.forecastSegment)
-    ? window.forecastSegment
-    : null;
-  const forecastSegmentMalformed = hasForecastSegmentField && forecastSegmentObj === null;
-  const snapshotUnavailable = window.snapshotUnavailable === true;
-  // Claude and Antigravity windows can reset quota counters mid-cycle while the
-  // natural reset timestamp stays unchanged, so percentage projection requires
-  // a confirmed current lifecycle generation from Manager Server.
-  const requiresLifecycleEvidence = requiresConfirmedQuotaLifecycle(row.provider);
-  const hasConfirmedCurrentCycle =
-    currentCycle !== null &&
-    currentCycle.state === 'active' &&
-    currentCycle.actualEndMs === null &&
-    isReliableLifecycleAccuracy(currentCycle.boundaryAccuracy) &&
-    Number.isFinite(currentCycle.actualStartMs);
-  const fallbackEndMs =
-    currentCycle?.scheduledEndMs ??
-    (typeof window.cycleEndMs === 'number' && Number.isFinite(window.cycleEndMs)
-      ? window.cycleEndMs
-      : null);
+  const accountingPreviousPeriod =
+    accountingCycleObj && isValidAccountingPreviousPeriod(accountingCycleObj.previousPeriod)
+      ? accountingCycleObj.previousPeriod
+      : null;
+  const previousPeriod: 'previous_equal_range' | undefined =
+    window.windowMode === 'rolling' ? 'previous_equal_range' : undefined;
+
+  // Previous usage display matching (keeps historyOnly / previousPeriod display intact).
+  let previousUsage: AccountDetailWindowUsageSummary | null = rawPreviousUsage;
+  if (rawPreviousUsage !== null && hasAccountingField && window.windowMode !== 'rolling') {
+    const hasNativePrev =
+      accountingCycleObj !== null &&
+      accountingCycleObj.previousStartMs != null &&
+      accountingCycleObj.previousEndMs != null;
+    const matchesNativePrev =
+      hasNativePrev &&
+      rawPreviousUsage.fromMs === accountingCycleObj!.previousStartMs &&
+      rawPreviousUsage.toMs === accountingCycleObj!.previousEndMs;
+    const matchesPeriodPrev =
+      !hasNativePrev &&
+      accountingPreviousPeriod !== null &&
+      rawPreviousUsage.fromMs === accountingPreviousPeriod.startMs &&
+      rawPreviousUsage.toMs === accountingPreviousPeriod.endMs;
+    const matchesLifecyclePrev =
+      !hasNativePrev &&
+      accountingCycleObj?.previousPeriod === undefined &&
+      previousCycle !== null &&
+      typeof previousCycle.actualStartMs === 'number' &&
+      typeof previousCycle.actualEndMs === 'number' &&
+      rawPreviousUsage.fromMs === previousCycle.actualStartMs &&
+      rawPreviousUsage.toMs === previousCycle.actualEndMs;
+    if (!matchesNativePrev && !matchesPeriodPrev && !matchesLifecyclePrev) {
+      previousUsage = null;
+    }
+  }
+
+  // Current usage trusted actual verification (independent of forecast policy).
   const accountingCycleConflict =
-    accountingCycleMalformed ||
-    (accountingCycleObj !== null &&
-      !isAccountingCycleConsistentWithCurrentCycle(
-        accountingCycleObj,
-        currentCycle,
-        fallbackEndMs
-      ));
-  const accountingCycleIncomplete =
-    accountingCycleObj !== null && accountingCycleObj.complete !== true;
-  const accountingStartMs =
-    accountingCycleObj !== null && !accountingCycleConflict
-      ? accountingCycleObj.startMs
-      : currentCycle && Number.isFinite(currentCycle.actualStartMs)
-        ? currentCycle.actualStartMs
-        : typeof window.cycleStartMs === 'number' && Number.isFinite(window.cycleStartMs)
-          ? window.cycleStartMs
-          : null;
-  const accountingEndMs =
-    accountingCycleObj !== null && !accountingCycleConflict
-      ? accountingCycleObj.endMs
-      : fallbackEndMs;
-  const currentForecastEligible = currentCycle
-    ? (currentCycle.forecastEligible === true ||
-        (requiresLifecycleEvidence && accountingCycleObj?.complete === true &&
-          forecastSegmentObj?.eligible === true &&
-          (forecastSegmentObj.transitionKind === 'counter_discontinuity' ||
-            forecastSegmentObj.transitionKind === 'quota_refill'))) &&
-      hasConfirmedCurrentCycle &&
-      typeof currentCycle.scheduledEndMs === 'number' &&
-      Number.isFinite(currentCycle.scheduledEndMs)
-    : !hasLifecycleEvidence && !requiresLifecycleEvidence;
-  const hasCompleteScheduledPreviousCycle = (cycle: AccountQuotaCycleDefinition): boolean => {
-    if (
-      cycle.historyOnly === true ||
-      cycle.forecastEligible !== true ||
-      cycle.endReason !== 'scheduled' ||
-      !isReliableLifecycleAccuracy(cycle.boundaryAccuracy)
-    ) {
-      return false;
-    }
-    if (
-      cycle.scheduledEndMs !== null &&
-      cycle.actualEndMs !== null &&
-      cycle.actualEndMs < cycle.scheduledEndMs - QUOTA_BOUNDARY_JITTER_MS
-    ) {
-      return false;
-    }
-    // On Claude and Antigravity, an early_reset creates a truncated successor
-    // cycle whose natural expiry is later recorded as endReason='scheduled'.
-    // Tolerate <= 60s near-scheduled-rollover boundary jitter while rejecting
-    // genuinely truncated post-reset cycles; Codex response_header windows can
-    // start after scheduledStartMs during normal idle rollovers.
-    if (requiresLifecycleEvidence) {
-      if (
-        cycle.scheduledStartMs === null ||
-        cycle.scheduledEndMs === null ||
-        cycle.actualEndMs === null ||
-        cycle.scheduledEndMs <= cycle.scheduledStartMs ||
-        Math.abs(cycle.actualStartMs - cycle.scheduledStartMs) > QUOTA_BOUNDARY_JITTER_MS ||
-        cycle.actualEndMs < cycle.scheduledEndMs - QUOTA_BOUNDARY_JITTER_MS
-      ) {
-        return false;
-      }
-      if (
-        typeof cycle.durationSeconds === 'number' &&
-        Number.isFinite(cycle.durationSeconds) &&
-        cycle.durationSeconds > 0 &&
-        cycle.scheduledEndMs - cycle.scheduledStartMs < cycle.durationSeconds * 1000 * 0.9
-      ) {
-        return false;
-      }
-    }
-    return true;
-  };
-  const hasFiniteWindowMode =
-    window.windowMode === 'fixed' || window.windowMode === 'calendar';
-  const quotaProgressObservedAtMs =
-    typeof window.quotaProgressObservedAtMs === 'number' &&
-    Number.isFinite(window.quotaProgressObservedAtMs) &&
-    window.quotaProgressObservedAtMs > 0
-      ? window.quotaProgressObservedAtMs
-      : null;
-  const usedPercent =
-    typeof window.usedPercent === 'number' && Number.isFinite(window.usedPercent)
-      ? window.usedPercent
-      : null;
-  const segmentMatchesWindowProgress =
-    forecastSegmentObj !== null &&
-    usedPercent !== null &&
-    Math.abs(usedPercent - forecastSegmentObj.usedPercent) <= 1e-6 &&
-    (quotaProgressObservedAtMs === null ||
-      quotaProgressObservedAtMs === forecastSegmentObj.observedAtMs);
-  const segmentConsistentWithCycle =
-    forecastSegmentObj !== null &&
-    accountingStartMs !== null &&
-    accountingEndMs !== null &&
-    isForecastSegmentConsistentWithAccounting(
-      forecastSegmentObj,
-      accountingStartMs,
-      accountingEndMs,
-      accountingCycleObj !== null && !accountingCycleConflict ? accountingCycleObj : null
-    );
-  const forecastSegmentConflict =
-    forecastSegmentMalformed ||
-    (forecastSegmentObj !== null &&
-      (!segmentConsistentWithCycle || !segmentMatchesWindowProgress));
-  const hasDataConflict = accountingCycleConflict || forecastSegmentConflict;
-  const hasCoverageIncomplete =
-    currentUsage?.coverageIncomplete === true ||
-    observedUsage?.coverageIncomplete === true ||
-    segmentUsage?.coverageIncomplete === true;
-  const actualStartMs =
-    currentCycle && Number.isFinite(currentCycle.actualStartMs)
-      ? currentCycle.actualStartMs
-      : typeof window.cycleStartMs === 'number' && Number.isFinite(window.cycleStartMs)
-        ? window.cycleStartMs
-        : null;
-  const progressAtBoundary =
-    quotaProgressObservedAtMs !== null &&
-    actualStartMs !== null &&
-    quotaProgressObservedAtMs <= actualStartMs;
-  // Codex fixed windows derived from trustworthy response headers can report
-  // actualStartMs up to 60s around scheduledStartMs (e.g. PHX -1155ms); never
-  // grant this on provisional sliding idle zeros.
-  const startJitterWithinLimit =
-    currentCycle !== null &&
-    currentCycle.scheduledStartMs !== null &&
-    Math.abs(currentCycle.actualStartMs - currentCycle.scheduledStartMs) <=
-      QUOTA_BOUNDARY_JITTER_MS;
-  const codexConfirmedNewFixedCycle =
-    row.provider === 'codex' &&
-    window.windowMode === 'fixed' &&
-    hasConfirmedCurrentCycle &&
-    currentCycle.forecastEligible === true &&
-    startJitterWithinLimit &&
-    (window.observationSource === 'response_header' ||
-      window.observationSource === 'api_query' ||
-      window.observationSource === 'inspection' ||
-      currentCycle.boundaryAccuracy === 'exact');
-  const resetStartNotProviderScheduled =
-    currentCycle === null ||
-    currentCycle.scheduledStartMs === null ||
-    (codexConfirmedNewFixedCycle
-      ? !startJitterWithinLimit
-      : currentCycle.actualStartMs !== currentCycle.scheduledStartMs);
-  // When an early/provider reset happens without an independently reported
-  // provider reset-start timestamp (including Claude/Antigravity where
-  // scheduledStartMs is derived from resetTime - duration), split usage from
-  // the detection point is partial and cannot be projected by dividing by
-  // cumulative percentage; stay in recalibrating until the next scheduled cycle
-  // or a confirmed forecastSegment recovery baseline.
-  const earlyResetRecalibrating =
-    !hasForecastSegmentField &&
-    hasLifecycleEvidence &&
-    isEarlyResetTransition(lifecyclePreviousCycle?.endReason) &&
-    (requiresLifecycleEvidence ||
-      progressAtBoundary ||
-      resetStartNotProviderScheduled ||
-      currentCycle?.boundaryAccuracy === 'estimated' ||
-      currentCycle?.boundaryAccuracy === 'unknown');
-  const segmentRecalibrating =
-    forecastSegmentObj !== null &&
-    !hasDataConflict &&
-    !hasCoverageIncomplete &&
-    !accountingCycleIncomplete &&
-    (forecastSegmentObj.transitionKind === 'quota_refill' ||
-      forecastSegmentObj.transitionKind === 'early_reset' ||
-      forecastSegmentObj.transitionKind === 'counter_discontinuity' ||
-      forecastSegmentObj.transitionKind === 'counter_correction' ||
-      (forecastSegmentObj.transitionKind === 'provisional' &&
-        isEarlyResetTransition(lifecyclePreviousCycle?.endReason)));
-  const lifecycleAllowsForecast = requiresLifecycleEvidence
-    ? hasConfirmedCurrentCycle && currentForecastEligible && !snapshotUnavailable
-    : !snapshotUnavailable &&
-      (hasLifecycleEvidence
-        ? currentForecastEligible
-        : typeof window.cycleStartMs === 'number' &&
-          typeof window.cycleEndMs === 'number');
-  const forecastEligible =
-    scopeAllowsUsage &&
-    lifecycleActive &&
-    !window.stale &&
-    hasFiniteWindowMode &&
-    lifecycleAllowsForecast &&
-    !earlyResetRecalibrating &&
-    !hasDataConflict &&
-    !accountingCycleIncomplete &&
-    !hasCoverageIncomplete;
+    accountingCycleObj !== null &&
+    !isAccountingCycleConsistentWithCurrentCycle(accountingCycleObj, currentCycle);
+  const expectedCurrentStartMs =
+    accountingCycleObj?.startMs ??
+    (isPositiveMs(window.forecastPolicy?.cycleStartMs) ? window.forecastPolicy.cycleStartMs : null) ??
+    (isPositiveMs(currentCycle?.actualStartMs) ? currentCycle.actualStartMs : null) ??
+    (isPositiveMs(window.cycleStartMs) ? window.cycleStartMs : null);
+  const expectedCurrentEndMs =
+    accountingCycleObj?.endMs ??
+    (isPositiveMs(window.forecastPolicy?.cycleEndMs) ? window.forecastPolicy.cycleEndMs : null) ??
+    (isPositiveMs(currentCycle?.scheduledEndMs) ? currentCycle.scheduledEndMs : null) ??
+    (isPositiveMs(window.cycleEndMs) ? window.cycleEndMs : null);
 
-  const isReliableUsageSummary = (
-    item: AccountDetailWindowUsageSummary | null
-  ): item is AccountDetailWindowUsageSummary =>
-    item !== null &&
-    item.matched === true &&
-    item.scopeMatchStatus === 'complete' &&
-    item.syncStatus === 'ready' &&
-    item.coverageIncomplete !== true &&
-    isUsableActual({
-      requests: item.totalRequests,
-      tokens: item.totalTokens,
-      cost: item.totalCost,
-    });
-
+  const hasConfirmedCurrentCycle = Boolean(
+    currentCycle &&
+      currentCycle.state === 'active' &&
+      currentCycle.actualEndMs === null &&
+      (currentCycle.boundaryAccuracy === 'exact' || currentCycle.boundaryAccuracy === 'derived') &&
+      isPositiveMs(currentCycle.actualStartMs) &&
+      isPositiveMs(currentCycle.scheduledEndMs) &&
+      currentCycle.scheduledEndMs > currentCycle.actualStartMs
+  );
+  const currentActualLifecycleReady =
+    !requiresConfirmedQuotaLifecycle(row.provider) ||
+    hasConfirmedCurrentCycle ||
+    (isValidForecastPolicy(window.forecastPolicy) &&
+      isPositiveMs(window.forecastPolicy.cycleStartMs) &&
+      isPositiveMs(window.forecastPolicy.cycleEndMs));
   const currentUsageWithinCycleRange =
     currentUsage !== null &&
     !accountingCycleConflict &&
-    (accountingCycleObj !== null
-      ? currentUsage.fromMs === accountingCycleObj.startMs &&
-        (accountingEndMs === null || currentUsage.toMs <= accountingEndMs) &&
-        (currentUsage.lastSeenMs === null || currentUsage.lastSeenMs >= accountingCycleObj.startMs)
-      : currentCycle === null ||
-        (currentUsage.fromMs >= currentCycle.actualStartMs &&
-          (currentUsage.lastSeenMs === null ||
-            currentUsage.lastSeenMs >= currentCycle.actualStartMs)));
-  const hasReliableCurrentUsage =
-    isReliableUsageSummary(currentUsage) &&
+    (!hasLifecycleEvidence ||
+      ((expectedCurrentStartMs === null || currentUsage.fromMs === expectedCurrentStartMs) &&
+        (expectedCurrentEndMs === null || currentUsage.toMs <= expectedCurrentEndMs)));
+
+  const hasTrustedCurrentActual =
+    scopeAllowsUsage &&
+    currentActualLifecycleReady &&
+    currentUsage !== null &&
+    currentUsage.matched === true &&
+    currentUsage.syncStatus === 'ready' &&
+    currentUsage.scopeMatchStatus === 'complete' &&
+    currentUsage.coverageIncomplete !== true &&
     currentUsageWithinCycleRange &&
-    (!requiresLifecycleEvidence || hasConfirmedCurrentCycle);
+    isUsableActual(summaryToMetrics(currentUsage));
+
   const trustedCurrentActual =
-    hasReliableCurrentUsage && currentUsage
-      ? {
-          requests: currentUsage.totalRequests,
-          tokens: currentUsage.totalTokens,
-          cost: currentUsage.totalCost,
-        }
-      : null;
-  const hasTrustedCurrentActual = trustedCurrentActual !== null;
+    hasTrustedCurrentActual && currentUsage ? summaryToMetrics(currentUsage) : null;
   const hasTrustedCurrentCost = hasTrustedCurrentActual && isTrustedCostSummary(currentUsage);
 
-  if (!lifecycleActive) {
+  const hasDisplayableCurrentCost = hasTrustedCurrentCost;
+
+  const buildResult = (
+    forecast: WindowUsageForecast | null,
+    forecastRemaining: WindowUsageForecastMetrics | null,
+    forecastObservedAtMs: number | null,
+    forecastState: AccountQuotaForecastState,
+    forecastReason: string | null,
+    allowStandalonePreviousListValues = false
+  ): AccountQuotaWindowUsagePresentation => {
+    const hasTrustedForecastCost =
+      forecast !== null &&
+      forecast.costUnavailable !== true &&
+      (forecast.basis === 'previous'
+        ? isTrustedCostSummary(previousUsage)
+        : forecast.basis === 'segment_delta'
+          ? hasTrustedCurrentCost &&
+            (observedUsage ? isTrustedCostSummary(observedUsage) : true) &&
+            isTrustedCostSummary(segmentUsage)
+          : hasTrustedCurrentCost &&
+            (observedUsage ? isTrustedCostSummary(observedUsage) : true));
+    const hasTrustedForecastRemainingCost =
+      hasTrustedForecastCost &&
+      (currentUsage === null ? true : hasTrustedCurrentCost) &&
+      (observedUsage !== null ? isTrustedCostSummary(observedUsage) : true);
+    const publishedForecast =
+      forecast !== null && !hasTrustedForecastCost
+        ? { ...forecast, cost: 0, costUnavailable: true }
+        : forecast;
+    const publishedRemaining =
+      forecastRemaining !== null && !hasTrustedForecastRemainingCost
+        ? { ...forecastRemaining, cost: 0, costUnavailable: true }
+        : forecastRemaining;
+
     return {
       providerWindowId,
       currentUsage,
       previousUsage,
-      previousPeriod,
-      forecast: null,
-      forecastRemaining: null,
-      forecastObservedAtMs: null,
+      ...(previousPeriod ? { previousPeriod } : {}),
+      forecast: publishedForecast,
+      forecastRemaining: publishedRemaining,
+      forecastObservedAtMs,
       hasTrustedCurrentActual,
-      currentCost: hasTrustedCurrentCost && trustedCurrentActual ? trustedCurrentActual.cost : null,
+      currentCost: hasDisplayableCurrentCost && trustedCurrentActual ? trustedCurrentActual.cost : null,
       currentTokens: trustedCurrentActual?.tokens ?? null,
-      forecastCost: null,
-      forecastTokens: null,
-      forecastState: 'unavailable',
-    };
-  }
-
-  const nominalDurationSeconds = currentCycle?.durationSeconds ?? window.limitWindowSeconds ?? null;
-  const previousForecastEligible = hasAccountingCycleField
-    ? (() => {
-        if (
-          accountingCycleConflict ||
-          accountingCycleIncomplete ||
-          !accountingCycleObj ||
-          accountingCycleObj.refillCount > 0 ||
-          !hasValidAccountingPreviousRange(accountingCycleObj)
-        ) {
-          return false;
-        }
-        if (
-          typeof nominalDurationSeconds === 'number' &&
-          Number.isFinite(nominalDurationSeconds) &&
-          nominalDurationSeconds > 0 &&
-          accountingCycleObj.previousEndMs - accountingCycleObj.previousStartMs <
-            nominalDurationSeconds * 1000 * 0.9
-        ) {
-          return false;
-        }
-        if (
-          lifecyclePreviousCycle !== null &&
-          lifecyclePreviousCycle.scheduledEndMs !== null &&
-          Math.abs(lifecyclePreviousCycle.scheduledEndMs - accountingCycleObj.previousEndMs) <=
-            QUOTA_BOUNDARY_JITTER_MS &&
-          !hasCompleteScheduledPreviousCycle(lifecyclePreviousCycle)
-        ) {
-          return false;
-        }
-        return (
-          previousUsage !== null &&
-          previousUsage.fromMs === accountingCycleObj.previousStartMs &&
-          previousUsage.toMs === accountingCycleObj.previousEndMs
-        );
-      })()
-    : previousCycle
-      ? hasCompleteScheduledPreviousCycle(previousCycle)
-      : !hasLifecycleEvidence && !requiresLifecycleEvidence;
-  const previousUsageFallbackEligible =
-    previousForecastEligible && isReliableUsageSummary(previousUsage);
-
-  const resolveObservedSuperset = (
-    current: AccountDetailWindowUsageSummary,
-    observed: AccountDetailWindowUsageSummary
-  ): { now: { requests: number; tokens: number; cost: number }; costTrusted: boolean } | null => {
-    const costTrusted = isTrustedCostSummary(current) && isTrustedCostSummary(observed);
-    if (current.toMs >= observed.toMs) {
-      if (
-        current.totalRequests < observed.totalRequests ||
-        current.totalTokens < observed.totalTokens ||
-        (costTrusted && current.totalCost + FORECAST_COST_EPSILON < observed.totalCost)
-      ) {
-        return null;
-      }
-      return {
-        now: {
-          requests: current.totalRequests,
-          tokens: current.totalTokens,
-          cost: current.totalCost,
-        },
-        costTrusted,
-      };
-    }
-    if (
-      observed.totalRequests < current.totalRequests ||
-      observed.totalTokens < current.totalTokens ||
-      (costTrusted && observed.totalCost + FORECAST_COST_EPSILON < current.totalCost)
-    ) {
-      return null;
-    }
-    return {
-      now: {
-        requests: observed.totalRequests,
-        tokens: observed.totalTokens,
-        cost: observed.totalCost,
-      },
-      costTrusted,
+      forecastCost:
+        (hasTrustedCurrentActual || allowStandalonePreviousListValues) &&
+        publishedForecast &&
+        hasTrustedForecastCost
+          ? publishedForecast.cost
+          : null,
+      forecastTokens:
+        (hasTrustedCurrentActual || allowStandalonePreviousListValues) && publishedForecast
+          ? publishedForecast.tokens
+          : null,
+      forecastState,
+      forecastReason,
     };
   };
 
-  const isTotalConsistentWithActual = (
-    candidate: WindowUsageForecast,
-    actual: { requests: number; tokens: number; cost: number },
-    compareCost: boolean
-  ): boolean =>
-    candidate.requests >= actual.requests &&
-    candidate.tokens >= actual.tokens &&
-    (!compareCost || candidate.cost + FORECAST_COST_EPSILON >= actual.cost);
+  // Hard cross-source availability / snapshot failure guards.
+  if (!lifecycleActive || window.stale === true || !hasFiniteWindowMode || !scopeAllowsUsage) {
+    return buildResult(null, null, null, 'unavailable', null);
+  }
+  if (window.snapshotUnavailable === true) {
+    return buildResult(null, null, null, 'insufficient_evidence', 'snapshot_unavailable');
+  }
 
-  const codexIdleZeroPreviousFallbackEligible =
-    row.provider === 'codex' &&
-    scopeAllowsUsage &&
-    lifecycleActive &&
-    !window.stale &&
-    window.windowMode === 'fixed' &&
-    !snapshotUnavailable &&
-    !hasCoverageIncomplete &&
-    !accountingCycleConflict &&
-    !accountingCycleIncomplete &&
-    accountingCycleObj === null &&
-    !hasConfirmedCurrentCycle &&
-    usedPercent === 0 &&
-    forecastSegmentObj !== null &&
-    !forecastSegmentMalformed &&
-    forecastSegmentObj.transitionKind === 'provisional' &&
-    forecastSegmentObj.eligible === false &&
-    forecastSegmentObj.usedPercent === 0 &&
-    forecastSegmentObj.baselineUsedPercent === 0 &&
-    segmentMatchesWindowProgress &&
-    !(
-      currentUsage?.matched === true &&
-      currentUsage.scopeMatchStatus === 'complete' &&
-      ((currentUsage.lastSeenMs !== null &&
-        currentUsage.lastSeenMs > forecastSegmentObj.observedAtMs) ||
-        currentUsage.totalRequests > 0)
-    ) &&
-    previousCycle !== null &&
-    hasReliablePreviousCycleRange(previousCycle) &&
-    hasCompleteScheduledPreviousCycle(previousCycle) &&
-    (previousCycle.scheduledStartMs === null ||
-      Math.abs(previousCycle.actualStartMs - previousCycle.scheduledStartMs) <=
-        QUOTA_BOUNDARY_JITTER_MS) &&
-    (typeof nominalDurationSeconds !== 'number' ||
-      !Number.isFinite(nominalDurationSeconds) ||
-      nominalDurationSeconds <= 0 ||
-      ((previousCycle.durationSeconds === null ||
-        previousCycle.durationSeconds === nominalDurationSeconds) &&
-        previousCycle.actualEndMs - previousCycle.actualStartMs >=
-          nominalDurationSeconds * 1000 * 0.9)) &&
-    previousUsage !== null &&
-    isReliableUsageSummary(previousUsage) &&
-    previousUsage.fromMs === previousCycle.actualStartMs &&
-    previousUsage.toMs === previousCycle.actualEndMs;
+  const usedPercent = readWindowUsedPercent(window);
+  const quotaObsMs = readQuotaProgressObservedAtMs(window);
 
-  let resolvedForecast: WindowUsageForecast | null = null;
-  let forecastRemaining: WindowUsageForecastMetrics | null = null;
-  let forecastObservedAtMs: number | null = null;
-  let isRecalibrating = earlyResetRecalibrating;
-
-  if (hasForecastSegmentField) {
-    isRecalibrating = segmentRecalibrating;
-    if (forecastEligible && forecastSegmentObj !== null && accountingStartMs !== null) {
-      const deltaUsable = isForecastDeltaPercentUsable(
-        forecastSegmentObj.baselineUsedPercent,
-        forecastSegmentObj.usedPercent
-      );
-      const obsMs = forecastSegmentObj.observedAtMs;
-      const expectedObsTo = obsMs + 1;
-      const currentUsageAheadOfForecastObservation =
-        currentUsage?.matched === true &&
-        currentUsage.scopeMatchStatus === 'complete' &&
-        currentUsage.lastSeenMs !== null &&
-        currentUsage.lastSeenMs > obsMs;
-      if (
-        currentUsageAheadOfForecastObservation &&
-        forecastSegmentObj.eligible &&
-        deltaUsable &&
-        forecastSegmentObj.transitionKind !== 'provisional'
-      ) {
-        isRecalibrating = false;
-      }
-      const alignedObservedUsage =
-        observedUsage !== null
-          ? isReliableUsageSummary(observedUsage) &&
-            observedUsage.fromMs === accountingStartMs &&
-            observedUsage.toMs === expectedObsTo &&
-            (observedUsage.lastSeenMs === null ||
-              (observedUsage.lastSeenMs >= accountingStartMs &&
-                observedUsage.lastSeenMs <= obsMs))
-            ? observedUsage
-            : null
-          : hasReliableCurrentUsage &&
-              currentUsage !== null &&
-              currentUsage.fromMs === accountingStartMs &&
-              currentUsage.toMs === expectedObsTo &&
-              (currentUsage.lastSeenMs === null ||
-                (currentUsage.lastSeenMs >= accountingStartMs &&
-                  currentUsage.lastSeenMs <= obsMs))
-            ? currentUsage
-            : null;
-
-      if (
-        forecastSegmentObj.eligible &&
-        forecastSegmentObj.transitionKind !== 'provisional' &&
-        deltaUsable &&
-        !currentUsageAheadOfForecastObservation &&
-        hasReliableCurrentUsage &&
-        currentUsage !== null &&
-        alignedObservedUsage !== null
-      ) {
-        const superset = resolveObservedSuperset(currentUsage, alignedObservedUsage);
-        if (superset !== null) {
-          const actualAtObservation = {
-            requests: alignedObservedUsage.totalRequests,
-            tokens: alignedObservedUsage.totalTokens,
-            cost: alignedObservedUsage.totalCost,
-            ...(isTrustedCostSummary(alignedObservedUsage) ? {} : { costUnavailable: true }),
-          };
-          let candidate: WindowUsageForecast | null = null;
-          if (isInclusiveStartForecastSegment(forecastSegmentObj, accountingStartMs)) {
-            candidate = estimateWindowUsage({
-              usedPercent: forecastSegmentObj.usedPercent,
-              current: actualAtObservation,
-              forecastEligible: true,
-              forecastInputAligned: true,
-              previousEligible: false,
-            });
-          } else if (obsMs > forecastSegmentObj.baselineObservedAtMs) {
-            const expectedSegFrom = forecastSegmentObj.baselineObservedAtMs + 1;
-            const alignedSegmentUsage =
-              segmentUsage !== null &&
-              isReliableUsageSummary(segmentUsage) &&
-              segmentUsage.fromMs === expectedSegFrom &&
-              segmentUsage.toMs === expectedObsTo &&
-              (segmentUsage.lastSeenMs === null ||
-                (segmentUsage.lastSeenMs > forecastSegmentObj.baselineObservedAtMs &&
-                  segmentUsage.lastSeenMs <= obsMs))
-                ? segmentUsage
-                : null;
-            if (alignedSegmentUsage !== null) {
-              candidate = estimateWindowUsage({
-                usedPercent: forecastSegmentObj.usedPercent,
-                current: null,
-                segment: {
-                  actualAtObservation,
-                  usageSinceBaseline: {
-                    requests: alignedSegmentUsage.totalRequests,
-                    tokens: alignedSegmentUsage.totalTokens,
-                    cost: alignedSegmentUsage.totalCost,
-                    ...(isTrustedCostSummary(alignedSegmentUsage) ? {} : { costUnavailable: true }),
-                  },
-                  baselineUsedPercent: forecastSegmentObj.baselineUsedPercent,
-                  usedPercent: forecastSegmentObj.usedPercent,
-                },
-                forecastEligible: true,
-                forecastInputAligned: true,
-                previousEligible: false,
-              });
-            }
-          }
-          if (
-            candidate !== null &&
-            isTotalConsistentWithActual(
-              candidate,
-              superset.now,
-              superset.costTrusted && candidate.costUnavailable !== true
-            )
-          ) {
-            resolvedForecast = candidate;
-            forecastRemaining = computeRemainingForecastMetrics(candidate, superset.now);
-            forecastObservedAtMs = obsMs;
-          }
-        }
-      } else if (
-        !deltaUsable &&
-        forecastSegmentObj.transitionKind === 'scheduled' &&
-        (accountingCycleObj === null || accountingCycleObj.refillCount === 0) &&
-        !currentUsageAheadOfForecastObservation &&
-        previousUsageFallbackEligible &&
-        previousUsage !== null
-      ) {
-        const candidate: WindowUsageForecast = {
-          requests: previousUsage.totalRequests,
-          tokens: previousUsage.totalTokens,
-          cost: previousUsage.totalCost,
-          basis: 'previous',
-        };
-        if (
-          trustedCurrentActual === null ||
-          isTotalConsistentWithActual(
-            candidate,
-            trustedCurrentActual,
-            isTrustedCostSummary(previousUsage) && hasTrustedCurrentCost
-          )
-        ) {
-          resolvedForecast = candidate;
-          forecastRemaining = trustedCurrentActual
-            ? computeRemainingForecastMetrics(candidate, trustedCurrentActual)
-            : null;
-          forecastObservedAtMs = null;
-        }
-      }
-    } else if (codexIdleZeroPreviousFallbackEligible && previousUsage !== null) {
-      resolvedForecast = {
-        requests: previousUsage.totalRequests,
-        tokens: previousUsage.totalTokens,
-        cost: previousUsage.totalCost,
-        basis: 'previous',
-      };
-      forecastRemaining = null;
-      forecastObservedAtMs = null;
+  // Resolve effective quota policy: prefer backend `forecastPolicy` authority directly.
+  let policy: AccountQuotaForecastPolicyDefinition;
+  if (window.forecastPolicy !== undefined) {
+    if (!isValidForecastPolicy(window.forecastPolicy)) {
+      return buildResult(null, null, null, 'recalibrating', 'unconfirmed_boundary');
     }
-  } else if (observedUsage !== null) {
-    // Ordinary path with explicit observation-aligned cutoff; hide stale
-    // forecast when usage newer than quotaProgressObservedAtMs has arrived.
+    policy = window.forecastPolicy;
+    // Cross-check browser-local quota progress against backend policy for ALL
+    // forecast-producing modes (continuous, segment_delta, and previous_only),
+    // including remaining-only overrides or missing/shifted observation clocks.
+    const effectiveWindowUsed =
+      usedPercent !== null
+        ? usedPercent
+        : typeof window.remainingPercent === 'number' &&
+            Number.isFinite(window.remainingPercent) &&
+            window.remainingPercent >= 0 &&
+            window.remainingPercent <= 100
+          ? 100 - window.remainingPercent
+          : null;
     if (
-      forecastEligible &&
-      usedPercent !== null &&
-      quotaProgressObservedAtMs !== null &&
-      accountingStartMs !== null &&
-      hasReliableCurrentUsage &&
-      currentUsage !== null &&
-      isReliableUsageSummary(observedUsage) &&
-      observedUsage.fromMs === accountingStartMs &&
-      observedUsage.toMs === quotaProgressObservedAtMs + 1 &&
-      (observedUsage.lastSeenMs === null ||
-        (observedUsage.lastSeenMs >= accountingStartMs &&
-          observedUsage.lastSeenMs <= quotaProgressObservedAtMs))
+      policy.mode === 'continuous' ||
+      policy.mode === 'segment_delta' ||
+      policy.mode === 'previous_only'
     ) {
-      const currentUsageAheadOfObserved =
-        currentUsage.lastSeenMs !== null && currentUsage.lastSeenMs > quotaProgressObservedAtMs;
-      const superset = resolveObservedSuperset(currentUsage, observedUsage);
-      if (superset !== null && !currentUsageAheadOfObserved) {
-        const observedCostTrusted = isTrustedCostSummary(observedUsage);
-        const candidate = estimateWindowUsage({
-          usedPercent,
-          current: {
-            requests: observedUsage.totalRequests,
-            tokens: observedUsage.totalTokens,
-            cost: observedCostTrusted ? observedUsage.totalCost : 0,
-            ...(observedCostTrusted ? {} : { costUnavailable: true }),
-          },
-          forecastEligible: true,
-          forecastInputAligned: true,
-          previousEligible: false,
-        });
-        if (candidate !== null) {
-          if (isTotalConsistentWithActual(candidate, superset.now, superset.costTrusted)) {
-            resolvedForecast = candidate;
-            forecastRemaining = computeRemainingForecastMetrics(candidate, superset.now);
-            forecastObservedAtMs = quotaProgressObservedAtMs;
-          }
-        } else if (
-          usedPercent < 1 &&
-          previousUsageFallbackEligible &&
-          previousUsage !== null
-        ) {
-          const prevCandidate: WindowUsageForecast = {
-            requests: previousUsage.totalRequests,
-            tokens: previousUsage.totalTokens,
-            cost: previousUsage.totalCost,
-            basis: 'previous',
-          };
-          if (
-            isTotalConsistentWithActual(
-              prevCandidate,
-              superset.now,
-              isTrustedCostSummary(previousUsage) && superset.costTrusted
-            )
-          ) {
-            resolvedForecast = prevCandidate;
-            forecastRemaining = computeRemainingForecastMetrics(prevCandidate, superset.now);
-            forecastObservedAtMs = null;
-          }
-        }
+      const usedMismatch =
+        typeof policy.usedPercent === 'number' &&
+        (effectiveWindowUsed === null ||
+          Math.abs(effectiveWindowUsed - policy.usedPercent) > POLICY_PERCENT_EPSILON);
+      // Remaining-only snapshots intentionally omit quotaProgressObservedAtMs
+      // while preserving field_sources.quota timestamp in quotaObservedAtMs;
+      // never fall back to metadata-only observedAtMs.
+      const effectivePolicyQuotaObsMs =
+        quotaObsMs !== null
+          ? quotaObsMs
+          : usedPercent === null &&
+              effectiveWindowUsed !== null &&
+              isPositiveMs(window.quotaObservedAtMs)
+            ? window.quotaObservedAtMs
+            : null;
+      const obsMismatch =
+        isPositiveMs(policy.observedAtMs) &&
+        (effectivePolicyQuotaObsMs === null || effectivePolicyQuotaObsMs !== policy.observedAtMs);
+      if (usedMismatch || obsMismatch) {
+        return buildResult(null, null, null, 'recalibrating', 'conflicting_or_unconfirmed_counter');
       }
     }
   } else {
-    // Legacy rc.4 path when optional forecastSegment and observedUsage are absent.
-    const quotaProgressWithinCurrentCycle =
-      quotaProgressObservedAtMs !== null &&
-      (accountingStartMs === null ||
-        (currentCycle === null && accountingCycleObj === null
-          ? true
-          : quotaProgressObservedAtMs >= accountingStartMs));
-    const hasReliableQuotaProgress = usedPercent !== null && quotaProgressWithinCurrentCycle;
-    // Even if currentUsage started before the confirmed cycle boundary, usage
-    // newer than the quota observation still invalidates falling back to the
-    // previous cycle.
-    const currentUsageAheadOfQuotaProgressObservation =
-      currentUsage?.matched === true &&
-      currentUsage.scopeMatchStatus === 'complete' &&
-      hasReliableQuotaProgress &&
-      quotaProgressObservedAtMs !== null &&
-      currentUsage.lastSeenMs !== null &&
-      currentUsage.lastSeenMs > quotaProgressObservedAtMs;
-    const progressAlignedWithUsage =
-      hasReliableQuotaProgress &&
-      quotaProgressObservedAtMs !== null &&
-      currentUsage !== null &&
-      currentUsageWithinCycleRange &&
-      currentUsage.lastSeenMs !== null &&
-      currentUsage.lastSeenMs <= quotaProgressObservedAtMs;
-    const forecastInputAligned =
-      !earlyResetRecalibrating &&
-      hasTrustedCurrentActual &&
-      hasReliableQuotaProgress &&
-      progressAlignedWithUsage;
-    const currentForecastUsage =
-      forecastInputAligned && trustedCurrentActual
-        ? {
-            ...trustedCurrentActual,
-            ...(hasTrustedCurrentCost ? {} : { costUnavailable: true }),
-          }
-        : null;
-
-    // A complete scheduled previous window does not depend on current percentage
-    // progress; only an ahead-of-observation current usage rejects fallback.
-    const previousForecast =
-      !earlyResetRecalibrating &&
-      !currentUsageAheadOfQuotaProgressObservation &&
-      previousUsageFallbackEligible &&
-      previousUsage
-        ? {
-            requests: previousUsage.totalRequests,
-            tokens: previousUsage.totalTokens,
-            cost: previousUsage.totalCost,
-            ...(isTrustedCostSummary(previousUsage) ? {} : { costUnavailable: true }),
-          }
-        : null;
-    const candidate = estimateWindowUsage({
-      usedPercent,
-      current: currentForecastUsage,
-      forecastEligible,
-      forecastInputAligned,
-      previousEligible: Boolean(previousForecast),
-      previous: previousForecast,
-    });
-    const consistent =
-      candidate === null ||
-      trustedCurrentActual === null ||
-      isTotalConsistentWithActual(
-        candidate,
-        trustedCurrentActual,
-        (candidate.basis === 'previous'
-          ? isTrustedCostSummary(previousUsage)
-          : hasTrustedCurrentCost) && hasTrustedCurrentCost
-      );
-    if (candidate !== null && consistent) {
-      resolvedForecast = candidate;
-      forecastRemaining = trustedCurrentActual
-        ? computeRemainingForecastMetrics(candidate, trustedCurrentActual)
-        : null;
-      forecastObservedAtMs = candidate.basis === 'previous' ? null : quotaProgressObservedAtMs;
-    }
+    policy = deriveLegacyForecastPolicy(row, window);
   }
 
-  const forecastUnavailable =
-    !lifecycleActive ||
-    window.stale === true ||
-    !hasFiniteWindowMode ||
-    !scopeAllowsUsage;
-  const forecastState: AccountQuotaForecastState = resolvedForecast
-    ? 'ready'
-    : forecastUnavailable
-      ? 'unavailable'
-      : isRecalibrating
-        ? 'recalibrating'
-        : 'insufficient_evidence';
+  if (policy.mode === 'unavailable') {
+    return buildResult(null, null, null, 'unavailable', policy.reason ?? null);
+  }
 
-  const currentUsageConfirmedEmpty =
-    currentUsage !== null &&
-    currentUsage.matched === false &&
-    currentUsage.syncStatus === 'empty' &&
-    currentUsage.scopeMatchStatus === 'complete' &&
-    currentUsage.coverageIncomplete !== true &&
-    !accountingCycleConflict &&
-    (accountingStartMs !== null
-      ? currentUsage.fromMs === accountingStartMs
-      : currentCycle === null);
-  const canPublishStandalonePreviousForecast =
-    row.provider === 'codex' &&
-    resolvedForecast !== null &&
-    resolvedForecast.basis === 'previous' &&
-    usedPercent === 0 &&
-    (codexIdleZeroPreviousFallbackEligible || currentUsageConfirmedEmpty);
+  if (policy.mode === 'recalibrating') {
+    const isInsufficient =
+      (policy.reason === 'progress_below_threshold' && policy.transitionKind !== 'early_reset') ||
+      policy.transitionKind === 'provisional' ||
+      policy.reason === 'missing_lifecycle' ||
+      policy.reason === 'lifecycle_not_eligible';
+    return buildResult(
+      null,
+      null,
+      null,
+      isInsufficient ? 'insufficient_evidence' : 'recalibrating',
+      policy.reason ?? null
+    );
+  }
 
-  const hasTrustedForecastCost =
-    resolvedForecast !== null &&
-    resolvedForecast.costUnavailable !== true &&
-    (resolvedForecast.basis === 'previous'
-      ? isTrustedCostSummary(previousUsage)
-      : resolvedForecast.basis === 'segment_delta'
-        ? hasTrustedCurrentCost &&
-          (observedUsage ? isTrustedCostSummary(observedUsage) : true) &&
-          isTrustedCostSummary(segmentUsage)
-        : hasTrustedCurrentCost &&
-          (observedUsage ? isTrustedCostSummary(observedUsage) : true));
-  const hasTrustedForecastRemainingCost =
-    hasTrustedForecastCost &&
-    (currentUsage === null ? true : hasTrustedCurrentCost) &&
-    (observedUsage !== null ? isTrustedCostSummary(observedUsage) : true);
-  const publishedForecast =
-    resolvedForecast !== null && !hasTrustedForecastCost
-      ? { ...resolvedForecast, costUnavailable: true }
-      : resolvedForecast;
-  const publishedForecastRemaining =
-    forecastRemaining !== null && !hasTrustedForecastRemainingCost
-      ? { ...forecastRemaining, costUnavailable: true }
-      : forecastRemaining;
-
-  return {
-    providerWindowId,
-    currentUsage,
-    previousUsage,
-    previousPeriod,
-    forecast: publishedForecast,
-    forecastRemaining: publishedForecastRemaining,
-    forecastObservedAtMs,
-    hasTrustedCurrentActual,
-    currentCost: hasTrustedCurrentCost && trustedCurrentActual ? trustedCurrentActual.cost : null,
-    currentTokens: trustedCurrentActual?.tokens ?? null,
-    forecastCost:
-      (hasTrustedCurrentActual || canPublishStandalonePreviousForecast) &&
-      publishedForecast &&
-      hasTrustedForecastCost
-        ? publishedForecast.cost
-        : null,
-    forecastTokens:
-      (hasTrustedCurrentActual || canPublishStandalonePreviousForecast) && publishedForecast
-        ? publishedForecast.tokens
-        : null,
-    forecastState,
+  const tryCleanPreviousFallback = (
+    requireIdleZero: boolean,
+    obsAtMs: number | null
+  ): AccountQuotaWindowUsagePresentation | null => {
+    const enforceExactPrevBounds = window.forecastPolicy !== undefined || hasAccountingField;
+    const hasExactPrevBounds =
+      isPositiveMs(policy.cleanPreviousStartMs) && isPositiveMs(policy.cleanPreviousEndMs);
+    if (
+      !policy.cleanPreviousEligible ||
+      currentUsage?.coverageIncomplete === true ||
+      observedUsage?.coverageIncomplete === true ||
+      (enforceExactPrevBounds && !hasExactPrevBounds) ||
+      !isTrustedUsageSlice(
+        previousUsage,
+        enforceExactPrevBounds ? policy.cleanPreviousStartMs : null,
+        enforceExactPrevBounds ? policy.cleanPreviousEndMs : null
+      ) ||
+      previousUsage.totalRequests <= 0
+    ) {
+      return null;
+    }
+    if (
+      window.forecastPolicy !== undefined &&
+      obsAtMs !== null &&
+      currentUsage !== null &&
+      currentUsage.toMs < obsAtMs
+    ) {
+      return null;
+    }
+    if (
+      obsAtMs !== null &&
+      currentUsage?.matched === true &&
+      currentUsage.scopeMatchStatus === 'complete' &&
+      currentUsage.lastSeenMs !== null &&
+      currentUsage.lastSeenMs > obsAtMs
+    ) {
+      return null;
+    }
+    if (requireIdleZero && currentUsage?.matched === true && currentUsage.totalRequests > 0) {
+      return null;
+    }
+    const checkPrevCost = isTrustedCostSummary(previousUsage) && hasTrustedCurrentCost;
+    if (
+      trustedCurrentActual &&
+      !isTotalConsistentWithActual(summaryToMetrics(previousUsage), trustedCurrentActual, checkPrevCost)
+    ) {
+      return null;
+    }
+    const prevCostUnavailable = !isTrustedCostSummary(previousUsage);
+    const candidate: WindowUsageForecast = {
+      requests: previousUsage.totalRequests,
+      tokens: previousUsage.totalTokens,
+      cost: previousUsage.totalCost,
+      basis: 'previous',
+      ...(prevCostUnavailable ? { costUnavailable: true } : {}),
+    };
+    const remaining = trustedCurrentActual
+      ? computeRemainingMetrics(candidate, trustedCurrentActual, prevCostUnavailable || !hasTrustedCurrentCost)
+      : null;
+    const allowStandaloneListPrev =
+      requireIdleZero ||
+      (row.provider === 'codex' &&
+        usedPercent === 0 &&
+        currentUsage !== null &&
+        (currentUsage.syncStatus === 'ready' || currentUsage.syncStatus === 'empty') &&
+        currentUsage.scopeMatchStatus === 'complete' &&
+        currentUsage.totalRequests === 0);
+    return buildResult(
+      candidate,
+      remaining,
+      null,
+      'ready',
+      policy.reason ?? 'clean_previous_available',
+      allowStandaloneListPrev
+    );
   };
+
+  if (policy.mode === 'previous_only') {
+    const prevObsAtMs = isPositiveMs(policy.observedAtMs) ? policy.observedAtMs : quotaObsMs;
+    return (
+      tryCleanPreviousFallback(policy.reason === 'idle_zero_previous_available', prevObsAtMs) ??
+      buildResult(null, null, null, 'insufficient_evidence', policy.reason ?? null)
+    );
+  }
+
+  // Modes: continuous & segment_delta.
+  const obsAtMs = isPositiveMs(policy.observedAtMs) ? policy.observedAtMs : quotaObsMs;
+  const policyUsed = typeof policy.usedPercent === 'number' ? policy.usedPercent : usedPercent;
+  const cycleStartMs = isPositiveMs(policy.cycleStartMs)
+    ? policy.cycleStartMs
+    : expectedCurrentStartMs;
+
+  if (
+    obsAtMs === null ||
+    policyUsed === null ||
+    !hasTrustedCurrentActual ||
+    !trustedCurrentActual ||
+    !currentUsage
+  ) {
+    if (
+      policy.mode === 'continuous' &&
+      currentUsage?.coverageIncomplete !== true &&
+      observedUsage?.coverageIncomplete !== true &&
+      (!currentUsage || !currentUsage.matched)
+    ) {
+      const prevRes = tryCleanPreviousFallback(false, obsAtMs);
+      if (prevRes) return prevRes;
+    }
+    return buildResult(
+      null,
+      null,
+      null,
+      policy.mode === 'segment_delta' ? 'recalibrating' : 'insufficient_evidence',
+      policy.reason ?? null
+    );
+  }
+
+  const isLagging = currentUsage.lastSeenMs !== null && currentUsage.lastSeenMs > obsAtMs;
+  const effectiveNowMs =
+    typeof asOfMs === 'number' && Number.isFinite(asOfMs)
+      ? Math.max(asOfMs, currentUsage.toMs, currentUsage.lastSeenMs ?? 0)
+      : Math.max(currentUsage.toMs, currentUsage.lastSeenMs ?? 0);
+  const obsAgeMs = Math.max(0, effectiveNowMs - obsAtMs);
+  const maxAgeMs = maxForecastObservationAgeMs(row.provider);
+  const alignedObservedOk =
+    isTrustedUsageSlice(observedUsage, cycleStartMs, obsAtMs + 1) &&
+    (observedUsage.toMs > currentUsage.toMs
+      ? isMonotonicSuperset(observedUsage, currentUsage)
+      : isMonotonicSuperset(currentUsage, observedUsage));
+
+  if (policy.mode === 'continuous') {
+    if (policyUsed < MIN_FORECAST_USED_PERCENT - POLICY_PERCENT_EPSILON) {
+      return buildResult(null, null, null, 'insufficient_evidence', 'progress_below_threshold');
+    }
+
+    // Never divide an older pre-observation usage slice (`currentUsage.toMs < obsAtMs`)
+    // by a newer quota counter while usage refresh is still catching up.
+    if (
+      (window.forecastPolicy !== undefined || hasLifecycleEvidence) &&
+      currentUsage.toMs < obsAtMs
+    ) {
+      return buildResult(null, null, null, 'insufficient_evidence', 'usage_pre_observation');
+    }
+
+    let basisSlice: AccountDetailWindowUsageSummary;
+    let state: AccountQuotaForecastState;
+    if (!isLagging) {
+      if (obsAtMs === currentUsage.toMs) {
+        if (alignedObservedOk && observedUsage) {
+          basisSlice = observedUsage;
+        } else if (window.forecastPolicy !== undefined) {
+          // Strict half-open `[start, obsAtMs)` misses events at exact `obsAtMs`;
+          // require inclusive `observed` slice (`toMs = obsAtMs + 1`) under policy authority.
+          return buildResult(null, null, null, 'insufficient_evidence', 'observed_slice_missing');
+        } else {
+          basisSlice = currentUsage;
+        }
+      } else {
+        basisSlice = currentUsage;
+      }
+      state = 'ready';
+    } else {
+      if (obsAgeMs > maxAgeMs || !alignedObservedOk || !observedUsage) {
+        return buildResult(null, null, null, 'insufficient_evidence', 'observed_slice_missing');
+      }
+      basisSlice = observedUsage;
+      state = 'approximate';
+    }
+
+    const estimated = estimateWindowUsage({
+      usedPercent: policyUsed,
+      current: {
+        requests: basisSlice.totalRequests,
+        tokens: basisSlice.totalTokens,
+        cost: basisSlice.totalCost,
+        costUnavailable: !isTrustedCostSummary(basisSlice),
+      },
+      previous: null,
+      previousEligible: false,
+    });
+    if (!estimated) {
+      return buildResult(null, null, null, 'insufficient_evidence', null);
+    }
+    const checkCost = estimated.costUnavailable !== true && hasTrustedCurrentCost;
+    if (!isTotalConsistentWithActual(estimated, trustedCurrentActual, checkCost)) {
+      return buildResult(null, null, null, 'insufficient_evidence', 'forecast_below_actual');
+    }
+
+    // `approximate` explicitly hides frozen live remaining (continuation of c95dcac25).
+    const remainingActual =
+      basisSlice === observedUsage && observedUsage.toMs > currentUsage.toMs
+        ? summaryToMetrics(observedUsage)
+        : trustedCurrentActual;
+    const remaining =
+      state === 'ready'
+        ? computeRemainingMetrics(
+            estimated,
+            remainingActual,
+            estimated.costUnavailable === true ||
+              !hasTrustedCurrentCost ||
+              !isTrustedCostSummary(basisSlice)
+          )
+        : null;
+    return buildResult(estimated, remaining, obsAtMs, state, null);
+  }
+
+  // Mode: segment_delta (refill / discontinuity / non-origin baseline with delta >= 1pp).
+  const baselineAtMs = isPositiveMs(policy.baselineObservedAtMs)
+    ? policy.baselineObservedAtMs
+    : isValidForecastSegment(window.forecastSegment)
+      ? window.forecastSegment.baselineObservedAtMs
+      : null;
+  const baselineUsed =
+    typeof policy.baselineUsedPercent === 'number'
+      ? policy.baselineUsedPercent
+      : isValidForecastSegment(window.forecastSegment)
+        ? window.forecastSegment.baselineUsedPercent
+        : null;
+  if (
+    baselineAtMs === null ||
+    baselineUsed === null ||
+    obsAtMs <= baselineAtMs ||
+    (policyUsed < 100 - POLICY_PERCENT_EPSILON &&
+      policyUsed - baselineUsed < MIN_SEGMENT_DELTA_PERCENT - POLICY_PERCENT_EPSILON)
+  ) {
+    return buildResult(null, null, null, 'recalibrating', 'awaiting_counter_delta');
+  }
+  if (isLagging && obsAgeMs > maxAgeMs) {
+    return buildResult(null, null, null, 'insufficient_evidence', 'observation_stale');
+  }
+
+  const expectedObservedFromMs = cycleStartMs ?? currentUsage.fromMs;
+  const observedSlice = isTrustedUsageSlice(observedUsage, expectedObservedFromMs, obsAtMs + 1)
+    ? observedUsage
+    : !isLagging && currentUsage.fromMs === expectedObservedFromMs && currentUsage.toMs === obsAtMs + 1
+      ? currentUsage
+      : null;
+  if (
+    !observedSlice ||
+    !isTrustedUsageSlice(segmentUsage, baselineAtMs + 1, obsAtMs + 1) ||
+    !isMonotonicSuperset(currentUsage, observedSlice) ||
+    !isMonotonicSuperset(observedSlice, segmentUsage)
+  ) {
+    return buildResult(null, null, null, 'recalibrating', 'segment_slice_missing');
+  }
+
+  const forecast = estimateWindowUsage({
+    usedPercent: policyUsed,
+    current: null,
+    previous: null,
+    previousEligible: false,
+    segment: {
+      actualAtObservation: {
+        requests: observedSlice.totalRequests,
+        tokens: observedSlice.totalTokens,
+        cost: observedSlice.totalCost,
+        costUnavailable: !isTrustedCostSummary(observedSlice),
+      },
+      usageSinceBaseline: {
+        requests: segmentUsage.totalRequests,
+        tokens: segmentUsage.totalTokens,
+        cost: segmentUsage.totalCost,
+        costUnavailable: !isTrustedCostSummary(segmentUsage),
+      },
+      baselineUsedPercent: baselineUsed,
+      usedPercent: policyUsed,
+    },
+  });
+  if (!forecast) {
+    return buildResult(null, null, null, 'recalibrating', 'awaiting_counter_delta');
+  }
+  const checkCost = forecast.costUnavailable !== true && hasTrustedCurrentCost;
+  if (!isTotalConsistentWithActual(forecast, trustedCurrentActual, checkCost)) {
+    return buildResult(null, null, null, 'insufficient_evidence', 'forecast_below_actual');
+  }
+
+  const state: AccountQuotaForecastState = isLagging ? 'approximate' : 'ready';
+  const remaining =
+    state === 'ready'
+      ? computeRemainingMetrics(
+          forecast,
+          trustedCurrentActual,
+          forecast.costUnavailable === true || !hasTrustedCurrentCost
+        )
+      : null;
+  return buildResult(forecast, remaining, obsAtMs, state, null);
 };

@@ -7,10 +7,19 @@ import type { AccountRow } from './accountRows';
 import { buildAccountHistoryTargetEntries } from './accountHistoryRows';
 import {
   buildAccountQuotaUsageRanges,
+  resolveOnDemandObservedCutoff,
   type AccountQuotaUsagePeriod,
   type AccountQuotaUsageRangeVariant,
   type AccountQuotaWindowDefinition,
 } from './accountQuotaWindowDefinitions';
+
+export const DEFAULT_MAX_FORECAST_OBSERVATION_AGE_MS = 30 * 60 * 1000;
+export const ANTIGRAVITY_MAX_FORECAST_OBSERVATION_AGE_MS = 2 * 60 * 60 * 1000;
+
+export const maxForecastObservationAgeMs = (provider: string | undefined): number =>
+  provider?.trim().toLowerCase() === 'antigravity'
+    ? ANTIGRAVITY_MAX_FORECAST_OBSERVATION_AGE_MS
+    : DEFAULT_MAX_FORECAST_OBSERVATION_AGE_MS;
 
 export interface AccountWindowUsageWindow {
   key: string;
@@ -187,6 +196,116 @@ export const buildAccountWindowUsageTargetEntries = (
             source: accountTarget.source,
           },
         });
+      });
+    });
+  });
+
+  return entries;
+};
+
+/**
+ * Builds Round 2 on-demand `observed` cutoff targets ONLY for continuous windows
+ * whose Round 1 `current` response has live traffic ahead of the quota snapshot
+ * (`last_seen_ms > obsAtMs`) and remains within the provider's observation
+ * freshness cap.
+ */
+export const buildOnDemandObservedTargetEntries = (
+  rows: AccountRow[],
+  windowsByRowKey: Map<string, Array<AccountWindowUsageWindow | AccountQuotaWindowDefinition>>,
+  round1UsageByKey: Map<string, MonitoringAccountWindowUsageItem>,
+  nowMs = Date.now()
+): AccountWindowUsageTargetEntry[] => {
+  const targetByRowKey = new Map(
+    buildAccountHistoryTargetEntries(rows).map((entry) => [entry.rowKey, entry.target])
+  );
+  const entries: AccountWindowUsageTargetEntry[] = [];
+  const seenRequestKeys = new Set<string>();
+
+  rows.forEach((row) => {
+    const accountTarget = targetByRowKey.get(row.selectionKey);
+    if (!accountTarget || !hasCredentialIdentity(accountTarget)) return;
+    const maxAgeMs = maxForecastObservationAgeMs(row.provider);
+    const windows = windowsByRowKey.get(row.selectionKey) ?? [];
+    windows.forEach((window) => {
+      if (!isQuotaWindowDefinition(window) || !hasQueryableModelScope(window)) return;
+      const cutoff = resolveOnDemandObservedCutoff(window);
+      if (!cutoff) return;
+
+      const modelScope: MonitoringAccountWindowModelScope = {
+        kind: window.modelScope.kind,
+        key: window.modelScope.key,
+        models: window.modelScope.models,
+        complete: window.modelScope.complete !== false,
+      };
+      const currentKey = accountWindowUsageRequestKey(
+        row.selectionKey,
+        window.providerWindowId,
+        'current',
+        modelScope
+      );
+      const observedKey = accountWindowUsageRequestKey(
+        row.selectionKey,
+        window.providerWindowId,
+        'current',
+        modelScope,
+        'observed'
+      );
+      if (seenRequestKeys.has(observedKey) || round1UsageByKey.has(observedKey)) return;
+
+      const currentUsage = round1UsageByKey.get(currentKey);
+      if (
+        !currentUsage ||
+        !currentUsage.matched ||
+        currentUsage.sync_status !== 'ready' ||
+        currentUsage.coverage_incomplete === true ||
+        (currentUsage.scope_match_status ?? 'complete') !== 'complete' ||
+        currentUsage.from_ms !== cutoff.fromMs ||
+        currentUsage.last_seen_ms === null
+      ) {
+        return;
+      }
+      const isLagging = currentUsage.last_seen_ms > cutoff.observedAtMs;
+      if (!isLagging) return;
+
+      const effectiveNowMs = Math.max(nowMs, currentUsage.to_ms, currentUsage.last_seen_ms);
+      if (Math.max(0, effectiveNowMs - cutoff.observedAtMs) > maxAgeMs) {
+        return;
+      }
+      const obsToMs = cutoff.observedAtMs + 1;
+      if (
+        !Number.isSafeInteger(obsToMs) ||
+        cutoff.fromMs >= obsToMs ||
+        obsToMs === currentUsage.to_ms
+      ) {
+        return;
+      }
+
+      seenRequestKeys.add(observedKey);
+      entries.push({
+        rowKey: row.selectionKey,
+        windowKey: window.key,
+        providerWindowId: window.providerWindowId,
+        period: 'current',
+        variant: 'observed',
+        requestKey: observedKey,
+        target: {
+          request_key: observedKey,
+          row_key: row.selectionKey,
+          window_key: window.key,
+          provider_window_id: window.providerWindowId,
+          period: 'current',
+          from_ms: cutoff.fromMs,
+          to_ms: obsToMs,
+          model_scope: modelScope,
+          account_snapshot: accountTarget.account_snapshot,
+          auth_label_snapshot: accountTarget.auth_label_snapshot,
+          auth_file_snapshot: accountTarget.auth_file_snapshot,
+          auth_provider_snapshot: accountTarget.auth_provider_snapshot,
+          auth_account_id_snapshot: accountTarget.auth_account_id_snapshot,
+          auth_project_id_snapshot: accountTarget.auth_project_id_snapshot,
+          auth_index: accountTarget.auth_index,
+          source: accountTarget.source,
+        },
       });
     });
   });

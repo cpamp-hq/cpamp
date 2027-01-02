@@ -261,6 +261,7 @@ import { accountWindowUsageBatches } from '@/features/accounts/model/accountWind
 import {
   buildAccountWindowUsageByKey,
   buildAccountWindowUsageTargetEntries,
+  buildOnDemandObservedTargetEntries,
   filterAccountWindowUsageByTargetRanges,
   type AccountWindowUsageTargetEntry,
 } from '@/features/accounts/model/accountWindowUsageRows';
@@ -6296,18 +6297,41 @@ export function AccountsPage() {
     selectedRow,
     selectedRowIdentitySignature,
   ]);
-  const matchingAccountWindowUsageByKey = useMemo(
-    () =>
-      accountWindowUsageQueryContext?.identitySignature === selectedRowIdentitySignature
-        ? filterAccountWindowUsageByTargetRanges(accountWindowUsageTargets, accountWindowUsageByKey)
-        : new Map<string, MonitoringAccountWindowUsageItem>(),
-    [
-      accountWindowUsageByKey,
-      accountWindowUsageQueryContext,
+  const matchingAccountWindowUsageByKey = useMemo(() => {
+    if (accountWindowUsageQueryContext?.identitySignature !== selectedRowIdentitySignature) {
+      return new Map<string, MonitoringAccountWindowUsageItem>();
+    }
+    const round1Filtered = filterAccountWindowUsageByTargetRanges(
       accountWindowUsageTargets,
-      selectedRowIdentitySignature,
-    ]
-  );
+      accountWindowUsageByKey
+    );
+    if (!selectedRow) return round1Filtered;
+    const windowsByRowKey = new Map<string, AccountQuotaWindowDefinition[]>();
+    windowsByRowKey.set(
+      selectedRow.selectionKey,
+      effectiveQuotaWindowDefinitionsByRowKey.get(selectedRow.selectionKey) ??
+        buildAccountQuotaWindowDefinitions(buildQuotaDisplayWindows(selectedRow))
+    );
+    const onDemandTargets = buildOnDemandObservedTargetEntries(
+      [selectedRow],
+      windowsByRowKey,
+      round1Filtered,
+      accountWindowUsageQueryContext.asOfMs
+    );
+    if (onDemandTargets.length === 0) return round1Filtered;
+    return filterAccountWindowUsageByTargetRanges(
+      [...accountWindowUsageTargets, ...onDemandTargets],
+      accountWindowUsageByKey
+    );
+  }, [
+    accountWindowUsageByKey,
+    accountWindowUsageQueryContext,
+    accountWindowUsageTargets,
+    buildQuotaDisplayWindows,
+    effectiveQuotaWindowDefinitionsByRowKey,
+    selectedRow,
+    selectedRowIdentitySignature,
+  ]);
   const selectedHeaderSnapshotRevision = useMemo(() => {
     if (selectedRow?.provider !== CODEX_CONFIG.type) return '';
     const snapshot = getEffectiveCodexHeaderSnapshot(selectedRow.raw);
@@ -6516,13 +6540,35 @@ export function AccountsPage() {
         flattenedUsageByKey.set(requestKey, item);
       });
     });
+    const scopedTargets = listWindowUsageTargets.filter(
+      (entry) =>
+        listWindowUsageState.asOfMsByRowKey.has(entry.rowKey) &&
+        listWindowUsageState.identityByRowKey.get(entry.rowKey) ===
+          listWindowUsageIdentityByRowKey.get(entry.rowKey)
+    );
+    const round1Filtered = filterAccountWindowUsageByTargetRanges(
+      scopedTargets,
+      flattenedUsageByKey
+    );
+    const onDemandTargets = pageRows.flatMap((row) => {
+      const asOfMs = listWindowUsageState.asOfMsByRowKey.get(row.selectionKey);
+      if (
+        asOfMs === undefined ||
+        listWindowUsageState.identityByRowKey.get(row.selectionKey) !==
+          listWindowUsageIdentityByRowKey.get(row.selectionKey)
+      ) {
+        return [];
+      }
+      return buildOnDemandObservedTargetEntries(
+        [row],
+        listQuotaWindowsByRowKey,
+        round1Filtered,
+        asOfMs
+      );
+    });
+    if (onDemandTargets.length === 0) return round1Filtered;
     return filterAccountWindowUsageByTargetRanges(
-      listWindowUsageTargets.filter(
-        (entry) =>
-          listWindowUsageState.asOfMsByRowKey.has(entry.rowKey) &&
-          listWindowUsageState.identityByRowKey.get(entry.rowKey) ===
-            listWindowUsageIdentityByRowKey.get(entry.rowKey)
-      ),
+      [...scopedTargets, ...onDemandTargets],
       flattenedUsageByKey
     );
   }, [
@@ -8242,12 +8288,12 @@ export function AccountsPage() {
     const controller = new AbortController();
     accountWindowUsageAbortRef.current = controller;
     const queryAsOfMs = Date.now();
-    const initialDefinitions =
+    let effectiveDefinitions =
       effectiveQuotaWindowDefinitionsByRowKey.get(selectedRow.selectionKey) ??
       buildAccountQuotaWindowDefinitions(buildQuotaDisplayWindows(selectedRow));
     let entries = buildAccountWindowUsageTargetEntries(
       [selectedRow],
-      new Map([[selectedRow.selectionKey, initialDefinitions]]),
+      new Map([[selectedRow.selectionKey, effectiveDefinitions]]),
       queryAsOfMs
     );
     const isCurrentRequest = () =>
@@ -8267,7 +8313,7 @@ export function AccountsPage() {
           selectedRow,
           rawSnapshotWindows
         );
-        const mergedDefinitions = mergeQuotaSnapshotWindowsForRow(
+        effectiveDefinitions = mergeQuotaSnapshotWindowsForRow(
           selectedRow.provider,
           localDefinitions,
           snapshotWindows,
@@ -8275,7 +8321,7 @@ export function AccountsPage() {
         );
         entries = buildAccountWindowUsageTargetEntries(
           [selectedRow],
-          new Map([[selectedRow.selectionKey, mergedDefinitions]]),
+          new Map([[selectedRow.selectionKey, effectiveDefinitions]]),
           queryAsOfMs
         );
       }
@@ -8298,12 +8344,37 @@ export function AccountsPage() {
         controller.signal
       );
       if (!isCurrentRequest()) return;
+      const round1UsageByKey = buildAccountWindowUsageByKey(entries, items);
+      const onDemandEntries = buildOnDemandObservedTargetEntries(
+        [selectedRow],
+        new Map([[selectedRow.selectionKey, effectiveDefinitions]]),
+        round1UsageByKey,
+        queryAsOfMs
+      );
+      let finalEntries = entries;
+      let finalItems = items;
+      if (onDemandEntries.length > 0) {
+        try {
+          const onDemandItems = await loadWindowUsage(
+            featureAvailability.managerServiceBase,
+            managementKey,
+            onDemandEntries,
+            controller.signal
+          );
+          if (!isCurrentRequest()) return;
+          finalEntries = [...entries, ...onDemandEntries];
+          finalItems = [...items, ...onDemandItems];
+        } catch {
+          if (!isCurrentRequest()) return;
+          // Graceful fallback: still commit Round 1 actuals if on-demand observed fetch fails.
+        }
+      }
       setAccountWindowUsageQueryContext({
         rowKey: selectedRow.selectionKey,
         identitySignature: selectedRowIdentitySignature,
         asOfMs: queryAsOfMs,
       });
-      setAccountWindowUsageByKey(buildAccountWindowUsageByKey(entries, items));
+      setAccountWindowUsageByKey(buildAccountWindowUsageByKey(finalEntries, finalItems));
     } catch (err: unknown) {
       if (!isCurrentRequest()) return;
       setAccountWindowUsageError(
@@ -11064,7 +11135,32 @@ export function AccountsPage() {
           controller.signal
         );
         if (!isCurrentRequest()) return;
-        commitScopedUsage(queryTargets, items, queryAsOfMs);
+        const round1UsageByKey = buildAccountWindowUsageByKey(queryTargets, items);
+        const onDemandTargets = buildOnDemandObservedTargetEntries(
+          scopeRows,
+          effectiveListDefinitionsByRowKey,
+          round1UsageByKey,
+          queryAsOfMs
+        );
+        let finalTargets = queryTargets;
+        let finalItems = items;
+        if (onDemandTargets.length > 0) {
+          try {
+            const onDemandItems = await loadWindowUsage(
+              featureAvailability.managerServiceBase,
+              managementKey,
+              onDemandTargets,
+              controller.signal
+            );
+            if (!isCurrentRequest()) return;
+            finalTargets = [...queryTargets, ...onDemandTargets];
+            finalItems = [...items, ...onDemandItems];
+          } catch {
+            if (!isCurrentRequest()) return;
+            // Graceful fallback: preserve Round 1 actuals if on-demand observed fetch fails.
+          }
+        }
+        commitScopedUsage(finalTargets, finalItems, queryAsOfMs);
       } catch {
         // Keep the last successful usage while this refresh fails. The existing
         // target-range and identity filters still reject changed credentials or
@@ -15472,10 +15568,12 @@ export function AccountsPage() {
             previousCycle: quotaDefinition.previousCycle,
             accountingCycle: quotaDefinition.accountingCycle,
             forecastSegment: quotaDefinition.forecastSegment,
+            forecastPolicy: quotaDefinition.forecastPolicy,
             snapshotUnavailable: quotaDefinition.snapshotUnavailable,
           }
         : window,
-      matchingListWindowUsageByKey
+      matchingListWindowUsageByKey,
+      listWindowUsageState?.asOfMsByRowKey.get(row.selectionKey)
     );
     const hasActualTokens =
       windowUsageData.hasTrustedCurrentActual &&
@@ -15509,11 +15607,12 @@ export function AccountsPage() {
           : t('usage_analytics.pricing_unavailable_short')
         : '';
 
+    const isApproximateForecast = windowUsageData.forecastState === 'approximate';
     const forecastCostDisplay = hasForecastCost
-      ? formatCompactUsd(windowUsageData.forecastCost!)
+      ? `${isApproximateForecast ? '~' : ''}${formatCompactUsd(windowUsageData.forecastCost!)}`
       : UNAVAILABLE_COST_DISPLAY;
     const forecastTokensDisplay = hasForecastTokens
-      ? formatCompactNumber(windowUsageData.forecastTokens!)
+      ? `${isApproximateForecast && !hasForecastCost ? '~' : ''}${formatCompactNumber(windowUsageData.forecastTokens!)}`
       : null;
     const forecastPricingNote =
       hasForecast && !hasForecastCost ? t('usage_analytics.pricing_unavailable_short') : '';
@@ -15562,6 +15661,9 @@ export function AccountsPage() {
         : '',
       quotaDefinition?.accountingCycle?.refillCount
         ? t('accounts.detail_quota_refill_count', { refills: quotaDefinition.accountingCycle.refillCount })
+        : '',
+      hasForecast && isApproximateForecast
+        ? t('accounts.detail_forecast_state_approximate')
         : '',
       hasForecast && windowUsageData.forecastObservedAtMs
         ? t('accounts.detail_forecast_observed', {
@@ -15698,8 +15800,9 @@ export function AccountsPage() {
                 </>
               ) : null}
             </span>
-          ) : showDegradedForecast && windowUsageData.forecastState === 'recalibrating' &&
-            quotaDefinition?.forecastSegment ? (
+          ) : showDegradedForecast &&
+            windowUsageData.forecastState === 'recalibrating' &&
+            (quotaDefinition?.forecastPolicy || quotaDefinition?.forecastSegment) ? (
             <span className={styles.quotaForecastLabel} title={degradedForecastDetail ?? undefined}>
               {t('accounts.quota_forecast_state_recalibrating')}
             </span>
@@ -17168,6 +17271,7 @@ export function AccountsPage() {
       previousCycle: definition.previousCycle,
       accountingCycle: definition.accountingCycle,
       forecastSegment: definition.forecastSegment,
+      forecastPolicy: definition.forecastPolicy,
       snapshotUnavailable: definition.snapshotUnavailable,
     }));
     const selectedQuotaCooldown = quotaCooldownsByRowKey.get(selectedRow.selectionKey)?.[0] ?? null;
@@ -17387,6 +17491,11 @@ export function AccountsPage() {
       codexStatus: selectedCodexStatus,
       quotaWindows: selectedQuotaWindows,
       windowUsageByKey: matchingAccountWindowUsageByKey,
+      windowUsageAsOfMs:
+        accountWindowUsageQueryContext?.rowKey === selectedRow.selectionKey &&
+        accountWindowUsageQueryContext?.identitySignature === selectedRowIdentitySignature
+          ? accountWindowUsageQueryContext.asOfMs
+          : undefined,
       actionCandidates: accountActionCandidates,
       matchedActionCandidates: actionCandidatesByRowKey.get(selectedRow.selectionKey) ?? [],
       history: verifiedAccountHistoryByRowKey.get(selectedRow.selectionKey) ?? null,

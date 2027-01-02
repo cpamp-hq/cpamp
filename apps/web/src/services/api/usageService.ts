@@ -1611,6 +1611,28 @@ export interface AccountQuotaSnapshotForecastSegment {
   reason?: string;
 }
 
+export type AccountQuotaSnapshotForecastPolicyMode =
+  | 'continuous'
+  | 'segment_delta'
+  | 'previous_only'
+  | 'recalibrating'
+  | 'unavailable';
+
+export interface AccountQuotaSnapshotForecastPolicy {
+  mode: AccountQuotaSnapshotForecastPolicyMode;
+  reason?: string;
+  transition_kind?: AccountQuotaSnapshotForecastTransitionKind;
+  observed_at_ms?: number;
+  used_percent?: number;
+  cycle_start_ms?: number;
+  cycle_end_ms?: number;
+  baseline_observed_at_ms?: number;
+  baseline_used_percent?: number;
+  clean_previous_eligible: boolean;
+  clean_previous_start_ms?: number;
+  clean_previous_end_ms?: number;
+}
+
 export interface AccountQuotaSnapshotWindow extends AccountQuotaSnapshotWindowInput {
   inventory_scope_key?: string;
   stale: boolean;
@@ -1626,6 +1648,7 @@ export interface AccountQuotaSnapshotWindow extends AccountQuotaSnapshotWindowIn
   previous_cycle?: AccountQuotaSnapshotCycle;
   accounting_cycle?: AccountQuotaSnapshotAccountingCycle;
   forecast_segment?: AccountQuotaSnapshotForecastSegment;
+  forecast_policy?: AccountQuotaSnapshotForecastPolicy;
 }
 
 export interface AccountQuotaSnapshotQueryAccount {

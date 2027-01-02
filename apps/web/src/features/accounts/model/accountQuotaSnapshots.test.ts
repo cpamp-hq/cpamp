@@ -4865,4 +4865,164 @@ describe('getConfirmedApiQueryQuotaSnapshotAtMs', () => {
     ]);
     expect(claudeFiltered.map((w) => w.provider_window_id)).toEqual(['workspace-credits']);
   });
+
+  it('fails closed when newer browser quota beats older snapshot forecast_policy and does not treat forecast_policy alone as lifecycle evidence', () => {
+    const startMs = Date.parse('2026-12-31T00:00:00Z');
+    const endMs = startMs + 5 * 3_600_000;
+    const t0 = startMs + 60_000;
+    const t1 = startMs + 120_000;
+    const t2 = startMs + 180_000;
+
+    // 1) Split-source: browser quota (25% at t1) beats snapshot quota (0% at t0) even when snapshot metadata is newer (t2).
+    const splitMerged = mergeAccountQuotaSnapshotWindows(
+      [
+        {
+          key: 'five-hour',
+          providerWindowId: 'primary',
+          provider: 'codex',
+          label: '5h',
+          kind: 'five_hour',
+          windowMode: 'fixed',
+          modelScope: { kind: 'family', key: 'codex_main', complete: true },
+          observationSource: 'api_query',
+          observedAtMs: t1,
+          quotaProgressObservedAtMs: t1,
+          boundaryAccuracy: 'exact',
+          cycleStartMs: startMs,
+          cycleEndMs: endMs,
+          durationSeconds: 18_000,
+          remainingPercent: 75,
+          usedPercent: 25,
+          stale: false,
+          currentCycle: {
+            id: 2,
+            activationId: 1,
+            state: 'active',
+            scheduledStartMs: startMs,
+            scheduledEndMs: endMs,
+            actualStartMs: startMs,
+            actualEndMs: null,
+            durationSeconds: 18_000,
+            boundaryAccuracy: 'exact',
+            endReason: '',
+            parentCycleId: 1,
+            forecastEligible: true,
+          },
+          display: {
+            key: 'five-hour',
+            label: '5h',
+            kind: 'five_hour',
+            remainingPercent: 75,
+            usedPercent: 25,
+            resetLabel: '-',
+            resetAtMs: endMs,
+            resetAccuracy: 'exact',
+            limitWindowSeconds: 18_000,
+            fromMs: startMs,
+            toMs: endMs,
+            observedAtMs: t1,
+            quotaObservedAtMs: t1,
+            quotaProgressObservedAtMs: t1,
+            windowMode: 'fixed',
+            cycleStartMs: startMs,
+            cycleEndMs: endMs,
+            modelScope: { kind: 'family', key: 'codex_main', complete: true },
+          },
+        },
+      ],
+      [
+        {
+          provider_window_id: 'primary',
+          window_kind: 'five_hour',
+          window_mode: 'fixed',
+          model_scope_kind: 'family',
+          model_scope_key: 'codex_main',
+          source: 'api_query',
+          observed_at_ms: t2,
+          boundary_accuracy: 'exact',
+          cycle_start_ms: startMs,
+          cycle_end_ms: endMs,
+          duration_seconds: 18_000,
+          used_percent: 0,
+          remaining_percent: 100,
+          field_sources: {
+            quota: { source: 'api_query', observed_at_ms: t0 },
+            boundary: { source: 'api_query', observed_at_ms: t2 },
+          },
+          stale: false,
+          availability: 'active',
+          current_cycle: {
+            id: 2,
+            activation_id: 1,
+            state: 'active',
+            scheduled_start_ms: startMs,
+            scheduled_end_ms: endMs,
+            actual_start_ms: startMs,
+            duration_seconds: 18_000,
+            boundary_accuracy: 'exact',
+            end_reason: '',
+            parent_cycle_id: 1,
+            forecast_eligible: true,
+          },
+          forecast_policy: {
+            mode: 'previous_only',
+            reason: 'idle_zero_previous_available',
+            transition_kind: 'provisional',
+            observed_at_ms: t0,
+            used_percent: 0,
+            clean_previous_eligible: true,
+            clean_previous_start_ms: startMs - 18_000_000,
+            clean_previous_end_ms: startMs,
+          },
+        },
+      ],
+      { provider: 'codex' }
+    );
+    expect(splitMerged).toHaveLength(1);
+    expect(splitMerged[0].usedPercent).toBe(25);
+    expect(splitMerged[0].forecastPolicy?.mode).toBe('recalibrating');
+    expect(splitMerged[0].forecastPolicy?.reason).toBe('conflicting_or_unconfirmed_counter');
+
+    // 2) Non-lifecycle direct snapshot with forecast_policy preserves fixed bounds without fabricating lifecycle evidence.
+    const directSnapshotOnly = mergeAccountQuotaSnapshotWindows(
+      [],
+      [
+        {
+          provider_window_id: 'weekly',
+          window_kind: 'weekly',
+          window_mode: 'fixed',
+          model_scope_kind: 'all',
+          source: 'api_query',
+          observed_at_ms: t1,
+          boundary_accuracy: 'exact',
+          cycle_start_ms: startMs,
+          cycle_end_ms: endMs,
+          duration_seconds: 18_000,
+          used_percent: 25,
+          remaining_percent: 75,
+          stale: false,
+          availability: 'unknown',
+          forecast_policy: {
+            mode: 'continuous',
+            observed_at_ms: t1,
+            used_percent: 25,
+            cycle_start_ms: startMs,
+            cycle_end_ms: endMs,
+            clean_previous_eligible: false,
+          },
+        },
+      ],
+      { provider: 'kimi' }
+    );
+    expect(directSnapshotOnly).toHaveLength(1);
+    expect(directSnapshotOnly[0].cycleStartMs).toBe(startMs);
+    expect(directSnapshotOnly[0].cycleEndMs).toBe(endMs);
+    expect(directSnapshotOnly[0].availability).toBeUndefined();
+    expect(directSnapshotOnly[0].forecastPolicy?.mode).toBe('continuous');
+    // Must still produce actual `current` and `previous` usage ranges without lifecycle rows.
+    expect(buildAccountQuotaUsageRanges(directSnapshotOnly[0], t1 + 1_000)).toEqual([
+      { period: 'current', fromMs: startMs, toMs: t1 + 1_000 },
+      { period: 'previous', fromMs: startMs - 18_000_000, toMs: startMs },
+    ]);
+  });
 });

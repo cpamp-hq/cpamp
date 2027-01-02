@@ -2781,7 +2781,11 @@
     "detail_forecast_remaining": "预估剩余：{{cost}} / {{tokens}} Token / {{requests}} 次请求",
     "detail_forecast_incomplete": "本期记录不完整，仅显示已确认的用量",
     "detail_quota_previous_incomplete": "上个周期记录不完整，仅显示已确认的用量",
+    "detail_forecast_state_approximate": "近似估算（基于快照时刻，不含新流量剩余）",
     "detail_forecast_state_recalibrating": "正在重新校准，等待足够的连续额度和用量数据",
+    "detail_forecast_state_recalibrating_awaiting_delta": "校准中：等待当前分段额度较基线再增加至少 1 个百分点",
+    "detail_forecast_state_recalibrating_boundary": "校准中：等待当前周期边界完整确认",
+    "detail_forecast_state_recalibrating_counter_conflict": "校准中：额度读数存在冲突，等待一致快照",
     "detail_forecast_state_insufficient_evidence": "观测证据不足或未对齐，暂不预测"
   },
   "auth_files": {

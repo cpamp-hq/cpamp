@@ -25,6 +25,9 @@ const usageImportSessionsPath = "/v0/management/usage/import-sessions"
 const usageArchivesPath = "/v0/management/usage/archives"
 const usageMaintenancePath = "/v0/management/usage/maintenance"
 const usageMaintenanceRepairHourlyIdentityPath = "/v0/management/usage/maintenance/repair-hourly-identity"
+const usageMaintenanceStorageDiagnosticsPath = "/v0/management/usage/maintenance/storage-diagnostics"
+const usageMaintenanceStorageDiagnosticsScanPath = "/v0/management/usage/maintenance/storage-diagnostics/scan"
+const usageMaintenanceStorageDiagnosticsCancelPath = "/v0/management/usage/maintenance/storage-diagnostics/cancel"
 
 type Handler struct {
 	App *app.Context
@@ -54,6 +57,15 @@ func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 			return
 		case usageMaintenanceRepairHourlyIdentityPath:
 			h.handleRepairHourlyIdentity(w, r)
+			return
+		case usageMaintenanceStorageDiagnosticsPath:
+			h.handleStorageDiagnosticsSnapshot(w, r)
+			return
+		case usageMaintenanceStorageDiagnosticsScanPath:
+			h.handleStorageDiagnosticsScan(w, r)
+			return
+		case usageMaintenanceStorageDiagnosticsCancelPath:
+			h.handleStorageDiagnosticsCancel(w, r)
 			return
 		default:
 			http.NotFound(w, r)

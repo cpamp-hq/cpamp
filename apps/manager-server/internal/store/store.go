@@ -156,7 +156,10 @@ type UsageArchiveRawCoverage = usagearchive.RawCoverage
 type UsageArchiveCoverageIncompleteDay = usagearchive.CoverageIncompleteDay
 type UsageMaintenanceLock = usagearchive.MaintenanceLock
 type UsageMaintenanceCounts = usagearchive.MaintenanceCounts
+type UsageArchiveRunTotals = usagearchive.ArchiveRunTotals
 type SQLitePageStats = sqliterepo.PageStats
+type SQLiteStorageDiagnostics = sqliterepo.SQLiteStorageDiagnostics
+type SQLiteDBStatInspectOptions = sqliterepo.DBStatInspectOptions
 
 type UsageHourlyPricingSnapshot struct {
 	AggregateRows      []UsageHourlyAggregateRow
@@ -710,6 +713,33 @@ func (s *Store) UsageMaintenanceCounts(ctx context.Context) (UsageMaintenanceCou
 
 func (s *Store) SQLitePageStats(ctx context.Context) (SQLitePageStats, error) {
 	return sqliterepo.ReadPageStats(ctx, s.db)
+}
+
+func (s *Store) InspectSQLiteStorage(ctx context.Context, opts SQLiteDBStatInspectOptions) (SQLiteStorageDiagnostics, error) {
+	return sqliterepo.InspectSQLiteStorage(ctx, s.db, opts)
+}
+
+func (s *Store) ReadUsageArchiveRunTotals(ctx context.Context) (UsageArchiveRunTotals, error) {
+	return s.UsageArchives.ReadArchiveRunTotals(ctx)
+}
+
+func (s *Store) ReadUsageArchiveRunStatusesByIDs(ctx context.Context, runIDs []string) (map[string]string, error) {
+	return s.UsageArchives.ReadArchiveRunStatusesByIDs(ctx, runIDs)
+}
+
+func (s *Store) HasActiveHistoricalBackfill(ctx context.Context) (bool, error) {
+	var count int
+	err := s.db.QueryRowContext(
+		ctx,
+		`select count(*) from upgrade_historical_backfill where status in ('running', 'verifying')`,
+	).Scan(&count)
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "no such table") {
+			return false, nil
+		}
+		return false, err
+	}
+	return count > 0, nil
 }
 
 func (s *Store) CatchUpUsagePricing(ctx context.Context, limit int, nowMS int64) (UsagePricingCatchUpResult, error) {

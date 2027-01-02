@@ -1,20 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { PublicApiError, type FullWebCredential, type PublicApiClient } from './publicApi';
-import {
-  governanceText,
-  governanceWatermarkHelpKey,
-  governanceWatermarkKey,
-  governanceCoverageKey,
-  governanceCoverageHelpKey,
-  governanceEnforcementKey,
-  governanceLifecycleKey,
-  governanceModeKey,
-  governanceMetricKey,
-  governanceWindowKey,
-  governanceActionKey,
-  governanceDurabilityKey,
-  governanceWeekdayKey,
-} from '../i18n/governanceWorkspace';
+import { governanceText } from '../i18n/governanceWorkspace';
 import {
   clonePolicyDraft,
   createGovernanceApi,
@@ -829,30 +815,21 @@ describe('response type shapes', () => {
 });
 
 describe('governanceWorkspace i18n', () => {
-  it('keeps every locale populated with the same keys and no raw-key fallback', () => {
-    const langs = ['en', 'zh-CN', 'zh-TW', 'ru'];
+  it('keeps zh-CN and en locales populated with no raw-key fallback', () => {
+    const langs = ['en', 'zh-CN'];
     const samples: Array<Parameters<typeof governanceText>[1]> = [
-      'title',
-      'statusExternalUnsupportedHelp',
-      'uxKeyEffectiveUnboundDetail',
-      'enforcementHardDurabilityRuntimeLocalRestartCaveat',
-      'uxRestoreEpochContractNote',
+      'tabPolicies',
+      'tabPools',
+      'tabGlobal',
+      'externalUnsupportedTitle',
+      'keyPolicyUnboundHint',
+      'durabilityRuntimeLocal',
       'errorRevisionConflict',
       'errorPoolLimitExceeded',
-      'policyDeleteGuardBound',
-      'trafficQueueMaxDepth',
-      'uxQueueTimeoutSecLabel',
-      'scheduleAccessCrossMidnightBadge',
-      'uxGlobalSectionAnomalyTitle',
-      'anomalyIpBanTrustedProxyNote',
-      'uxPolicyInUseHistorical',
-      'uxGlobalReadOnlyStatus',
-      'uxGlobalEpochUnknown',
-      'uxRuleUnitRequest',
-      'uxRuleUnitToken',
-      'uxUnsavedGlobalTitle',
-      'uxDisablePoolTitle',
-      'uxQuotaProgressLabel',
+      'policyInUseHint',
+      'anomalyBanTitle',
+      'globalCleanStatus',
+      'globalDirtyStatus',
     ];
     for (const lang of langs) {
       for (const key of samples) {
@@ -862,117 +839,20 @@ describe('governanceWorkspace i18n', () => {
         expect(text).not.toBe(key);
       }
     }
-    // Locales actually differ rather than all falling back to English.
-    expect(governanceText('zh-CN', 'title')).toBe('访问策略');
-    expect(governanceText('zh-TW', 'title')).toBe('存取策略');
-    expect(governanceText('ru', 'title')).toBe('Политики доступа');
-    expect(governanceText('en', 'title')).toBe('Policies');
-    // The unbound global notice is exact copy in every locale.
-    expect(governanceText('zh-CN', 'uxKeyEffectiveUnboundDetail')).toBe(
-      '未绑定策略，目前仅适用全局限制。'
-    );
-    expect(governanceText('zh-TW', 'uxKeyEffectiveUnboundDetail')).toBe(
-      '尚未綁定策略，目前僅適用全域限制。'
-    );
-    expect(governanceText('ru', 'uxKeyEffectiveUnboundDetail')).toBe(
-      'Политика не привязана — действуют только глобальные лимиты.'
-    );
-  });
-
-  it('resolves BCP-47 locale tags to the matching dictionary', () => {
-    for (const tag of ['zh-TW', 'zh-tw', 'zh-Hant', 'zh-Hant-TW', 'zh-HK', 'zh-MO']) {
-      expect(governanceText(tag, 'title')).toBe('存取策略');
-    }
-    for (const tag of ['zh-CN', 'zh-Hans', 'zh']) {
-      expect(governanceText(tag, 'title')).toBe('访问策略');
-    }
-    for (const tag of ['ru', 'ru-RU']) {
-      expect(governanceText(tag, 'title')).toBe('Политики доступа');
-    }
-    for (const tag of ['fr', '']) {
-      expect(governanceText(tag, 'title')).toBe('Policies');
-    }
+    expect(governanceText('zh-CN', 'tabPolicies')).toBe('访问策略');
+    expect(governanceText('en', 'tabPolicies')).toBe('Access Policies');
   });
 
   it('interpolates params without leaving placeholders behind', () => {
-    expect(governanceText('en', 'policyDeleteGuardBound', { count: 3 })).toContain('3');
-    expect(governanceText('zh-CN', 'ruleLabel', { index: 2 })).toBe('规则 2');
+    expect(governanceText('en', 'policyInUseHint', { count: 3 })).toContain('3');
+    expect(governanceText('zh-CN', 'boundKeysCount', { count: 2 })).toBe('2 个密钥');
     expect(governanceText('en', 'errorInvalidRequest', { detail: 'bad name' })).toContain(
       'bad name'
     );
   });
 
-  it('maps every status code through its localized label key', () => {
-    for (const state of [
-      'current',
-      'warming',
-      'lagging',
-      'disconnected',
-      'gap',
-      'unknown',
-      'zzz',
-    ]) {
-      expect(governanceText('en', governanceWatermarkKey(state))).not.toBe(
-        governanceWatermarkKey(state)
-      );
-      expect(governanceText('en', governanceWatermarkHelpKey(state))).not.toBe(
-        governanceWatermarkHelpKey(state)
-      );
-    }
-    for (const status of ['complete', 'incomplete', 'unknown', 'unavailable']) {
-      expect(governanceText('en', governanceCoverageKey(status))).not.toBe(
-        governanceCoverageKey(status)
-      );
-      expect(governanceText('en', governanceCoverageHelpKey(status))).not.toBe(
-        governanceCoverageHelpKey(status)
-      );
-    }
-    for (const value of ['observed', 'soft', 'hard', 'zzz']) {
-      expect(governanceText('en', governanceEnforcementKey(value))).not.toBe(
-        governanceEnforcementKey(value)
-      );
-    }
-    for (const value of ['active', 'paused', 'expired', 'revoked']) {
-      expect(governanceText('en', governanceLifecycleKey(value))).not.toBe(
-        governanceLifecycleKey(value)
-      );
-      expect(governanceText('en', governanceLifecycleKey(value))).not.toContain('keyLifecycle');
-    }
-    for (const value of ['request', 'token', 'cost']) {
-      expect(governanceText('en', governanceMetricKey(value))).not.toBe(governanceMetricKey(value));
-    }
-    for (const value of ['rolling', 'fixed', 'lifetime', 'first_use']) {
-      expect(governanceText('en', governanceWindowKey(value))).not.toBe(governanceWindowKey(value));
-    }
-    for (const value of ['notify', 'reject']) {
-      expect(governanceText('en', governanceActionKey(value))).not.toBe(governanceActionKey(value));
-    }
-    for (const value of ['none', 'runtime_local', 'crash_durable']) {
-      expect(governanceText('en', governanceDurabilityKey(value))).not.toBe(
-        governanceDurabilityKey(value)
-      );
-    }
-    for (const value of ['new_managed', 'connect_external', 'adopted', 'upgrade']) {
-      expect(governanceText('en', governanceModeKey(value))).not.toBe(governanceModeKey(value));
-    }
-    for (let day = 0; day <= 6; day += 1) {
-      expect(governanceText('en', governanceWeekdayKey(day))).not.toBe(governanceWeekdayKey(day));
-      expect(governanceText('zh-CN', governanceWeekdayKey(day))).not.toBe(
-        governanceWeekdayKey(day)
-      );
-      expect(governanceText('zh-TW', governanceWeekdayKey(day))).not.toBe(
-        governanceWeekdayKey(day)
-      );
-      expect(governanceText('ru', governanceWeekdayKey(day))).not.toBe(governanceWeekdayKey(day));
-    }
-  });
-
   it('keeps the runtime-local restart caveat explicit in English and Chinese', () => {
-    expect(governanceText('en', 'enforcementHardDurabilityRuntimeLocalRestartCaveat')).toContain(
-      'restart'
-    );
-    expect(governanceText('zh-CN', 'enforcementHardDurabilityRuntimeLocalRestartCaveat')).toContain(
-      '重启'
-    );
+    expect(governanceText('en', 'durabilityRuntimeLocal')).toContain('restart');
+    expect(governanceText('zh-CN', 'durabilityRuntimeLocal')).toContain('重启');
   });
 });

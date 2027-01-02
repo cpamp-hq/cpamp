@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useInRouterContext, useLocation, useSearchParams } from 'react-router-dom';
-import { fullWebText as t } from '../i18n/fullweb';
+import { fullWebLanguage, fullWebText as t } from '../i18n/fullweb';
+import { governanceText } from '../i18n/governanceWorkspace';
 import { Button } from '../components/ui/Button';
 import { Input } from '../components/ui/Input';
 import { Modal } from '../components/ui/Modal';
@@ -27,8 +28,11 @@ import { FreshApiKeyListViews } from './FreshApiKeyListViews';
 import {
   createGovernanceApi,
   deriveGovernanceCapability,
+  formatGovernanceError,
   type GovernanceCapabilityState,
+  type PolicyView,
 } from './governanceApi';
+import { summarizePolicyHighlights } from './governance/governanceModel';
 import { FreshKeyDetails, FreshKeyRenameModal } from './FreshKeyDetails';
 import { FreshKeyRevocation } from './FreshKeyRevocation';
 import { FreshKeyRegenerate } from './FreshKeyRegenerate';
@@ -398,6 +402,21 @@ export function FreshApiKeys({
   const [createSecretMode, setCreateSecretMode] = useState<'random' | 'custom'>('random');
   const [createCustomSecret, setCreateCustomSecret] = useState('');
   const [createCustomSecretVisible, setCreateCustomSecretVisible] = useState(false);
+  const [createPolicyId, setCreatePolicyId] = useState('');
+  const [createPolicies, setCreatePolicies] = useState<PolicyView[] | null>(null);
+  const [createPoliciesLoading, setCreatePoliciesLoading] = useState(false);
+  const [createPoliciesError, setCreatePoliciesError] = useState('');
+  const [createPolicyBindState, setCreatePolicyBindState] = useState<
+    | null
+    | { status: 'binding'; policyId: string; policyName: string }
+    | { status: 'bound'; policyId: string; policyName: string }
+    | { status: 'conflict'; actualPolicyName: string }
+    | { status: 'failed'; keyId: string; policyId: string; policyName: string; message: string }
+  >(null);
+  const createModalEpochRef = useRef(0);
+  const createPoliciesLoadSeqRef = useRef(0);
+  const createPolicyBindSeqRef = useRef(0);
+  const createPolicyBindingRef = useRef(false);
   const [selected, setSelected] = useState('');
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
@@ -747,6 +766,226 @@ export function FreshApiKeys({
     setCreateCustomSecretVisible(false);
   }
 
+  function resetCreatePolicyState() {
+    createModalEpochRef.current += 1;
+    createPoliciesLoadSeqRef.current += 1;
+    createPolicyBindSeqRef.current += 1;
+    createPolicyBindingRef.current = false;
+    setCreatePolicyId('');
+    setCreatePolicies(null);
+    setCreatePoliciesLoading(false);
+    setCreatePoliciesError('');
+    setCreatePolicyBindState(null);
+  }
+
+  const loadCreatePolicies = useCallback(async () => {
+    if (governanceCapabilityRef.current.kind !== 'embedded_enabled') return;
+    const ownerAtStart = ownerEpoch.current;
+    const modalEpochAtStart = createModalEpochRef.current;
+    const seq = ++createPoliciesLoadSeqRef.current;
+    setCreatePoliciesLoading(true);
+    setCreatePoliciesError('');
+    try {
+      const govApi = createGovernanceApi(client, { kind: 'admin', value: credential });
+      const list = await govApi.listPolicies();
+      if (
+        !alive.current ||
+        ownerEpoch.current !== ownerAtStart ||
+        createModalEpochRef.current !== modalEpochAtStart ||
+        createPoliciesLoadSeqRef.current !== seq
+      ) {
+        return;
+      }
+      const activeList = list.filter((item) => item.state === 'active');
+      setCreatePolicies(activeList);
+      setCreatePolicyId((prev) =>
+        prev && !activeList.some((item) => item.id === prev) ? '' : prev
+      );
+    } catch (err) {
+      if (
+        !alive.current ||
+        ownerEpoch.current !== ownerAtStart ||
+        createModalEpochRef.current !== modalEpochAtStart ||
+        createPoliciesLoadSeqRef.current !== seq
+      ) {
+        return;
+      }
+      if (err instanceof PublicApiError && err.kind === 'authentication') {
+        // Never discard an already-created secret or in-flight creation from an optional list call.
+        if (!secretPendingRef.current && !creationPendingRef.current) {
+          onUnauthorized();
+          return;
+        }
+      }
+      setCreatePoliciesError(governanceText(fullWebLanguage(), 'createKeyPolicyLoadFailed'));
+    } finally {
+      if (
+        alive.current &&
+        ownerEpoch.current === ownerAtStart &&
+        createModalEpochRef.current === modalEpochAtStart &&
+        createPoliciesLoadSeqRef.current === seq
+      ) {
+        setCreatePoliciesLoading(false);
+      }
+    }
+  }, [client, credential, onUnauthorized]);
+
+  useEffect(() => {
+    if (governanceCapability.kind !== 'embedded_enabled') {
+      createPoliciesLoadSeqRef.current += 1;
+      setCreatePolicyId('');
+      setCreatePolicies(null);
+      setCreatePoliciesLoading(false);
+      setCreatePoliciesError('');
+      return;
+    }
+    if (
+      createOpen &&
+      !busy &&
+      !confirmed &&
+      !secret &&
+      !recoveryKey &&
+      !pending &&
+      createPolicies === null &&
+      !createPoliciesLoading &&
+      !createPoliciesError
+    ) {
+      void loadCreatePolicies();
+    }
+  }, [
+    governanceCapability.kind,
+    createOpen,
+    busy,
+    confirmed,
+    secret,
+    recoveryKey,
+    pending,
+    createPolicies,
+    createPoliciesLoading,
+    createPoliciesError,
+    loadCreatePolicies,
+  ]);
+
+  async function bindCreatePolicy(
+    keyId: string,
+    policyId: string,
+    policyName: string,
+    ownerAtStart: number,
+    modalEpochAtStart: number
+  ) {
+    if (!policyId || governanceCapabilityRef.current.kind !== 'embedded_enabled') return;
+    const seq = ++createPolicyBindSeqRef.current;
+    createPolicyBindingRef.current = true;
+    reportPending();
+    setCreatePolicyBindState({ status: 'binding', policyId, policyName });
+    const isStale = () =>
+      !alive.current ||
+      ownerEpoch.current !== ownerAtStart ||
+      createModalEpochRef.current !== modalEpochAtStart ||
+      createPolicyBindSeqRef.current !== seq;
+
+    const applyBoundKeyRow = (boundPolicyId: string, boundPolicyName: string) => {
+      mutationRev.current += 1;
+      setKeys((previous) =>
+        previous
+          ? previous.map((item) =>
+              item.id === keyId
+                ? {
+                    ...item,
+                    policyId: boundPolicyId,
+                    policyName: boundPolicyName,
+                    governanceSummaryState: undefined,
+                  }
+                : item
+            )
+          : previous
+      );
+    };
+
+    try {
+      const govApi = createGovernanceApi(client, { kind: 'admin', value: credential });
+      // Expect-unbound CAS (`expectedBindingRevision: 0`) ensures a retry never
+      // overwrites a policy bound concurrently by another session.
+      await govApi.bindKeyPolicy(keyId, { policyId, expectedBindingRevision: 0 });
+      if (isStale()) return;
+      applyBoundKeyRow(policyId, policyName);
+      setCreatePolicyId('');
+      setCreatePolicyBindState({ status: 'bound', policyId, policyName });
+    } catch (err) {
+      if (isStale()) return;
+      if (err instanceof PublicApiError && err.code === 'governance_revision_conflict') {
+        try {
+          const govApi = createGovernanceApi(client, { kind: 'admin', value: credential });
+          const effective = await govApi.getKeyEffectivePolicy(keyId);
+          if (isStale()) return;
+          if (effective.binding?.policyId === policyId) {
+            const resolvedName = effective.policy?.name || policyName;
+            applyBoundKeyRow(policyId, resolvedName);
+            setCreatePolicyId('');
+            setCreatePolicyBindState({ status: 'bound', policyId, policyName: resolvedName });
+            return;
+          }
+          if (effective.binding?.policyId) {
+            const actualName = effective.policy?.name || effective.binding.policyId;
+            applyBoundKeyRow(effective.binding.policyId, actualName);
+            setCreatePolicyId('');
+            setCreatePolicyBindState({ status: 'conflict', actualPolicyName: actualName });
+            return;
+          }
+        } catch {
+          if (isStale()) return;
+        }
+      }
+      // Never call onUnauthorized here: the key has already been persisted and its
+      // secret may be displayed in the modal. Surface the error inline so the user
+      // can copy the secret safely without losing it.
+      setCreatePolicyBindState({
+        status: 'failed',
+        keyId,
+        policyId,
+        policyName,
+        message: formatGovernanceError(err, fullWebLanguage()),
+      });
+    } finally {
+      if (
+        createPolicyBindSeqRef.current === seq &&
+        ownerEpoch.current === ownerAtStart
+      ) {
+        createPolicyBindingRef.current = false;
+        reportPending();
+      }
+    }
+  }
+
+  async function retryCreatePolicyBind() {
+    if (
+      !createPolicyBindState ||
+      createPolicyBindState.status !== 'failed' ||
+      createPolicyBindingRef.current ||
+      activeReadEpoch.current !== null ||
+      activeMutation.current ||
+      governanceCapabilityRef.current.kind !== 'embedded_enabled'
+    ) {
+      return;
+    }
+    activeMutation.current = true;
+    const ownerAtStart = ownerEpoch.current;
+    const modalEpochAtStart = createModalEpochRef.current;
+    syncBusy();
+    try {
+      await bindCreatePolicy(
+        createPolicyBindState.keyId,
+        createPolicyBindState.policyId,
+        createPolicyBindState.policyName,
+        ownerAtStart,
+        modalEpochAtStart
+      );
+    } finally {
+      if (ownerEpoch.current === ownerAtStart) finishMutation();
+      else activeMutation.current = false;
+    }
+  }
+
 
   function clearUsageStartupRetry(resetAttempt = false) {
     if (usageStartupTimerRef.current !== null) {
@@ -767,6 +1006,10 @@ export function FreshApiKeys({
       activeMutation.current = false;
       pendingRefresh.current = false;
       lastRefreshCompletedAtRef.current = 0;
+      createModalEpochRef.current += 1;
+      createPoliciesLoadSeqRef.current += 1;
+      createPolicyBindSeqRef.current += 1;
+      createPolicyBindingRef.current = false;
       if (rowCopyTimer.current !== null) {
         clearTimeout(rowCopyTimer.current);
         rowCopyTimer.current = null;
@@ -783,7 +1026,8 @@ export function FreshApiKeys({
         operationPendingRef.current ||
         regeneratePendingRef.current ||
         adoptOpenRef.current ||
-        adoptBusyRef.current
+        adoptBusyRef.current ||
+        createPolicyBindingRef.current
     );
   }
 
@@ -1241,6 +1485,7 @@ export function FreshApiKeys({
       setRecoveryKey(null);
       setCreateName('');
       resetCreateSecretDraft();
+      resetCreatePolicyState();
       setCreateOpen(false);
       setSelected('');
       setDetailIntent(null);
@@ -1652,6 +1897,7 @@ export function FreshApiKeys({
       setConfirmedEffect(false);
       setCreatedKeyId('');
       resetCreateSecretDraft();
+      resetCreatePolicyState();
       setCreateOpen(false);
       if (shouldRefreshUsage) {
         clearUsageStartupRetry(true);
@@ -1661,11 +1907,12 @@ export function FreshApiKeys({
     reportPending();
   }
   function dismissCreatedSecret() {
+    if (createPolicyBindingRef.current) return;
     closeCreatedSecretState(!recoveryKey && Boolean(createdKeyId || confirmed || secret));
   }
 
   function dismissRecoveryKey(andRebind = false) {
-    if (!canDismissRecovery || !recoveryKey) return;
+    if (!canDismissRecovery || !recoveryKey || activeMutation.current || createPolicyBindingRef.current) return;
     const code = recoveryKey.code || recoveryKey.key.effectCode;
     const typed = blockerOf(code);
     if (typed) {
@@ -1687,6 +1934,7 @@ export function FreshApiKeys({
     setRecoveryKey(null);
     setCreateName('');
     resetCreateSecretDraft();
+    resetCreatePolicyState();
     setConfirmed(false);
     setConfirmedEffect(false);
     setCreatedKeyId('');
@@ -1704,6 +1952,7 @@ export function FreshApiKeys({
       activeReadEpoch.current !== null ||
       activeMutation.current ||
       persistedCopying ||
+      createPolicyBindingRef.current ||
       pending ||
       secret
     ) {
@@ -1713,7 +1962,8 @@ export function FreshApiKeys({
         !recoveryKey &&
         activeReadEpoch.current === null &&
         !activeMutation.current &&
-        !persistedCopying
+        !persistedCopying &&
+        !createPolicyBindingRef.current
       ) {
         closeCreatedSecretState(shouldRefreshUsage);
       }
@@ -1732,6 +1982,7 @@ export function FreshApiKeys({
     closeCreatedSecretState(shouldRefreshUsage);
     setCreateName('');
     resetCreateSecretDraft();
+    resetCreatePolicyState();
     setCreateOpen(false);
   }
 
@@ -1805,8 +2056,18 @@ export function FreshApiKeys({
     activeMutation.current = true;
     const rebindAtStart = rebindSeq.current;
     const ownerAtStart = ownerEpoch.current;
+    const modalEpochAtStart = createModalEpochRef.current;
+    // Retire any in-flight optional policy-list fetch before submitting key creation.
+    createPoliciesLoadSeqRef.current += 1;
+    setCreatePoliciesLoading(false);
+    const chosenPolicyId =
+      governanceCapabilityRef.current.kind === 'embedded_enabled' ? createPolicyId.trim() : '';
+    const chosenPolicyName = chosenPolicyId
+      ? createPolicies?.find((item) => item.id === chosenPolicyId)?.name ?? chosenPolicyId
+      : '';
     syncBusy();
     setError('');
+    setCreatePolicyBindState(null);
     setConfirmed(false);
     setConfirmedEffect(false);
     setCreatedKeyId('');
@@ -1855,6 +2116,15 @@ export function FreshApiKeys({
         creationPendingRef.current = false;
         reportPending();
       }
+      if (chosenPolicyId) {
+        await bindCreatePolicy(
+          result.key.id,
+          chosenPolicyId,
+          chosenPolicyName,
+          ownerAtStart,
+          modalEpochAtStart
+        );
+      }
     } catch (err) {
       if (!alive.current || ownerEpoch.current !== ownerAtStart) return;
       if (err instanceof PublicApiError && err.kind === 'authentication') {
@@ -1878,6 +2148,15 @@ export function FreshApiKeys({
           errCode,
           errDetail
         );
+        if (chosenPolicyId) {
+          await bindCreatePolicy(
+            persisted.id,
+            chosenPolicyId,
+            chosenPolicyName,
+            ownerAtStart,
+            modalEpochAtStart
+          );
+        }
         if (rebindAtStart === rebindSeq.current && err instanceof PublicApiError && blockerOf(err.code)) {
           failure(err);
         }
@@ -2533,6 +2812,14 @@ export function FreshApiKeys({
     activeMutation.current = true;
     const rebindAtStart = rebindSeq.current;
     const ownerAtStart = ownerEpoch.current;
+    const modalEpochAtStart = createModalEpochRef.current;
+    createPoliciesLoadSeqRef.current += 1;
+    setCreatePoliciesLoading(false);
+    const chosenPolicyId =
+      governanceCapabilityRef.current.kind === 'embedded_enabled' ? createPolicyId.trim() : '';
+    const chosenPolicyName = chosenPolicyId
+      ? createPolicies?.find((item) => item.id === chosenPolicyId)?.name ?? chosenPolicyId
+      : '';
     syncBusy();
     setError('');
     try {
@@ -2566,6 +2853,15 @@ export function FreshApiKeys({
       }
       reportPending();
       setRetryAllowed(false);
+      if (chosenPolicyId) {
+        await bindCreatePolicy(
+          key.id,
+          chosenPolicyId,
+          chosenPolicyName,
+          ownerAtStart,
+          modalEpochAtStart
+        );
+      }
     } catch (err) {
       if (alive.current && ownerEpoch.current === ownerAtStart) {
         if (err instanceof PublicApiError && err.status === 404) setRetryAllowed(true);
@@ -3290,6 +3586,7 @@ export function FreshApiKeys({
         closeDisabled={
           busy ||
           persistedCopying ||
+          createPolicyBindState?.status === 'binding' ||
           !!pending ||
           (!!recoveryKey && !canDismissRecovery)
         }
@@ -3328,7 +3625,7 @@ export function FreshApiKeys({
                   type="button"
                   className="btn btn-secondary"
                   data-testid="dismiss-create-recovery"
-                  disabled={busy || persistedCopying}
+                  disabled={busy || persistedCopying || createPolicyBindState?.status === 'binding'}
                   onClick={() => dismissRecoveryKey(false)}
                 >
                   {recoveryRetired ? k('closeDialog') : k('manageLater')}
@@ -3389,6 +3686,7 @@ export function FreshApiKeys({
             <button
               type="button"
               className="btn btn-primary"
+              disabled={createPolicyBindState?.status === 'binding'}
               onClick={dismissCreatedSecret}
             >
               {t('keysDismiss')}
@@ -3548,6 +3846,82 @@ export function FreshApiKeys({
                 </>
               )}
             </div>
+            {governanceCapability.kind === 'embedded_enabled' && (
+              <div className="key-field-group">
+                <label className="key-field-label" htmlFor="create-key-policy">
+                  {governanceText(fullWebLanguage(), 'createKeyPolicyLabel')}
+                </label>
+                <select
+                  id="create-key-policy"
+                  className="input"
+                  data-testid="create-key-policy-select"
+                  aria-label={governanceText(fullWebLanguage(), 'createKeyPolicyLabel')}
+                  value={createPolicyId}
+                  disabled={busy || operationPending || !!pending || createPoliciesLoading}
+                  onChange={(event) => setCreatePolicyId(event.target.value)}
+                >
+                  <option value="">
+                    {governanceText(fullWebLanguage(), 'createKeyPolicyNone')}
+                  </option>
+                  {(createPolicies ?? []).map((policy) => {
+                    const summaryParts = summarizePolicyHighlights(policy, fullWebLanguage()).slice(0, 2);
+                    const optionLabel = summaryParts.length
+                      ? `${policy.name} — ${summaryParts.join(' · ')}`
+                      : policy.name;
+                    return (
+                      <option key={policy.id} value={policy.id}>
+                        {optionLabel}
+                      </option>
+                    );
+                  })}
+                </select>
+                {createPoliciesLoading ? (
+                  <p className="key-field-help">
+                    {governanceText(fullWebLanguage(), 'createKeyPolicyLoading')}
+                  </p>
+                ) : createPoliciesError ? (
+                  <p className="key-field-help is-error">
+                    {createPoliciesError}{' '}
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => void loadCreatePolicies()}
+                    >
+                      {governanceText(fullWebLanguage(), 'retry')}
+                    </button>
+                  </p>
+                ) : createPolicies && createPolicies.length === 0 ? (
+                  <p className="key-field-help">
+                    {governanceText(fullWebLanguage(), 'createKeyPolicyEmpty')}
+                  </p>
+                ) : createPolicyId ? (
+                  (() => {
+                    const chosen = createPolicies?.find((item) => item.id === createPolicyId);
+                    const chosenSummary = chosen
+                      ? summarizePolicyHighlights(chosen, fullWebLanguage()).slice(0, 3).join(' · ')
+                      : '';
+                    return (
+                      <p className="key-field-help is-ok" data-testid="create-key-policy-preview">
+                        {chosen && chosenSummary
+                          ? governanceText(fullWebLanguage(), 'createKeyPolicySelectedHint', {
+                              name: chosen.name,
+                              summary: chosenSummary,
+                            })
+                          : governanceText(
+                              fullWebLanguage(),
+                              'createKeyPolicySelectedNoRulesHint',
+                              { name: chosen?.name ?? createPolicyId }
+                            )}
+                      </p>
+                    );
+                  })()
+                ) : (
+                  <p className="key-field-help">
+                    {governanceText(fullWebLanguage(), 'createKeyPolicyHint')}
+                  </p>
+                )}
+              </div>
+            )}
           </form>
         )}
         {pending && (
@@ -3632,6 +4006,46 @@ export function FreshApiKeys({
                   {k(persistedCopyFeedback === 'copied' ? 'keyCopied' : 'keyCopyFailed')}
                 </p>
               )}
+              {createPolicyBindState && (
+                <div
+                  className={`key-notice ${
+                    createPolicyBindState.status === 'failed' ||
+                    createPolicyBindState.status === 'conflict'
+                      ? 'key-notice-warning'
+                      : ''
+                  }`}
+                  role="status"
+                  data-testid="create-key-policy-bind-status"
+                >
+                  {createPolicyBindState.status === 'binding'
+                    ? governanceText(fullWebLanguage(), 'createKeyPolicyBinding', {
+                        name: createPolicyBindState.policyName,
+                      })
+                    : createPolicyBindState.status === 'bound'
+                      ? governanceText(fullWebLanguage(), 'createKeyPolicyBound', {
+                          name: createPolicyBindState.policyName,
+                        })
+                      : createPolicyBindState.status === 'conflict'
+                        ? governanceText(fullWebLanguage(), 'createKeyPolicyBindConflictOther', {
+                            actual: createPolicyBindState.actualPolicyName,
+                          })
+                        : governanceText(fullWebLanguage(), 'createKeyPolicyBindFailed', {
+                            name: createPolicyBindState.policyName,
+                            reason: createPolicyBindState.message,
+                          })}
+                  {createPolicyBindState.status === 'failed' && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      data-testid="retry-create-key-policy-bind"
+                      disabled={busy}
+                      onClick={() => void retryCreatePolicyBind()}
+                    >
+                      {governanceText(fullWebLanguage(), 'createKeyPolicyRetryBind')}
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -3658,6 +4072,46 @@ export function FreshApiKeys({
                 </p>
               </div>
             </div>
+            {createPolicyBindState && (
+              <div
+                className={`key-notice ${
+                  createPolicyBindState.status === 'failed' ||
+                  createPolicyBindState.status === 'conflict'
+                    ? 'key-notice-warning'
+                    : ''
+                }`}
+                role="status"
+                data-testid="create-key-policy-bind-status"
+              >
+                {createPolicyBindState.status === 'binding'
+                  ? governanceText(fullWebLanguage(), 'createKeyPolicyBinding', {
+                      name: createPolicyBindState.policyName,
+                    })
+                  : createPolicyBindState.status === 'bound'
+                    ? governanceText(fullWebLanguage(), 'createKeyPolicyBound', {
+                        name: createPolicyBindState.policyName,
+                      })
+                    : createPolicyBindState.status === 'conflict'
+                      ? governanceText(fullWebLanguage(), 'createKeyPolicyBindConflictOther', {
+                          actual: createPolicyBindState.actualPolicyName,
+                        })
+                      : governanceText(fullWebLanguage(), 'createKeyPolicyBindFailed', {
+                          name: createPolicyBindState.policyName,
+                          reason: createPolicyBindState.message,
+                        })}
+                {createPolicyBindState.status === 'failed' && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    data-testid="retry-create-key-policy-bind"
+                    disabled={busy}
+                    onClick={() => void retryCreatePolicyBind()}
+                  >
+                    {governanceText(fullWebLanguage(), 'createKeyPolicyRetryBind')}
+                  </button>
+                )}
+              </div>
+            )}
             {persistedCopyFeedback && (
               <p
                 role="status"
@@ -3719,6 +4173,46 @@ export function FreshApiKeys({
                 )}
               </div>
             </div>
+            {createPolicyBindState && (
+              <div
+                className={`key-notice ${
+                  createPolicyBindState.status === 'failed' ||
+                  createPolicyBindState.status === 'conflict'
+                    ? 'key-notice-warning'
+                    : ''
+                }`}
+                role="status"
+                data-testid="create-key-policy-bind-status"
+              >
+                {createPolicyBindState.status === 'binding'
+                  ? governanceText(fullWebLanguage(), 'createKeyPolicyBinding', {
+                      name: createPolicyBindState.policyName,
+                    })
+                  : createPolicyBindState.status === 'bound'
+                    ? governanceText(fullWebLanguage(), 'createKeyPolicyBound', {
+                        name: createPolicyBindState.policyName,
+                      })
+                    : createPolicyBindState.status === 'conflict'
+                      ? governanceText(fullWebLanguage(), 'createKeyPolicyBindConflictOther', {
+                          actual: createPolicyBindState.actualPolicyName,
+                        })
+                      : governanceText(fullWebLanguage(), 'createKeyPolicyBindFailed', {
+                          name: createPolicyBindState.policyName,
+                          reason: createPolicyBindState.message,
+                        })}
+                {createPolicyBindState.status === 'failed' && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    data-testid="retry-create-key-policy-bind"
+                    disabled={busy}
+                    onClick={() => void retryCreatePolicyBind()}
+                  >
+                    {governanceText(fullWebLanguage(), 'createKeyPolicyRetryBind')}
+                  </button>
+                )}
+              </div>
+            )}
             {confirmed && !recoveryKey && (
               <div className="key-create-access-panel">
                 <AccessInfoSummary

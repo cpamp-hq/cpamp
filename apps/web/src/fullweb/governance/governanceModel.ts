@@ -736,6 +736,65 @@ export function summarizeScheduleAccess(
       : `Blocked ${range}${extra}`;
 }
 
+export type PolicyHighlightTone = 'info' | 'success' | 'warning' | 'danger' | 'neutral';
+
+export interface PolicyHighlightItem {
+  text: string;
+  tone: PolicyHighlightTone;
+}
+
+export function summarizePolicyHighlightItems(
+  policy: Pick<
+    PolicyView,
+    'rules' | 'enforcement' | 'traffic' | 'modelAccess' | 'ipAccess' | 'endpointAccess' | 'scheduleAccess'
+  >,
+  lang: string
+): PolicyHighlightItem[] {
+  const items: PolicyHighlightItem[] = [];
+  for (const rule of policy.rules) {
+    const enf = rule.enforcement ?? policy.enforcement;
+    const tone: PolicyHighlightTone =
+      enf === 'hard' ? 'danger' : enf === 'soft' ? 'info' : 'neutral';
+    items.push({ text: summarizeQuotaRule(rule, lang, policy.enforcement), tone });
+  }
+  for (const part of summarizeTraffic(policy.traffic, lang)) {
+    items.push({ text: part, tone: 'success' });
+  }
+  const model = summarizeModelAccess(policy.modelAccess, lang);
+  if (model) {
+    items.push({
+      text: model,
+      tone:
+        policy.modelAccess?.mode === 'allowlist' && policy.modelAccess.models.length === 0
+          ? 'danger'
+          : 'warning',
+    });
+  }
+  const ip = summarizeIpAccess(policy.ipAccess, lang);
+  if (ip) {
+    items.push({
+      text: ip,
+      tone:
+        policy.ipAccess?.mode === 'allowlist' && policy.ipAccess.cidrs.length === 0
+          ? 'danger'
+          : 'warning',
+    });
+  }
+  const endpoint = summarizeEndpointAccess(policy.endpointAccess, lang);
+  if (endpoint) {
+    const isEmptyAllow =
+      policy.endpointAccess?.mode === 'allowlist' &&
+      (policy.endpointAccess.protocols?.length ?? 0) === 0 &&
+      (policy.endpointAccess.endpoints?.length ?? 0) === 0;
+    items.push({ text: endpoint, tone: isEmptyAllow ? 'danger' : 'warning' });
+  }
+  const schedule = summarizeScheduleAccess(policy.scheduleAccess, lang);
+  if (schedule) {
+    items.push({ text: schedule, tone: 'warning' });
+  }
+  return items;
+}
+
 export function summarizePolicyHighlights(
   policy: Pick<
     PolicyView,
@@ -743,21 +802,181 @@ export function summarizePolicyHighlights(
   >,
   lang: string
 ): string[] {
-  const highlights: string[] = [];
-  for (const rule of policy.rules) {
-    highlights.push(summarizeQuotaRule(rule, lang, policy.enforcement));
-  }
-  highlights.push(...summarizeTraffic(policy.traffic, lang));
-  const model = summarizeModelAccess(policy.modelAccess, lang);
-  if (model) highlights.push(model);
-  const ip = summarizeIpAccess(policy.ipAccess, lang);
-  if (ip) highlights.push(ip);
-  const endpoint = summarizeEndpointAccess(policy.endpointAccess, lang);
-  if (endpoint) highlights.push(endpoint);
-  const schedule = summarizeScheduleAccess(policy.scheduleAccess, lang);
-  if (schedule) highlights.push(schedule);
-  return highlights;
+  return summarizePolicyHighlightItems(policy, lang).map((item) => item.text);
 }
+
+export interface PolicyCardRuleRow {
+  label: string;
+  value: string;
+  sub?: string;
+  tone: PolicyHighlightTone;
+}
+
+function formatQuotaCardLabel(rule: QuotaRuleView, lang: string): string {
+  const isZh = resolveGovernanceLang(lang) === 'zh-CN' || resolveGovernanceLang(lang) === 'zh-TW';
+  const win = formatWindowShort(rule.window, lang);
+  const metricNoun =
+    rule.metric === 'cost'
+      ? isZh
+        ? '费用'
+        : 'Cost'
+      : rule.metric === 'token'
+        ? 'Tokens'
+        : isZh
+          ? '请求'
+          : 'Requests';
+  const base = isZh
+    ? rule.metric === 'token'
+      ? `${win} Tokens`
+      : `${win}${metricNoun}`
+    : `${win} ${metricNoun}`;
+  return rule.modelSelector ? `${base} · ${rule.modelSelector}` : base;
+}
+
+function formatEnforcementLabel(enforcement: GovernanceEnforcement, lang: string): string {
+  if (enforcement === 'hard') return governanceText(lang, 'enforcementHard');
+  if (enforcement === 'soft') return governanceText(lang, 'enforcementSoft');
+  return governanceText(lang, 'enforcementObserved');
+}
+
+export function summarizePolicyCardRows(
+  policy: PolicyView,
+  lang: string,
+  primaryEnforcementLabel?: string
+): PolicyCardRuleRow[] {
+  const rows: PolicyCardRuleRow[] = [];
+  const isZh = resolveGovernanceLang(lang) === 'zh-CN' || resolveGovernanceLang(lang) === 'zh-TW';
+
+  for (const rule of policy.rules) {
+    const enf = rule.enforcement ?? policy.enforcement;
+    const enfLabel = formatEnforcementLabel(enf, lang);
+    const tone: PolicyHighlightTone =
+      enf === 'hard' ? 'danger' : enf === 'soft' ? 'info' : 'neutral';
+    rows.push({
+      label: formatQuotaCardLabel(rule, lang),
+      value: formatMetricValue(rule.metric, rule.limitValue, lang),
+      sub: primaryEnforcementLabel && enfLabel === primaryEnforcementLabel ? undefined : enfLabel,
+      tone,
+    });
+  }
+
+  if (policy.traffic) {
+    const rateParts: string[] = [];
+    if (policy.traffic.rpm) {
+      rateParts.push(isZh ? `${policy.traffic.rpm} 次/分` : `${policy.traffic.rpm} RPM`);
+    }
+    if (policy.traffic.rps) {
+      rateParts.push(isZh ? `${policy.traffic.rps} 次/秒` : `${policy.traffic.rps} RPS`);
+    }
+    if (policy.traffic.maxConcurrent) {
+      rateParts.push(
+        isZh
+          ? `并发 ≤ ${policy.traffic.maxConcurrent}`
+          : `≤ ${policy.traffic.maxConcurrent} concurrent`
+      );
+    }
+    if (rateParts.length > 0) {
+      rows.push({
+        label: governanceText(lang, 'cardRuleTraffic'),
+        value: rateParts.join(' · '),
+        tone: 'success',
+      });
+    }
+    if (policy.traffic.maxRequestBodyBytes) {
+      rows.push({
+        label: governanceText(lang, 'cardRuleRequestBody'),
+        value: `≤ ${bytesToMbInput(policy.traffic.maxRequestBodyBytes)} MB`,
+        tone: 'success',
+      });
+    }
+    if (policy.traffic.maxWsConnections) {
+      rows.push({
+        label: governanceText(lang, 'cardRuleWsConnections'),
+        value: `≤ ${policy.traffic.maxWsConnections}`,
+        tone: 'success',
+      });
+    }
+    if (policy.traffic.queueMaxDepth && policy.traffic.queueTimeoutMs) {
+      rows.push({
+        label: governanceText(lang, 'cardRuleQueue'),
+        value: `≤ ${policy.traffic.queueMaxDepth} (${policy.traffic.queueTimeoutMs}ms)`,
+        tone: 'success',
+      });
+    }
+    if (policy.traffic.modelLimits?.length) {
+      rows.push({
+        label: governanceText(lang, 'cardRuleModelLimits'),
+        value: isZh
+          ? `${policy.traffic.modelLimits.length} 个模型`
+          : `${policy.traffic.modelLimits.length} model(s)`,
+        tone: 'success',
+      });
+    }
+  }
+
+  const model = summarizeModelAccess(policy.modelAccess, lang);
+  if (model) {
+    rows.push({
+      label: governanceText(lang, 'cardRuleModelAccess'),
+      value: model,
+      tone:
+        policy.modelAccess?.mode === 'allowlist' && policy.modelAccess.models.length === 0
+          ? 'danger'
+          : 'warning',
+    });
+  }
+
+  const ip = summarizeIpAccess(policy.ipAccess, lang);
+  if (ip) {
+    rows.push({
+      label: governanceText(lang, 'cardRuleIpAccess'),
+      value: ip,
+      tone:
+        policy.ipAccess?.mode === 'allowlist' && policy.ipAccess.cidrs.length === 0
+          ? 'danger'
+          : 'warning',
+    });
+  }
+
+  const endpoint = summarizeEndpointAccess(policy.endpointAccess, lang);
+  if (endpoint) {
+    const isEmptyAllow =
+      policy.endpointAccess?.mode === 'allowlist' &&
+      (policy.endpointAccess.protocols?.length ?? 0) === 0 &&
+      (policy.endpointAccess.endpoints?.length ?? 0) === 0;
+    rows.push({
+      label: governanceText(lang, 'cardRuleEndpointAccess'),
+      value: endpoint,
+      tone: isEmptyAllow ? 'danger' : 'warning',
+    });
+  }
+
+  const schedule = summarizeScheduleAccess(policy.scheduleAccess, lang);
+  if (schedule) {
+    rows.push({
+      label: governanceText(lang, 'cardRuleScheduleAccess'),
+      value: schedule,
+      tone: 'warning',
+    });
+  }
+
+  return rows;
+}
+
+export function summarizePoolCardRows(pool: PoolView, lang: string): PolicyCardRuleRow[] {
+  return pool.rules.map((rule) => {
+    const enf = rule.enforcement ?? 'soft';
+    const tone: PolicyHighlightTone =
+      enf === 'hard' ? 'danger' : enf === 'observed' ? 'neutral' : 'info';
+    return {
+      label: formatQuotaCardLabel(rule, lang),
+      value: formatMetricValue(rule.metric, rule.limitValue, lang),
+      sub: formatEnforcementLabel(enf, lang),
+      tone,
+    };
+  });
+}
+
 
 export function summarizePolicyEnforcementMode(policy: PolicyView, lang: string): {
   label: string;

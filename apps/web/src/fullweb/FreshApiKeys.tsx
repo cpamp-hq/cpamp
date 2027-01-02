@@ -3851,30 +3851,34 @@ export function FreshApiKeys({
                 <label className="key-field-label" htmlFor="create-key-policy">
                   {governanceText(fullWebLanguage(), 'createKeyPolicyLabel')}
                 </label>
-                <select
+                <Select
                   id="create-key-policy"
-                  className="input"
-                  data-testid="create-key-policy-select"
-                  aria-label={governanceText(fullWebLanguage(), 'createKeyPolicyLabel')}
+                  testId="create-key-policy-select"
+                  fullWidth
+                  matchTriggerWidth
+                  ariaLabel={governanceText(fullWebLanguage(), 'createKeyPolicyLabel')}
                   value={createPolicyId}
                   disabled={busy || operationPending || !!pending || createPoliciesLoading}
-                  onChange={(event) => setCreatePolicyId(event.target.value)}
-                >
-                  <option value="">
-                    {governanceText(fullWebLanguage(), 'createKeyPolicyNone')}
-                  </option>
-                  {(createPolicies ?? []).map((policy) => {
-                    const summaryParts = summarizePolicyHighlights(policy, fullWebLanguage()).slice(0, 2);
-                    const optionLabel = summaryParts.length
-                      ? `${policy.name} — ${summaryParts.join(' · ')}`
-                      : policy.name;
-                    return (
-                      <option key={policy.id} value={policy.id}>
-                        {optionLabel}
-                      </option>
-                    );
-                  })}
-                </select>
+                  onChange={setCreatePolicyId}
+                  options={[
+                    {
+                      value: '',
+                      label: governanceText(fullWebLanguage(), 'createKeyPolicyNone'),
+                    },
+                    ...(createPolicies ?? []).map((policy) => {
+                      const summaryParts = summarizePolicyHighlights(
+                        policy,
+                        fullWebLanguage()
+                      ).slice(0, 2);
+                      return {
+                        value: policy.id,
+                        label: summaryParts.length
+                          ? `${policy.name} — ${summaryParts.join(' · ')}`
+                          : policy.name,
+                      };
+                    }),
+                  ]}
+                />
                 {createPoliciesLoading ? (
                   <p className="key-field-help">
                     {governanceText(fullWebLanguage(), 'createKeyPolicyLoading')}

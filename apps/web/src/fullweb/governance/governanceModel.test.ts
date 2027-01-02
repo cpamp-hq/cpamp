@@ -16,6 +16,8 @@ import {
   normalizeRuleLegalDefaults,
   parseUsdToMicroUsd,
   policyToEditorDraft,
+  summarizePolicyCardRows,
+  summarizePolicyEnforcementMode,
   summarizePolicyHighlights,
   validateEndpointPath,
 } from './governanceModel';
@@ -340,6 +342,12 @@ describe('governanceModel conversions & legal matrix', () => {
     expect(zhSummary.some((s) => s.includes('每天'))).toBe(true);
     expect(zhSummary.some((s) => s.includes('60'))).toBe(true);
     expect(zhSummary.some((s) => s.includes('仅允许 1 个模型'))).toBe(true);
+
+    const primaryMode = summarizePolicyEnforcementMode(policy, 'zh-CN');
+    const cardRows = summarizePolicyCardRows(policy, 'zh-CN', primaryMode.label);
+    expect(cardRows[0]).toMatchObject({ label: '每天请求', value: '1,000 次', sub: undefined });
+    expect(cardRows[1]).toMatchObject({ label: '速率与并发', value: '60 次/分 · 并发 ≤ 8' });
+    expect(cardRows[2]).toMatchObject({ label: '模型访问', value: '仅允许 1 个模型' });
 
     const globalCfg: GlobalConfigView = {
       revision: 4,

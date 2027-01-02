@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Drawer } from '@/components/ui/Drawer';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
@@ -12,9 +12,19 @@ import {
   DrawerSectionCard,
   DrawerViewport,
 } from '@/components/common/WorkspaceDrawer';
-import { IconShield, IconTriangleAlert } from '@/components/ui/icons';
+import {
+  IconActivity,
+  IconCheck,
+  IconClock,
+  IconDollarSign,
+  IconFileText,
+  IconShield,
+  IconBot,
+  IconTriangleAlert,
+} from '@/components/ui/icons';
 import { governanceText } from '@/i18n/governanceWorkspace';
 import { useNotificationStore } from '@/stores';
+import type { ModelInfo } from '@/utils/models';
 import {
   formatGovernanceError,
   type GovernanceApi,
@@ -26,13 +36,45 @@ import {
   createEmptyPolicyDraft,
   policyToEditorDraft,
   serializePolicyDraft,
-  summarizePolicyHighlights,
+  summarizePolicyHighlightItems,
   type PolicyEditorDraft,
+  type PolicyHighlightTone,
 } from './governanceModel';
+
 import { QuotaRulesField } from './components/QuotaRulesField';
 import { TrafficFields } from './components/TrafficFields';
 import { AccessFields } from './components/AccessFields';
 import styles from './governance.module.scss';
+
+function previewChipClass(tone: PolicyHighlightTone): string {
+  switch (tone) {
+    case 'info':
+      return styles.summaryChipInfo;
+    case 'success':
+      return styles.summaryChipSuccess;
+    case 'warning':
+      return styles.summaryChipWarning;
+    case 'danger':
+      return styles.summaryChipDanger;
+    default:
+      return styles.summaryChipNeutral;
+  }
+}
+
+function templateIconSpec(templateId: string): { icon: ReactNode; tileClass: string } {
+  switch (templateId) {
+    case 'standard':
+      return { icon: <IconShield size={14} />, tileClass: styles.iconTileInfo };
+    case 'budget':
+      return { icon: <IconDollarSign size={14} />, tileClass: styles.iconTileSuccess };
+    case 'model_scope':
+      return { icon: <IconBot size={14} />, tileClass: styles.iconTileWarning };
+    case 'work_hours':
+      return { icon: <IconClock size={14} />, tileClass: styles.iconTileWarning };
+    default:
+      return { icon: <IconFileText size={14} />, tileClass: styles.iconTileNeutral };
+  }
+}
 
 export type PolicyEditorMode =
   | { kind: 'create' }
@@ -69,8 +111,13 @@ export function PolicyEditorDrawer({
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [gatewayModels, setGatewayModels] = useState<ModelInfo[]>([]);
+  const [gatewayModelsLoading, setGatewayModelsLoading] = useState(false);
+  const [gatewayModelsLoaded, setGatewayModelsLoaded] = useState(false);
+  const [gatewayModelsError, setGatewayModelsError] = useState<string | null>(null);
   const mountedRef = useRef(true);
   const apiRef = useRef(api);
+  const modelsLoadSeqRef = useRef(0);
   apiRef.current = api;
   useEffect(() => {
     mountedRef.current = true;
@@ -78,6 +125,60 @@ export function PolicyEditorDrawer({
       mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    modelsLoadSeqRef.current += 1;
+    setGatewayModels([]);
+    setGatewayModelsLoading(false);
+    setGatewayModelsLoaded(false);
+    setGatewayModelsError(null);
+  }, [api]);
+
+  const loadGatewayModels = useCallback(async () => {
+    const activeApi = apiRef.current;
+    if (!activeApi.listGatewayModels) return;
+    const seq = ++modelsLoadSeqRef.current;
+    setGatewayModelsLoading(true);
+    setGatewayModelsError(null);
+    try {
+      const list = await activeApi.listGatewayModels();
+      if (!mountedRef.current || seq !== modelsLoadSeqRef.current || activeApi !== apiRef.current) {
+        return;
+      }
+      setGatewayModels(list);
+      setGatewayModelsLoaded(true);
+    } catch {
+      if (!mountedRef.current || seq !== modelsLoadSeqRef.current || activeApi !== apiRef.current) {
+        return;
+      }
+      setGatewayModelsError(governanceText(lang, 'modelsPickerError'));
+      setGatewayModelsLoaded(true);
+    } finally {
+      if (mountedRef.current && seq === modelsLoadSeqRef.current && activeApi === apiRef.current) {
+        setGatewayModelsLoading(false);
+      }
+    }
+  }, [lang]);
+
+  useEffect(() => {
+    if (
+      !open ||
+      !draft.modelAccess.enabled ||
+      gatewayModelsLoaded ||
+      gatewayModelsLoading ||
+      !api.listGatewayModels
+    ) {
+      return;
+    }
+    void loadGatewayModels();
+  }, [
+    open,
+    draft.modelAccess.enabled,
+    gatewayModelsLoaded,
+    gatewayModelsLoading,
+    api.listGatewayModels,
+    loadGatewayModels,
+  ]);
 
   const isEdit = mode?.kind === 'edit';
   // Key strictly on `mode` (not `open`/route visibility) so navigating away and back preserves drafts.
@@ -152,13 +253,13 @@ export function PolicyEditorDrawer({
     });
   }, [lang, showConfirmation, submitting]);
 
-  const livePreview = useMemo(() => {
+  const livePreviewItems = useMemo(() => {
     const built = buildPolicyPayload(
       { ...draft, name: draft.name.trim() || 'preview' },
       lang
     );
     if (!built.createRequest) return null;
-    const items = summarizePolicyHighlights(
+    return summarizePolicyHighlightItems(
       {
         rules: built.createRequest.rules ?? [],
         enforcement: built.createRequest.enforcement ?? 'observed',
@@ -170,7 +271,6 @@ export function PolicyEditorDrawer({
       },
       lang
     );
-    return items.length > 0 ? items.join(' · ') : governanceText(lang, 'noRestrictionsConfigured');
   }, [draft, lang]);
 
   async function handleSubmit() {
@@ -312,43 +412,91 @@ export function PolicyEditorDrawer({
                   </span>
                 </div>
                 <div className={styles.templateGrid}>
-                  {POLICY_STARTER_TEMPLATES.map((tpl) => (
-                    <button
-                      key={tpl.id}
-                      type="button"
-                      disabled={submitting}
-                      data-testid={`policy-template-${tpl.id}`}
-                      className={[
-                        styles.templateCard,
-                        selectedTemplateId === tpl.id ? styles.templateCardActive : '',
-                      ]
-                        .filter(Boolean)
-                        .join(' ')}
-                      onClick={() => {
-                        setSelectedTemplateId(tpl.id);
-                        setDraft(tpl.build(lang));
-                        setErrors({});
-                      }}
-                    >
-                      <span className={styles.templateCardName}>
-                        {governanceText(lang, tpl.nameKey)}
-                      </span>
-                      <span className={styles.templateCardDesc}>
-                        {governanceText(lang, tpl.descKey)}
-                      </span>
-                    </button>
-                  ))}
+                  {POLICY_STARTER_TEMPLATES.map((tpl) => {
+                    const active = selectedTemplateId === tpl.id;
+                    const spec = templateIconSpec(tpl.id);
+                    return (
+                      <button
+                        key={tpl.id}
+                        type="button"
+                        disabled={submitting}
+                        data-testid={`policy-template-${tpl.id}`}
+                        className={[
+                          styles.templateCard,
+                          active ? styles.templateCardActive : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' ')}
+                        onClick={() => {
+                          setSelectedTemplateId(tpl.id);
+                          setDraft(tpl.build(lang));
+                          setErrors({});
+                        }}
+                      >
+                        <div className={styles.templateCardTop}>
+                          <span
+                            className={[
+                              styles.entityIconTile,
+                              styles.entityIconTileSm,
+                              spec.tileClass,
+                            ].join(' ')}
+                            aria-hidden="true"
+                          >
+                            {spec.icon}
+                          </span>
+                          {active ? (
+                            <span className={styles.templateCheckBadge} aria-hidden="true">
+                              <IconCheck size={11} />
+                            </span>
+                          ) : null}
+                        </div>
+                        <span className={styles.templateCardName}>
+                          {governanceText(lang, tpl.nameKey)}
+                        </span>
+                        <span className={styles.templateCardDesc}>
+                          {governanceText(lang, tpl.descKey)}
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             ) : null}
 
             {/* Live plain-language preview */}
-            {livePreview ? (
+            {livePreviewItems ? (
               <div className={styles.previewBox} data-testid="policy-live-preview">
-                <span className={styles.previewLabel}>
-                  {governanceText(lang, 'livePreviewLabel')}
-                </span>
-                <span className={styles.previewText}>{livePreview}</span>
+                <div className={styles.previewHeader}>
+                  <span
+                    className={[
+                      styles.entityIconTile,
+                      styles.entityIconTileSm,
+                      styles.iconTileInfo,
+                    ].join(' ')}
+                    aria-hidden="true"
+                  >
+                    <IconShield size={13} />
+                  </span>
+                  <span className={styles.previewLabel}>
+                    {governanceText(lang, 'livePreviewLabel')}
+                  </span>
+                </div>
+                {livePreviewItems.length > 0 ? (
+                  <div className={styles.summaryList}>
+                    {livePreviewItems.map((item, idx) => (
+                      <span
+                        key={idx}
+                        className={[styles.summaryChip, previewChipClass(item.tone)].join(' ')}
+                      >
+                        {item.text}
+                      </span>
+                    ))}
+                  </div>
+                ) : (
+                  <span className={styles.previewText}>
+                    {governanceText(lang, 'noRestrictionsConfigured')}
+                  </span>
+                )}
               </div>
             ) : null}
 
@@ -385,7 +533,14 @@ export function PolicyEditorDrawer({
             </DrawerSectionCard>
 
             {/* Module 2: Traffic & Rate Limits (Toggleable) */}
-            <div className={styles.moduleCard}>
+            <div
+              className={[
+                styles.moduleCard,
+                draft.traffic.enabled ? styles.moduleCardActive : '',
+              ]
+                .filter(Boolean)
+                .join(' ')}
+            >
               <div
                 className={[
                   styles.moduleHeader,
@@ -394,11 +549,23 @@ export function PolicyEditorDrawer({
                   .filter(Boolean)
                   .join(' ')}
               >
-                <div className={styles.moduleHeaderText}>
-                  <span className={styles.moduleTitle}>
-                    {governanceText(lang, 'sectionTraffic')}
+                <div className={styles.moduleHeaderLeading}>
+                  <span
+                    className={[
+                      styles.entityIconTile,
+                      styles.entityIconTileSm,
+                      draft.traffic.enabled ? styles.iconTileSuccess : styles.iconTileNeutral,
+                    ].join(' ')}
+                    aria-hidden="true"
+                  >
+                    <IconActivity size={14} />
                   </span>
-                  <span className={styles.moduleDesc}>{governanceText(lang, 'trafficDesc')}</span>
+                  <div className={styles.moduleHeaderText}>
+                    <span className={styles.moduleTitle}>
+                      {governanceText(lang, 'sectionTraffic')}
+                    </span>
+                    <span className={styles.moduleDesc}>{governanceText(lang, 'trafficDesc')}</span>
+                  </div>
                 </div>
                 <ToggleSwitch
                   checked={draft.traffic.enabled}
@@ -431,6 +598,10 @@ export function PolicyEditorDrawer({
               onModelAccessChange={(modelAccess) =>
                 setDraft((prev) => ({ ...prev, modelAccess }))
               }
+              gatewayModels={gatewayModels}
+              gatewayModelsLoading={gatewayModelsLoading}
+              gatewayModelsError={gatewayModelsError}
+              onRefreshGatewayModels={api.listGatewayModels ? loadGatewayModels : undefined}
               ipAccess={draft.ipAccess}
               onIpAccessChange={(ipAccess) => setDraft((prev) => ({ ...prev, ipAccess }))}
               endpointAccess={draft.endpointAccess}

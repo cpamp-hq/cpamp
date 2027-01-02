@@ -44,12 +44,29 @@ import {
   summarizeIpAccess,
   summarizeModelAccess,
   summarizePolicyEnforcementMode,
-  summarizePolicyHighlights,
+  summarizePolicyHighlightItems,
   summarizeQuotaRule,
   summarizeScheduleAccess,
   summarizeTraffic,
+  type PolicyHighlightTone,
 } from './governanceModel';
+
 import styles from './governance.module.scss';
+
+function detailChipClass(tone: PolicyHighlightTone): string {
+  switch (tone) {
+    case 'info':
+      return styles.summaryChipInfo;
+    case 'success':
+      return styles.summaryChipSuccess;
+    case 'warning':
+      return styles.summaryChipWarning;
+    case 'danger':
+      return styles.summaryChipDanger;
+    default:
+      return styles.summaryChipNeutral;
+  }
+}
 
 export type PolicyDetailTab = 'overview' | 'bindings';
 
@@ -189,8 +206,8 @@ export function PolicyDetailDrawer({
     );
   }, [bindings, search]);
 
-  const highlights = useMemo(
-    () => (policy ? summarizePolicyHighlights(policy, lang) : []),
+  const highlightItems = useMemo(
+    () => (policy ? summarizePolicyHighlightItems(policy, lang) : []),
     [policy, lang]
   );
 
@@ -313,23 +330,38 @@ export function PolicyDetailDrawer({
         >
           <DrawerViewport>
             <DrawerTabPanel hidden={activeTab !== 'overview'}>
-              {/* Plain-language summary first */}
-              <div className={styles.previewBox}>
-                <span className={styles.previewLabel}>
-                  {governanceText(lang, 'policySummaryHeading')}
-                </span>
-                <span className={styles.previewText}>
-                  {highlights.length > 0
-                    ? highlights.join(' · ')
-                    : governanceText(lang, 'noRestrictionsConfigured')}
-                </span>
+              {/* Effective Rules Summary Card */}
+              <div className={styles.drawerHeroCard}>
+                <div className={styles.drawerHeroTitleRow}>
+                  <span className={styles.previewLabel}>
+                    {governanceText(lang, 'policySummaryHeading')}
+                  </span>
+                  <span className={styles.metaMonoChip}>#{policy.revision}</span>
+                </div>
+                {highlightItems.length > 0 ? (
+                  <div className={styles.summaryList}>
+                    {highlightItems.map((item, idx) => (
+                      <span
+                        key={idx}
+                        className={[styles.summaryChip, detailChipClass(item.tone)].join(' ')}
+                      >
+                        {item.text}
+                      </span>
+                    ))}
+                  </div>
+                ) : (
+                  <span className={styles.mutedText}>
+                    {governanceText(lang, 'noRestrictionsConfigured')}
+                  </span>
+                )}
               </div>
 
               {policy.rules.length > 0 ? (
                 <DrawerSectionCard title={governanceText(lang, 'sectionQuota')}>
-                  <div className={styles.entityList}>
+                  <div className={styles.specRuleList}>
                     {policy.rules.map((rule, idx) => (
-                      <div key={rule.id ?? idx} className={styles.entityRow}>
+                      <div key={rule.id ?? idx} className={styles.specRuleCard}>
+                        <span className={styles.specRuleIndex}>#{idx + 1}</span>
                         <div className={styles.entityRowMain}>
                           <span className={styles.entityRowTitle}>
                             {summarizeQuotaRule(rule, lang, policy.enforcement)}

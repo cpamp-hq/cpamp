@@ -10,6 +10,8 @@ import {
   useDrawerSubViewEscape,
 } from '@/components/common/WorkspaceDrawer';
 import {
+  IconCheck,
+  IconClock,
   IconExternalLink,
   IconInfo,
   IconShield,
@@ -35,11 +37,27 @@ import {
   summarizeEndpointAccess,
   summarizeIpAccess,
   summarizeModelAccess,
-  summarizePolicyHighlights,
+  summarizePolicyHighlightItems,
   summarizeScheduleAccess,
   summarizeTraffic,
+  type PolicyHighlightTone,
 } from './governanceModel';
 import styles from './governance.module.scss';
+
+function keyPanelChipClass(tone: PolicyHighlightTone): string {
+  switch (tone) {
+    case 'info':
+      return styles.summaryChipInfo;
+    case 'success':
+      return styles.summaryChipSuccess;
+    case 'warning':
+      return styles.summaryChipWarning;
+    case 'danger':
+      return styles.summaryChipDanger;
+    default:
+      return styles.summaryChipNeutral;
+  }
+}
 
 export interface KeyGovernancePanelProps {
   api: GovernanceApi;
@@ -381,7 +399,9 @@ export function KeyGovernancePanel({
       pool.quotaRules.forEach((rule, i) => {
         items.push({
           key: `${pool.poolId}-${rule.ruleId ?? i}`,
-          scopeLabel: governanceText(lang, 'poolQuotaTag', { name: pool.name }),
+          scopeLabel: governanceText(lang, 'poolQuotaTag', {
+            name: pool.name || pool.poolId,
+          }),
           poolDisabled,
           rule,
         });
@@ -532,7 +552,7 @@ export function KeyGovernancePanel({
             <div className={styles.ruleList}>
               {policies.map((pol) => {
                 const selected = selectedPolicyId === pol.id;
-                const summary = summarizePolicyHighlights(pol, lang).slice(0, 3).join(' · ');
+                const items = summarizePolicyHighlightItems(pol, lang).slice(0, 3);
                 return (
                   <button
                     key={pol.id}
@@ -547,11 +567,39 @@ export function KeyGovernancePanel({
                       .join(' ')}
                     data-testid={`bind-policy-option-${pol.id}`}
                   >
-                    <div className={styles.entityRowMain}>
-                      <span className={styles.entityRowTitle}>{pol.name}</span>
-                      <span className={styles.mutedText}>
-                        {summary || governanceText(lang, 'noRestrictionsConfigured')}
+                    <div className={styles.policyOptionLeading}>
+                      <span
+                        className={[
+                          styles.radioIndicator,
+                          selected ? styles.radioIndicatorSelected : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' ')}
+                        aria-hidden="true"
+                      >
+                        {selected ? <IconCheck size={11} /> : null}
                       </span>
+                      <div className={styles.entityRowMain}>
+                        <span className={styles.entityRowTitle}>{pol.name}</span>
+                        {items.length > 0 ? (
+                          <div className={styles.summaryList}>
+                            {items.map((item, idx) => (
+                              <span
+                                key={idx}
+                                className={[styles.summaryChip, keyPanelChipClass(item.tone)].join(
+                                  ' '
+                                )}
+                              >
+                                {item.text}
+                              </span>
+                            ))}
+                          </div>
+                        ) : (
+                          <span className={styles.mutedText}>
+                            {governanceText(lang, 'noRestrictionsConfigured')}
+                          </span>
+                        )}
+                      </div>
                     </div>
                     <DrawerStatusPill
                       tone={pol.state === 'active' ? 'success' : 'neutral'}
@@ -648,16 +696,54 @@ export function KeyGovernancePanel({
             </DrawerNotice>
           ) : null}
 
-          {/* 1. Answer First: Access Status & Quick Controls */}
-          <DrawerSectionCard
-            title={governanceText(lang, 'keyStatusHeading')}
-            titleBadge={
-              <DrawerStatusPill tone={heroTone} dot>
-                {heroStatusLabel}
-              </DrawerStatusPill>
-            }
+          {/* 1. Answer First: Semantic Tinted Hero Status Card & Quick Controls */}
+          <div
+            className={[
+              styles.statusHeroCard,
+              heroTone === 'success'
+                ? styles.statusHeroSuccess
+                : heroTone === 'warning'
+                  ? styles.statusHeroWarning
+                  : heroTone === 'danger'
+                    ? styles.statusHeroDanger
+                    : styles.statusHeroNeutral,
+            ].join(' ')}
           >
-            <p className={styles.panelDesc}>{heroDesc}</p>
+            <div className={styles.statusHeroTop}>
+              <span
+                className={[
+                  styles.entityIconTile,
+                  styles.entityIconTileLg,
+                  heroTone === 'success'
+                    ? styles.iconTileSuccess
+                    : heroTone === 'warning'
+                      ? styles.iconTileWarning
+                      : heroTone === 'danger'
+                        ? styles.iconTileDanger
+                        : styles.iconTileNeutral,
+                ].join(' ')}
+                aria-hidden="true"
+              >
+                {heroTone === 'success' ? (
+                  <IconCheck size={19} />
+                ) : heroTone === 'warning' ? (
+                  <IconClock size={19} />
+                ) : (
+                  <IconTriangleAlert size={19} />
+                )}
+              </span>
+              <div className={styles.statusHeroBody}>
+                <div className={styles.statusHeroTitleRow}>
+                  <span className={styles.statusHeroHeading}>
+                    {governanceText(lang, 'keyStatusHeading')}
+                  </span>
+                  <DrawerStatusPill tone={heroTone} dot>
+                    {heroStatusLabel}
+                  </DrawerStatusPill>
+                </div>
+                <p className={styles.panelDesc}>{heroDesc}</p>
+              </div>
+            </div>
 
             <div className={styles.keyHeroActions}>
               {canWrite && !isRevoked ? (
@@ -762,7 +848,7 @@ export function KeyGovernancePanel({
                 </div>
               </div>
             ) : null}
-          </DrawerSectionCard>
+          </div>
 
           {/* 2. Bound Access Policy */}
           <DrawerSectionCard
@@ -788,18 +874,32 @@ export function KeyGovernancePanel({
           >
             {effective.policy ? (
               <div className={styles.entityRow}>
-                <div className={styles.entityRowMain}>
-                  <div className={styles.entityRowTitle}>
-                    <span>{effective.policy.name}</span>
-                    <DrawerStatusPill
-                      tone={effective.policy.state === 'active' ? 'success' : 'neutral'}
-                      dot
-                    >
-                      {governanceText(
-                        lang,
-                        effective.policy.state === 'active' ? 'stateActive' : 'stateDisabled'
-                      )}
-                    </DrawerStatusPill>
+                <div className={styles.identityCell}>
+                  <span
+                    className={[
+                      styles.entityIconTile,
+                      styles.entityIconTileSm,
+                      effective.policy.state === 'active'
+                        ? styles.iconTileInfo
+                        : styles.iconTileNeutral,
+                    ].join(' ')}
+                    aria-hidden="true"
+                  >
+                    <IconShield size={14} />
+                  </span>
+                  <div className={styles.entityRowMain}>
+                    <div className={styles.entityRowTitle}>
+                      <span>{effective.policy.name}</span>
+                      <DrawerStatusPill
+                        tone={effective.policy.state === 'active' ? 'success' : 'neutral'}
+                        dot
+                      >
+                        {governanceText(
+                          lang,
+                          effective.policy.state === 'active' ? 'stateActive' : 'stateDisabled'
+                        )}
+                      </DrawerStatusPill>
+                    </div>
                   </div>
                 </div>
                 {canWrite && !isRevoked ? (
@@ -896,20 +996,34 @@ export function KeyGovernancePanel({
             {allQuotaEntries.length === 0 ? (
               <span className={styles.mutedText}>{governanceText(lang, 'keyQuotasEmpty')}</span>
             ) : (
-              <div className={styles.quotaProgressList}>
-                {allQuotaEntries.map(({ key, scopeLabel, poolDisabled, rule }) => {
+              (() => {
+                const policyQuotaEntries = allQuotaEntries.filter((e) => !e.scopeLabel);
+                const poolQuotaEntries = allQuotaEntries.filter((e) => Boolean(e.scopeLabel));
+                const showGroupLabels = policyQuotaEntries.length > 0 && poolQuotaEntries.length > 0;
+                const renderQuotaItem = ({
+                  key,
+                  scopeLabel,
+                  poolDisabled,
+                  rule,
+                }: (typeof allQuotaEntries)[number]) => {
                   const hasObservedUsage = typeof rule.used === 'number' && !poolDisabled;
                   const used = hasObservedUsage ? rule.used! : 0;
                   const pct =
                     hasObservedUsage && rule.limitValue > 0
                       ? Math.min(100, Math.round((used / rule.limitValue) * 100))
                       : 0;
-                  const fillClass =
-                    rule.thresholdReached || pct >= 100
-                      ? styles.progressFillDanger
-                      : pct >= 80
-                        ? styles.progressFillWarn
-                        : '';
+                  const isDanger = Boolean(rule.thresholdReached || pct >= 100);
+                  const isWarn = !isDanger && pct >= 80;
+                  const fillClass = isDanger
+                    ? styles.progressFillDanger
+                    : isWarn
+                      ? styles.progressFillWarn
+                      : '';
+                  const badgeClass = isDanger
+                    ? styles.pctBadgeDanger
+                    : isWarn
+                      ? styles.pctBadgeWarn
+                      : '';
                   const windowLabel = formatWindowShort(rule.window, lang);
                   const modelPart = rule.modelSelector ? ` · ${rule.modelSelector}` : '';
 
@@ -921,14 +1035,21 @@ export function KeyGovernancePanel({
                           {windowLabel}
                           {modelPart}
                         </span>
-                        <span className={styles.quotaProgressStat}>
-                          {hasObservedUsage
-                            ? governanceText(lang, 'quotaUsedOfLimit', {
-                                used: formatMetricValue(rule.metric, used, lang),
-                                limit: formatMetricValue(rule.metric, rule.limitValue, lang),
-                              })
-                            : formatMetricValue(rule.metric, rule.limitValue, lang)}
-                        </span>
+                        <div className={styles.quotaProgressRight}>
+                          <span className={styles.quotaProgressStat}>
+                            {hasObservedUsage
+                              ? governanceText(lang, 'quotaUsedOfLimit', {
+                                  used: formatMetricValue(rule.metric, used, lang),
+                                  limit: formatMetricValue(rule.metric, rule.limitValue, lang),
+                                })
+                              : formatMetricValue(rule.metric, rule.limitValue, lang)}
+                          </span>
+                          {hasObservedUsage ? (
+                            <span className={[styles.pctBadge, badgeClass].filter(Boolean).join(' ')}>
+                              {pct}%
+                            </span>
+                          ) : null}
+                        </div>
                       </div>
                       {hasObservedUsage ? (
                         <>
@@ -968,8 +1089,37 @@ export function KeyGovernancePanel({
                       )}
                     </div>
                   );
-                })}
-              </div>
+                };
+
+                return (
+                  <div className={styles.quotaGroupSection}>
+                    {policyQuotaEntries.length > 0 ? (
+                      <>
+                        {showGroupLabels ? (
+                          <span className={styles.quotaGroupLabel}>
+                            {governanceText(lang, 'policyQuotasGroup')}
+                          </span>
+                        ) : null}
+                        <div className={styles.quotaProgressList}>
+                          {policyQuotaEntries.map(renderQuotaItem)}
+                        </div>
+                      </>
+                    ) : null}
+                    {poolQuotaEntries.length > 0 ? (
+                      <>
+                        {showGroupLabels ? (
+                          <span className={styles.quotaGroupLabel}>
+                            {governanceText(lang, 'poolQuotasGroup')}
+                          </span>
+                        ) : null}
+                        <div className={styles.quotaProgressList}>
+                          {poolQuotaEntries.map(renderQuotaItem)}
+                        </div>
+                      </>
+                    ) : null}
+                  </div>
+                );
+              })()
             )}
           </DrawerSectionCard>
 

@@ -576,6 +576,7 @@ func (s *Service) ResumeArchive(ctx context.Context, runID string) (ArchiveStatu
 	}
 	manager.mu.Lock()
 	defer manager.mu.Unlock()
+	s.PreemptStorageDiagnosticsForMaintenance()
 	return manager.resumeLocked(ctx, runID, "")
 }
 
@@ -589,6 +590,7 @@ func (s *Service) ResumeArchiveAtStage(ctx context.Context, runID, expectedStage
 	}
 	manager.mu.Lock()
 	defer manager.mu.Unlock()
+	s.PreemptStorageDiagnosticsForMaintenance()
 	return manager.resumeLocked(ctx, runID, expectedStage)
 }
 
@@ -674,6 +676,7 @@ func (s *Service) VerifyArchive(ctx context.Context, runID string) (ArchiveStatu
 	}
 	manager.mu.Lock()
 	defer manager.mu.Unlock()
+	s.PreemptStorageDiagnosticsForMaintenance()
 	return manager.verifyLocked(ctx, runID)
 }
 
@@ -684,6 +687,7 @@ func (s *Service) DeleteArchive(ctx context.Context, runID string) (ArchiveStatu
 	}
 	manager.mu.Lock()
 	defer manager.mu.Unlock()
+	s.PreemptStorageDiagnosticsForMaintenance()
 	return manager.deleteLocked(ctx, runID)
 }
 

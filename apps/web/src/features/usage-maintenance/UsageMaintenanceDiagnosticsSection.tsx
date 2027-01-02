@@ -6,7 +6,12 @@ import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/SegmentedT
 import { SectionActionFooter } from '@/components/common/SectionActionFooter';
 import type { UsageMaintenanceStatus, UsageServiceStatus } from '@/services/api/usageService';
 import { formatDateTime, formatFileSize } from '@/utils/format';
-import { computeCoveragePercent } from './usageMaintenanceModel';
+import {
+  computeCoveragePercent,
+  formatKnownBytes,
+  resolveKnownNonNegativeNumber,
+} from './usageMaintenanceModel';
+import { StorageDiagnosticsPanel } from './components/StorageDiagnosticsPanel';
 import styles from './UsageMaintenancePage.module.scss';
 
 type CompactDeploymentType = 'docker-compose' | 'docker-run' | 'binary';
@@ -29,6 +34,8 @@ const BACKUP_FILES = [
 ] as const;
 
 type Props = {
+  managerBase: string;
+  managementKey?: string;
   maintenance: UsageMaintenanceStatus | null;
   serviceStatus: UsageServiceStatus | null;
   onOpenRun: (runId: string) => void;
@@ -36,6 +43,8 @@ type Props = {
 };
 
 export function UsageMaintenanceDiagnosticsSection({
+  managerBase,
+  managementKey,
   maintenance,
   serviceStatus,
   onOpenRun,
@@ -44,20 +53,31 @@ export function UsageMaintenanceDiagnosticsSection({
   const { t, i18n } = useTranslation();
   const [deploymentType, setDeploymentType] = useState<CompactDeploymentType>('docker-compose');
 
-  const formatTime = (value?: number) =>
+  const formatTime = (value?: number | null) =>
     value && value > 0 ? formatDateTime(new Date(value), i18n.language) : '—';
 
-  const storageTotalBytes =
-    maintenance?.storage?.total_bytes ?? serviceStatus?.database?.totalBytes ?? 0;
-  const storageDbBytes =
-    maintenance?.storage?.database_bytes ?? serviceStatus?.database?.databaseBytes ?? 0;
-  const storageWalBytes =
-    maintenance?.storage?.wal_bytes ?? serviceStatus?.database?.walBytes ?? 0;
-  const storageShmBytes =
-    maintenance?.storage?.shm_bytes ?? serviceStatus?.database?.shmBytes ?? 0;
-  const reclaimableBytes = maintenance?.storage?.reclaimable_bytes ?? 0;
+  const storageTotalBytes = resolveKnownNonNegativeNumber(
+    maintenance?.storage?.total_bytes,
+    serviceStatus?.database?.totalBytes
+  );
+  const storageDbBytes = resolveKnownNonNegativeNumber(
+    maintenance?.storage?.database_bytes,
+    serviceStatus?.database?.databaseBytes
+  );
+  const storageWalBytes = resolveKnownNonNegativeNumber(
+    maintenance?.storage?.wal_bytes,
+    serviceStatus?.database?.walBytes
+  );
+  const storageShmBytes = resolveKnownNonNegativeNumber(
+    maintenance?.storage?.shm_bytes,
+    serviceStatus?.database?.shmBytes
+  );
+  const reclaimableBytes = resolveKnownNonNegativeNumber(maintenance?.storage?.reclaimable_bytes);
   const reclaimPercent =
-    storageTotalBytes > 0 && reclaimableBytes > 0
+    storageTotalBytes !== null &&
+    storageTotalBytes > 0 &&
+    reclaimableBytes !== null &&
+    reclaimableBytes > 0
       ? Math.min(100, Math.round((reclaimableBytes / storageTotalBytes) * 100))
       : 0;
 
@@ -346,6 +366,12 @@ export function UsageMaintenanceDiagnosticsSection({
         </div>
       </section>
 
+      <StorageDiagnosticsPanel
+        managerBase={managerBase}
+        managementKey={managementKey}
+        formatTimestamp={formatTime}
+      />
+
       <section className={styles.panel} data-testid="usage-maintenance-compact-card">
         <div className={styles.panelHeader}>
           <div className={styles.panelHeaderCopy}>
@@ -371,19 +397,21 @@ export function UsageMaintenanceDiagnosticsSection({
         </div>
 
         <div className={styles.panelBody}>
-          {storageTotalBytes > 0 ? (
+          {storageTotalBytes !== null && storageTotalBytes > 0 ? (
             <div className={styles.storageBar} aria-hidden="true">
-              <div
-                className={styles.barDb}
-                style={{ width: `${Math.max(2, (storageDbBytes / storageTotalBytes) * 100)}%` }}
-              />
-              {storageWalBytes > 0 ? (
+              {storageDbBytes !== null && storageDbBytes > 0 ? (
+                <div
+                  className={styles.barDb}
+                  style={{ width: `${Math.max(2, (storageDbBytes / storageTotalBytes) * 100)}%` }}
+                />
+              ) : null}
+              {storageWalBytes !== null && storageWalBytes > 0 ? (
                 <div
                   className={styles.barWal}
                   style={{ width: `${Math.max(1, (storageWalBytes / storageTotalBytes) * 100)}%` }}
                 />
               ) : null}
-              {storageShmBytes > 0 ? (
+              {storageShmBytes !== null && storageShmBytes > 0 ? (
                 <div
                   className={styles.barShm}
                   style={{ width: `${Math.max(1, (storageShmBytes / storageTotalBytes) * 100)}%` }}
@@ -396,26 +424,29 @@ export function UsageMaintenanceDiagnosticsSection({
             <span className={styles.legendItem}>
               <span className={`${styles.legendSwatch} ${styles.swatchDb}`} aria-hidden="true" />
               <span>{t('usage_maintenance.database')}:</span>
-              <strong>{formatFileSize(storageDbBytes)}</strong>
+              <strong>{formatKnownBytes(storageDbBytes, formatFileSize)}</strong>
             </span>
             <span className={styles.legendItem}>
               <span className={`${styles.legendSwatch} ${styles.swatchWal}`} aria-hidden="true" />
               <span>WAL:</span>
-              <strong>{formatFileSize(storageWalBytes)}</strong>
+              <strong>{formatKnownBytes(storageWalBytes, formatFileSize)}</strong>
             </span>
             <span className={styles.legendItem}>
               <span className={`${styles.legendSwatch} ${styles.swatchShm}`} aria-hidden="true" />
               <span>SHM:</span>
-              <strong>{formatFileSize(storageShmBytes)}</strong>
+              <strong>{formatKnownBytes(storageShmBytes, formatFileSize)}</strong>
             </span>
             <span className={styles.legendItem}>
               <span className={`${styles.legendSwatch} ${styles.swatchFree}`} aria-hidden="true" />
               <span>{t('usage_maintenance.compact_reclaimable')}:</span>
-              <strong>{formatFileSize(reclaimableBytes)}</strong>
+              <strong>{formatKnownBytes(reclaimableBytes, formatFileSize)}</strong>
             </span>
           </div>
 
-          {reclaimableBytes > 50 * 1024 * 1024 && storageTotalBytes > 0 ? (
+          {reclaimableBytes !== null &&
+          reclaimableBytes > 50 * 1024 * 1024 &&
+          storageTotalBytes !== null &&
+          storageTotalBytes > 0 ? (
             <div className={`${styles.alertBanner} ${styles.alertInfo}`}>
               {t('usage_maintenance.reclaim_estimated_benefit', {
                 total: formatFileSize(storageTotalBytes),

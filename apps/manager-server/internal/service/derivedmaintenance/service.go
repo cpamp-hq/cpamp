@@ -70,6 +70,7 @@ type Options struct {
 	DBPath              string
 	Collector           Collector
 	ArchiveActive       func(context.Context) (bool, error)
+	OnStart             func()
 	StartupDelay        time.Duration
 	AwaitRecovery       bool
 	RequireStartupReady bool
@@ -85,6 +86,7 @@ type Service struct {
 	mu                sync.Mutex
 	startupReady      atomic.Bool
 	awaitRecovery     atomic.Bool
+	activeFlag        atomic.Bool
 	closing           bool
 	sequence          uint64
 	active            *operation
@@ -176,6 +178,15 @@ func (s *Service) schedule() {
 	}
 }
 
+// Active reports whether a derived maintenance operation is currently running
+// without acquiring s.mu (so callers never block while maintenance inspects the DB).
+func (s *Service) Active() bool {
+	if s == nil {
+		return false
+	}
+	return s.activeFlag.Load()
+}
+
 func (s *Service) Status(ctx context.Context) (Status, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -265,6 +276,10 @@ func (s *Service) start(ctx context.Context, mode string, acknowledge bool) (Sta
 	x.StartedAtMS, x.UpdatedAtMS, x.FinishedAtMS = now.UnixMilli(), now.UnixMilli(), 0
 	op := &operation{status: status, stop: stop, control: control}
 	s.active = op
+	s.activeFlag.Store(true)
+	if s.opts.OnStart != nil {
+		s.opts.OnStart()
+	}
 	s.wg.Add(1)
 	go s.run(op, lease, names, acknowledge)
 	return op.snapshot(), http.StatusAccepted, "", nil
@@ -445,6 +460,7 @@ func (s *Service) run(op *operation, lease middleware.WriteAuthorityLease, names
 		x.FinishedAtMS = time.Now().UnixMilli()
 		x.UpdatedAtMS = x.FinishedAtMS
 		s.previous, s.active = *x, nil
+		s.activeFlag.Store(false)
 		op.stop(nil)
 	}()
 

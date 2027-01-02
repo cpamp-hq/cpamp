@@ -1343,9 +1343,202 @@
   }
 }
 
+.storageDiagActions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.storageDiagEmptyWrap {
+  min-height: 112px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.storageDiagContent {
+  display: grid;
+  gap: 18px;
+}
+
+.storageDiagMetaRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  padding: 10px 12px;
+  border-radius: var(--app-radius-md);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+
+  strong {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+}
+
+.storageDiagWarningList {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 4px;
+  font-size: 12.5px;
+}
+
+.storageDiagKpiGrid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.storageDiagKpi {
+  display: grid;
+  gap: 4px;
+  padding: 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--app-radius-md);
+  background: var(--surface-subtle);
+}
+
+.storageDiagKpiLabel {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.storageDiagKpiValue {
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.storageDiagKpiSub {
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+  line-height: 1.4;
+}
+
+.storageDiagSubGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.storageDiagSubSection {
+  display: grid;
+  gap: 10px;
+  align-content: start;
+}
+
+.storageDiagSectionHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.storageDiagSectionTitle {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.storageDiagSectionNote {
+  margin: 2px 0 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.storageDiagInlineSub {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-tertiary);
+}
+
+.storageDiagSplitBlock {
+  display: grid;
+  gap: 8px;
+}
+
+.storageDiagTableWrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--app-radius-md);
+}
+
+.storageDiagNameCell {
+  max-width: 240px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.storageDiagSelectedRow {
+  background: var(--surface-subtle);
+}
+
+.storageDiagCategoryBtn {
+  appearance: none;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  text-align: left;
+
+  &:hover {
+    color: var(--primary-color);
+  }
+}
+
+.storageDiagSortBtn {
+  appearance: none;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+
+  &:hover {
+    color: var(--text-primary);
+  }
+}
+
+.storageDiagMoreRow {
+  display: flex;
+  justify-content: center;
+}
+
 @container usage-maintenance-page (max-width: 900px) {
   .transferGrid,
-  .comparisonGrid {
+  .comparisonGrid,
+  .storageDiagSubGrid {
+    grid-template-columns: 1fr;
+  }
+
+  .storageDiagKpiGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container usage-maintenance-page (max-width: 560px) {
+  .storageDiagKpiGrid {
     grid-template-columns: 1fr;
   }
 }

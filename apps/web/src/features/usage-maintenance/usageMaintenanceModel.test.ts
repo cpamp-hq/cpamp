@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { formatFileSize } from '@/utils/format';
 import type { UsageArchiveRunSummary } from '@/services/api/usageService';
 import type { UsageImportSession } from '@/services/api/usageService';
 import {
@@ -27,6 +28,9 @@ import {
   isActiveImportSessionStatus,
   isRecentCutoffWarning,
   isResumableImportSession,
+  formatKnownBytes,
+  resolveKnownNonNegativeNumber,
+  sortAndFilterStorageObjects,
   sumStatusCounts,
 } from './usageMaintenanceModel';
 
@@ -346,5 +350,68 @@ describe('usage maintenance model', () => {
     expect(
       actionRequiresMigrationReady(archiveRun({ status: 'failed', resume_status: 'deleting' }), 'resume')
     ).toBe(false);
+  });
+
+  it('distinguishes unknown null/undefined storage metrics from genuine zero', () => {
+    expect(resolveKnownNonNegativeNumber(undefined, null)).toBeNull();
+    expect(resolveKnownNonNegativeNumber(Number.NaN, -5)).toBeNull();
+    expect(resolveKnownNonNegativeNumber(0, 100)).toBe(0);
+    expect(resolveKnownNonNegativeNumber(undefined, 0)).toBe(0);
+    expect(formatKnownBytes(null, (v) => `${v} B`)).toBe('—');
+    expect(formatKnownBytes(undefined, (v) => `${v} B`)).toBe('—');
+    expect(formatKnownBytes(0, (v) => `${v} B`)).toBe('0 B');
+    expect(formatKnownBytes(4096, (v) => `${v} B`)).toBe('4096 B');
+    expect(formatKnownBytes(1024 ** 4, formatFileSize)).toBe('1.00 TB');
+    expect(formatKnownBytes(2 * 1024 ** 5, formatFileSize)).toBe('2.00 PB');
+  });
+
+  it('filters and sorts storage diagnostic objects deterministically', () => {
+    const items = [
+      {
+        name: 'usage_events',
+        kind: 'table',
+        owner_table: 'usage_events',
+        category: 'raw_usage_events',
+        data_role: 'raw',
+        page_count: 100,
+        total_bytes: 409600,
+        payload_bytes: 300000,
+        unused_bytes: 50000,
+      },
+      {
+        name: 'idx_usage_events_ts',
+        kind: 'index',
+        owner_table: 'usage_events',
+        category: 'raw_usage_events',
+        data_role: 'raw',
+        page_count: 25,
+        total_bytes: 102400,
+        payload_bytes: 80000,
+        unused_bytes: 10000,
+      },
+      {
+        name: 'fts_data',
+        kind: 'fts_shadow',
+        owner_table: 'usage_monitoring_event_search_v1',
+        category: 'fts_search',
+        data_role: 'derived',
+        page_count: 50,
+        total_bytes: 204800,
+        payload_bytes: 180000,
+        unused_bytes: 5000,
+      },
+    ];
+
+    expect(
+      sortAndFilterStorageObjects(items, 'all', null, 'total_bytes', 'desc').map((x) => x.name)
+    ).toEqual(['usage_events', 'fts_data', 'idx_usage_events_ts']);
+    expect(
+      sortAndFilterStorageObjects(items, 'index', null, 'name', 'asc').map((x) => x.name)
+    ).toEqual(['idx_usage_events_ts']);
+    expect(
+      sortAndFilterStorageObjects(items, 'all', 'fts_search', 'page_count', 'desc').map(
+        (x) => x.name
+      )
+    ).toEqual(['fts_data']);
   });
 });

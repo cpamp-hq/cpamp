@@ -347,6 +347,16 @@ func (s *Service) foldHistoryEvidenceTotals(ctx context.Context, totals map[stri
 }
 
 func (s *Service) buildAnalyticsFilter(ctx context.Context, filter store.AnalyticsFilter) (store.AnalyticsFilter, *LineageScopeAliases, error) {
+	normalizedMode, normalizedCodes, err := usageeventrepo.ValidateFailureStatusCodeFilter(
+		filter.FailureStatusCodeMode,
+		filter.FailureStatusCodes,
+	)
+	if err != nil {
+		return store.AnalyticsFilter{}, nil, err
+	}
+	filter.FailureStatusCodeMode = normalizedMode
+	filter.FailureStatusCodes = normalizedCodes
+
 	if len(filter.AuthFiles) == 0 || len(filter.AuthIndices) == 0 {
 		return filter, nil, nil
 	}

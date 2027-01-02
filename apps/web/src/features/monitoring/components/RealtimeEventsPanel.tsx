@@ -58,6 +58,7 @@ type RealtimeEventsPanelProps = {
   eventsRetentionLimited: boolean;
   eventsTotalCount: number;
   eventsLoadedCount: number;
+  eventsPaginationDegradedForLocalFilter?: boolean;
   overallLoading: boolean;
   hasPrices: boolean;
   pricingUnavailable?: boolean;
@@ -1333,6 +1334,7 @@ export function RealtimeEventsPanel({
   eventsRetentionLimited,
   eventsTotalCount,
   eventsLoadedCount,
+  eventsPaginationDegradedForLocalFilter = false,
   overallLoading,
   hasPrices,
   pricingUnavailable = false,
@@ -1664,17 +1666,23 @@ export function RealtimeEventsPanel({
         onPageChange={onPageChange}
         onPageSizeChange={onPageSizeChange}
         infoSuffix={
-          eventsRetentionLimited
-            ? t('monitoring.events_retention_limited', {
-                loaded: eventsLoadedCount,
-                total: eventsTotalCount,
+          eventsPaginationDegradedForLocalFilter
+            ? t('monitoring.events_loaded_unfiltered_scan_summary', {
+                matched: rows.length,
+                scanned: eventsLoadedCount,
+                defaultValue: 'Matched {{matched}} locally from {{scanned}} scanned server rows',
               })
-            : eventsHasMore
-              ? t('monitoring.events_loaded_summary', {
+            : eventsRetentionLimited
+              ? t('monitoring.events_retention_limited', {
                   loaded: eventsLoadedCount,
                   total: eventsTotalCount,
                 })
-              : undefined
+              : eventsHasMore
+                ? t('monitoring.events_loaded_summary', {
+                    loaded: eventsLoadedCount,
+                    total: eventsTotalCount,
+                  })
+                : undefined
         }
         extraActions={
           eventsHasMore ? (
@@ -1684,7 +1692,13 @@ export function RealtimeEventsPanel({
               onClick={onLoadMoreEvents}
               disabled={eventsLoadingMore || overallLoading}
             >
-              {eventsLoadingMore ? t('common.loading') : t('monitoring.load_more_events')}
+              {eventsLoadingMore
+                ? t('common.loading')
+                : eventsPaginationDegradedForLocalFilter
+                  ? t('monitoring.load_more_unfiltered_events', {
+                      defaultValue: 'Scan more server rows',
+                    })
+                  : t('monitoring.load_more_events')}
             </Button>
           ) : undefined
         }

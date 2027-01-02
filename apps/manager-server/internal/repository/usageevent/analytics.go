@@ -60,10 +60,56 @@ type AnalyticsFilter struct {
 	HeaderErrorCodes []string
 	HeaderQuotaPlans []string
 	HeaderTraceIDs   []string
-	ClientCategories []string
-	FailCodes        []string
+	ClientCategories      []string
+	FailCodes             []string
+	FailureStatusCodes    []int
+	FailureStatusCodeMode string
 	// AggregateRowLimit caps the rows returned by cube and telemetry bucket queries; zero is unlimited.
 	AggregateRowLimit int
+}
+
+const (
+	FailureStatusCodeModeExclude = "exclude"
+	FailureStatusCodeModeInclude = "include"
+	MinFailureStatusCode         = 100
+	MaxFailureStatusCode         = 599
+	MaxFailureStatusCodes        = 64
+)
+
+// ValidateFailureStatusCodeFilter validates and normalizes the HTTP failure
+// status code filter contract: codes must be integers in [100, 599] with at
+// most 64 items, and mode must be "exclude", "include", or empty (defaulting
+// to "exclude" when codes are non-empty).
+func ValidateFailureStatusCodeFilter(mode string, codes []int) (string, []int, error) {
+	normalizedMode := strings.ToLower(strings.TrimSpace(mode))
+	switch normalizedMode {
+	case "", FailureStatusCodeModeExclude, FailureStatusCodeModeInclude:
+	default:
+		return "", nil, fmt.Errorf("filters.failure_status_code_mode must be %s or %s", FailureStatusCodeModeExclude, FailureStatusCodeModeInclude)
+	}
+	if len(codes) > MaxFailureStatusCodes {
+		return "", nil, fmt.Errorf("filters.failure_status_codes exceeds maximum length of %d", MaxFailureStatusCodes)
+	}
+	if len(codes) == 0 {
+		return "", nil, nil
+	}
+	seen := make(map[int]struct{}, len(codes))
+	normalizedCodes := make([]int, 0, len(codes))
+	for _, code := range codes {
+		if code < MinFailureStatusCode || code > MaxFailureStatusCode {
+			return "", nil, fmt.Errorf("filters.failure_status_codes values must be integers between %d and %d", MinFailureStatusCode, MaxFailureStatusCode)
+		}
+		if _, exists := seen[code]; exists {
+			continue
+		}
+		seen[code] = struct{}{}
+		normalizedCodes = append(normalizedCodes, code)
+	}
+	slices.Sort(normalizedCodes)
+	if normalizedMode == "" {
+		normalizedMode = FailureStatusCodeModeExclude
+	}
+	return normalizedMode, normalizedCodes, nil
 }
 
 var analyticsSearchTextColumns = usageprojection.SearchColumns
@@ -3570,6 +3616,7 @@ func analyticsWhere(filter AnalyticsFilter) (string, []any) {
 	if filter.FailedOnly {
 		conditions = append(conditions, "failed = 1")
 	}
+	appendFailureStatusCodeCondition(filter.FailureStatusCodeMode, filter.FailureStatusCodes, &conditions, &args)
 	if filter.MinLatencyMS > 0 {
 		conditions = append(conditions, "latency_ms >= ?")
 		args = append(args, filter.MinLatencyMS)
@@ -3620,6 +3667,35 @@ func addAccountCondition(values []string, conditions *[]string, args *[]any) {
 	for range accountConditions {
 		*args = append(*args, encoded)
 	}
+}
+
+func appendFailureStatusCodeCondition(mode string, codes []int, conditions *[]string, args *[]any) {
+	if len(codes) == 0 {
+		return
+	}
+	normalizedMode, normalizedCodes, err := ValidateFailureStatusCodeFilter(mode, codes)
+	if err != nil {
+		// Fail closed if an unvalidated filter reaches the repository layer directly.
+		*conditions = append(*conditions, "1 = 0")
+		return
+	}
+	if len(normalizedCodes) == 0 {
+		return
+	}
+	encoded := encodeJSONIntFilterValues(normalizedCodes)
+	switch normalizedMode {
+	case FailureStatusCodeModeInclude:
+		*conditions = append(*conditions, "(failed = 1 and fail_status_code is not null and fail_status_code in (select value from json_each(?)))")
+		*args = append(*args, encoded)
+	default:
+		*conditions = append(*conditions, "(failed = 0 or fail_status_code is null or fail_status_code not in (select value from json_each(?)))")
+		*args = append(*args, encoded)
+	}
+}
+
+func encodeJSONIntFilterValues(values []int) string {
+	encoded, _ := json.Marshal(values)
+	return string(encoded)
 }
 
 func encodeJSONFilterValues(values []string) string {

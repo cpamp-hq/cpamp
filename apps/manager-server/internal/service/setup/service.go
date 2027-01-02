@@ -33,17 +33,22 @@ type Result struct {
 	Upstream string `json:"upstream"`
 }
 
+type InfoCapabilities struct {
+	MonitoringFailureStatusCodeFilter bool `json:"monitoringFailureStatusCodeFilter,omitempty"`
+}
+
 type InfoResult struct {
-	Service            string `json:"service"`
-	Mode               string `json:"mode"`
-	StartedAt          int64  `json:"startedAt"`
-	Configured         bool   `json:"configured"`
-	AdminReady         bool   `json:"adminReady"`
-	ProjectInitialized bool   `json:"projectInitialized"`
-	SetupRequired      bool   `json:"setupRequired"`
-	MigrationStatus    string `json:"migrationStatus,omitempty"`
-	DataKeyReady       bool   `json:"dataKeyReady"`
-	HasHistoricalData  bool   `json:"hasHistoricalData"`
+	Service            string            `json:"service"`
+	Mode               string            `json:"mode"`
+	StartedAt          int64             `json:"startedAt"`
+	Configured         bool              `json:"configured"`
+	AdminReady         bool              `json:"adminReady"`
+	ProjectInitialized bool              `json:"projectInitialized"`
+	SetupRequired      bool              `json:"setupRequired"`
+	MigrationStatus    string            `json:"migrationStatus,omitempty"`
+	DataKeyReady       bool              `json:"dataKeyReady"`
+	HasHistoricalData  bool              `json:"hasHistoricalData"`
+	Capabilities       *InfoCapabilities `json:"capabilities,omitempty"`
 }
 
 type Service struct {
@@ -94,6 +99,9 @@ func (s *Service) Info(ctx context.Context) (InfoResult, error) {
 		MigrationStatus:    bootstrapState.Status,
 		DataKeyReady:       bootstrapState.DataKeyReady,
 		HasHistoricalData:  bootstrapState.HasHistoricalData,
+		Capabilities: &InfoCapabilities{
+			MonitoringFailureStatusCodeFilter: true,
+		},
 	}, nil
 }
 

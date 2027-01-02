@@ -22,6 +22,7 @@ func SupportsStatsFilter(filter AnalyticsFilter) bool {
 		len(filter.HeaderTraceIDs) == 0 &&
 		len(filter.ClientCategories) == 0 &&
 		len(filter.FailCodes) == 0 &&
+		len(filter.FailureStatusCodes) == 0 &&
 		filter.MinLatencyMS == 0 &&
 		strings.TrimSpace(filter.CacheStatus) == ""
 }
@@ -30,7 +31,12 @@ func SupportsStatsFilter(filter AnalyticsFilter) bool {
 // the legacy per-column LIKE predicates. User-supplied LIKE wildcards can span
 // the projection's field separator, so those uncommon searches must retain the
 // raw usage_events path instead of returning a false cross-field match.
+// Event projections do not persist fail_status_code, so HTTP failure status
+// code filters must evaluate directly against raw usage_events.
 func SupportsEventProjectionFilter(filter AnalyticsFilter) bool {
+	if len(filter.FailureStatusCodes) > 0 {
+		return false
+	}
 	query := strings.TrimSpace(filter.SearchQuery)
 	return !strings.ContainsAny(query, "%_\x1f")
 }
@@ -85,6 +91,7 @@ func SupportsSelectorFilter(filter AnalyticsFilter) bool {
 		len(filter.HeaderTraceIDs) == 0 &&
 		len(filter.ClientCategories) == 0 &&
 		len(filter.FailCodes) == 0 &&
+		len(filter.FailureStatusCodes) == 0 &&
 		filter.IncludeFailed &&
 		!filter.FailedOnly &&
 		filter.MinLatencyMS == 0 &&

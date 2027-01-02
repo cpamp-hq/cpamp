@@ -91,6 +91,10 @@ export interface UsageServiceApiError extends Error {
   proxyRedirect?: boolean;
 }
 
+export interface UsageServiceInfoCapabilities {
+  monitoringFailureStatusCodeFilter?: boolean;
+}
+
 export interface UsageServiceInfo {
   service?: string;
   mode?: string;
@@ -102,6 +106,7 @@ export interface UsageServiceInfo {
   migrationStatus?: string;
   dataKeyReady?: boolean;
   hasHistoricalData?: boolean;
+  capabilities?: UsageServiceInfoCapabilities;
 }
 
 export interface UsageServiceCollectorStatus {
@@ -1055,6 +1060,8 @@ export interface MonitoringAnalyticsFilters {
   request_types?: string[];
   client_category?: string;
   fail_code?: string;
+  failure_status_codes?: number[];
+  failure_status_code_mode?: 'exclude' | 'include';
   header_error_kinds?: string[];
   header_error_codes?: string[];
   header_quota_plans?: string[];
@@ -2156,12 +2163,17 @@ export interface MonitoringLineageScopeAliases {
   revision?: string;
 }
 
+export interface MonitoringAnalyticsFilterCapabilities {
+  failure_status_codes?: boolean;
+}
+
 export interface MonitoringAnalyticsResponse {
   generated_at_ms: number;
   granularity: 'hour' | 'day' | string;
   first_stored_ms?: number | null;
   coverage?: MonitoringAnalyticsCoverage;
   lineage_scope_aliases?: MonitoringLineageScopeAliases;
+  filter_capabilities?: MonitoringAnalyticsFilterCapabilities;
   summary?: MonitoringAnalyticsSummary;
   summary_comparison?: MonitoringAnalyticsSummaryComparison;
   timeline?: MonitoringAnalyticsTimelinePoint[];

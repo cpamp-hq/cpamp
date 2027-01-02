@@ -515,7 +515,7 @@ func (s *Service) loadCubeWindow(
 		FirstStoredMS:        firstStoredMS,
 	}
 
-	coverage := buildCubeCoverage(rawCoverage, source, cubeCoverage, encoded.pricing, partialEdgeAggregated)
+	coverage := buildCubeCoverage(rawCoverage, source, cubeCoverage, encoded.pricing, partialEdgeAggregated, len(filter.FailureStatusCodes) > 0)
 
 	return cubeWindowResult{
 		source:         source,
@@ -1145,10 +1145,14 @@ func buildCubeCoverage(
 	cubeCoverage usagecube.Coverage,
 	pricingInfo AnalyticsCubePricing,
 	partialEdgeAggregated bool,
+	hasFailureStatusCodeFilter bool,
 ) AnalyticsCoverage {
-	limitations := make([]string, 0, 4)
+	limitations := make([]string, 0, 5)
 	if rawCoverage.RawDeletedEventCount > 0 {
 		limitations = append(limitations, "raw_events_pruned_by_retention")
+		if hasFailureStatusCodeFilter {
+			limitations = append(limitations, "failure_status_code_filter_requires_raw_events")
+		}
 		if partialEdgeAggregated && source == cubeSourceCube {
 			limitations = append(limitations, "partial_hour_edge_aggregated")
 		}
@@ -1224,6 +1228,7 @@ func hasCubeEventOnlyFilters(filter store.AnalyticsFilter) bool {
 		strings.TrimSpace(filter.CacheStatus) != "" ||
 		hasNonEmptyString(filter.ClientCategories) ||
 		hasNonEmptyString(filter.FailCodes) ||
+		len(filter.FailureStatusCodes) > 0 ||
 		hasNonEmptyString(filter.Accounts) ||
 		hasNonEmptyString(filter.CredentialIDs) ||
 		hasNonEmptyString(filter.AuthIndices) ||

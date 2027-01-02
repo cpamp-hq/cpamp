@@ -461,6 +461,9 @@ func validateRequest(req monitoringsvc.Request) error {
 	if err := validateAnalyticsWindow(req.FromMS, req.ToMS); err != nil {
 		return err
 	}
+	if _, _, err := monitoringsvc.ValidateFailureStatusCodeFilter(req.Filters); err != nil {
+		return err
+	}
 	if req.Include.EventsPage != nil && req.Include.EventsPage.Limit > 50000 {
 		return errors.New("events_page.limit must be less than or equal to 50000")
 	}
@@ -503,6 +506,9 @@ func validateAnalyticsFilters(filters monitoringsvc.Filters) error {
 		if len(check.values) > maxAnalyticsFilterSliceLen {
 			return errors.New("filters." + check.name + " exceeds maximum length of 256")
 		}
+	}
+	if _, _, err := monitoringsvc.ValidateFailureStatusCodeFilter(filters); err != nil {
+		return err
 	}
 	return nil
 }

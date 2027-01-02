@@ -1151,3 +1151,169 @@ func TestHandleMonitoringAnalyticsAndClientsSanitizeUserAgentOutputs(t *testing.
 		t.Fatalf("other row = %+v, want 15 calls and [RealClient/2.0]", other)
 	}
 }
+
+func TestHandleMonitoringAnalyticsFailureStatusCodeValidationAndCapabilities(t *testing.T) {
+	ctx := context.Background()
+	sqlDB, err := sqliterepo.Open(filepath.Join(t.TempDir(), "usage-fsc.sqlite"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	db := store.New(sqlDB)
+	t.Cleanup(func() { _ = db.Close() })
+
+	const adminKey = "cpamp_test_fsc_key"
+	credential, err := security.NewAdminCredential(adminKey, "test")
+	if err != nil {
+		t.Fatalf("create admin credential: %v", err)
+	}
+	if err := db.SaveAdminCredential(ctx, credential); err != nil {
+		t.Fatalf("save admin credential: %v", err)
+	}
+	handler := &Handler{
+		App: &app.Context{
+			Store:             db,
+			AdminAuthService:  adminauthsvc.New(config.Config{}, db),
+			MonitoringService: monitoringsvc.New(db, true),
+		},
+	}
+	hourStart := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC).UnixMilli()
+	hourEnd := hourStart + time.Hour.Milliseconds()
+
+	okHash := sha256.Sum256([]byte("handler-fsc-ok"))
+	failHash := sha256.Sum256([]byte("handler-fsc-429"))
+	evOK := usage.Event{
+		EventHash:   hex.EncodeToString(okHash[:]),
+		TimestampMS: hourStart + 1000,
+		Timestamp:   time.UnixMilli(hourStart + 1000).UTC().Format(time.RFC3339Nano),
+		Model:       "gpt-4o",
+		Source:      "s1",
+		AuthIndex:   "a1",
+		InputTokens: 10,
+		TotalTokens: 10,
+		Failed:      false,
+	}
+	ev429 := usage.Event{
+		EventHash:      hex.EncodeToString(failHash[:]),
+		TimestampMS:    hourStart + 2000,
+		Timestamp:      time.UnixMilli(hourStart + 2000).UTC().Format(time.RFC3339Nano),
+		Model:          "gpt-4o",
+		Source:         "s1",
+		AuthIndex:      "a1",
+		InputTokens:    10,
+		TotalTokens:    10,
+		Failed:         true,
+		FailStatusCode: 429,
+		FailSummary:    "rate limited",
+		FailBody:       "SECRET_RAW_FAILURE_BODY_SHOULD_NEVER_LEAK",
+	}
+	if _, err := db.UsageEvents.InsertBatch(ctx, []usage.Event{evOK, ev429}); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	post := func(path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer "+adminKey)
+		rec := httptest.NewRecorder()
+		handler.Handle(rec, req)
+		return rec
+	}
+
+	// Legacy compatibility: >256 api_key_hashes without invalid HTTP status filter must still be accepted on /monitoring/analytics.
+	manyKeyParts := make([]string, 257)
+	for i := range manyKeyParts {
+		manyKeyParts[i] = fmt.Sprintf(`"keyhash-%03d"`, i)
+	}
+	legacyManyRec := post("/v0/management/monitoring/analytics", fmt.Sprintf(
+		`{"from_ms":%d,"to_ms":%d,"filters":{"api_key_hashes":[%s]},"include":{"summary":true}}`,
+		hourStart, hourEnd, strings.Join(manyKeyParts, ","),
+	))
+	if legacyManyRec.Code != http.StatusOK {
+		t.Fatalf("legacy 257 api_key_hashes status = %d body = %s", legacyManyRec.Code, legacyManyRec.Body.String())
+	}
+
+	// Valid exclude [429] returns 200, advertises capability, and excludes 429.
+	okRec := post("/v0/management/monitoring/analytics", fmt.Sprintf(
+		`{"from_ms":%d,"to_ms":%d,"filters":{"failure_status_codes":[429],"failure_status_code_mode":"exclude"},"include":{"summary":true,"events_page":{"limit":10}}}`,
+		hourStart, hourEnd,
+	))
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("valid exclude 429 status = %d body = %s", okRec.Code, okRec.Body.String())
+	}
+	var payload monitoringsvc.Response
+	if err := json.Unmarshal(okRec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if payload.FilterCapabilities == nil || !payload.FilterCapabilities.FailureStatusCodes {
+		t.Fatalf("filter_capabilities = %#v, want failure_status_codes=true", payload.FilterCapabilities)
+	}
+	if payload.Summary == nil || payload.Summary.TotalCalls != 1 || payload.Summary.FailureCalls != 0 {
+		t.Fatalf("summary = %#v, want 1/1/0", payload.Summary)
+	}
+
+	// Sanitization check: when the 429 failed row carrying secret fail_body IS INCLUDED in events + recent_failures, fail_body must NEVER leak.
+	inclRec := post("/v0/management/monitoring/analytics", fmt.Sprintf(
+		`{"from_ms":%d,"to_ms":%d,"filters":{"failure_status_codes":[429],"failure_status_code_mode":"include"},"include":{"summary":true,"recent_failures":10,"events_page":{"limit":10}}}`,
+		hourStart, hourEnd,
+	))
+	if inclRec.Code != http.StatusOK {
+		t.Fatalf("valid include 429 status = %d body = %s", inclRec.Code, inclRec.Body.String())
+	}
+	if strings.Contains(inclRec.Body.String(), "SECRET_RAW_FAILURE_BODY_SHOULD_NEVER_LEAK") {
+		t.Fatalf("response leaked raw fail_body on included 429 event")
+	}
+	var inclPayload monitoringsvc.Response
+	if err := json.Unmarshal(inclRec.Body.Bytes(), &inclPayload); err != nil {
+		t.Fatalf("unmarshal include response: %v", err)
+	}
+	if inclPayload.Events == nil || len(inclPayload.Events.Items) != 1 || inclPayload.Events.Items[0].FailStatusCode == nil || *inclPayload.Events.Items[0].FailStatusCode != 429 {
+		t.Fatalf("expected 1 included 429 event for sanitization test, got %#v", inclPayload.Events)
+	}
+
+	// Invalid status codes, wrong types, unknown mode, and >64 items must all return 400 Bad Request.
+	tooManyParts := make([]string, 65)
+	for i := range tooManyParts {
+		tooManyParts[i] = fmt.Sprintf("%d", 400+i)
+	}
+	badBodies := []struct {
+		name string
+		path string
+		body string
+	}{
+		{
+			name: "code_below_100",
+			path: "/v0/management/monitoring/analytics",
+			body: fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"filters":{"failure_status_codes":[99],"failure_status_code_mode":"exclude"},"include":{"summary":true}}`, hourStart, hourEnd),
+		},
+		{
+			name: "code_above_599",
+			path: "/v0/management/monitoring/analytics",
+			body: fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"filters":{"failure_status_codes":[600],"failure_status_code_mode":"exclude"},"include":{"summary":true}}`, hourStart, hourEnd),
+		},
+		{
+			name: "string_code_type",
+			path: "/v0/management/monitoring/analytics",
+			body: fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"filters":{"failure_status_codes":["429"],"failure_status_code_mode":"exclude"},"include":{"summary":true}}`, hourStart, hourEnd),
+		},
+		{
+			name: "unknown_mode",
+			path: "/v0/management/monitoring/analytics",
+			body: fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"filters":{"failure_status_codes":[429],"failure_status_code_mode":"unknown"},"include":{"summary":true}}`, hourStart, hourEnd),
+		},
+		{
+			name: "exceeds_max_64",
+			path: "/v0/management/monitoring/analytics",
+			body: fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"filters":{"failure_status_codes":[%s],"failure_status_code_mode":"exclude"},"include":{"summary":true}}`, hourStart, hourEnd, strings.Join(tooManyParts, ",")),
+		},
+		{
+			name: "cube_invalid_mode",
+			path: "/v0/management/monitoring/analytics/cube",
+			body: fmt.Sprintf(`{"from_ms":%d,"to_ms":%d,"filters":{"failure_status_codes":[429],"failure_status_code_mode":"invalid"}}`, hourStart, hourEnd),
+		},
+	}
+	for _, tc := range badBodies {
+		rec := post(tc.path, tc.body)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: status = %d, want 400; body=%s", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+}

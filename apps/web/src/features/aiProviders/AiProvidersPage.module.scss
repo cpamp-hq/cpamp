@@ -1,6 +1,22 @@
 @use '../../styles/variables' as *;
 @use '../../styles/mixins' as *;
 
+.container > :global(.error-box) {
+  position: fixed;
+  right: var(--app-gap);
+  bottom: calc(var(--app-gap) + var(--page-floating-dock-height, 0px) + env(safe-area-inset-bottom));
+  z-index: 1550;
+  box-sizing: border-box;
+  width: min(560px, calc(100vw - 2 * var(--app-gap)));
+  margin: 0;
+  background:
+    linear-gradient(var(--data-badge-danger-bg), var(--data-badge-danger-bg)),
+    var(--app-surface-strong);
+  backdrop-filter: var(--glass-backdrop-filter);
+  /* floating layer: elevation allowed */
+  box-shadow: var(--floating-shadow-lg);
+}
+
 .container {
   width: 100%;
   display: flex;

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/processlock"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/maintenancebundle"
 )
@@ -19,8 +20,8 @@ func TestDiskCheckSinglePoolStagePeakWithoutAndWithWAL(t *testing.T) {
 	// Realistic 8.94 GB source (Linux.do #51 scenario).
 	const sourceBytes int64 = 8_940_000_000
 	margin := walHeadroomBytes(sourceBytes) // ceil(8.94 GB * 0.2) = 1_788_000_000
-	wantNoWAL := 2*sourceBytes + margin   // 19_668_000_000 (~19.67 GB)
-	wantWithWAL := 3*sourceBytes + margin // 28_608_000_000 (~28.61 GB)
+	wantNoWAL := 2*sourceBytes + margin     // 19_668_000_000 (~19.67 GB)
+	wantWithWAL := 3*sourceBytes + margin   // 28_608_000_000 (~28.61 GB)
 	targetDir := canonicalTempDir(t)
 	bundleDir := filepath.Join(canonicalTempDir(t), "bundle")
 	scratchDir := canonicalTempDir(t)
@@ -481,5 +482,252 @@ func TestBackupAlreadyExistsForSourceRejectsOversizedAndNonRegularManifest(t *te
 		if backupAlreadyExistsForSource(dir, srcRoot) {
 			t.Fatal("expected directory manifest.json to be rejected")
 		}
+	})
+}
+
+func TestDiskCheckDeferredModeBudgetsAndThinBackupReuse(t *testing.T) {
+	oldFSProbe := platformFSProbe
+	t.Cleanup(func() { platformFSProbe = oldFSProbe })
+
+	const sourceBytes int64 = 8_940_000_000
+	margin := walHeadroomBytes(sourceBytes)
+	dbWithMargin := addClampInt64(sourceBytes, margin)
+	targetDir := canonicalTempDir(t)
+	bundleDir := filepath.Join(canonicalTempDir(t), "thin-bundle")
+	scratchDir := canonicalTempDir(t)
+
+	t.Run("3-way pools: WAL-free scratch=0, bundle=16MiB, target=dbWithMargin", func(t *testing.T) {
+		platformFSProbe = func(dir string) (fsInfo, error) {
+			cleaned := canonicalPath(dir)
+			switch {
+			case within(targetDir, cleaned):
+				return fsInfo{devID: 1, hasDevID: true, available: dbWithMargin, total: 64 << 30}, nil
+			case within(scratchDir, cleaned):
+				return fsInfo{devID: 3, hasDevID: true, available: 0, total: 20 << 30}, nil
+			default:
+				return fsInfo{devID: 2, hasDevID: true, available: minThinBackupHeadroomBytes, total: 20 << 30}, nil
+			}
+		}
+		chk, blocked := diskCheck(sourceBytes, "", targetDir, bundleDir, Options{
+			ScratchDir:  scratchDir,
+			HistoryMode: model.UpgradeHistoryModeDeferred,
+		}, nil, false)
+		if blocked || chk.Status != StatusPass {
+			t.Fatalf("deferred 3-way exact pass = %+v blocked=%t", chk, blocked)
+		}
+		if !strings.Contains(chk.Detail, "scratchRequiredBytes=0") {
+			t.Fatalf("deferred WAL-free detail = %s, want scratchRequiredBytes=0", chk.Detail)
+		}
+
+		// Dropping target pool by 1 byte below dbWithMargin MUST fail closed so backfill cannot hit ENOSPC.
+		platformFSProbe = func(dir string) (fsInfo, error) {
+			cleaned := canonicalPath(dir)
+			switch {
+			case within(targetDir, cleaned):
+				return fsInfo{devID: 1, hasDevID: true, available: dbWithMargin - 1, total: 64 << 30}, nil
+			case within(scratchDir, cleaned):
+				return fsInfo{devID: 3, hasDevID: true, available: 10 << 30, total: 20 << 30}, nil
+			default:
+				return fsInfo{devID: 2, hasDevID: true, available: 10 << 30, total: 20 << 30}, nil
+			}
+		}
+		chk, blocked = diskCheck(sourceBytes, "", targetDir, bundleDir, Options{
+			ScratchDir:  scratchDir,
+			HistoryMode: model.UpgradeHistoryModeDeferred,
+		}, nil, false)
+		if !blocked || chk.Code != CodeDiskInsufficient {
+			t.Fatalf("deferred target below dbWithMargin = %+v blocked=%t, want %s", chk, blocked, CodeDiskInsufficient)
+		}
+
+		// Dropping bundle pool by 1 byte below 16 MiB fails closed.
+		platformFSProbe = func(dir string) (fsInfo, error) {
+			cleaned := canonicalPath(dir)
+			switch {
+			case within(targetDir, cleaned):
+				return fsInfo{devID: 1, hasDevID: true, available: dbWithMargin, total: 64 << 30}, nil
+			case within(scratchDir, cleaned):
+				return fsInfo{devID: 3, hasDevID: true, available: 10 << 30, total: 20 << 30}, nil
+			default:
+				return fsInfo{devID: 2, hasDevID: true, available: minThinBackupHeadroomBytes - 1, total: 20 << 30}, nil
+			}
+		}
+		chk, blocked = diskCheck(sourceBytes, "", targetDir, bundleDir, Options{
+			ScratchDir:  scratchDir,
+			HistoryMode: model.UpgradeHistoryModeDeferred,
+		}, nil, false)
+		if !blocked || chk.Code != CodeDiskInsufficient {
+			t.Fatalf("deferred bundle below 16 MiB = %+v blocked=%t, want %s", chk, blocked, CodeDiskInsufficient)
+		}
+	})
+
+	t.Run("large archives reserve archiveBytes plus headroom", func(t *testing.T) {
+		fixture := newLegacyVolume(t)
+		const bigArchiveBytes int64 = 32 * 1024 * 1024
+		bigArchivePath := filepath.Join(fixture.root, archivesDirName, "2026-03", "big-segment.jsonl.gz")
+		if err := os.WriteFile(bigArchivePath, make([]byte, bigArchiveBytes), 0o600); err != nil {
+			t.Fatalf("write big archive: %v", err)
+		}
+		totalArchives, err := thinBackupArchiveBytes(fixture.root)
+		if err != nil {
+			t.Fatalf("thinBackupArchiveBytes: %v", err)
+		}
+		if totalArchives < bigArchiveBytes {
+			t.Fatalf("thinBackupArchiveBytes = %d, want >= %d", totalArchives, bigArchiveBytes)
+		}
+		wantBundleBudget := addClampInt64(totalArchives, minThinBackupHeadroomBytes)
+		platformFSProbe = func(dir string) (fsInfo, error) {
+			cleaned := canonicalPath(dir)
+			switch {
+			case within(targetDir, cleaned):
+				return fsInfo{devID: 1, hasDevID: true, available: dbWithMargin, total: 64 << 30}, nil
+			case within(scratchDir, cleaned):
+				return fsInfo{devID: 3, hasDevID: true, available: 0, total: 20 << 30}, nil
+			default:
+				return fsInfo{devID: 2, hasDevID: true, available: wantBundleBudget - 1, total: 20 << 30}, nil
+			}
+		}
+		chk, blocked := diskCheck(sourceBytes, fixture.root, targetDir, bundleDir, Options{
+			ScratchDir:  scratchDir,
+			HistoryMode: model.UpgradeHistoryModeDeferred,
+		}, nil, false)
+		if !blocked || chk.Code != CodeDiskInsufficient {
+			t.Fatalf("bundle below archiveBytes+headroom = %+v blocked=%t, want %s", chk, blocked, CodeDiskInsufficient)
+		}
+
+		platformFSProbe = func(dir string) (fsInfo, error) {
+			cleaned := canonicalPath(dir)
+			switch {
+			case within(targetDir, cleaned):
+				return fsInfo{devID: 1, hasDevID: true, available: dbWithMargin, total: 64 << 30}, nil
+			case within(scratchDir, cleaned):
+				return fsInfo{devID: 3, hasDevID: true, available: 0, total: 20 << 30}, nil
+			default:
+				return fsInfo{devID: 2, hasDevID: true, available: wantBundleBudget, total: 20 << 30}, nil
+			}
+		}
+		chk, blocked = diskCheck(sourceBytes, fixture.root, targetDir, bundleDir, Options{
+			ScratchDir:  scratchDir,
+			HistoryMode: model.UpgradeHistoryModeDeferred,
+		}, nil, false)
+		if blocked || chk.Status != StatusPass {
+			t.Fatalf("bundle at exact archiveBytes+headroom = %+v blocked=%t, want pass", chk, blocked)
+		}
+	})
+
+	t.Run("archive inspection error surfaces in diskCheck", func(t *testing.T) {
+		fixture := newLegacyVolume(t)
+		relocated := filepath.Join(canonicalTempDir(t), "relocated-archives")
+		origArchives := filepath.Join(fixture.root, archivesDirName)
+		if err := os.Rename(origArchives, relocated); err != nil {
+			t.Fatalf("rename usage-archives: %v", err)
+		}
+		if err := os.Symlink(relocated, origArchives); err != nil {
+			t.Fatalf("symlink usage-archives: %v", err)
+		}
+		if _, err := thinBackupArchiveBytes(fixture.root); err == nil {
+			t.Fatal("thinBackupArchiveBytes succeeded on symlinked usage-archives")
+		}
+		chk, blocked := diskCheck(sourceBytes, fixture.root, targetDir, bundleDir, Options{
+			ScratchDir:  scratchDir,
+			HistoryMode: model.UpgradeHistoryModeDeferred,
+		}, nil, false)
+		if !blocked || chk.Code != CodeDiskProbeFailed {
+			t.Fatalf("diskCheck with symlinked archives = %+v blocked=%t, want %s", chk, blocked, CodeDiskProbeFailed)
+		}
+	})
+
+	t.Run("matching thin backup reuses bundleDelta=0 and rejects cross-mode mismatch", func(t *testing.T) {
+		fixture := newLegacyVolume(t)
+		srcRoot := canonicalPath(fixture.root)
+		thinDir := filepath.Join(canonicalTempDir(t), "thin-existing")
+		ref := thinDatabaseRefForVolume(t, fixture)
+		if _, _, err := CreateThinReferenceBackup(context.Background(), srcRoot, thinDir, ref); err != nil {
+			t.Fatalf("CreateThinReferenceBackup: %v", err)
+		}
+		if !backupAlreadyExistsForSourceForMode(thinDir, srcRoot, model.UpgradeHistoryModeDeferred) {
+			t.Fatal("deferred mode must recognize matching thin reference backup")
+		}
+		if backupAlreadyExistsForSourceForMode(thinDir, srcRoot, model.UpgradeHistoryModeFull) {
+			t.Fatal("full mode must reject thin reference backup")
+		}
+
+		// Create a full bundle and verify deferred mode rejects it.
+		fullDir := filepath.Join(canonicalTempDir(t), "full-existing")
+		lock := fixture.lock(t)
+		layout := maintenancebundle.Layout{
+			DatabasePath: fixture.databasePath(),
+			DataKeyPath:  filepath.Join(srcRoot, dataKeyFileName),
+			ConfigPath:   filepath.Join(srcRoot, "config.yaml"),
+			ArchivesPath: filepath.Join(srcRoot, archivesDirName),
+		}
+		if _, err := maintenancebundle.CreateWithScratch(context.Background(), layout, fullDir, lock, scratchDir); err != nil {
+			_ = lock.Close()
+			t.Fatalf("CreateWithScratch: %v", err)
+		}
+		_ = lock.Close()
+		if !backupAlreadyExistsForSourceForMode(fullDir, srcRoot, model.UpgradeHistoryModeFull) {
+			t.Fatal("full mode must recognize matching full backup")
+		}
+		if backupAlreadyExistsForSourceForMode(fullDir, srcRoot, model.UpgradeHistoryModeDeferred) {
+			t.Fatal("deferred mode must reject full backup bundle")
+		}
+
+		// Single pool in deferred mode with matching thin backup passes at exact dbWithMargin.
+		platformFSProbe = func(string) (fsInfo, error) {
+			return fsInfo{devID: 55, hasDevID: true, available: dbWithMargin, total: 64 << 30}, nil
+		}
+		chk, blocked := diskCheck(sourceBytes, srcRoot, targetDir, thinDir, Options{
+			ScratchDir:  scratchDir,
+			HistoryMode: model.UpgradeHistoryModeDeferred,
+		}, nil, false)
+		if blocked || chk.Status != StatusPass {
+			t.Fatalf("deferred single pool with existing thin backup at exact dbWithMargin = %+v blocked=%t", chk, blocked)
+		}
+	})
+
+	t.Run("thinBackupAlreadyExistsForSource rejects extra source archive or non-empty WAL/journal", func(t *testing.T) {
+		fixture := newLegacyVolume(t)
+		srcRoot := canonicalPath(fixture.root)
+		thinDir := filepath.Join(canonicalTempDir(t), "thin-strict-reuse")
+		ref := thinDatabaseRefForVolume(t, fixture)
+		if _, _, err := CreateThinReferenceBackup(context.Background(), srcRoot, thinDir, ref); err != nil {
+			t.Fatalf("CreateThinReferenceBackup: %v", err)
+		}
+		if !thinBackupAlreadyExistsForSource(thinDir, srcRoot) {
+			t.Fatal("expected initial thin backup to match source")
+		}
+
+		// Extra unrecorded archive entry invalidates reuse.
+		extraArchive := filepath.Join(srcRoot, archivesDirName, "2026-03", "extra.jsonl.gz")
+		if err := os.WriteFile(extraArchive, []byte("extra"), 0o600); err != nil {
+			t.Fatalf("write extra archive: %v", err)
+		}
+		if thinBackupAlreadyExistsForSource(thinDir, srcRoot) {
+			t.Fatal("thinBackupAlreadyExistsForSource accepted source with extra archive not in manifest")
+		}
+		_ = os.Remove(extraArchive)
+		if !thinBackupAlreadyExistsForSource(thinDir, srcRoot) {
+			t.Fatal("expected match again after removing extra archive")
+		}
+
+		// Non-empty WAL sidecar invalidates reuse.
+		walPath := SourceDatabasePath(srcRoot) + "-wal"
+		if err := os.WriteFile(walPath, []byte("non-empty-wal"), 0o600); err != nil {
+			t.Fatalf("write wal: %v", err)
+		}
+		if thinBackupAlreadyExistsForSource(thinDir, srcRoot) {
+			t.Fatal("thinBackupAlreadyExistsForSource accepted source with non-empty WAL")
+		}
+		_ = os.Remove(walPath)
+
+		// Non-empty rollback journal sidecar invalidates reuse.
+		journalPath := SourceDatabasePath(srcRoot) + "-journal"
+		if err := os.WriteFile(journalPath, []byte("non-empty-journal"), 0o600); err != nil {
+			t.Fatalf("write journal: %v", err)
+		}
+		if thinBackupAlreadyExistsForSource(thinDir, srcRoot) {
+			t.Fatal("thinBackupAlreadyExistsForSource accepted source with non-empty journal")
+		}
+		_ = os.Remove(journalPath)
 	})
 }

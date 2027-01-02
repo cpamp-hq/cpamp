@@ -2487,3 +2487,139 @@ func TestRequireCPAImportSourceLockKeepsItsRefusalTaxonomy(t *testing.T) {
 		t.Fatalf("requireCPAImportSourceLock(held source lock) = %v, want nil", err)
 	}
 }
+
+func TestRollbackVerifySupportsThinReferenceManifest(t *testing.T) {
+	ctx := context.Background()
+
+	setupThinRollback := func(t *testing.T) (rollbackFixture, ThinDatabaseRef, string) {
+		t.Helper()
+		volume := newLegacyVolume(t)
+		targetRoot := canonicalTempDir(t)
+		// Copy-in in full mode first to obtain a valid v2 target store with
+		// recorded UpgradeOperation, then replace its bundleDir with a B1 thin
+		// reference bundle and update BackupManifestSHA256.
+		options := copyInOptions(volume, targetRoot)
+		options.DeclaredVersion = bootstrap.PlannedDirectRelease
+		options.Lock = volume.lock(t)
+		if _, err := CopyIn(ctx, options); err != nil {
+			t.Fatalf("CopyIn fixture: %v", err)
+		}
+		thinBundleDir := filepath.Join(canonicalTempDir(t), "thin-bundle")
+		ref := thinDatabaseRefForVolume(t, volume)
+		_, thinSHA, err := CreateThinReferenceBackup(ctx, volume.root, thinBundleDir, ref)
+		if err != nil {
+			t.Fatalf("CreateThinReferenceBackup: %v", err)
+		}
+		db, err := managersqlite.Open(filepath.Join(targetRoot, databaseFileName))
+		if err != nil {
+			t.Fatalf("open v2 target db: %v", err)
+		}
+		row, found, err := ReadRecordFrom(ctx, db)
+		if err != nil || !found {
+			_ = db.Close()
+			t.Fatalf("ReadRecordFrom: found=%t err=%v", found, err)
+		}
+		row.BackupManifestSHA256 = thinSHA
+		if err := upgradeoperation.New(db).Put(ctx, row); err != nil {
+			_ = db.Close()
+			t.Fatalf("update BackupManifestSHA256: %v", err)
+		}
+		_ = db.Close()
+		f := rollbackFixture{
+			volume:     volume,
+			targetRoot: targetRoot,
+			bundleDir:  thinBundleDir,
+			port:       freePort(t),
+			recorded:   row,
+		}
+		return f, ref, thinSHA
+	}
+
+	t.Run("accepts thin manifest when live v1 grows after restart", func(t *testing.T) {
+		f, _, _ := setupThinRollback(t)
+		// Simulate v1 serving again and adding a new event row and archive segment.
+		liveDB, err := sql.Open("sqlite", f.volume.databasePath())
+		if err != nil {
+			t.Fatalf("open live v1 db: %v", err)
+		}
+		if _, err := liveDB.Exec(`insert into usage_events (event_hash, timestamp_ms, timestamp, model, requested_model, created_at_ms)
+			values ('legacy-event-3-after-restart', 3000, '3000', 'gpt-test', 'gpt-test', 3000)`); err != nil {
+			_ = liveDB.Close()
+			t.Fatalf("insert live event: %v", err)
+		}
+		_ = liveDB.Close()
+		writeFixtureTree(t, filepath.Join(f.volume.root, archivesDirName, "2026-03", "segment-000003.jsonl"), "{\"segment\":3}\n")
+
+		if err := verifyRollbackInstall(ctx, f.volume.root, f.targetRoot, f.bundleDir, "", f.recorded); err != nil {
+			t.Fatalf("verifyRollbackInstall with thin manifest failed: %v", err)
+		}
+	})
+
+	t.Run("rejects mismatched manifest sha256", func(t *testing.T) {
+		f, _, _ := setupThinRollback(t)
+		f.recorded.BackupManifestSHA256 = strings.Repeat("e", 64)
+		err := verifyRollbackInstall(ctx, f.volume.root, f.targetRoot, f.bundleDir, "", f.recorded)
+		if code, ok := UpgradeErrorCodeOf(err); !ok || code != UpgradeErrorRollbackIdentityForeign {
+			t.Fatalf("digest mismatch = %v (%q/%t), want %s", err, code, ok, UpgradeErrorRollbackIdentityForeign)
+		}
+	})
+
+	t.Run("rejects live volume with fewer rows than thin retainedCounts", func(t *testing.T) {
+		f, _, _ := setupThinRollback(t)
+		liveDB, err := sql.Open("sqlite", f.volume.databasePath())
+		if err != nil {
+			t.Fatalf("open live v1 db: %v", err)
+		}
+		if _, err := liveDB.Exec(`delete from usage_events where event_hash = 'legacy-event-1'`); err != nil {
+			_ = liveDB.Close()
+			t.Fatalf("delete live event: %v", err)
+		}
+		_ = liveDB.Close()
+		err = verifyRollbackInstall(ctx, f.volume.root, f.targetRoot, f.bundleDir, "", f.recorded)
+		if code, ok := UpgradeErrorCodeOf(err); !ok || code != UpgradeErrorRollbackIdentityForeign {
+			t.Fatalf("missing retained rows = %v (%q/%t), want %s", err, code, ok, UpgradeErrorRollbackIdentityForeign)
+		}
+	})
+
+	t.Run("rejects altered recorded archive or data.key", func(t *testing.T) {
+		f, _, _ := setupThinRollback(t)
+		archivePath := f.volume.archives()[0]
+		if err := os.WriteFile(archivePath, []byte("{\"segment\":999}\n"), 0o600); err != nil {
+			t.Fatalf("mutate archive: %v", err)
+		}
+		err := verifyRollbackInstall(ctx, f.volume.root, f.targetRoot, f.bundleDir, "", f.recorded)
+		if code, ok := UpgradeErrorCodeOf(err); !ok || code != UpgradeErrorRollbackIdentityForeign {
+			t.Fatalf("mutated archive = %v (%q/%t), want %s", err, code, ok, UpgradeErrorRollbackIdentityForeign)
+		}
+	})
+
+	t.Run("rejects thin manifest missing required retainedCounts group", func(t *testing.T) {
+		f, ref, _ := setupThinRollback(t)
+		emptyRef := cloneThinDatabaseRef(ref)
+		emptyRef.RetainedCounts = map[string]int64{}
+		badDir := filepath.Join(canonicalTempDir(t), "thin-empty-counts")
+		if _, _, err := CreateThinReferenceBackup(ctx, f.volume.root, badDir, emptyRef); err == nil {
+			t.Fatal("CreateThinReferenceBackup accepted empty retainedCounts")
+		}
+		// Simulate an altered on-disk thin manifest whose retainedCounts map is empty.
+		manifest, _, err := CreateThinReferenceBackup(ctx, f.volume.root, badDir, ref)
+		if err != nil {
+			t.Fatalf("CreateThinReferenceBackup: %v", err)
+		}
+		manifest.SourceDatabase.RetainedCounts = map[string]int64{}
+		badBytes, err := json.MarshalIndent(manifest, "", "  ")
+		if err != nil {
+			t.Fatalf("marshal bad manifest: %v", err)
+		}
+		manifestPath := filepath.Join(badDir, ThinReferenceManifestFilename)
+		if err := os.WriteFile(manifestPath, badBytes, 0o600); err != nil {
+			t.Fatalf("write bad manifest: %v", err)
+		}
+		sum := sha256.Sum256(badBytes)
+		f.recorded.BackupManifestSHA256 = hex.EncodeToString(sum[:])
+		err = verifyRollbackInstall(ctx, f.volume.root, f.targetRoot, badDir, "", f.recorded)
+		if code, ok := UpgradeErrorCodeOf(err); !ok || code != UpgradeErrorRollbackUnproven {
+			t.Fatalf("missing retained group = %v (%q/%t), want %s", err, code, ok, UpgradeErrorRollbackUnproven)
+		}
+	})
+}

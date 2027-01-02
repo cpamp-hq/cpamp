@@ -1329,4 +1329,63 @@ describe('External usage confirmation', () => {
     });
     expect(textOf(renderer, 'external-usage-collector')).toContain(x('usageCollectorRunning'));
   });
+
+  it('reserves compact embedded loading min-height and hydrates synchronously from SWR on warm revisit', async () => {
+    let resolveInitial!: (value: unknown) => void;
+    const client = {
+      get: vi
+        .fn()
+        .mockReturnValueOnce(
+          new Promise((resolve) => {
+            resolveInitial = resolve;
+          })
+        )
+        .mockReturnValueOnce(new Promise(() => {})),
+      post: vi.fn(),
+      put: vi.fn(),
+    } as unknown as PublicApiClient;
+
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(
+        <FreshExternalUsage
+          client={client}
+          credential="admin"
+          embedded={true}
+          onUnauthorized={() => undefined}
+        />
+      );
+    });
+    const loadingSection = renderer.root.findByProps({ 'data-testid': 'external-usage' });
+    expect(loadingSection.props.role).toBe('status');
+    expect(loadingSection.props.style).toEqual({ minHeight: 68 });
+
+    await act(async () => {
+      resolveInitial({
+        ...usageState,
+        statisticsEnabled: true,
+        collector: 'running',
+        collectionStarted: true,
+      });
+      await Promise.resolve();
+    });
+    expect(textOf(renderer, 'external-usage-collector')).toContain(x('usageCollectorRunning'));
+
+    // Warm revisit renders cached usage facts immediately while background read is still pending.
+    await act(async () => {
+      renderer.unmount();
+    });
+    await act(async () => {
+      renderer = create(
+        <FreshExternalUsage
+          client={client}
+          credential="admin"
+          embedded={true}
+          onUnauthorized={() => undefined}
+        />
+      );
+    });
+    expect(renderer.root.findByProps({ 'data-testid': 'external-usage' }).props.role).toBeUndefined();
+    expect(textOf(renderer, 'external-usage-collector')).toContain(x('usageCollectorRunning'));
+  });
 });

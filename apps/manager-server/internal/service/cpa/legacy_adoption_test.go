@@ -8,6 +8,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -235,5 +237,46 @@ func TestAcceptedLegacyManagedProfileSupportsDualArchAndFailsClosed(t *testing.T
 	gotV, gotA, gotB, gotOK := CurrentAcceptedLegacyManagedProfile()
 	if gotOK != wantOK || gotV != wantV || gotA != wantA || gotB != wantB {
 		t.Fatalf("current profile mismatch for linux/%s: got=(%q,%q,%q,%v) want=(%q,%q,%q,%v)", runtime.GOARCH, gotV, gotA, gotB, gotOK, wantV, wantA, wantB, wantOK)
+	}
+}
+
+func TestAcceptedBundledCPABinarySHA256MatchesPinsAndRejectsUnsupported(t *testing.T) {
+	pinsPath := filepath.Join("..", "..", "..", "..", "..", "bin", "release", "cpa-v8-pins.json")
+	raw, err := os.ReadFile(pinsPath)
+	if err != nil {
+		t.Fatalf("read pins manifest %s: %v", pinsPath, err)
+	}
+	var pins struct {
+		SchemaVersion int    `json:"schemaVersion"`
+		Engine        string `json:"engine"`
+		Version       string `json:"version"`
+		Platforms     map[string]struct {
+			ExecutableSHA256 string `json:"executableSha256"`
+		} `json:"platforms"`
+	}
+	if err := json.Unmarshal(raw, &pins); err != nil {
+		t.Fatalf("decode pins manifest: %v", err)
+	}
+	if pins.SchemaVersion != 1 || pins.Engine != "cpa" || pins.Version != strings.TrimPrefix(AcceptedLegacyManagedVersion, "v") {
+		t.Fatalf("unexpected pins manifest metadata: %+v", pins)
+	}
+	if len(pins.Platforms) != 6 {
+		t.Fatalf("expected 6 pinned platforms, got %d", len(pins.Platforms))
+	}
+	seen := make(map[string]string, len(pins.Platforms))
+	for platform, entry := range pins.Platforms {
+		got, ok := AcceptedBundledCPABinarySHA256(platform)
+		if !ok || got != entry.ExecutableSHA256 {
+			t.Fatalf("AcceptedBundledCPABinarySHA256(%q) = (%q, %v), want (%q, true)", platform, got, ok, entry.ExecutableSHA256)
+		}
+		if prev, dup := seen[got]; dup {
+			t.Fatalf("duplicate executable sha256 %q across %q and %q", got, prev, platform)
+		}
+		seen[got] = platform
+	}
+	for _, unsupported := range []string{"", "freebsd/amd64", "linux/386", "darwin/386", "windows/386", "amd64", "arm64", "darwin/ARM64"} {
+		if got, ok := AcceptedBundledCPABinarySHA256(unsupported); ok || got != "" {
+			t.Fatalf("unsupported platform %q admitted: (%q, %v)", unsupported, got, ok)
+		}
 	}
 }

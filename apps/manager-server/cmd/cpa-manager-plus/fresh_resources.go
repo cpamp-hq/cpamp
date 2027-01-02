@@ -91,6 +91,7 @@ func cpampLegacyClientKeyWriteReplaced(path, method string) bool {
 		return strings.HasPrefix(trimmed, "/v0/management/api-key-aliases/")
 	}
 }
+
 // writeLegacyRefusal answers one legacy-bridge refusal locally. Nothing is
 // forwarded, so a refused code costs the user's CPA no request.
 func writeLegacyRefusal(w http.ResponseWriter, code string) {
@@ -1029,6 +1030,9 @@ func (a *freshApplication) legacyResource(w http.ResponseWriter, r *http.Request
 		http.Error(w, "resource unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	if resource == "cpamp/status" {
+		parsed.RawQuery = r.URL.RawQuery
+	}
 	clone := r.Clone(r.Context())
 	clone.URL = parsed
 	clone.RequestURI = parsed.RequestURI()
@@ -1424,7 +1428,6 @@ func countYAMLNodesBounded(node *yaml.Node, budget int) (int, bool) {
 	}
 	return total, true
 }
-
 
 func collectStringSliceElements(val any, dst map[string]struct{}) bool {
 	if val == nil {
@@ -1856,6 +1859,12 @@ func legacyBridgePathAllowed(resource, method string) bool {
 		return proxysvc.CPAV8ManagementMethodAllowed("/"+resource, method)
 	}
 	switch resource {
+	case "usage-service/credential-history":
+		return allowed(http.MethodGet)
+	case "usage-service/credential-history/confirm", "usage-service/credential-history/revoke", "usage-service/credential-history/rescan":
+		return allowed(http.MethodPost)
+	case "usage-service/database-maintenance/run", "usage-service/database-maintenance/cancel":
+		return allowed(http.MethodPost)
 	case "usage-service/info":
 		return allowed(http.MethodGet)
 	case "usage-service/config":
@@ -1934,6 +1943,10 @@ func legacyBridgePathAllowed(resource, method string) bool {
 		return allowed(http.MethodGet, http.MethodPost)
 	case "v0/management/model-prices":
 		return allowed(http.MethodGet, http.MethodPut)
+	case "v0/management/model-prices/candidates":
+		return allowed(http.MethodGet)
+	case "v0/management/model-prices/association":
+		return allowed(http.MethodPut)
 	case "v0/management/model-prices/sync":
 		return allowed(http.MethodPost)
 	case "v0/management/account-action-candidates":
@@ -1942,7 +1955,15 @@ func legacyBridgePathAllowed(resource, method string) bool {
 		return allowed(http.MethodGet)
 	case "v0/management/monitoring/header-snapshots":
 		return allowed(http.MethodGet)
-	case "v0/management/monitoring/account-history", "v0/management/monitoring/account-window-usage", "v0/management/monitoring/analytics":
+	case "v0/management/monitoring/account-history",
+		"v0/management/monitoring/account-window-usage",
+		"v0/management/monitoring/analytics",
+		"v0/management/monitoring/analytics/cube",
+		"v0/management/monitoring/analytics/clients",
+		"v0/management/monitoring/analytics/telemetry",
+		"v0/management/monitoring/analytics/wrapped/summary",
+		"v0/management/monitoring/analytics/wrapped/highlights",
+		"v0/management/monitoring/analytics/wrapped/story":
 		return allowed(http.MethodPost)
 	case "v0/management/quota-snapshots", "v0/management/quota-snapshots/query":
 		return allowed(http.MethodPost)

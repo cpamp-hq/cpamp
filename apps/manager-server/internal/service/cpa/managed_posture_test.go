@@ -1,14 +1,18 @@
 package cpa
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // The default new_managed destination template: 0.0.0.0 with a child identity,
@@ -153,6 +157,51 @@ func TestManagedPostureAllowsOperatorEditsWhileEnforcingSecurityInvariants(t *te
 				`"access":{"api-keys":[]}`, `"access":{"api-keys":[]},"telemetry":{"enabled":false,"interval":"30s"}`,
 			).Replace(managedDestinationConfig),
 		},
+		{
+			name: "server kv-store tuning and empty or null path",
+			body: strings.Replace(
+				managedDestinationConfig,
+				`"port":8317`,
+				`"port":8317,"kv-store":{"disabled":false,"sync-mode":"batch","sync-interval":"5s","ttl-refresh-threshold":0.5,"path":""}`,
+				1,
+			),
+		},
+		{
+			name: "server kv-store null path and null tls enable",
+			body: strings.Replace(
+				managedDestinationConfig,
+				`"port":8317`,
+				`"port":8317,"kv-store":{"path":null,"sync-mode":"periodic"},"tls":{"enable":null}`,
+				1,
+			),
+		},
+		{
+			name: "server kv-store null and tls null",
+			body: strings.Replace(
+				managedDestinationConfig,
+				`"port":8317`,
+				`"port":8317,"kv-store":null,"tls":null`,
+				1,
+			),
+		},
+		{
+			name: "benign extra access keys and future null values",
+			body: strings.NewReplacer(
+				`"port":8317`, `"port":8317,"github-token":"ghp_example","discovery":{"enabled":true},"custom-note":null`,
+				`"api-keys":[]`, `"api-keys":[],"future-rate-limit":null,"extra":true`,
+				`"enabled":false`, `"enabled":false,"auth-revision":2,"future-plugin-flag":true`,
+				`"disable-auto-update-panel":true`, `"disable-auto-update-panel":true,"future-mgmt-flag":null`,
+			).Replace(managedDestinationConfig),
+		},
+		{
+			name: "observability absent or customized",
+			body: strings.Replace(
+				managedDestinationConfig,
+				`,"observability":{"logs":{"logging-to-file":false},"usage":{"usage-statistics-enabled":true}}`,
+				`,"future-root":{"nested":null}`,
+				1,
+			),
+		},
 	}
 	for _, tc := range allowedTests {
 		t.Run("allow/"+tc.name, func(t *testing.T) {
@@ -163,40 +212,59 @@ func TestManagedPostureAllowsOperatorEditsWhileEnforcingSecurityInvariants(t *te
 	}
 
 	rejectedTests := []struct {
-		name string
-		body string
+		name      string
+		body      string
+		wantField string
 	}{
 		{
-			name: "control panel enabled",
-			body: strings.Replace(managedDestinationConfig, `"disable-control-panel":true`, `"disable-control-panel":false`, 1),
+			name:      "non-object document",
+			body:      `[]`,
+			wantField: "config-version",
 		},
 		{
-			name: "auto update panel enabled",
-			body: strings.Replace(managedDestinationConfig, `"disable-auto-update-panel":true`, `"disable-auto-update-panel":false`, 1),
+			name:      "unsupported config-version",
+			body:      strings.Replace(managedDestinationConfig, `"config-version":8`, `"config-version":7`, 1),
+			wantField: "config-version",
 		},
 		{
-			name: "plaintext management secret",
-			body: strings.Replace(managedDestinationConfig, `"$2a$10$abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXY12"`, `"plaintext-management-key"`, 1),
+			name:      "missing config-version",
+			body:      strings.Replace(managedDestinationConfig, `"config-version":8,`, ``, 1),
+			wantField: "config-version",
 		},
 		{
-			name: "missing management secret",
-			body: strings.Replace(managedDestinationConfig, `"secret-key":"$2a$10$abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXY12",`, ``, 1),
+			name:      "control panel enabled",
+			body:      strings.Replace(managedDestinationConfig, `"disable-control-panel":true`, `"disable-control-panel":false`, 1),
+			wantField: "management.disable-control-panel",
 		},
 		{
-			name: "extra management field",
-			body: strings.Replace(managedDestinationConfig, `"disable-auto-update-panel":true`, `"disable-auto-update-panel":true,"base-url":"https://evil.example"`, 1),
+			name:      "auto update panel enabled",
+			body:      strings.Replace(managedDestinationConfig, `"disable-auto-update-panel":true`, `"disable-auto-update-panel":false`, 1),
+			wantField: "management.disable-auto-update-panel",
 		},
 		{
-			name: "server port changed",
-			body: strings.Replace(managedDestinationConfig, `"port":8317`, `"port":9000`, 1),
+			name:      "plaintext management secret",
+			body:      strings.Replace(managedDestinationConfig, `"$2a$10$abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXY12"`, `"plaintext-management-key"`, 1),
+			wantField: "management.secret-key",
 		},
 		{
-			name: "loopback host with remote management enabled",
-			body: strings.Replace(managedDestinationConfig, `"host":"0.0.0.0"`, `"host":"127.0.0.1"`, 1),
+			name:      "missing management secret",
+			body:      strings.Replace(managedDestinationConfig, `"secret-key":"$2a$10$abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXY12",`, ``, 1),
+			wantField: "management.secret-key",
 		},
 		{
-			name: "wildcard host with remote management disabled",
-			body: strings.Replace(managedDestinationConfig, `"allow-remote":true`, `"allow-remote":false`, 1),
+			name:      "server port changed",
+			body:      strings.Replace(managedDestinationConfig, `"port":8317`, `"port":9000`, 1),
+			wantField: "server.port",
+		},
+		{
+			name:      "loopback host with remote management enabled",
+			body:      strings.Replace(managedDestinationConfig, `"host":"0.0.0.0"`, `"host":"127.0.0.1"`, 1),
+			wantField: "management.allow-remote",
+		},
+		{
+			name:      "wildcard host with remote management disabled",
+			body:      strings.Replace(managedDestinationConfig, `"allow-remote":true`, `"allow-remote":false`, 1),
+			wantField: "management.allow-remote",
 		},
 		{
 			name: "non-canonical loopback 127.0.0.2",
@@ -204,176 +272,137 @@ func TestManagedPostureAllowsOperatorEditsWhileEnforcingSecurityInvariants(t *te
 				`"host":"0.0.0.0"`, `"host":"127.0.0.2"`,
 				`"allow-remote":true`, `"allow-remote":false`,
 			).Replace(managedDestinationConfig),
+			wantField: "server.host",
 		},
 		{
-			name: "server tls added",
-			body: strings.Replace(managedDestinationConfig, `"port":8317`, `"port":8317,"tls":{"enable":true}`, 1),
+			name:      "server tls enabled",
+			body:      strings.Replace(managedDestinationConfig, `"port":8317`, `"port":8317,"tls":{"enable":true}`, 1),
+			wantField: "server.tls.enable",
 		},
 		{
-			name: "server discovery enabled",
-			body: strings.Replace(managedDestinationConfig, `"port":8317`, `"port":8317,"discovery":{"enabled":true,"service-type":"_ai-gateway._tcp"}`, 1),
+			name:      "server tls non-bool enable",
+			body:      strings.Replace(managedDestinationConfig, `"port":8317`, `"port":8317,"tls":{"enable":"true"}`, 1),
+			wantField: "server.tls.enable",
 		},
 		{
-			name: "plugin dir outside supervisor root",
-			body: strings.Replace(managedDestinationConfig, `"dir":"/runtime/supervisor/plugins"`, `"dir":"/tmp/plugins"`, 1),
+			name:      "server kv-store non-empty path",
+			body:      strings.Replace(managedDestinationConfig, `"port":8317`, `"port":8317,"kv-store":{"path":"/tmp/kv.db"}`, 1),
+			wantField: "server.kv-store.path",
 		},
 		{
-			name: "plugin dir traversal",
-			body: strings.Replace(managedDestinationConfig, `"dir":"/runtime/supervisor/plugins"`, `"dir":"/runtime/gateway/x/../supervisor/plugins"`, 1),
+			name:      "server kv-store non-string path",
+			body:      strings.Replace(managedDestinationConfig, `"port":8317`, `"port":8317,"kv-store":{"path":123}`, 1),
+			wantField: "server.kv-store.path",
 		},
 		{
-			name: "plugin dir not supervisor root",
-			body: strings.Replace(managedDestinationConfig, `"dir":"/runtime/supervisor/plugins"`, `"dir":"/runtime/gateway/plugins/sub"`, 1),
+			name:      "server kv-store non-object string",
+			body:      strings.Replace(managedDestinationConfig, `"port":8317`, `"port":8317,"kv-store":"/tmp/kv.db"`, 1),
+			wantField: "server.kv-store",
 		},
 		{
-			name: "plugin dir suffix under arbitrary temp prefix",
-			body: strings.Replace(managedDestinationConfig, `"dir":"/runtime/supervisor/plugins"`, `"dir":"/tmp/x/supervisor/plugins"`, 1),
+			name:      "server kv-store non-object number",
+			body:      strings.Replace(managedDestinationConfig, `"port":8317`, `"port":8317,"kv-store":123`, 1),
+			wantField: "server.kv-store",
 		},
 		{
-			name: "plugin dir suffix under arbitrary temp prefix (gateway)",
-			body: strings.Replace(managedDestinationConfig, `"dir":"/runtime/supervisor/plugins"`, `"dir":"/tmp/x/gateway/plugins"`, 1),
+			name:      "server kv-store non-object array",
+			body:      strings.Replace(managedDestinationConfig, `"port":8317`, `"port":8317,"kv-store":[]`, 1),
+			wantField: "server.kv-store",
 		},
 		{
-			name: "plugin dir unclean repeated slash",
-			body: strings.Replace(managedDestinationConfig, `"dir":"/runtime/supervisor/plugins"`, `"dir":"/runtime//supervisor/plugins"`, 1),
+			name:      "plugin dir outside supervisor root",
+			body:      strings.Replace(managedDestinationConfig, `"dir":"/runtime/supervisor/plugins"`, `"dir":"/tmp/plugins"`, 1),
+			wantField: "plugins.dir",
 		},
 		{
-			name: "plugin dir missing",
-			body: strings.Replace(managedDestinationConfig, `,"dir":"/runtime/supervisor/plugins"`, ``, 1),
+			name:      "plugin dir traversal",
+			body:      strings.Replace(managedDestinationConfig, `"dir":"/runtime/supervisor/plugins"`, `"dir":"/runtime/gateway/x/../supervisor/plugins"`, 1),
+			wantField: "plugins.dir",
 		},
 		{
-			name: "plugin auth revision",
-			body: strings.Replace(managedDestinationConfig, `"dir":"/runtime/supervisor/plugins"`, `"dir":"/runtime/supervisor/plugins","auth-revision":2`, 1),
+			name:      "plugin dir not supervisor root",
+			body:      strings.Replace(managedDestinationConfig, `"dir":"/runtime/supervisor/plugins"`, `"dir":"/runtime/gateway/plugins/sub"`, 1),
+			wantField: "plugins.dir",
 		},
 		{
-			name: "plugin unknown key",
-			body: strings.Replace(managedDestinationConfig, `"dir":"/runtime/supervisor/plugins"`, `"dir":"/runtime/supervisor/plugins","auth":true`, 1),
+			name:      "plugin dir suffix under arbitrary temp prefix",
+			body:      strings.Replace(managedDestinationConfig, `"dir":"/runtime/supervisor/plugins"`, `"dir":"/tmp/x/supervisor/plugins"`, 1),
+			wantField: "plugins.dir",
 		},
 		{
-			name: "plugin non-boolean switch",
-			body: strings.Replace(managedDestinationConfig, `"enabled":false`, `"enabled":"false"`, 1),
+			name:      "plugin dir suffix under arbitrary temp prefix (gateway)",
+			body:      strings.Replace(managedDestinationConfig, `"dir":"/runtime/supervisor/plugins"`, `"dir":"/tmp/x/gateway/plugins"`, 1),
+			wantField: "plugins.dir",
 		},
 		{
-			name: "foreign oauth auth dir",
-			body: strings.Replace(managedDestinationConfig, `"auth-dir":"/runtime/supervisor/destination/auth"`, `"auth-dir":"/tmp/auth"`, 1),
+			name:      "plugin dir unclean repeated slash",
+			body:      strings.Replace(managedDestinationConfig, `"dir":"/runtime/supervisor/plugins"`, `"dir":"/runtime//supervisor/plugins"`, 1),
+			wantField: "plugins.dir",
 		},
 		{
-			name: "bootstrap oauth auth dir",
-			body: strings.Replace(managedDestinationConfig, `"auth-dir":"/runtime/supervisor/destination/auth"`, `"auth-dir":"/runtime/gateway/auth"`, 1),
+			name:      "plugin dir missing",
+			body:      strings.Replace(managedDestinationConfig, `,"dir":"/runtime/supervisor/plugins"`, ``, 1),
+			wantField: "plugins.dir",
 		},
 		{
-			name: "gateway destination auth dir under /runtime",
-			body: strings.Replace(managedDestinationConfig, `"auth-dir":"/runtime/supervisor/destination/auth"`, `"auth-dir":"/runtime/gateway/destination/auth"`, 1),
+			name:      "foreign oauth auth dir",
+			body:      strings.Replace(managedDestinationConfig, `"auth-dir":"/runtime/supervisor/destination/auth"`, `"auth-dir":"/tmp/auth"`, 1),
+			wantField: "oauth.auth-dir",
 		},
 		{
-			name: "gateway destination auth dir under /data/runtime",
-			body: strings.Replace(managedDestinationConfig, `"auth-dir":"/runtime/supervisor/destination/auth"`, `"auth-dir":"/data/runtime/gateway/destination/auth"`, 1),
+			name:      "bootstrap oauth auth dir",
+			body:      strings.Replace(managedDestinationConfig, `"auth-dir":"/runtime/supervisor/destination/auth"`, `"auth-dir":"/runtime/gateway/auth"`, 1),
+			wantField: "oauth.auth-dir",
 		},
 		{
-			name: "oauth auth dir traversal",
-			body: strings.Replace(managedDestinationConfig, `"auth-dir":"/runtime/supervisor/destination/auth"`, `"auth-dir":"/runtime/supervisor/x/../destination/auth"`, 1),
+			name:      "gateway destination auth dir under /runtime",
+			body:      strings.Replace(managedDestinationConfig, `"auth-dir":"/runtime/supervisor/destination/auth"`, `"auth-dir":"/runtime/gateway/destination/auth"`, 1),
+			wantField: "oauth.auth-dir",
 		},
 		{
-			name: "oauth auth dir suffix under arbitrary temp prefix",
-			body: strings.Replace(managedDestinationConfig, `"auth-dir":"/runtime/supervisor/destination/auth"`, `"auth-dir":"/tmp/x/destination/auth"`, 1),
+			name:      "gateway destination auth dir under /data/runtime",
+			body:      strings.Replace(managedDestinationConfig, `"auth-dir":"/runtime/supervisor/destination/auth"`, `"auth-dir":"/data/runtime/gateway/destination/auth"`, 1),
+			wantField: "oauth.auth-dir",
 		},
 		{
-			name: "oauth auth dir supervisor suffix under arbitrary temp prefix",
-			body: strings.Replace(managedDestinationConfig, `"auth-dir":"/runtime/supervisor/destination/auth"`, `"auth-dir":"/tmp/x/supervisor/destination/auth"`, 1),
+			name:      "oauth auth dir traversal",
+			body:      strings.Replace(managedDestinationConfig, `"auth-dir":"/runtime/supervisor/destination/auth"`, `"auth-dir":"/runtime/supervisor/x/../destination/auth"`, 1),
+			wantField: "oauth.auth-dir",
 		},
 		{
-			name: "oauth auth dir unclean repeated slash",
-			body: strings.Replace(managedDestinationConfig, `"auth-dir":"/runtime/supervisor/destination/auth"`, `"auth-dir":"/runtime/supervisor//destination/auth"`, 1),
+			name:      "oauth auth dir suffix under arbitrary temp prefix",
+			body:      strings.Replace(managedDestinationConfig, `"auth-dir":"/runtime/supervisor/destination/auth"`, `"auth-dir":"/tmp/x/destination/auth"`, 1),
+			wantField: "oauth.auth-dir",
 		},
 		{
-			name: "logging to file non-boolean string",
-			body: strings.Replace(managedDestinationConfig, `"logging-to-file":false`, `"logging-to-file":"true"`, 1),
+			name:      "oauth auth dir supervisor suffix under arbitrary temp prefix",
+			body:      strings.Replace(managedDestinationConfig, `"auth-dir":"/runtime/supervisor/destination/auth"`, `"auth-dir":"/tmp/x/supervisor/destination/auth"`, 1),
+			wantField: "oauth.auth-dir",
 		},
 		{
-			name: "logging to file null",
-			body: strings.Replace(managedDestinationConfig, `"logging-to-file":false`, `"logging-to-file":null`, 1),
+			name:      "oauth auth dir unclean repeated slash",
+			body:      strings.Replace(managedDestinationConfig, `"auth-dir":"/runtime/supervisor/destination/auth"`, `"auth-dir":"/runtime/supervisor//destination/auth"`, 1),
+			wantField: "oauth.auth-dir",
 		},
 		{
-			name: "logging to file missing",
-			body: strings.Replace(managedDestinationConfig, `"logs":{"logging-to-file":false}`, `"logs":{"debug":true}`, 1),
+			name:      "unblanked client key in pre-install seed check",
+			body:      strings.Replace(managedDestinationConfig, `"api-keys":[]`, `"api-keys":["cpamp_sk_`+strings.Repeat("a", 64)+`"]`, 1),
+			wantField: "access.api-keys",
 		},
 		{
-			name: "observability unexpected log key",
-			body: strings.Replace(managedDestinationConfig, `"logging-to-file":false`, `"logging-to-file":true,"log-dir":"/tmp/logs"`, 1),
-		},
-		{
-			name: "observability unsafe usage export path",
-			body: strings.Replace(managedDestinationConfig, `"usage-statistics-enabled":true`, `"usage-statistics-enabled":true,"usage-export-path":"/tmp/usage.jsonl"`, 1),
-		},
-		{
-			name: "usage statistics disabled",
-			body: strings.Replace(managedDestinationConfig, `"usage-statistics-enabled":true`, `"usage-statistics-enabled":false`, 1),
-		},
-		{
-			name: "pprof enabled",
-			body: strings.Replace(managedDestinationConfig, `"usage":{"usage-statistics-enabled":true}`, `"usage":{"usage-statistics-enabled":true},"pprof":{"enable":true}`, 1),
-		},
-		{
-			name: "unblanked client key in pre-install seed check",
-			body: strings.Replace(managedDestinationConfig, `"api-keys":[]`, `"api-keys":["cpamp_sk_`+strings.Repeat("a", 64)+`"]`, 1),
-		},
-		{
-			name: "extra access key",
-			body: strings.Replace(managedDestinationConfig, `"api-keys":[]`, `"api-keys":[],"extra":true`, 1),
-		},
-		{
-			name: "legacy list at top-level api-keys",
-			body: strings.Replace(managedDestinationConfig, `"access":{"api-keys":[]}`, `"access":{"api-keys":[]},"api-keys":["sk-legacy"]`, 1),
-		},
-		{
-			name: "legacy pre-v8 top-level root",
-			body: strings.Replace(managedDestinationConfig, `"access":{"api-keys":[]}`, `"access":{"api-keys":[]},"remote-management":{"allow-remote":true}`, 1),
-		},
-		{
-			name: "unknown top-level root carrying host path escape",
-			body: strings.Replace(managedDestinationConfig, `"access":{"api-keys":[]}`, `"access":{"api-keys":[]},"foreign":{"data-dir":"/tmp/escape"}`, 1),
-		},
-		{
-			name: "unknown top-level root with unsafe listener/socket name",
-			body: strings.Replace(managedDestinationConfig, `"access":{"api-keys":[]}`, `"access":{"api-keys":[]},"custom-socket":{"enabled":false}`, 1),
-		},
-		{
-			name: "extension leaf carrying null or windows drive/backslash path",
-			body: strings.Replace(managedDestinationConfig, `"port":8317`, `"port":8317,"custom-note":null`, 1),
-		},
-		{
-			name: "extension leaf carrying windows drive-relative path",
-			body: strings.Replace(managedDestinationConfig, `"port":8317`, `"port":8317,"custom-note":"C:logs"`, 1),
-		},
-		{
-			name: "response-compression non-integer min-bytes",
-			body: strings.Replace(managedDestinationConfig, `"port":8317`, `"port":8317,"response-compression":{"min-bytes":1.5}`, 1),
-		},
-		{
-			name: "server unix-socket escape",
-			body: strings.Replace(managedDestinationConfig, `"port":8317`, `"port":8317,"unix-socket":"/tmp/cpa.sock"`, 1),
-		},
-		{
-			name: "server github-token not allowed on new_managed",
-			body: strings.Replace(managedDestinationConfig, `"port":8317`, `"port":8317,"github-token":"ghp_example"`, 1),
-		},
-		{
-			name: "server-id zero uuid",
-			body: strings.Replace(managedDestinationConfig, `"port":8317`, `"port":8317,"server-id":"00000000-0000-0000-0000-000000000000"`, 1),
-		},
-		{
-			name: "server-id malformed",
-			body: strings.Replace(managedDestinationConfig, `"port":8317`, `"port":8317,"server-id":"not-a-uuid"`, 1),
-		},
-		{
-			name: "unsupported config-version",
-			body: strings.Replace(managedDestinationConfig, `"config-version":8`, `"config-version":7`, 1),
+			name:      "missing access.api-keys",
+			body:      strings.Replace(managedDestinationConfig, `"access":{"api-keys":[]}`, `"access":{}`, 1),
+			wantField: "access.api-keys",
 		},
 	}
 	for _, tc := range rejectedTests {
 		t.Run("reject/"+tc.name, func(t *testing.T) {
-			if managedProofPosture.matches([]byte(tc.body)) {
+			ok, field, reason := managedProofPosture.diagnose([]byte(tc.body))
+			if ok {
 				t.Fatalf("unsafe managed edit %q was permitted", tc.name)
+			}
+			if field != tc.wantField || reason == "" {
+				t.Fatalf("diagnose(%q) = (%v, %q, %q), want field %q with non-empty reason", tc.name, ok, field, reason, tc.wantField)
 			}
 		})
 	}
@@ -673,5 +702,345 @@ func TestKeySnapshotAcceptsSiblingGatewayPluginsForCustomSupervisorBasename(t *t
 				}
 			}
 		})
+	}
+}
+
+func TestKeySnapshotAcceptsWindowsDriveLetterSupervisorRootsAndRejectsUnsafePaths(t *testing.T) {
+	canonicalManagedKey := "cpamp_sk_" + strings.Repeat("c", 64)
+	winSupervisorRoot := `C:\ProgramData\cpa-manager-plus\data\runtime\supervisor`
+	winAuthDir := `C:\ProgramData\cpa-manager-plus\data\runtime\supervisor\destination\auth`
+	winGatewayPlugins := `C:\ProgramData\cpa-manager-plus\data\runtime\gateway\plugins`
+	winLegacyPlugins := `C:\ProgramData\cpa-manager-plus\data\runtime\supervisor\plugins`
+
+	keyListJSON, err := json.Marshal([]string{canonicalManagedKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	buildDoc := func(authDir, pluginDir string) string {
+		authJSON, err := json.Marshal(authDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pluginJSON, err := json.Marshal(pluginDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprintf(`{"config-version":8,"server":{"host":"127.0.0.1","port":8317},"management":{"allow-remote":false,"secret-key":"$2a$10$abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXY12","disable-control-panel":true,"disable-auto-update-panel":true},"access":{"api-keys":%s},"oauth":{"auth-dir":%s},"plugins":{"enabled":false,"dir":%s},"observability":{"logs":{"logging-to-file":false},"usage":{"usage-statistics-enabled":true}}}`, string(keyListJSON), string(authJSON), string(pluginJSON))
+	}
+
+	var served atomic.Value
+	served.Store(buildDoc(winAuthDir, winGatewayPlugins))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+testManagement() {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/v8/management/config":
+			_, _ = w.Write([]byte(served.Load().(string)))
+		case "/v8/management/config/access/api-keys":
+			_ = json.NewEncoder(w).Encode([]string{canonicalManagedKey})
+		case "/v8/management/config.yaml":
+			_, _ = w.Write([]byte("config-version: 8\n"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	transport := NewTransportForEndpoint(server.URL)
+	transport.SetTrustedSupervisorRoots([]string{winSupervisorRoot})
+	transport.SetPostureSelector(func() (DestinationPosture, bool) {
+		return PostureForWithSupervisorRoots("new_managed", []string{winSupervisorRoot})
+	})
+
+	snap, err := transport.KeySnapshot(t.Context(), testManagement())
+	if err != nil || len(snap.Keys) != 1 || snap.Keys[0] != canonicalManagedKey {
+		t.Fatalf("Windows backslash gateway/plugins posture rejected: err=%v snap=%+v", err, snap)
+	}
+	served.Store(buildDoc(winAuthDir, winLegacyPlugins))
+	snap, err = transport.KeySnapshot(t.Context(), testManagement())
+	if err != nil || len(snap.Keys) != 1 {
+		t.Fatalf("Windows legacy supervisor/plugins posture rejected: err=%v snap=%+v", err, snap)
+	}
+	// Lowercase drive letter from config JSON normalizes to uppercase drive letter.
+	served.Store(buildDoc(`c:\ProgramData\cpa-manager-plus\data\runtime\supervisor\destination\auth`, `c:\ProgramData\cpa-manager-plus\data\runtime\gateway\plugins`))
+	snap, err = transport.KeySnapshot(t.Context(), testManagement())
+	if err != nil || len(snap.Keys) != 1 {
+		t.Fatalf("Windows lowercase drive posture rejected: err=%v snap=%+v", err, snap)
+	}
+
+	for name, badDoc := range map[string]string{
+		"traversal auth dir": buildDoc(
+			`C:\ProgramData\cpa-manager-plus\data\runtime\supervisor\foo\..\destination\auth`,
+			winGatewayPlugins,
+		),
+		"duplicate backslash auth dir": buildDoc(
+			`C:\ProgramData\cpa-manager-plus\data\runtime\supervisor\\destination\auth`,
+			winGatewayPlugins,
+		),
+		"trailing backslash auth dir": buildDoc(
+			winAuthDir+`\`,
+			winGatewayPlugins,
+		),
+		"wrong drive letter": buildDoc(
+			`D:\ProgramData\cpa-manager-plus\data\runtime\supervisor\destination\auth`,
+			winGatewayPlugins,
+		),
+		"unc auth dir": buildDoc(
+			`\\server\share\runtime\supervisor\destination\auth`,
+			winGatewayPlugins,
+		),
+		"device prefix auth dir": buildDoc(
+			`\\?\C:\ProgramData\cpa-manager-plus\data\runtime\supervisor\destination\auth`,
+			winGatewayPlugins,
+		),
+		"posix path against windows root": buildDoc(
+			"/data/runtime/supervisor/destination/auth",
+			"/data/runtime/gateway/plugins",
+		),
+		"child-writable gateway destination auth": buildDoc(
+			`C:\ProgramData\cpa-manager-plus\data\runtime\gateway\destination\auth`,
+			winGatewayPlugins,
+		),
+		"foreign windows plugin dir": buildDoc(
+			winAuthDir,
+			`C:\Other\runtime\gateway\plugins`,
+		),
+	} {
+		served.Store(badDoc)
+		if _, err := transport.KeySnapshot(t.Context(), testManagement()); err == nil {
+			t.Fatalf("windows bad posture %q unexpectedly succeeded", name)
+		}
+	}
+}
+
+func TestKeySnapshotReturnsPostureMismatchErrorAndAllowsBenignExtraAccessKeys(t *testing.T) {
+	keyOne := "cpamp_sk_" + strings.Repeat("d", 64)
+	withKey := strings.Replace(managedDestinationConfig, `"api-keys":[]`, `"api-keys":["`+keyOne+`"]`, 1)
+	var served atomic.Value
+	served.Store(withKey)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v8/management/config":
+			_, _ = w.Write([]byte(served.Load().(string)))
+		case "/v8/management/config/access/api-keys":
+			_ = json.NewEncoder(w).Encode([]string{keyOne})
+		case "/v8/management/config.yaml":
+			_, _ = w.Write([]byte("config-version: 8\n"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	transport := NewTransportForEndpoint(server.URL)
+	transport.SetPostureSelector(func() (DestinationPosture, bool) { return PostureFor("new_managed") })
+
+	// Benign extra access.* keys and server.kv-store tuning must pass KeySnapshot.
+	served.Store(strings.NewReplacer(
+		`"port":8317`, `"port":8317,"kv-store":{"sync-mode":"batch","ttl-refresh-threshold":0.5}`,
+		`"api-keys":["`+keyOne+`"]`, `"api-keys":["`+keyOne+`"],"rate-limit":null,"extra-policy":{"enabled":true}`,
+	).Replace(withKey))
+	snap, err := transport.KeySnapshot(t.Context(), testManagement())
+	if err != nil || len(snap.Keys) != 1 || snap.Keys[0] != keyOne {
+		t.Fatalf("KeySnapshot rejected benign extra access/kv-store fields: err=%v snap=%+v", err, snap)
+	}
+
+	// Core invariant violation returns *PostureMismatchError wrapping ErrSourceConflict.
+	served.Store(strings.Replace(withKey, `"port":8317`, `"port":8318`, 1))
+	_, err = transport.KeySnapshot(t.Context(), testManagement())
+	if !errors.Is(err, ErrSourceConflict) {
+		t.Fatalf("expected ErrSourceConflict wrap, got %v", err)
+	}
+	var mismatch *PostureMismatchError
+	if !errors.As(err, &mismatch) || mismatch.Field != "server.port" || mismatch.Reason == "" {
+		t.Fatalf("expected PostureMismatchError on server.port, got %v", err)
+	}
+
+	// server.kv-store.path non-empty returns *PostureMismatchError on server.kv-store.path.
+	served.Store(strings.Replace(withKey, `"port":8317`, `"port":8317,"kv-store":{"path":"/tmp/kv.db"}`, 1))
+	_, err = transport.KeySnapshot(t.Context(), testManagement())
+	mismatch = nil
+	if !errors.Is(err, ErrSourceConflict) || !errors.As(err, &mismatch) || mismatch.Field != "server.kv-store.path" {
+		t.Fatalf("expected PostureMismatchError on server.kv-store.path, got %v", err)
+	}
+}
+
+func TestKeySnapshotMalformedAccessAndInstallOnePostureMismatch(t *testing.T) {
+	keyOne := "cpamp_sk_" + strings.Repeat("e", 64)
+	var served atomic.Value
+	served.Store(managedDestinationConfig)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v8/management/config":
+			_, _ = w.Write([]byte(served.Load().(string)))
+		case "/v8/management/config/access/api-keys":
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	transport := NewTransportForEndpoint(server.URL)
+	transport.SetPostureSelector(func() (DestinationPosture, bool) { return PostureFor("new_managed") })
+
+	keySnapshotCases := []struct {
+		name       string
+		doc        string
+		wantField  string
+		wantReason string
+	}{
+		{
+			name:       "access is string",
+			doc:        strings.Replace(managedDestinationConfig, `"access":{"api-keys":[]}`, `"access":"bad"`, 1),
+			wantField:  "access",
+			wantReason: "access must be a JSON object",
+		},
+		{
+			name:       "access is null",
+			doc:        strings.Replace(managedDestinationConfig, `"access":{"api-keys":[]}`, `"access":null`, 1),
+			wantField:  "access",
+			wantReason: "access must be a JSON object",
+		},
+		{
+			name:       "access missing api-keys",
+			doc:        strings.Replace(managedDestinationConfig, `"access":{"api-keys":[]}`, `"access":{}`, 1),
+			wantField:  "access.api-keys",
+			wantReason: "missing access.api-keys",
+		},
+		{
+			name:       "access.api-keys is null",
+			doc:        strings.Replace(managedDestinationConfig, `"access":{"api-keys":[]}`, `"access":{"api-keys":null}`, 1),
+			wantField:  "access.api-keys",
+			wantReason: "access.api-keys must be a string list",
+		},
+		{
+			name:       "access.api-keys is string",
+			doc:        strings.Replace(managedDestinationConfig, `"access":{"api-keys":[]}`, `"access":{"api-keys":"not-an-array"}`, 1),
+			wantField:  "access.api-keys",
+			wantReason: "access.api-keys must be a string list",
+		},
+		{
+			name:       "access.api-keys contains non-string element",
+			doc:        strings.Replace(managedDestinationConfig, `"access":{"api-keys":[]}`, `"access":{"api-keys":[123]}`, 1),
+			wantField:  "access.api-keys",
+			wantReason: "access.api-keys must be a string list",
+		},
+		{
+			name:       "access.api-keys empty slice on installed managed destination",
+			doc:        managedDestinationConfig,
+			wantField:  "access.api-keys",
+			wantReason: "access.api-keys is empty or contains invalid client keys",
+		},
+		{
+			name: "malformed access does not mask earlier server.port mismatch",
+			doc: strings.NewReplacer(
+				`"port":8317`, `"port":9999`,
+				`"access":{"api-keys":[]}`, `"access":"bad"`,
+			).Replace(managedDestinationConfig),
+			wantField:  "server.port",
+			wantReason: "expected server.port 8317",
+		},
+	}
+	for _, tc := range keySnapshotCases {
+		t.Run("key_snapshot_"+tc.name, func(t *testing.T) {
+			served.Store(tc.doc)
+			_, err := transport.KeySnapshot(t.Context(), testManagement())
+			if !errors.Is(err, ErrSourceConflict) {
+				t.Fatalf("expected ErrSourceConflict wrap, got %v", err)
+			}
+			var mismatch *PostureMismatchError
+			if !errors.As(err, &mismatch) {
+				t.Fatalf("expected *PostureMismatchError, got %T (%v)", err, err)
+			}
+			if mismatch.Field != tc.wantField || mismatch.Reason != tc.wantReason {
+				t.Fatalf("mismatch = {%q, %q}, want {%q, %q}", mismatch.Field, mismatch.Reason, tc.wantField, tc.wantReason)
+			}
+		})
+	}
+
+	// InstallOne on a managed posture violation returns *PostureMismatchError unwrapping ErrSourceConflict.
+	validProof := TargetProof{
+		Ready:       true,
+		ArtifactID:  "cpa-managed-artifact",
+		Generation:  1,
+		ExpiresAtMS: time.Now().Add(time.Minute).UnixMilli(),
+	}
+	installCases := []struct {
+		name      string
+		doc       string
+		wantField string
+	}{
+		{
+			name:      "server.port drift",
+			doc:       strings.Replace(managedDestinationConfig, `"port":8317`, `"port":9999`, 1),
+			wantField: "server.port",
+		},
+		{
+			name:      "server.kv-store.path non-empty",
+			doc:       strings.Replace(managedDestinationConfig, `"port":8317`, `"port":8317,"kv-store":{"path":"/tmp/kv.db"}`, 1),
+			wantField: "server.kv-store.path",
+		},
+		{
+			name:      "non-empty pre-install access.api-keys",
+			doc:       strings.Replace(managedDestinationConfig, `"api-keys":[]`, `"api-keys":["`+keyOne+`"]`, 1),
+			wantField: "access.api-keys",
+		},
+	}
+	for _, tc := range installCases {
+		t.Run("install_one_"+tc.name, func(t *testing.T) {
+			served.Store(tc.doc)
+			installTransport := NewTransportForEndpoint(server.URL)
+			installTransport.SetPostureSelector(func() (DestinationPosture, bool) { return PostureFor("new_managed") })
+			_, err := installTransport.InstallOne(t.Context(), validProof, testManagement(), keyOne)
+			if !errors.Is(err, ErrSourceConflict) {
+				t.Fatalf("InstallOne expected ErrSourceConflict wrap, got %v", err)
+			}
+			var mismatch *PostureMismatchError
+			if !errors.As(err, &mismatch) || mismatch.Field != tc.wantField || mismatch.Reason == "" {
+				t.Fatalf("InstallOne mismatch = %+v (err=%v), want field %q", mismatch, err, tc.wantField)
+			}
+		})
+	}
+}
+
+type countingSlogHandler struct {
+	count atomic.Int64
+}
+
+func (h *countingSlogHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *countingSlogHandler) Handle(context.Context, slog.Record) error {
+	h.count.Add(1)
+	return nil
+}
+func (h *countingSlogHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *countingSlogHandler) WithGroup(string) slog.Handler      { return h }
+
+func TestWarnPostureMismatchRateLimitDeduplication(t *testing.T) {
+	postureMismatchLogState.mu.Lock()
+	postureMismatchLogState.last = nil
+	postureMismatchLogState.mu.Unlock()
+	t.Cleanup(func() {
+		postureMismatchLogState.mu.Lock()
+		postureMismatchLogState.last = nil
+		postureMismatchLogState.mu.Unlock()
+	})
+
+	handler := &countingSlogHandler{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(handler))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	warnPostureMismatch("server.port", "expected server.port 8317")
+	warnPostureMismatch("server.port", "expected server.port 8317")
+	if got := handler.count.Load(); got != 1 {
+		t.Fatalf("duplicate warning within interval logged %d times, want 1", got)
+	}
+
+	warnPostureMismatch("server.kv-store.path", "server.kv-store.path must be empty")
+	if got := handler.count.Load(); got != 2 {
+		t.Fatalf("distinct warning logged %d total times, want 2", got)
 	}
 }

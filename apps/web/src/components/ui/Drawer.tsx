@@ -11,7 +11,9 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
+import { useIsRouteActive } from '@/router/routeActivity';
 import { IconX } from './icons';
+import { isImeComposingKeyEvent } from './imeGuard';
 import {
   acquireOverlayScrollLock,
   consumeFallbackDrawerReturnFocus,
@@ -45,6 +47,7 @@ interface DrawerProps {
 type DrawerPhase = 'closed' | 'entering' | 'closing';
 
 const CLOSE_ANIMATION_DURATION = 280;
+const CLOSE_RECONCILE_DELAY = 100;
 
 export function Drawer({
   open,
@@ -62,20 +65,31 @@ export function Drawer({
   const { t } = useTranslation();
   const titleId = useId();
   const resolvedCloseLabel = closeLabel || t('common.close');
+  const isRouteActive = useIsRouteActive();
+  const effectiveOpen = open && isRouteActive;
   const [phase, setPhase] = useState<DrawerPhase>('closed');
+  if (!isRouteActive && phase !== 'closed') {
+    setPhase('closed');
+  }
   const phaseRef = useRef<DrawerPhase>(phase);
   phaseRef.current = phase;
+  const isRouteActiveRef = useRef(isRouteActive);
+  isRouteActiveRef.current = isRouteActive;
+  const mountedRef = useRef(true);
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reconcileTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const closeRequestPendingRef = useRef(false);
   const closeRequestTokenRef = useRef(0);
   const internalCloseCompletedRef = useRef(false);
-  const previousOpenRef = useRef(open);
-  const openRef = useRef(open);
-  openRef.current = open;
+  const previousOpenRef = useRef(effectiveOpen);
+  const openRef = useRef(effectiveOpen);
+  openRef.current = effectiveOpen;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const onBeforeCloseRef = useRef(onBeforeClose);
   onBeforeCloseRef.current = onBeforeClose;
+  const closeDisabledRef = useRef(closeDisabled);
+  closeDisabledRef.current = closeDisabled;
   const panelRef = useRef<HTMLDivElement | null>(null);
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
   const overlayPointerIdsRef = useRef<Set<number>>(new Set());
@@ -83,15 +97,39 @@ export function Drawer({
   const getFocusableElements = useCallback(() => getOverlayFocusableElements(panelRef.current), []);
 
   const startClose = useCallback((notifyParent: boolean) => {
-    if (closeTimerRef.current !== null || phaseRef.current === 'closed') return;
+    if (closeTimerRef.current !== null || (!openRef.current && phaseRef.current === 'closed')) {
+      return;
+    }
+    if (reconcileTimerRef.current !== null) {
+      globalThis.clearTimeout(reconcileTimerRef.current);
+      reconcileTimerRef.current = null;
+    }
     setPhase('closing');
     closeTimerRef.current = globalThis.setTimeout(() => {
       closeTimerRef.current = null;
+      if (notifyParent && closeDisabledRef.current && openRef.current) {
+        internalCloseCompletedRef.current = false;
+        setPhase('entering');
+        return;
+      }
       if (notifyParent && openRef.current) {
         // Keep closing state until parent flips `open` to false so async `onClose`
         // (such as URL search-param updates) never flashes the drawer back open.
+        // If the parent declines to close, reconcile back to `entering` after a short grace window.
         internalCloseCompletedRef.current = true;
-        onCloseRef.current();
+        try {
+          onCloseRef.current();
+        } finally {
+          if (openRef.current && internalCloseCompletedRef.current) {
+            reconcileTimerRef.current = globalThis.setTimeout(() => {
+              reconcileTimerRef.current = null;
+              if (openRef.current && internalCloseCompletedRef.current) {
+                internalCloseCompletedRef.current = false;
+                setPhase('entering');
+              }
+            }, CLOSE_RECONCILE_DELAY);
+          }
+        }
       } else {
         internalCloseCompletedRef.current = false;
         setPhase('closed');
@@ -101,15 +139,25 @@ export function Drawer({
 
   useEffect(() => {
     let cancelled = false;
+    if (reconcileTimerRef.current !== null) {
+      globalThis.clearTimeout(reconcileTimerRef.current);
+      reconcileTimerRef.current = null;
+    }
 
-    if (previousOpenRef.current !== open) {
-      previousOpenRef.current = open;
+    if (previousOpenRef.current !== effectiveOpen) {
+      previousOpenRef.current = effectiveOpen;
       closeRequestTokenRef.current += 1;
       closeRequestPendingRef.current = false;
       overlayPointerIdsRef.current.clear();
     }
 
-    if (open) {
+    if (!isRouteActive) {
+      internalCloseCompletedRef.current = false;
+      if (closeTimerRef.current !== null) {
+        globalThis.clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+    } else if (effectiveOpen) {
       internalCloseCompletedRef.current = false;
       if (closeTimerRef.current !== null) {
         globalThis.clearTimeout(closeTimerRef.current);
@@ -138,13 +186,43 @@ export function Drawer({
     return () => {
       cancelled = true;
     };
-  }, [open, startClose]);
+  }, [effectiveOpen, isRouteActive, startClose]);
 
   useEffect(() => {
+    if (!closeDisabled || !effectiveOpen) return;
+    closeRequestTokenRef.current += 1;
+    closeRequestPendingRef.current = false;
+    const wasClosing =
+      phaseRef.current === 'closing' ||
+      closeTimerRef.current !== null ||
+      internalCloseCompletedRef.current;
+    if (closeTimerRef.current !== null) {
+      globalThis.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    if (reconcileTimerRef.current !== null) {
+      globalThis.clearTimeout(reconcileTimerRef.current);
+      reconcileTimerRef.current = null;
+    }
+    internalCloseCompletedRef.current = false;
+    if (wasClosing) {
+      queueMicrotask(() => {
+        if (!mountedRef.current || !openRef.current || closeTimerRef.current !== null) return;
+        setPhase('entering');
+      });
+    }
+  }, [closeDisabled, effectiveOpen]);
+
+  useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       closeRequestTokenRef.current += 1;
       if (closeTimerRef.current !== null) {
         globalThis.clearTimeout(closeTimerRef.current);
+      }
+      if (reconcileTimerRef.current !== null) {
+        globalThis.clearTimeout(reconcileTimerRef.current);
       }
     };
   }, []);
@@ -165,7 +243,14 @@ export function Drawer({
     try {
       const guard = onBeforeCloseRef.current;
       const allowed = guard ? await guard() : true;
-      if (closeRequestTokenRef.current !== requestToken || allowed === false) return;
+      if (
+        closeRequestTokenRef.current !== requestToken ||
+        allowed === false ||
+        closeDisabledRef.current ||
+        !openRef.current
+      ) {
+        return;
+      }
       startClose(true);
     } catch {
       // 关闭前检查失败时保持抽屉打开，避免意外丢失用户输入。
@@ -201,9 +286,9 @@ export function Drawer({
     overlayPointerIdsRef.current.delete(event.pointerId);
   }, []);
 
-  const isVisible = phase !== 'closed';
-  const isClosing = phase === 'closing';
-  const isActive = open || isVisible;
+  const isVisible = isRouteActive && phase !== 'closed';
+  const isClosing = isRouteActive && phase === 'closing';
+  const isActive = effectiveOpen || isVisible;
 
   useEffect(() => {
     if (!isActive) return;
@@ -239,6 +324,12 @@ export function Drawer({
     return () => {
       const target = previouslyFocusedRef.current;
       previouslyFocusedRef.current = null;
+      if (!isRouteActiveRef.current) {
+        if (!hasOpenDrawer()) {
+          consumeFallbackDrawerReturnFocus();
+        }
+        return;
+      }
       if (hasOpenDrawer()) {
         if (hasOpenModal()) return;
         const topmostPanel = getTopmostDrawerPanel();
@@ -268,7 +359,7 @@ export function Drawer({
   }, [isActive]);
 
   useEffect(() => {
-    if (!open || typeof document === 'undefined' || typeof window === 'undefined') return;
+    if (!effectiveOpen || typeof document === 'undefined' || typeof window === 'undefined') return;
 
     const focusTimer = globalThis.setTimeout(() => {
       if (
@@ -282,7 +373,7 @@ export function Drawer({
     }, 0);
 
     return () => globalThis.clearTimeout(focusTimer);
-  }, [open]);
+  }, [effectiveOpen]);
 
   useEffect(() => {
     if (!isClosing || typeof document === 'undefined') return;
@@ -310,18 +401,19 @@ export function Drawer({
           hasOpenModal() ||
           hasOpenSelect() ||
           event.defaultPrevented ||
+          isImeComposingKeyEvent(event) ||
           !isTopmostDrawer(token)
         ) {
           return;
         }
         event.preventDefault();
         event.stopImmediatePropagation?.();
-        if (isClosing || !open) return;
+        if (isClosing || !effectiveOpen) return;
         void handleClose();
         return;
       }
       if (
-        (isClosing || !open) &&
+        (isClosing || !effectiveOpen) &&
         (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar')
       ) {
         const token = drawerTokenRef.current;
@@ -336,7 +428,7 @@ export function Drawer({
 
       const token = drawerTokenRef.current;
       if (!token || hasOpenModal() || !isTopmostDrawer(token)) return;
-      if (isClosing || !open) {
+      if (isClosing || !effectiveOpen) {
         event.preventDefault();
         return;
       }
@@ -384,7 +476,7 @@ export function Drawer({
     return () => {
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [getFocusableElements, handleClose, isActive, isClosing, open]);
+  }, [effectiveOpen, getFocusableElements, handleClose, isActive, isClosing]);
   if (!isVisible) return null;
 
   const overlayClass = [
@@ -416,19 +508,19 @@ export function Drawer({
         tabIndex={-1}
         onClick={(event) => event.stopPropagation()}
         onClickCapture={(event) => {
-          if (isClosing || !open) {
+          if (isClosing || !effectiveOpen) {
             event.preventDefault();
             event.stopPropagation();
           }
         }}
         onKeyDownCapture={(event) => {
-          if (isClosing || !open) {
+          if (isClosing || !effectiveOpen) {
             event.preventDefault();
             event.stopPropagation();
           }
         }}
         onSubmitCapture={(event) => {
-          if (isClosing || !open) {
+          if (isClosing || !effectiveOpen) {
             event.preventDefault();
             event.stopPropagation();
           }

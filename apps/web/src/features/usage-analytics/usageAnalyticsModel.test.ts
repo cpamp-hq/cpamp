@@ -4,7 +4,7 @@ import type {
   MonitoringAnalyticsResponse,
 } from '@/services/api/usageService';
 import { buildSourceInfoMap } from '@/utils/sourceResolver';
-import type { UsageRankRow, UsageTimelinePoint } from './usageAnalyticsModel';
+import type { UsageRankRow, UsageSummaryMetrics, UsageTimelinePoint } from './usageAnalyticsModel';
 import {
   analyzeUsageBucket,
   adaptUsageAnalyticsData,
@@ -18,11 +18,21 @@ import {
   buildModelKeyDistribution,
   buildUsageSummaryDelta,
   buildMonitoringDetailUrl,
+  applyCredentialDrillFilters,
+  resolveCredentialDrillFilters,
+  canDrillToMonitoring,
+  buildUsageAnalyticsCsvExport,
+  buildCsvExportFilename,
+  escapeCsvField,
+  sanitizeCsvCell,
+  serializeCsvRows,
   buildProviderRows,
-  buildUsageMatrix,
+  buildUsageAnalyticsClientsServerFilters,
+  buildUsageAnalyticsCubeServerFilters,
   buildUsageAnalyticsFilters,
   buildUsageAnalyticsFilterSelectorsInclude,
   buildUsageAnalyticsInclude,
+  buildUsageAnalyticsTelemetryFilters,
   buildUsageAnomalyCauseKeys,
   buildUsageHeatmapCellDetail,
   buildUsageHeatmapCellDateOptions,
@@ -49,6 +59,7 @@ import {
   UNAVAILABLE_COST_DISPLAY,
   USAGE_ANALYTICS_DEFAULT_FILTERS,
 } from './usageAnalyticsModel';
+import { buildUsageHeatmapSummaryCards } from './model/presentation';
 
 const NOW_MS = Date.UTC(2026, 5, 4, 12, 0, 0);
 const HOUR_MS = 60 * 60 * 1000;
@@ -84,6 +95,8 @@ describe('usage analytics request model', () => {
     expect(getSelectableApiKeyHash('unknown-client-api-key:source:auth:provider')).toBe('');
     expect(getSelectableApiKeyHash(' UNKNOWN-CLIENT-API-KEY:legacy ')).toBe('');
     expect(getSelectableApiKeyHash('all')).toBe('');
+    expect(getSelectableApiKeyHash('__no_matching_api_key_id__')).toBe('');
+    expect(getSelectableApiKeyHash(' __NO_MATCHING_API_KEY_ID__ ')).toBe('');
     expect(getSelectableApiKeyHash(' ABCDEF1234567890 ')).toBe('abcdef1234567890');
     expect(
       buildUsageAnalyticsFilters({ apiKeyHash: 'unknown-client-api-key:analytics-filter' })
@@ -244,63 +257,18 @@ describe('usage analytics request model', () => {
     });
   });
 
-  it('builds the minimum analytics include for each active tab', () => {
-    expect(buildUsageAnalyticsInclude('overview', 'day')).toEqual({
+  it('builds the minimum analytics include for each canonical tab', () => {
+    expect(buildUsageAnalyticsInclude('insights', 'day')).toEqual({
       summary: true,
       summary_profile: 'compact',
-      summary_percentiles: true,
-      summary_comparison: true,
-      timeline: true,
-      model_stats: true,
-      channel_share: true,
-      provider_stats: true,
-      api_key_stats: true,
-      anomaly_points: true,
       granularity: 'day',
     });
-    expect(
-      buildUsageAnalyticsInclude('trends', 'hour', {
-        fromMs: 1_000,
-        toMs: 2_000,
-        limit: 8,
-      })
-    ).toEqual({
+    expect(buildUsageAnalyticsInclude('performance', 'hour')).toEqual({
       summary: true,
       summary_profile: 'compact',
-      summary_comparison: true,
-      timeline: true,
-      model_stats: true,
-      api_key_stats: true,
-      anomaly_points: true,
       granularity: 'hour',
-      drilldown_preview: { from_ms: 1_000, to_ms: 2_000, limit: 8 },
     });
-    expect(buildUsageAnalyticsInclude('models', 'day')).toEqual({
-      summary: true,
-      summary_profile: 'compact',
-      timeline: true,
-      model_stats: true,
-      api_key_stats: true,
-      granularity: 'day',
-    });
-    expect(buildUsageAnalyticsInclude('apiKeys', 'day')).toEqual({
-      summary: true,
-      summary_profile: 'compact',
-      api_key_stats: true,
-      granularity: 'day',
-    });
-    expect(buildUsageAnalyticsInclude('credentials', 'day')).toEqual({
-      summary: true,
-      summary_profile: 'compact',
-      credential_stats: true,
-      granularity: 'day',
-    });
-    expect(
-      buildUsageAnalyticsInclude('heatmap', 'day', {
-        fromMs: 1_000,
-        toMs: 2_000,
-      })
-    ).toEqual({
+    expect(buildUsageAnalyticsInclude('rhythm', 'day')).toEqual({
       summary: true,
       summary_profile: 'compact',
       heatmap: true,
@@ -309,6 +277,53 @@ describe('usage analytics request model', () => {
     expect(buildUsageAnalyticsFilterSelectorsInclude()).toEqual({
       filter_options: true,
       filter_selectors: true,
+    });
+  });
+
+  it('separates server-side cube and clients filters from client-side cube dimensions', () => {
+    expect(
+      buildUsageAnalyticsCubeServerFilters({
+        authFile: 'auth.json',
+        clientCategory: 'ide',
+        minLatencyMs: '10000',
+        cacheStatus: 'hit',
+      })
+    ).toEqual({
+      auth_files: ['auth.json'],
+      client_category: 'ide',
+      min_latency_ms: 10000,
+      cache_status: 'hit',
+    });
+
+    expect(
+      buildUsageAnalyticsClientsServerFilters({
+        model: 'gpt-5',
+        provider: 'Codex',
+        apiKeyHash: 'hash-1',
+        authFile: 'auth.json',
+        credential: 'auth-idx-1',
+        status: 'failed',
+        minLatencyMs: '10000',
+        cacheStatus: 'miss',
+      })
+    ).toEqual({
+      models: ['gpt-5'],
+      providers: ['codex'],
+      api_key_hashes: ['hash-1'],
+      auth_files: ['auth.json'],
+      credential_ids: ['auth-idx-1'],
+      failed_only: true,
+      min_latency_ms: 10000,
+      cache_status: 'miss',
+    });
+
+    expect(
+      buildUsageAnalyticsClientsServerFilters({
+        apiKeyHash: '__no_matching_api_key_id__',
+        apiKeyHashes: ['hash-1'],
+      })
+    ).toEqual({
+      api_key_hashes: ['__no_matching_api_key_id__'],
     });
   });
 });
@@ -1240,14 +1255,6 @@ describe('usage analytics adapters', () => {
       label: 'Team Alpha Key (sk-****7890)',
       apiKeyCopyValue: 'sk-team-alpha-original',
     });
-    expect(
-      buildUsageMatrix({
-        apiKeyRows,
-        credentialRows: [],
-        dimension: 'apiKeyModel',
-        metric: 'requestCount',
-      }).rowLabels
-    ).toEqual(['Team Alpha Key (sk-****7890)']);
     const heatmapRows = buildUsageHeatmap(
       [
         {
@@ -1320,7 +1327,7 @@ describe('usage analytics adapters', () => {
     });
   });
 
-  it('builds API key/model matrices and key anomaly rows from ranked usage rows', () => {
+  it('builds key anomaly rows from ranked usage rows', () => {
     const apiKeyRows = buildApiKeyRows(
       [
         {
@@ -1362,23 +1369,7 @@ describe('usage analytics adapters', () => {
       undefined
     );
 
-    const matrix = buildUsageMatrix({
-      apiKeyRows,
-      credentialRows: [],
-      dimension: 'apiKeyModel',
-      metric: 'requestCount',
-    });
     const anomalies = buildKeyAnomalies(apiKeyRows);
-
-    expect(matrix.rowLabels).toEqual(['sha256:abcdef12']);
-    expect(matrix.columnLabels).toEqual(['gpt-4o']);
-    expect(matrix.cells[0]).toMatchObject({
-      rowLabel: 'sha256:abcdef12',
-      columnLabel: 'gpt-4o',
-      requestCount: 80,
-      failureRate: 6 / 80,
-      value: 80,
-    });
     expect(anomalies[0]).toMatchObject({
       id: 'abcdef1234567890',
       label: 'sha256:abcdef12',
@@ -1466,88 +1457,6 @@ describe('usage analytics adapters', () => {
         apiKeyHashes: ['hash-active', 'hash-old'],
       }).api_key_hashes
     ).toEqual(['hash-active', 'hash-old']);
-  });
-
-  it('does not double-count provider/model matrix rows from API key and credential projections', () => {
-    const usageRow = (overrides: Partial<UsageRankRow>): UsageRankRow => ({
-      id: 'row',
-      label: 'row',
-      requestCount: 0,
-      successCount: 0,
-      failureCount: 0,
-      successRate: 0,
-      totalTokens: 0,
-      inputTokens: 0,
-      outputTokens: 0,
-      cachedTokens: 0,
-      cacheReadTokens: 0,
-      cacheCreationTokens: 0,
-      estimatedCost: 0,
-      averageLatencyMs: null,
-      share: 0,
-      ...overrides,
-    });
-    const apiKeyRows = [
-      usageRow({
-        id: 'hash-a',
-        label: 'sk-****7890',
-        apiKeyHash: 'abcdef1234567890',
-        provider: 'OpenAI',
-        requestCount: 10,
-        successCount: 10,
-        totalTokens: 100,
-        models: [
-          usageRow({
-            id: 'gpt-4o',
-            label: 'gpt-4o',
-            model: 'gpt-4o',
-            requestCount: 10,
-            successCount: 10,
-            totalTokens: 100,
-            estimatedCost: 1,
-          }),
-        ],
-      }),
-    ];
-    const credentialRows = [
-      usageRow({
-        id: 'credential-a',
-        label: 'prod',
-        provider: 'OpenAI',
-        authFile: 'prod.json',
-        requestCount: 10,
-        successCount: 10,
-        totalTokens: 100,
-        models: [
-          usageRow({
-            id: 'gpt-4o',
-            label: 'gpt-4o',
-            model: 'gpt-4o',
-            requestCount: 10,
-            successCount: 10,
-            totalTokens: 100,
-            estimatedCost: 1,
-          }),
-        ],
-      }),
-    ];
-
-    const matrix = buildUsageMatrix({
-      apiKeyRows,
-      credentialRows,
-      dimension: 'providerModel',
-      metric: 'requestCount',
-    });
-
-    expect(matrix.rowLabels).toEqual(['OpenAI']);
-    expect(matrix.columnLabels).toEqual(['gpt-4o']);
-    expect(matrix.cells[0]).toMatchObject({
-      rowLabel: 'OpenAI',
-      columnLabel: 'gpt-4o',
-      requestCount: 10,
-      totalTokens: 100,
-      value: 10,
-    });
   });
 
   it('keeps provider request, cost, and token shares separate', () => {
@@ -1902,7 +1811,7 @@ describe('usage analytics adapters', () => {
     expect(adapted.providerRows[0].cacheRate).toBeCloseTo(140 / 400, 6);
   });
 
-  it('keeps blank provider distinct from literal Unknown in providerRows and providerModel matrix', () => {
+  it('keeps blank provider disjoint from literal Unknown in providerRows', () => {
     const providerRows = buildProviderRows([], [], [], undefined, [
       {
         provider: '',
@@ -1984,16 +1893,6 @@ describe('usage analytics adapters', () => {
       requestCount: 1,
     });
 
-    const matrix = buildUsageMatrix({
-      apiKeyRows: [],
-      credentialRows: [],
-      providerRows,
-      dimension: 'providerModel',
-      metric: 'requestCount',
-    });
-    expect(matrix.cells).toHaveLength(2);
-    expect(matrix.cells.find((cell) => cell.rowId === 'provider:')?.columnLabel).toBe('blank-model');
-    expect(matrix.cells.find((cell) => cell.rowId === 'provider:unknown')?.columnLabel).toBe('literal-model');
   });
 
   it('builds provider breakdown from channel_share when provider_stats is omitted and computes latency weighted average', () => {
@@ -2206,20 +2105,10 @@ describe('usage analytics adapters', () => {
       estimatedCost: 5,
       averageLatencyMs: 80,
     });
-
-    const matrix = buildUsageMatrix({
-      apiKeyRows: [],
-      credentialRows: [],
-      providerRows: rows,
-      dimension: 'providerModel',
-      metric: 'estimatedCost',
-    });
-    expect(matrix.cells).toHaveLength(2);
-    expect(matrix.cells.find((cell) => cell.rowId === 'provider:')?.value).toBe(2);
-    expect(matrix.cells.find((cell) => cell.rowId === 'provider:__empty__')?.value).toBe(1);
   });
 
-  it('unifies credentialRows case variants and falls back to credentialRows when providerRows lack models', () => {
+
+  it('unifies credentialRows case variants and keeps providerRows separate when models are omitted', () => {
     const usageRow = (overrides: Partial<UsageRankRow>): UsageRankRow => ({
       id: 'row',
       label: 'row',
@@ -2353,45 +2242,18 @@ describe('usage analytics adapters', () => {
       },
     ]);
     expect(providerRowsWithoutModels[0].models).toEqual([]);
-
-    const fallbackMatrix = buildUsageMatrix({
-      apiKeyRows: [],
-      credentialRows: credentialFallbackRows,
-      providerRows: providerRowsWithoutModels,
-      dimension: 'providerModel',
-      metric: 'estimatedCost',
+    const fallbackProviders = buildProviderRows([], [], credentialFallbackRows);
+    expect(fallbackProviders.map((row) => row.id)).toEqual([
+      'provider:codex',
+      'provider:',
+      'provider:unknown',
+    ]);
+    expect(fallbackProviders[0]).toMatchObject({
+      label: 'codex',
+      requestCount: 4,
+      estimatedCost: 6.5,
     });
 
-    expect(fallbackMatrix.rowLabels).toEqual(['codex', 'Unknown', 'Unknown']);
-    expect(
-      fallbackMatrix.cells.find(
-        (cell) => cell.rowId === 'provider:codex' && cell.columnLabel === 'shared-model'
-      )
-    ).toMatchObject({
-      rowLabel: 'codex',
-      requestCount: 2,
-      totalTokens: 250,
-      value: 5,
-    });
-    expect(
-      fallbackMatrix.cells.find(
-        (cell) => cell.rowId === 'provider:codex' && cell.columnLabel === 'codex-upper-only'
-      )
-    ).toMatchObject({
-      rowLabel: 'codex',
-      value: 0.5,
-    });
-    expect(
-      fallbackMatrix.cells.find(
-        (cell) => cell.rowId === 'provider:' && cell.columnLabel === 'shared-model'
-      )?.value
-    ).toBe(2);
-    expect(
-      fallbackMatrix.cells.find(
-        (cell) => cell.rowId === 'provider:unknown' && cell.columnLabel === 'shared-model'
-      )?.value
-    ).toBe(1);
-    expect(fallbackMatrix.totalValue).toBe(9.5);
   });
 
   it('weights merged provider latency by latency_samples, skips latency_samples <= 0, and isolates zero-call averages', () => {
@@ -2612,7 +2474,7 @@ describe('usage analytics adapters', () => {
     expect(byId.get('provider:antigravity')?.cacheRate).toBeCloseTo(0.25, 6);
   });
 
-  it('never leaks apiKeyRows models or double-counts in legacy buildProviderRows and buildUsageMatrix fallbacks', () => {
+  it('never leaks apiKeyRows models or double-counts in legacy buildProviderRows fallbacks', () => {
     const usageRow = (overrides: Partial<UsageRankRow>): UsageRankRow => ({
       id: 'row',
       label: 'row',
@@ -2728,15 +2590,6 @@ describe('usage analytics adapters', () => {
       averageLatencyMs: 120,
     });
     expect(noDoubleCountRows[0].models.map((model) => model.model)).toEqual(['gemini']);
-
-    // 3) Legacy buildUsageMatrix with empty credentialRows and populated apiKeyRows must NOT leak apiKeyRows into providerModel.
-    const emptyMatrix = buildUsageMatrix({
-      apiKeyRows,
-      credentialRows: [],
-      dimension: 'providerModel',
-      metric: 'estimatedCost',
-    });
-    expect(emptyMatrix.cells).toEqual([]);
 
     // 4) When provider_stats, channel_share, and credentialRows are all absent, apiKeyRows must NOT synthesize providerRows.
     expect(buildProviderRows([], apiKeyRows, [])).toEqual([]);
@@ -3218,7 +3071,7 @@ describe('usage anomaly drilldown', () => {
         cacheStatus: 'hit',
       })
     ).toBe(
-      `/monitoring?from_ms=${NOW_MS}&to_ms=${NOW_MS + HOUR_MS}&model=gpt-4o&api_key_hash=abcdef1234&provider=openai&auth_file=codex-auth.json&project_id=project-1&request_type=codex&status=failed&search=req-42&min_latency_ms=10000&cache_status=hit`
+      `/monitoring?from_ms=${NOW_MS}&to_ms=${NOW_MS + HOUR_MS}&model=gpt-4o&api_key_hashes=abcdef1234&provider=openai&auth_file=codex-auth.json&project_id=project-1&request_type=codex&status=failed&search=req-42&min_latency_ms=10000&cache_status=hit`
     );
   });
 
@@ -3526,5 +3379,719 @@ describe('usage anomaly drilldown', () => {
         reasonKey: 'usage_analytics.anomaly_reason_usage_skew',
       },
     ]);
+  });
+});
+
+describe('monitoring deep-link helpers', () => {
+  it('validates drilldown eligibility and formats canonical monitoring query parameters', () => {
+    expect(canDrillToMonitoring({ provider: 'codex' })).toBe(true);
+    expect(canDrillToMonitoring({ apiKeyHash: '__no_matching_api_key_id__' })).toBe(false);
+    expect(canDrillToMonitoring({ apiKeyHashes: ['__no_matching_api_key_id__'] })).toBe(false);
+    expect(canDrillToMonitoring({ provider: '   ' })).toBe(false);
+    expect(canDrillToMonitoring({ provider: 'all' })).toBe(true);
+
+    const url = buildMonitoringDetailUrl(
+      { bucketMs: 1_780_000_000_000, bucketEndMs: 1_780_003_600_000 },
+      {
+        provider: 'Codex',
+        authFile: 'auth.json',
+        account: 'acct-1@example.com',
+        channel: 'chan-primary',
+        authIndex: 'auth-idx-9',
+        clientCategory: 'ide',
+        failCode: 'rate_limit',
+        tab: 'accounts',
+      }
+    );
+    const params = new URLSearchParams(url.slice(url.indexOf('?')));
+    expect(url.startsWith('/monitoring?')).toBe(true);
+    expect(params.get('tab')).toBe('accounts');
+    expect(params.get('provider')).toBe('codex');
+    expect(params.get('auth_file')).toBe('auth.json');
+    expect(params.get('account')).toBe('acct-1@example.com');
+    expect(params.get('channel')).toBe('chan-primary');
+    expect(params.get('auth_index')).toBe('auth-idx-9');
+    expect(params.get('client_category')).toBe('ide');
+    expect(params.get('fail_code')).toBe('rate_limit');
+  });
+
+  it('carries every manually selected hash and other filters to monitoring', () => {
+    const url = buildMonitoringDetailUrl(null, {
+      apiKeyHash: 'hash-a', apiKeyHashes: ['hash-a', 'hash-b'],
+      model: 'gpt-4o', provider: 'OpenAI', status: 'failed',
+    });
+    const params = new URLSearchParams(url.slice(url.indexOf('?')));
+    expect(params.getAll('api_key_hashes')).toEqual(['hash-a', 'hash-b']);
+    expect(params.get('model')).toBe('gpt-4o');
+    expect(params.get('provider')).toBe('openai');
+    expect(params.get('status')).toBe('failed');
+  });
+
+  it('fails closed on sentinel apiKey scopes that have no resolvable apiKeyId', () => {
+    expect(canDrillToMonitoring({ apiKeyId: 'key_prod' })).toBe(true);
+    expect(
+      canDrillToMonitoring({ apiKeyHash: '__no_matching_api_key_id__', apiKeyId: 'key_prod' })
+    ).toBe(false);
+    expect(
+      canDrillToMonitoring({
+        apiKeyId: 'missing-key',
+        apiKeyHash: '__no_matching_api_key_id__',
+        apiKeyHashes: ['__no_matching_api_key_id__'],
+      })
+    ).toBe(false);
+    expect(
+      canDrillToMonitoring({
+        apiKeyHash: '__no_matching_api_key_id__',
+        apiKeyHashes: ['hash-active'],
+      })
+    ).toBe(false);
+    expect(
+      canDrillToMonitoring({
+        apiKeyHashes: ['__no_matching_api_key_id__', 'hash-active'],
+      })
+    ).toBe(false);
+    expect(canDrillToMonitoring({ apiKeyHashes: ['__no_matching_api_key_id__'] })).toBe(false);
+    expect(canDrillToMonitoring({ apiKeyHash: 'abcdef1234' })).toBe(true);
+  });
+
+  it('keeps the fail-closed sentinel in detail URLs instead of widening them', () => {
+    const point = { bucketMs: 1_780_000_000_000, bucketEndMs: 1_780_003_600_000 };
+    const sentinelUrl = buildMonitoringDetailUrl(point, {
+      apiKeyHash: '__no_matching_api_key_id__',
+    });
+    expect(new URLSearchParams(sentinelUrl.slice(sentinelUrl.indexOf('?'))).get('api_key_hash')).toBe(
+      '__no_matching_api_key_id__'
+    );
+
+    const unresolvedUrl = buildMonitoringDetailUrl(point, {
+      apiKeyHash: '__no_matching_api_key_id__',
+      apiKeyId: 'missing-key',
+      apiKeyHashes: ['__no_matching_api_key_id__'],
+    });
+    const unresolvedParams = new URLSearchParams(unresolvedUrl.slice(unresolvedUrl.indexOf('?')));
+    expect(unresolvedParams.has('apiKeyId')).toBe(false);
+    expect(unresolvedParams.get('api_key_hash')).toBe('__no_matching_api_key_id__');
+
+    const resolvedUrl = buildMonitoringDetailUrl(point, {
+      apiKeyHash: 'hash-active',
+      apiKeyId: 'key_prod',
+      apiKeyHashes: ['hash-active'],
+    });
+    const resolvedParams = new URLSearchParams(resolvedUrl.slice(resolvedUrl.indexOf('?')));
+    expect(resolvedParams.get('apiKeyId')).toBe('key_prod');
+    expect(resolvedParams.has('api_key_hash')).toBe(false);
+  });
+
+  it('omits range parameters for missing bounds while keeping active filters', () => {
+    const url = buildMonitoringDetailUrl(null, {
+      provider: 'codex',
+      model: 'gpt-4o',
+      apiKeyId: 'key_prod',
+      apiKeyHashes: ['hash-active'],
+      status: 'failed',
+    });
+    const params = new URLSearchParams(url.slice(url.indexOf('?')));
+    expect(params.has('from_ms')).toBe(false);
+    expect(params.has('to_ms')).toBe(false);
+    expect(params.get('provider')).toBe('codex');
+    expect(params.get('model')).toBe('gpt-4o');
+    expect(params.get('apiKeyId')).toBe('key_prod');
+    expect(params.get('status')).toBe('failed');
+  });
+});
+
+describe('credential drilldown filter preservation', () => {
+  const credentialContext = {
+    authMetaMap: new Map([
+      [
+        'auth-idx-1',
+        {
+          authIndex: 'auth-idx-1',
+          label: 'Codex Primary',
+          account: 'ops@example.com',
+          provider: 'codex',
+          status: 'active',
+          disabled: false,
+          unavailable: false,
+          runtimeOnly: false,
+          planType: 'pro',
+          updatedAt: '2026-07-01T00:00:00Z',
+        },
+      ],
+    ]),
+    authFileMap: new Map([['auth-idx-1', { name: 'codex-primary.json', type: 'codex' }]]),
+    sourceInfoMap: buildSourceInfoMap({}),
+    channelByAuthIndex: new Map(),
+  };
+
+  it('resolves an active credential filter into monitoring auth_index/auth_file/account', () => {
+    expect(resolveCredentialDrillFilters('auth-idx-1', credentialContext)).toMatchObject({
+      authIndex: 'auth-idx-1',
+      authFile: 'codex-primary.json',
+    });
+    expect(resolveCredentialDrillFilters('Codex Primary', credentialContext)).toMatchObject({
+      authIndex: 'auth-idx-1',
+    });
+    expect(resolveCredentialDrillFilters('all', credentialContext)).toEqual({});
+    // Unknown credential without context falls back to a search term.
+    expect(resolveCredentialDrillFilters('codex-primary.json', undefined)).toEqual({
+      authFile: 'codex-primary.json',
+    });
+  });
+
+  it('carries the credential constraint while preserving an unrelated base search query', () => {
+    const merged = applyCredentialDrillFilters(
+      { model: 'gpt-4o', searchQuery: 'cursor' },
+      'auth-idx-1',
+      credentialContext
+    );
+    expect(merged).toMatchObject({
+      model: 'gpt-4o',
+      searchQuery: 'cursor',
+      authIndex: 'auth-idx-1',
+      authFile: 'codex-primary.json',
+    });
+
+    // A raw credential value with no metadata match still carries through as auth_index,
+    // while a filename-like value keeps an auth_file and search fallback.
+    const combined = applyCredentialDrillFilters(
+      { searchQuery: 'cursor' },
+      'codex-primary.json',
+      credentialContext
+    );
+    const url = buildMonitoringDetailUrl(
+      { bucketMs: 1_780_000_000_000, bucketEndMs: 1_780_003_600_000 },
+      combined
+    );
+    const params = new URLSearchParams(url.slice(url.indexOf('?')));
+    expect(params.get('search')).toBe('cursor');
+    expect(params.get('auth_file')).toBe('codex-primary.json');
+    expect(canDrillToMonitoring(combined)).toBe(true);
+
+    // Without a credential display context, an unresolvable credential falls back to a
+    // free-text search term which is merged with (never replaces) an active search.
+    const fallback = applyCredentialDrillFilters(
+      { searchQuery: 'cursor' },
+      'unknown-credential-xyz',
+      undefined
+    );
+    const fallbackUrl = buildMonitoringDetailUrl(
+      { bucketMs: 1_780_000_000_000, bucketEndMs: 1_780_003_600_000 },
+      fallback
+    );
+    const fallbackParams = new URLSearchParams(fallbackUrl.slice(fallbackUrl.indexOf('?')));
+    expect(fallbackParams.get('search')).toBe('cursor unknown-credential-xyz');
+  });
+});
+
+describe('usage analytics CSV export', () => {
+  it('neutralizes formula prefixes, prepends UTF-8 BOM, and uses CRLF line endings', () => {
+    expect(sanitizeCsvCell('=SUM(A1:A2)')).toBe("'=SUM(A1:A2)");
+    expect(sanitizeCsvCell('+1+1')).toBe("'+1+1");
+    expect(sanitizeCsvCell('-cmd')).toBe("'-cmd");
+    expect(sanitizeCsvCell('@HYPERLINK')).toBe("'@HYPERLINK");
+    expect(sanitizeCsvCell('\t=2*3')).toBe("'\t=2*3");
+    expect(sanitizeCsvCell('  =cmd()')).toBe("'  =cmd()");
+    expect(sanitizeCsvCell('|cmd')).toBe("'|cmd");
+    expect(sanitizeCsvCell('\u200B=SUM(A1)')).toBe("'\u200B=SUM(A1)");
+    expect(sanitizeCsvCell('\uFEFF=1+1')).toBe("'\uFEFF=1+1");
+    expect(sanitizeCsvCell('\x01=SUM(A1)')).toBe("'\x01=SUM(A1)");
+    expect(sanitizeCsvCell('\u2060+1')).toBe("'\u2060+1");
+    expect(sanitizeCsvCell(-42)).toBe('-42');
+    expect(sanitizeCsvCell(-0.5)).toBe('-0.5');
+    expect(sanitizeCsvCell(Number.NaN)).toBe('');
+    expect(escapeCsvField('a,"b"\nc')).toBe('"a,""b""\nc"');
+
+    const serialized = serializeCsvRows(
+      ['col_a', 'col_b'],
+      [['=1+1', 'plain, value']]
+    );
+    expect(serialized.startsWith('\uFEFF')).toBe(true);
+    expect(serialized).toBe('\uFEFFcol_a,col_b\r\n\'=1+1,"plain, value"');
+    expect(buildCsvExportFilename('apiKeys', '7d')).toBe(
+      'usage-analytics-insights-7d.csv'
+    );
+    expect(buildCsvExportFilename('performance', 'today')).toBe(
+      'usage-analytics-performance-today.csv'
+    );
+    expect(buildCsvExportFilename('rhythm', 'this_week')).toBe(
+      'usage-analytics-rhythm-this_week.csv'
+    );
+  });
+
+  it('exports active tab datasets safely without raw secrets, user_agent, fail_body, or request_id', () => {
+    const apiKeyResult = buildUsageAnalyticsCsvExport({
+      activeTab: 'insights',
+      insightsFocusDimension: 'apiKeys',
+      timeline: [],
+      modelRows: [],
+      apiKeyRows: [
+        {
+          id: 'abcdef1234567890',
+          label: '=Team Alpha (sk-****7890)',
+          apiKeyHash: 'abcdef1234567890',
+          apiKeyCopyValue: 'sk-secret-raw-token',
+          requestCount: 15,
+          successCount: 14,
+          failureCount: 1,
+          successRate: 14 / 15,
+          totalTokens: 2500,
+          inputTokens: 1500,
+          outputTokens: 900,
+          cachedTokens: 100,
+          cacheReadTokens: 100,
+          cacheCreationTokens: 0,
+          estimatedCost: 1.25,
+          averageLatencyMs: 200,
+          share: 0.5,
+          contexts: [
+            {
+              id: 'ctx-1',
+              provider: 'openai',
+              account: 'user@example.com',
+              authIndex: 'auth-1',
+              source: 'raw-ua-or-source',
+              sourceHash: 'src-hash',
+              requestCount: 15,
+              successCount: 14,
+              failureCount: 1,
+              successRate: 14 / 15,
+              totalTokens: 2500,
+              estimatedCost: 1.25,
+              averageLatencyMs: 200,
+              failureRate: 1 / 15,
+              lastSeenMs: 1_780_000_000_000,
+            },
+          ],
+        },
+      ],
+      credentialRows: [],
+      providerRows: [],
+      heatmap: [],
+      pricingUnavailable: true,
+      timeRange: '24h',
+    });
+
+    expect(apiKeyResult).not.toBeNull();
+    expect(apiKeyResult?.filename).toBe('usage-analytics-insights-24h.csv');
+    expect(apiKeyResult?.content.startsWith('\uFEFF')).toBe(true);
+    expect(apiKeyResult?.content).toContain('—');
+    expect(apiKeyResult?.content).not.toContain('sk-secret-raw-token');
+    expect(apiKeyResult?.content).not.toContain('fail_body');
+    expect(apiKeyResult?.content).not.toContain('user_agent');
+    expect(apiKeyResult?.content).not.toContain('request_id');
+
+    const emptyInsights = buildUsageAnalyticsCsvExport({
+      activeTab: 'insights',
+      timeline: [],
+      modelRows: [],
+      apiKeyRows: [],
+      credentialRows: [],
+      providerRows: [],
+      heatmap: [],
+      timeRange: 'today',
+    });
+    expect(emptyInsights).toBeNull();
+  });
+
+  it('exports em-dash (never 0.000000) for unpriced trend buckets and priced_calls === 0', () => {
+    const result = buildUsageAnalyticsCsvExport({
+      activeTab: 'performance',
+      timeline: [],
+      modelRows: [],
+      apiKeyRows: [],
+      credentialRows: [],
+      providerRows: [],
+      heatmap: [],
+      cubeTrend: {
+        buckets: [1_780_000_000_000, 1_780_003_600_000],
+        bucketLabels: ['06/08 09:00', '06/08 10:00'],
+        granularity: 'hour',
+        metric: 'cost',
+        groupBy: 'total',
+        comparisonValues: null,
+        series: [
+          {
+            id: 'total',
+            label: 'Total',
+            filterValue: '',
+            isOther: false,
+            values: [2, null],
+            callsByBucket: [2, 3],
+            tokensByBucket: [500, 12000],
+            costByBucket: [2, null],
+            pricedCallsByBucket: [2, 0],
+            totalValue: 2,
+          },
+        ],
+      },
+      pricingUnavailable: false,
+      timeRange: 'today',
+    });
+
+    expect(result).not.toBeNull();
+    const [header, firstRow, secondRow] = result!.content.replace(/^\uFEFF/, '').split('\r\n');
+    expect(header).toContain('estimated_cost_usd');
+    expect(firstRow.split(',')).toContain('2.000000');
+    // Second bucket has priced_calls === 0: both cost columns are unavailable.
+    expect(secondRow.split(',')).toContain('—');
+    expect(secondRow).not.toContain('0.000000');
+  });
+
+  it('always merges baseSearch and resolvedSearch in applyCredentialDrillFilters when resolvedSearch contains baseSearch', () => {
+    const merged = applyCredentialDrillFilters(
+      { searchQuery: 'prod' },
+      'prod-backup'
+    );
+    expect(merged.searchQuery).toBe('prod prod-backup');
+
+    const kept = applyCredentialDrillFilters(
+      { searchQuery: 'prod-backup' },
+      'prod'
+    );
+    expect(kept.searchQuery).toBe('prod-backup');
+  });
+
+  it('builds telemetry filters with resolved credential -> auth_files and fail-closed sentinel handling', () => {
+    const credentialDisplayContext = {
+      authMetaMap: new Map([
+        [
+          'auth-idx-1',
+          {
+            authIndex: 'auth-idx-1',
+            label: 'Codex Primary',
+            provider: 'codex',
+            account: 'acct-1',
+            status: 'active',
+            disabled: false,
+            unavailable: false,
+            runtimeOnly: false,
+            planType: 'pro',
+            updatedAt: '2026-07-01T00:00:00Z',
+          },
+        ],
+      ]),
+      authFileMap: new Map([['auth-idx-1', { name: 'codex-primary.json', type: 'codex' }]]),
+      sourceInfoMap: buildSourceInfoMap({}),
+      channelByAuthIndex: new Map(),
+    };
+
+    expect(
+      buildUsageAnalyticsTelemetryFilters(
+        {
+          model: 'gpt-4o',
+          provider: 'Codex',
+          apiKeyHashes: ['hash-1', 'hash-2'],
+          credential: 'auth-idx-1',
+          clientCategory: 'ide',
+          status: 'failed',
+          minLatencyMs: '3000',
+          cacheStatus: 'hit',
+        },
+        credentialDisplayContext
+      )
+    ).toEqual({
+      models: ['gpt-4o'],
+      providers: ['codex'],
+      api_key_hashes: ['hash-1', 'hash-2'],
+      auth_files: ['codex-primary.json'],
+      client_category: 'ide',
+      failed_only: true,
+      min_latency_ms: 3000,
+      cache_status: 'hit',
+    });
+
+    expect(
+      buildUsageAnalyticsTelemetryFilters({
+        apiKeyHash: '__no_matching_api_key_id__',
+        apiKeyHashes: ['hash-1'],
+      })
+    ).toEqual({
+      api_key_hashes: ['__no_matching_api_key_id__'],
+    });
+
+    expect(
+      buildUsageAnalyticsTelemetryFilters(
+        {
+          authFile: 'other.json',
+          credential: 'auth-idx-1',
+        },
+        credentialDisplayContext
+      )
+    ).toEqual({
+      auth_files: ['other.json'],
+      auth_indices: ['auth-idx-1'],
+    });
+
+    expect(
+      buildUsageAnalyticsTelemetryFilters(
+        {
+          authFile: 'other.json',
+          credential: 'codex-primary.json',
+        },
+        credentialDisplayContext
+      )
+    ).toEqual({
+      auth_files: ['other.json'],
+      auth_indices: ['auth-idx-1'],
+    });
+
+    expect(
+      buildUsageAnalyticsTelemetryFilters(
+        {
+          authFile: 'other.json',
+          credential: 'unmapped-other.json',
+        },
+        credentialDisplayContext
+      )
+    ).toEqual({
+      auth_files: ['other.json'],
+      credential_ids: ['unmapped-other.json'],
+    });
+  });
+
+  it('exports phase-3 telemetry performance rows safely with em-dash for null stats and formula protection', () => {
+    const csv = buildUsageAnalyticsCsvExport({
+      activeTab: 'performance',
+      timeline: [],
+      modelRows: [],
+      apiKeyRows: [],
+      credentialRows: [],
+      providerRows: [],
+      heatmap: [],
+      telemetry: {
+        generated_at_ms: 1_780_000_000_000,
+        tps_mode: 'exclude_ttft',
+        dimension: 'model',
+        window: {
+          from_ms: 1_780_000_000_000,
+          to_ms: 1_780_003_600_000,
+          timezone: 'UTC',
+          requested_granularity: 'hour',
+          granularity: 'hour',
+          coarsened: false,
+        },
+        coverage: {
+          fact_requests: 10,
+          retained_requests: 10,
+          retention_start_ms: null,
+          is_truncated_by_retention: false,
+          missing_response_model_calls: 0,
+        },
+        summary: {
+          total_calls: 10,
+          failed_calls: 1,
+          success_rate: 90,
+          latency: { samples: 10, sampled: false, avg: 200, p50: 180, p95: 400 },
+          ttft: { samples: 0, sampled: false, avg: null, p50: null, p95: null },
+          tps: { samples: 8, sampled: false, avg: 44, p50: 42.5, p95: 65.25 },
+        },
+        buckets: [],
+        by_dimension: [],
+        model_provider_matrix: [
+          {
+            key: '=CMD()',
+            secondary_key: 'codex',
+            calls: 10,
+            failed_calls: 1,
+            success_rate: 90,
+            latency: { samples: 10, sampled: false, avg: 200, p50: 180, p95: 400 },
+            ttft: { samples: 0, sampled: false, avg: null, p50: null, p95: null },
+            tps: { samples: 8, sampled: false, avg: 44, p50: 42.5, p95: 65.25 },
+          },
+        ],
+        scatter: [],
+        movers: { risers: [], fallers: [], baseline_mode: 'unavailable' },
+        failure_groups: [],
+        substitution_pairs: [],
+      },
+      timeRange: 'today',
+    });
+
+    expect(csv).not.toBeNull();
+    expect(csv?.content.startsWith('\uFEFF')).toBe(true);
+    expect(csv?.content).toContain('\r\n');
+    expect(csv?.content).toContain("'=CMD()");
+    expect(csv?.content).toContain('90.00%');
+    expect(csv?.content).toContain('42.50');
+    expect(csv?.content).toContain('—');
+    expect(csv?.content).not.toContain('fail_body');
+    expect(csv?.content).not.toContain('user_agent');
+  });
+});
+
+describe('usage analytics bounds, cube server key filters, and rhythm cell parity', () => {
+  it('guards buildUsageHeatmapRangeContext and getUsageRangeBounds against out-of-range and oversized spans', () => {
+    for (const bounds of [
+      { fromMs: 1e17, toMs: 1e17 + 3_600_000 },
+      { fromMs: Number.MAX_SAFE_INTEGER - 3_600_000, toMs: Number.MAX_SAFE_INTEGER },
+      { fromMs: Date.UTC(2025, 0, 1), toMs: Date.UTC(2025, 0, 1) + 401 * 86_400_000 },
+      { fromMs: Number.NaN, toMs: Date.UTC(2026, 0, 1) },
+    ]) {
+      const ctx = buildUsageHeatmapRangeContext(bounds, 'en-US', 'UTC');
+      expect(ctx.dayCount).toBe(0);
+      expect(ctx.sampleWindowCount).toBe(0);
+      expect(ctx.cellSamples).toEqual({});
+      expect(
+        getUsageRangeBounds(
+          {
+            timeRange: 'custom',
+            customRange: { startMs: bounds.fromMs, endMs: bounds.toMs },
+          },
+          NOW_MS
+        )
+      ).toBeNull();
+    }
+  });
+
+  it('forwards apiKeyHash and apiKeyHashes in buildUsageAnalyticsCubeServerFilters', () => {
+    expect(
+      buildUsageAnalyticsCubeServerFilters({
+        apiKeyHash: 'hash_prod',
+        authFile: 'auth.json',
+      })
+    ).toEqual({
+      api_key_hashes: ['hash_prod'],
+      auth_files: ['auth.json'],
+    });
+
+    expect(
+      buildUsageAnalyticsCubeServerFilters({
+        apiKeyHash: 'all',
+        apiKeyHashes: ['hash_a', 'hash_b', 'hash_a'],
+      })
+    ).toEqual({
+      api_key_hashes: ['hash_a', 'hash_b'],
+    });
+
+    expect(
+      buildUsageAnalyticsCubeServerFilters({
+        apiKeyHash: 'all',
+      })
+    ).toEqual({});
+  });
+
+  it('formats Rhythm sub-cent cost KPI as <$0.01 while preserving $0.00 and unavailable em-dash', () => {
+    const t = (key: string) => key;
+    const baseSummary: UsageSummaryMetrics = {
+      requestCount: 12,
+      totalTokens: 1200,
+      inputTokens: 800,
+      outputTokens: 400,
+      cachedTokens: 0,
+      cacheReadTokens: 0,
+      cacheCreationTokens: 0,
+      estimatedCost: 0.002,
+      averageCostPerCall: 0.00016,
+      successRate: 1,
+      failureCount: 0,
+      averageLatencyMs: 120,
+      p95LatencyMs: 240,
+      p95TtftMs: 90,
+      rpm30m: 0,
+      tpm30m: 0,
+    };
+    const subCent = buildUsageHeatmapSummaryCards({
+      locale: 'en-US',
+      pricingUnavailable: false,
+      summary: baseSummary,
+      t: t as unknown as Parameters<typeof buildUsageHeatmapSummaryCards>[0]['t'],
+    });
+    expect(subCent.find((c) => c.icon === 'cost')?.value).toBe('<$0.01');
+
+    const zero = buildUsageHeatmapSummaryCards({
+      locale: 'en-US',
+      pricingUnavailable: false,
+      summary: { ...baseSummary, estimatedCost: 0 },
+      t: t as unknown as Parameters<typeof buildUsageHeatmapSummaryCards>[0]['t'],
+    });
+    expect(zero.find((c) => c.icon === 'cost')?.value).toBe('$0.00');
+
+    const unavailable = buildUsageHeatmapSummaryCards({
+      locale: 'en-US',
+      pricingUnavailable: true,
+      summary: baseSummary,
+      t: t as unknown as Parameters<typeof buildUsageHeatmapSummaryCards>[0]['t'],
+    });
+    expect(unavailable.find((c) => c.icon === 'cost')?.value).toBe(UNAVAILABLE_COST_DISPLAY);
+  });
+
+  it('emits sampled in-range zero-traffic heatmap cells with beforeStorage/inRange/pricedCalls metadata while leaving out-of-range slots absent', () => {
+    // 3-hour UTC window on Monday 2026-06-01 00:00..03:00 (weekday 1, hours 0, 1, 2).
+    const rangeStart = Date.UTC(2026, 5, 1, 0, 0, 0);
+    const rangeEnd = Date.UTC(2026, 5, 1, 3, 0, 0);
+    const firstStoredMs = Date.UTC(2026, 5, 1, 1, 0, 0); // hour 0 is before storage; hour 1 & 2 are stored
+    const rangeContext = buildUsageHeatmapRangeContext(
+      { fromMs: rangeStart, toMs: rangeEnd },
+      'en-US',
+      'UTC'
+    );
+
+    const points = buildUsageHeatmap(
+      [
+        {
+          weekday: 1,
+          hour: 2,
+          calls: 10,
+          success: 10,
+          failure: 0,
+          tokens: 1000,
+          cost: 0.5,
+          failure_rate: 0,
+          priced_calls: 10,
+        },
+      ],
+      undefined,
+      { rangeContext, firstStoredMs }
+    );
+
+    // Exactly the 3 in-range hours exist; out-of-range slots (e.g. weekday 1 hour 3, weekday 2) are absent.
+    expect(points.map((p) => `${p.weekday}-${p.hour}`)).toEqual(['1-0', '1-1', '1-2']);
+    expect(points[0]).toMatchObject({
+      weekday: 1,
+      hour: 0,
+      requestCount: 0,
+      inRange: true,
+      beforeStorage: true,
+      pricedCalls: 0,
+    });
+    expect(points[1]).toMatchObject({
+      weekday: 1,
+      hour: 1,
+      requestCount: 0,
+      inRange: true,
+      beforeStorage: false,
+      pricedCalls: 0,
+    });
+    expect(points[2]).toMatchObject({
+      weekday: 1,
+      hour: 2,
+      requestCount: 10,
+      inRange: true,
+      beforeStorage: false,
+      pricedCalls: 10,
+    });
+
+    const chartData = buildUsageHeatmapChartData(points, 'requestCount', 'absolute');
+    expect(chartData).toHaveLength(3);
+
+    // Selecting an empty in-range cell succeeds while highlights remain traffic-only.
+    const emptyDetail = buildUsageHeatmapCellDetail(points, { weekday: 1, hour: 1 }, 'requestCount');
+    expect(emptyDetail?.point).toMatchObject({
+      weekday: 1,
+      hour: 1,
+      requestCount: 0,
+      inRange: true,
+      beforeStorage: false,
+    });
+    expect(emptyDetail?.totalCells).toBe(1);
+
+    const highlights = buildUsageHeatmapHighlights(points);
+    expect(highlights.requestPeaks).toHaveLength(1);
+    expect(highlights.requestPeaks[0]).toMatchObject({
+      id: 'requestCount-1-2',
+      value: 10,
+      point: { weekday: 1, hour: 2, requestCount: 10 },
+    });
   });
 });

@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -27,15 +26,15 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"gopkg.in/yaml.v3"
-
 	usageadapter "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/adapters/sqlite/identityusage"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/application/quotaevaluation"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/buildinfo"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/identity"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/artifactproxy"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/managerconfig"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/response"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/freshstore"
@@ -47,6 +46,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshconfig"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeyapply"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeys"
+	managerconfigsvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/managerconfig"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/pluginstore"
 	proxysvc "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/proxy"
 	runtimeservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/runtime"
@@ -80,6 +80,8 @@ type upgradeCanonicalDependencies struct {
 	DesiredStateOut *runtimeservice.DesiredStateStore
 	Startup         *startupHTTPHandler
 	CanonicalOut    **upgradeCanonicalServer
+	authority       *completedUpgradeRouting
+	trialReadiness  func(*upgradeCanonicalServer, runtimeservice.DesiredStateStore) middleware.TrialReadinessFunc
 }
 
 func resolveUpgradeProtector(cfg config.Config, explicit *security.Protector) (*security.Protector, error) {
@@ -170,6 +172,15 @@ func (u *upgradeCanonicalServer) initCanonicalResources(
 		u.appCtx.ManagerConfigService.SetCPAUsageProbeAllowed(func(context.Context) bool {
 			return u.targetMode != model.UpgradeTargetExternal
 		})
+		if u.targetMode == model.UpgradeTargetExternal {
+			u.appCtx.ManagerConfigService.SetCollectorMutationGuard(&managerconfigsvc.CollectorMutationGuard{
+				Lock: func() func() {
+					u.collectorMutationMu.Lock()
+					return u.collectorMutationMu.Unlock
+				},
+				Probe: u.probeExternalCollectorRetention,
+			})
+		}
 		u.appCtx.ManagerConfigService.SetRuntimeModeResolver(func(modeCtx context.Context) (model.RuntimeMode, error) {
 			return u.resolveEffectiveRuntimeMode(modeCtx)
 		})
@@ -1801,63 +1812,6 @@ func upgradeBlockingSourceOperation(journal map[string]*freshstore.ConfigGroupJo
 	return nil, "", nil
 }
 
-var upgradeProtectedSourceRoots = map[string]bool{
-	"config-version":           true,
-	"management":               true,
-	"remote-management":        true,
-	"access":                   true,
-	"api-keys":                 true,
-	"plugins":                  true,
-	"observability":            true,
-	"models":                   true,
-	"credentials":              true,
-	"credential-concurrency":   true,
-	"credential-in-flight":     true,
-	"pprof":                    true,
-	"usage-statistics-enabled": true,
-	"logging":                  true,
-	"auth-dir":                 true,
-	"kv-store":                 true,
-	"gemini-api-key":           true,
-	"interactions-api-key":     true,
-	"vertex-api-key":           true,
-	"codex-api-key":            true,
-	"claude-api-key":           true,
-	"xai-api-key":              true,
-	"meta-api-key":             true,
-	"openai-compatibility":     true,
-}
-
-var upgradeProtectedSourceSubtrees = map[string]map[string]bool{
-	"server": {
-		"host":         true,
-		"port":         true,
-		"server-id":    true,
-		"discovery":    true,
-		"tls":          true,
-		"unix-socket":  true,
-		"github-token": true,
-		"kv-store":     true,
-	},
-	"oauth": {
-		"auth-dir": true,
-	},
-}
-
-var upgradeSensitiveSourceKeyNames = map[string]bool{
-	"secret-key":     true,
-	"secret":         true,
-	"api-key":        true,
-	"api-keys":       true,
-	"management-key": true,
-	"github-token":   true,
-	"password":       true,
-	"private-key":    true,
-	"access-token":   true,
-	"refresh-token":  true,
-	"client-secret":  true,
-}
-
 func (s *upgradeConfigService) ReadSource(ctx context.Context) (freshconfig.SourceView, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1922,9 +1876,12 @@ func (s *upgradeConfigService) ReadSource(ctx context.Context) (freshconfig.Sour
 	}
 
 	if document != nil {
-		sanitized := upgradeSanitizeSourceDocument(document)
+		sanitized := freshconfig.SanitizeSourceDocument(document)
+		if auth.mode == freshconfig.ModeExternal {
+			sanitized = freshconfig.StripPluginsRoot(sanitized)
+		}
 		view.Baseline = upgradeCanonicalDigest(sanitized)
-		encoded, encErr := upgradeEncodeSourceYAML(sanitized)
+		encoded, encErr := freshconfig.EncodeSourceYAML(sanitized)
 		if encErr != nil {
 			return freshconfig.SourceView{}, encErr
 		}
@@ -1965,7 +1922,7 @@ func (s *upgradeConfigService) SaveSource(ctx context.Context, req freshconfig.S
 	if err := freshconfig.ValidateSourceRequest(req); err != nil {
 		return freshstore.ConfigGroupOperation{}, err
 	}
-	targetDoc, err := upgradeParseStrictSourceYAML(req.YAML)
+	targetDoc, err := freshconfig.ParseStrictSourceYAML(req.YAML)
 	if err != nil {
 		return freshstore.ConfigGroupOperation{}, err
 	}
@@ -1982,6 +1939,9 @@ func (s *upgradeConfigService) SaveSource(ctx context.Context, req freshconfig.S
 	}
 	if req.Expected.Generation != auth.generation {
 		return freshstore.ConfigGroupOperation{}, freshconfig.ErrGenerationMismatch
+	}
+	if auth.mode == freshconfig.ModeExternal && freshconfig.HasTopLevelPlugins(targetDoc) {
+		return freshstore.ConfigGroupOperation{}, freshconfig.ErrPluginAuthority
 	}
 
 	journal, journalInvalid, err := s.loadJournal(ctx)
@@ -2022,25 +1982,28 @@ func (s *upgradeConfigService) SaveSource(ctx context.Context, req freshconfig.S
 		}
 		return freshstore.ConfigGroupOperation{}, cpa.ErrProofUnavailable
 	}
-	baselineDoc := upgradeSanitizeSourceDocument(doc)
+	baselineDoc := freshconfig.SanitizeSourceDocument(doc)
+	if auth.mode == freshconfig.ModeExternal {
+		baselineDoc = freshconfig.StripPluginsRoot(baselineDoc)
+	}
 	if upgradeCanonicalDigest(baselineDoc) != req.Expected.Baseline {
 		return freshstore.ConfigGroupOperation{}, cpa.ErrSourceConflict
 	}
-	if err := upgradeValidateSourceKeyCaseAgainstRaw(doc, targetDoc); err != nil {
+	if err := freshconfig.ValidateTargetKeyCaseAgainstRaw(doc, targetDoc); err != nil {
 		return freshstore.ConfigGroupOperation{}, err
 	}
-	if !auth.capable.RulesWritable && upgradeTargetDeletesOrNullsRequestsWithPayload(doc, baselineDoc, targetDoc) {
+	if !auth.capable.RulesWritable && freshconfig.TargetDeletesOrNullsRequestsWithPayload(doc, baselineDoc, targetDoc) {
 		return freshstore.ConfigGroupOperation{}, freshconfig.ErrRulesReadOnly
 	}
 
-	edits, ops, err := upgradePlanSourceChanges(doc, baselineDoc, targetDoc)
+	edits, ops, err := freshconfig.PlanSourceChanges(doc, baselineDoc, targetDoc)
 	if err != nil {
 		return freshstore.ConfigGroupOperation{}, err
 	}
 	if len(edits) == 0 {
 		return freshstore.ConfigGroupOperation{}, freshconfig.Rejection{Code: freshconfig.CodeSourceNoChanges}
 	}
-	if !auth.capable.RulesWritable && upgradeTouchesPayloadRules(doc, baselineDoc, targetDoc, edits) {
+	if !auth.capable.RulesWritable && freshconfig.TouchesPayloadRules(doc, baselineDoc, targetDoc, edits) {
 		return freshstore.ConfigGroupOperation{}, freshconfig.ErrRulesReadOnly
 	}
 	op := freshstore.ConfigGroupOperation{
@@ -2061,13 +2024,13 @@ func (s *upgradeConfigService) SaveSource(ctx context.Context, req freshconfig.S
 	applied := false
 	for _, writeOp := range ops {
 		var writeErr error
-		switch writeOp.kind {
-		case upgradeSourceOpPatch:
-			writeErr = auth.transport.PatchConfigPath(ctx, auth.secret, writeOp.path, writeOp.payload)
-		case upgradeSourceOpPut:
-			writeErr = auth.transport.PutConfigValue(ctx, auth.secret, writeOp.path, writeOp.payload)
-		case upgradeSourceOpDelete:
-			writeErr = auth.transport.DeleteConfigPath(ctx, auth.secret, writeOp.path)
+		switch writeOp.Kind {
+		case freshconfig.SourceOpPatch:
+			writeErr = auth.transport.PatchConfigPath(ctx, auth.secret, writeOp.Path, writeOp.Payload)
+		case freshconfig.SourceOpPut:
+			writeErr = auth.transport.PutConfigValue(ctx, auth.secret, writeOp.Path, writeOp.Payload)
+		case freshconfig.SourceOpDelete:
+			writeErr = auth.transport.DeleteConfigPath(ctx, auth.secret, writeOp.Path)
 		}
 		if writeErr != nil {
 			return s.failOperation(ctx, freshconfig.ConfigSourceGroupID, op, writeErr, auth, applied)
@@ -2083,795 +2046,6 @@ func (s *upgradeConfigService) SaveSource(ctx context.Context, req freshconfig.S
 	return s.resolveOperationWithMode(ctx, freshconfig.ConfigSourceGroupID, auth, acknowledged, false)
 }
 
-func upgradeSanitizeSourceDocument(document map[string]any) map[string]any {
-	out := map[string]any{}
-	for key, val := range document {
-		lower := strings.ToLower(key)
-		if upgradeProtectedSourceRoots[lower] || upgradeSensitiveSourceKeyNames[lower] {
-			continue
-		}
-		if cpa.IsConfigKVMapLeaf(key) {
-			out[key] = upgradeCloneJSONValue(val)
-			continue
-		}
-		if subMap, ok := val.(map[string]any); ok {
-			cleaned := upgradeSanitizeSourceSubtree(key, subMap)
-			if len(subMap) == 0 || len(cleaned) > 0 {
-				out[key] = cleaned
-			}
-			continue
-		}
-		if subSlice, ok := val.([]any); ok {
-			out[key] = upgradeSanitizeSourceSlice(key, subSlice)
-			continue
-		}
-		out[key] = upgradeCloneJSONValue(val)
-	}
-	return out
-}
-
-func upgradeSanitizeSourceSubtree(prefix string, mapping map[string]any) map[string]any {
-	out := map[string]any{}
-	subBlocked := upgradeProtectedSourceSubtrees[strings.ToLower(prefix)]
-	for key, val := range mapping {
-		lower := strings.ToLower(key)
-		if subBlocked != nil && subBlocked[lower] {
-			continue
-		}
-		if upgradeSensitiveSourceKeyNames[lower] {
-			continue
-		}
-		path := prefix + "." + key
-		if cpa.IsConfigKVMapLeaf(path) {
-			out[key] = upgradeCloneJSONValue(val)
-			continue
-		}
-		if child, ok := val.(map[string]any); ok {
-			cleaned := upgradeSanitizeSourceSubtree(path, child)
-			if len(child) == 0 || len(cleaned) > 0 {
-				out[key] = cleaned
-			}
-			continue
-		}
-		if sliceVal, ok := val.([]any); ok {
-			out[key] = upgradeSanitizeSourceSlice(path, sliceVal)
-			continue
-		}
-		out[key] = upgradeCloneJSONValue(val)
-	}
-	return out
-}
-
-func upgradeSanitizeSourceSlice(prefix string, items []any) []any {
-	out := make([]any, len(items))
-	itemPrefix := prefix + "[]"
-	for i, item := range items {
-		switch typed := item.(type) {
-		case map[string]any:
-			out[i] = upgradeSanitizeSourceSubtree(itemPrefix, typed)
-		case []any:
-			out[i] = upgradeSanitizeSourceSlice(itemPrefix, typed)
-		default:
-			out[i] = upgradeCloneJSONValue(item)
-		}
-	}
-	return out
-}
-
-func upgradeCloneJSONValue(val any) any {
-	switch typed := val.(type) {
-	case map[string]any:
-		out := make(map[string]any, len(typed))
-		for k, v := range typed {
-			out[k] = upgradeCloneJSONValue(v)
-		}
-		return out
-	case []any:
-		out := make([]any, len(typed))
-		for i, v := range typed {
-			out[i] = upgradeCloneJSONValue(v)
-		}
-		return out
-	default:
-		return val
-	}
-}
-
-func upgradeHasProtectedSubtree(path string) bool {
-	lower := strings.ToLower(path)
-	if upgradeProtectedSourceSubtrees[lower] != nil {
-		return true
-	}
-	prefix := lower + "."
-	for blockedPrefix := range upgradeProtectedSourceSubtrees {
-		if strings.HasPrefix(blockedPrefix, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
-func upgradeEncodeSourceYAML(doc map[string]any) (string, error) {
-	if len(doc) == 0 {
-		return "{}\n", nil
-	}
-	node, err := upgradeToYAMLNode(doc)
-	if err != nil {
-		return "", err
-	}
-	var buf bytes.Buffer
-	enc := yaml.NewEncoder(&buf)
-	enc.SetIndent(2)
-	if err := enc.Encode(node); err != nil {
-		return "", err
-	}
-	if err := enc.Close(); err != nil {
-		return "", err
-	}
-	return buf.String(), nil
-}
-
-func upgradeToYAMLNode(value any) (*yaml.Node, error) {
-	switch typed := value.(type) {
-	case map[string]any:
-		node := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
-		for _, key := range upgradeSortedMapKeys(typed) {
-			kNode := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}
-			vNode, err := upgradeToYAMLNode(typed[key])
-			if err != nil {
-				return nil, err
-			}
-			node.Content = append(node.Content, kNode, vNode)
-		}
-		return node, nil
-	case []any:
-		node := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
-		for _, item := range typed {
-			itemNode, err := upgradeToYAMLNode(item)
-			if err != nil {
-				return nil, err
-			}
-			node.Content = append(node.Content, itemNode)
-		}
-		return node, nil
-	case json.Number:
-		raw := typed.String()
-		if _, err := strconv.ParseInt(raw, 10, 64); err == nil {
-			return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: raw}, nil
-		}
-		if _, err := strconv.ParseUint(raw, 10, 64); err == nil {
-			return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: raw}, nil
-		}
-		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!float", Value: raw}, nil
-	case bool:
-		if typed {
-			return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "true"}, nil
-		}
-		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: "false"}, nil
-	case string:
-		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: typed}, nil
-	case nil:
-		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!null", Value: "null"}, nil
-	default:
-		raw, err := json.Marshal(typed)
-		if err != nil {
-			return nil, err
-		}
-		dec := json.NewDecoder(bytes.NewReader(raw))
-		dec.UseNumber()
-		var normalized any
-		if err := dec.Decode(&normalized); err != nil {
-			return nil, err
-		}
-		return upgradeToYAMLNode(normalized)
-	}
-}
-
-func upgradeParseStrictSourceYAML(raw string) (map[string]any, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return map[string]any{}, nil
-	}
-	dec := yaml.NewDecoder(strings.NewReader(raw))
-	var root yaml.Node
-	if err := dec.Decode(&root); err != nil {
-		if errors.Is(err, io.EOF) {
-			return map[string]any{}, nil
-		}
-		return nil, freshconfig.Rejection{Code: freshconfig.CodeSourceInvalidYAML, Message: "invalid YAML syntax"}
-	}
-	var second yaml.Node
-	if err := dec.Decode(&second); err != io.EOF {
-		return nil, freshconfig.Rejection{Code: freshconfig.CodeSourceInvalidYAML, Message: "multiple YAML documents are not allowed"}
-	}
-	if root.Kind != yaml.DocumentNode || len(root.Content) != 1 {
-		return nil, freshconfig.Rejection{Code: freshconfig.CodeSourceInvalidYAML, Message: "invalid YAML document"}
-	}
-	top := root.Content[0]
-	if top.Kind == yaml.ScalarNode && top.Tag == "!!null" {
-		return map[string]any{}, nil
-	}
-	if top.Kind != yaml.MappingNode {
-		return nil, freshconfig.Rejection{Code: freshconfig.CodeSourceInvalidYAML, Message: "YAML root must be a mapping"}
-	}
-	val, err := upgradeDecodeYAMLNode(top, "", false, 0)
-	if err != nil {
-		return nil, err
-	}
-	doc, ok := val.(map[string]any)
-	if !ok {
-		return nil, freshconfig.Rejection{Code: freshconfig.CodeSourceInvalidYAML, Message: "YAML root must be a mapping"}
-	}
-	return doc, nil
-}
-
-const upgradeMaxYAMLDepth = 32
-
-func upgradeSourceMappingKeyPolicy(path string, inDataValue bool) (allowDataKeys bool, valuesAreData bool) {
-	if inDataValue {
-		return true, true
-	}
-	lower := strings.ToLower(path)
-	if cpa.IsConfigKVMapLeaf(lower) {
-		return true, false
-	}
-	if strings.HasPrefix(lower, "requests.payload.") {
-		rest := strings.TrimPrefix(lower, "requests.payload.")
-		if family, tail, ok := strings.Cut(rest, "[]"); ok {
-			if _, known := cpa.LookupGatewayPageRuleFamily(family); known {
-				switch tail {
-				case ".params", ".models[].match[]", ".models[].not-match[]":
-					return true, true
-				case ".models[].headers", ".replacements[]":
-					return true, false
-				}
-			}
-		}
-	}
-	return false, false
-}
-
-func upgradeDecodeYAMLNode(node *yaml.Node, path string, inDataValue bool, depth int) (any, error) {
-	if depth > upgradeMaxYAMLDepth {
-		return nil, freshconfig.Rejection{Code: freshconfig.CodeSourceInvalidYAML, Message: "YAML nesting depth exceeded"}
-	}
-	switch node.Kind {
-	case yaml.AliasNode:
-		return nil, freshconfig.Rejection{Code: freshconfig.CodeSourceInvalidYAML, Message: "YAML aliases are not allowed"}
-	case yaml.MappingNode:
-		if len(node.Content)%2 != 0 {
-			return nil, freshconfig.Rejection{Code: freshconfig.CodeSourceInvalidYAML, Message: "invalid YAML mapping"}
-		}
-		allowDataKeys, valuesAreData := upgradeSourceMappingKeyPolicy(path, inDataValue)
-		out := make(map[string]any, len(node.Content)/2)
-		var seenLower map[string]struct{}
-		if !allowDataKeys {
-			seenLower = make(map[string]struct{}, len(node.Content)/2)
-		}
-		for i := 0; i < len(node.Content); i += 2 {
-			kNode := node.Content[i]
-			vNode := node.Content[i+1]
-			if kNode.Kind != yaml.ScalarNode || kNode.Tag != "!!str" {
-				return nil, freshconfig.Rejection{Code: freshconfig.CodeSourceInvalidYAML, Message: "YAML mapping keys must be strings"}
-			}
-			key := kNode.Value
-			if allowDataKeys {
-				if key == "" {
-					return nil, freshconfig.Rejection{Code: freshconfig.CodeSourceInvalidYAML, Message: "YAML keys cannot be empty"}
-				}
-			} else if key == "" || strings.TrimSpace(key) != key || strings.ContainsAny(key, "./?#%\\") {
-				return nil, freshconfig.Rejection{Code: freshconfig.CodeSourceInvalidYAML, Message: "YAML keys cannot be empty or contain dots"}
-			}
-			if _, dup := out[key]; dup {
-				return nil, freshconfig.Rejection{Code: freshconfig.CodeSourceInvalidYAML, Message: fmt.Sprintf("duplicate YAML key: %s", key)}
-			}
-			if seenLower != nil {
-				lowerKey := strings.ToLower(key)
-				if _, dup := seenLower[lowerKey]; dup {
-					return nil, freshconfig.Rejection{Code: freshconfig.CodeSourceInvalidYAML, Message: fmt.Sprintf("duplicate YAML key: %s", key)}
-				}
-				seenLower[lowerKey] = struct{}{}
-			}
-			childPath := key
-			if path != "" {
-				childPath = path + "." + key
-			}
-			val, err := upgradeDecodeYAMLNode(vNode, childPath, valuesAreData, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			out[key] = val
-		}
-		return out, nil
-	case yaml.SequenceNode:
-		itemPath := path + "[]"
-		out := make([]any, 0, len(node.Content))
-		for _, item := range node.Content {
-			val, err := upgradeDecodeYAMLNode(item, itemPath, inDataValue, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, val)
-		}
-		return out, nil
-	case yaml.ScalarNode:
-		switch node.Tag {
-		case "!!null":
-			return nil, nil
-		case "!!bool":
-			var b bool
-			if err := node.Decode(&b); err != nil {
-				return nil, freshconfig.Rejection{Code: freshconfig.CodeSourceInvalidYAML, Message: "invalid boolean value"}
-			}
-			return b, nil
-		case "!!int":
-			if i, err := strconv.ParseInt(node.Value, 10, 64); err == nil {
-				return json.Number(strconv.FormatInt(i, 10)), nil
-			}
-			if u, err := strconv.ParseUint(node.Value, 10, 64); err == nil {
-				if u > math.MaxInt64 {
-					return nil, freshconfig.Rejection{Code: freshconfig.CodeSourceInvalidYAML, Message: "invalid integer value"}
-				}
-				return json.Number(strconv.FormatUint(u, 10)), nil
-			}
-			var i int64
-			if err := node.Decode(&i); err != nil {
-				return nil, freshconfig.Rejection{Code: freshconfig.CodeSourceInvalidYAML, Message: "invalid integer value"}
-			}
-			return json.Number(strconv.FormatInt(i, 10)), nil
-		case "!!float":
-			var f float64
-			if err := node.Decode(&f); err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
-				return nil, freshconfig.Rejection{Code: freshconfig.CodeSourceInvalidYAML, Message: "invalid float value"}
-			}
-			raw := strconv.FormatFloat(f, 'g', -1, 64)
-			if !strings.ContainsAny(raw, ".eE") {
-				raw += ".0"
-			}
-			return json.Number(raw), nil
-		case "!!str":
-			return node.Value, nil
-		default:
-			return nil, freshconfig.Rejection{Code: freshconfig.CodeSourceInvalidYAML, Message: fmt.Sprintf("unsupported YAML tag: %s", node.Tag)}
-		}
-	default:
-		return nil, freshconfig.Rejection{Code: freshconfig.CodeSourceInvalidYAML, Message: "unsupported YAML node"}
-	}
-}
-
-type upgradeSourceOpKind int
-
-const (
-	upgradeSourceOpPatch upgradeSourceOpKind = iota + 1
-	upgradeSourceOpPut
-	upgradeSourceOpDelete
-)
-
-type upgradeSourceWriteOp struct {
-	kind    upgradeSourceOpKind
-	path    string
-	payload []byte
-}
-
-func upgradeValidateSourceKeyCaseAgainstRaw(rawDoc, targetDoc map[string]any) error {
-	if len(rawDoc) == 0 || len(targetDoc) == 0 {
-		return nil
-	}
-	return upgradeValidateSourceNodeCaseAgainstRaw("", "", false, rawDoc, targetDoc)
-}
-
-func upgradeValidateSourceNodeCaseAgainstRaw(
-	reportPath string,
-	schemaPath string,
-	inDataValue bool,
-	rawNode any,
-	targetNode any,
-) error {
-	switch targetTyped := targetNode.(type) {
-	case map[string]any:
-		rawMap, ok := rawNode.(map[string]any)
-		if !ok || len(rawMap) == 0 || len(targetTyped) == 0 {
-			return nil
-		}
-		allowDataKeys, valuesAreData := upgradeSourceMappingKeyPolicy(schemaPath, inDataValue)
-		rawKeys := upgradeSortedMapKeys(rawMap)
-		for _, targetKey := range upgradeSortedMapKeys(targetTyped) {
-			childReportPath := targetKey
-			if reportPath != "" {
-				childReportPath = reportPath + "." + targetKey
-			}
-			childSchemaPath := targetKey
-			if schemaPath != "" {
-				childSchemaPath = schemaPath + "." + targetKey
-			}
-			if !allowDataKeys {
-				for _, rawKey := range rawKeys {
-					if strings.EqualFold(targetKey, rawKey) && targetKey != rawKey {
-						if upgradeIsProtectedOrHiddenRawNode(schemaPath, rawKey, rawMap[rawKey]) {
-							return freshconfig.Rejection{
-								Code:    freshconfig.CodeSourceProtectedPath,
-								Field:   childReportPath,
-								Message: "source YAML contains protected or hidden key with conflicting case",
-							}
-						}
-						return freshconfig.Rejection{
-							Code:    freshconfig.CodeSourceInvalidYAML,
-							Field:   childReportPath,
-							Message: "source YAML contains key whose case conflicts with active configuration",
-						}
-					}
-				}
-			}
-			if rawChild, exists := rawMap[targetKey]; exists {
-				if err := upgradeValidateSourceNodeCaseAgainstRaw(childReportPath, childSchemaPath, valuesAreData, rawChild, targetTyped[targetKey]); err != nil {
-					return err
-				}
-			}
-		}
-	case []any:
-		if inDataValue {
-			return nil
-		}
-		rawSlice, ok := rawNode.([]any)
-		if !ok {
-			return nil
-		}
-		itemSchemaPath := schemaPath + "[]"
-		for i := range min(len(targetTyped), len(rawSlice)) {
-			itemReportPath := fmt.Sprintf("%s[%d]", reportPath, i)
-			if err := upgradeValidateSourceNodeCaseAgainstRaw(itemReportPath, itemSchemaPath, false, rawSlice[i], targetTyped[i]); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func upgradeIsProtectedOrHiddenRawNode(schemaPrefix, rawKey string, rawVal any) bool {
-	lowerPrefix := strings.ToLower(schemaPrefix)
-	lowerKey := strings.ToLower(rawKey)
-	if schemaPrefix == "" && upgradeProtectedSourceRoots[lowerKey] {
-		return true
-	}
-	if sub := upgradeProtectedSourceSubtrees[lowerPrefix]; sub != nil && sub[lowerKey] {
-		return true
-	}
-	if upgradeSensitiveSourceKeyNames[lowerKey] {
-		return true
-	}
-	rawPath := rawKey
-	if schemaPrefix != "" {
-		rawPath = schemaPrefix + "." + rawKey
-	}
-	if upgradeHasProtectedSubtree(rawPath) {
-		return true
-	}
-	return upgradeRawNodeHasProtectedOrStripped(rawPath, rawVal)
-}
-
-func upgradePlanSourceChanges(rawDoc, baselineDoc, targetDoc map[string]any) ([]freshstore.ConfigGroupEdit, []upgradeSourceWriteOp, error) {
-	if err := upgradeValidateSourceKeyCaseAgainstRaw(rawDoc, targetDoc); err != nil {
-		return nil, nil, err
-	}
-	var edits []freshstore.ConfigGroupEdit
-	patchGroups := map[string]map[string]any{}
-	var puts []upgradeSourceWriteOp
-	var deletes []string
-
-	recordSet := func(path string, val any) error {
-		if val == nil {
-			if upgradeRawPathHasProtectedOrStripped(rawDoc, path) || upgradeHasProtectedSubtree(path) {
-				return freshconfig.Rejection{Code: freshconfig.CodeSourceProtectedPath, Field: path, Message: "cannot remove mapping containing protected keys"}
-			}
-			if _, presence := cpa.LookupConfigValue(baselineDoc, path); presence == cpa.ConfigPresent {
-				edits = append(edits, freshstore.ConfigGroupEdit{Path: path, Action: "default"})
-				deletes = append(deletes, path)
-				return nil
-			}
-			return freshconfig.Rejection{Code: freshconfig.CodeSourceInvalidYAML, Field: path, Message: "null values cannot be added as new keys"}
-		}
-		parts := strings.Split(path, ".")
-		if len(parts) == 1 && upgradeRawPathHasProtectedOrStripped(rawDoc, path) {
-			return freshconfig.Rejection{Code: freshconfig.CodeSourceProtectedPath, Field: path, Message: "cannot overwrite mapping containing protected keys"}
-		}
-		if upgradeIsPayloadRulePath(path) && upgradeRawPathHasProtectedOrStripped(rawDoc, path) {
-			return freshconfig.Rejection{Code: freshconfig.CodeSourceProtectedPath, Field: path, Message: "cannot overwrite value containing protected keys"}
-		}
-		edits = append(edits, freshstore.ConfigGroupEdit{Path: path, Action: "set", Value: val})
-		if len(parts) == 1 || upgradeIsPayloadRulePath(path) || cpa.IsConfigKVMapLeaf(path) {
-			encoded, err := json.Marshal(val)
-			if err != nil {
-				return err
-			}
-			puts = append(puts, upgradeSourceWriteOp{kind: upgradeSourceOpPut, path: path, payload: encoded})
-			return nil
-		}
-		parent := strings.Join(parts[:len(parts)-1], ".")
-		leafKey := parts[len(parts)-1]
-		bucket, ok := patchGroups[parent]
-		if !ok {
-			bucket = map[string]any{}
-			patchGroups[parent] = bucket
-		}
-		bucket[leafKey] = val
-		return nil
-	}
-
-	var walk func(prefix string, baseMap, nextMap map[string]any) error
-	walk = func(prefix string, baseMap, nextMap map[string]any) error {
-		for _, key := range upgradeSortedMapKeys(baseMap) {
-			path := key
-			if prefix != "" {
-				path = prefix + "." + key
-			}
-			baseVal := baseMap[key]
-			nextVal, exists := nextMap[key]
-			if !exists {
-				if baseChild, ok := baseVal.(map[string]any); ok {
-					if upgradeHasProtectedSubtree(path) || upgradeRawPathHasProtectedOrStripped(rawDoc, path) {
-						if err := walk(path, baseChild, map[string]any{}); err != nil {
-							return err
-						}
-						continue
-					}
-				} else if upgradeRawPathHasProtectedOrStripped(rawDoc, path) {
-					return freshconfig.Rejection{Code: freshconfig.CodeSourceProtectedPath, Field: path, Message: "cannot remove value containing protected keys"}
-				}
-				edits = append(edits, freshstore.ConfigGroupEdit{Path: path, Action: "default"})
-				deletes = append(deletes, path)
-				continue
-			}
-			if cpa.IsConfigKVMapLeaf(path) {
-				if upgradeCanonicalDigest(baseVal) != upgradeCanonicalDigest(nextVal) {
-					if err := recordSet(path, nextVal); err != nil {
-						return err
-					}
-				}
-				continue
-			}
-			baseChild, baseIsMap := baseVal.(map[string]any)
-			nextChild, nextIsMap := nextVal.(map[string]any)
-			if baseIsMap && nextIsMap {
-				if err := walk(path, baseChild, nextChild); err != nil {
-					return err
-				}
-				continue
-			}
-			if baseIsMap && !nextIsMap {
-				if upgradeRawPathHasProtectedOrStripped(rawDoc, path) || upgradeHasProtectedSubtree(path) {
-					return freshconfig.Rejection{Code: freshconfig.CodeSourceProtectedPath, Field: path, Message: "cannot overwrite or remove mapping containing protected keys"}
-				}
-			}
-			if upgradeCanonicalDigest(baseVal) != upgradeCanonicalDigest(nextVal) {
-				if !baseIsMap && upgradeRawPathHasProtectedOrStripped(rawDoc, path) {
-					return freshconfig.Rejection{Code: freshconfig.CodeSourceProtectedPath, Field: path, Message: "cannot overwrite value containing protected keys"}
-				}
-				if nextIsMap {
-					if err := upgradeValidateNoNilSourceMapLeaves(path, nextChild); err != nil {
-						return err
-					}
-					if err := recordSet(path, nextChild); err != nil {
-						return err
-					}
-					continue
-				}
-				if err := recordSet(path, nextVal); err != nil {
-					return err
-				}
-			}
-		}
-
-		for _, key := range upgradeSortedMapKeys(nextMap) {
-			if _, exists := baseMap[key]; exists {
-				continue
-			}
-			path := key
-			if prefix != "" {
-				path = prefix + "." + key
-			}
-			nextVal := nextMap[key]
-			if cpa.IsConfigKVMapLeaf(path) {
-				if err := recordSet(path, nextVal); err != nil {
-					return err
-				}
-				continue
-			}
-			if nextChild, ok := nextVal.(map[string]any); ok {
-				if len(nextChild) == 0 {
-					if upgradeRawPathHasProtectedOrStripped(rawDoc, path) {
-						return freshconfig.Rejection{Code: freshconfig.CodeSourceProtectedPath, Field: path, Message: "cannot overwrite mapping containing protected keys"}
-					}
-					if err := recordSet(path, nextChild); err != nil {
-						return err
-					}
-					continue
-				}
-				if err := walk(path, map[string]any{}, nextChild); err != nil {
-					return err
-				}
-				continue
-			}
-			if upgradeRawPathHasProtectedOrStripped(rawDoc, path) || (nextVal == nil && upgradeHasProtectedSubtree(path)) {
-				return freshconfig.Rejection{Code: freshconfig.CodeSourceProtectedPath, Field: path, Message: "cannot overwrite mapping containing protected keys"}
-			}
-			if err := recordSet(path, nextVal); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	if err := walk("", baselineDoc, targetDoc); err != nil {
-		return nil, nil, err
-	}
-
-	sort.Slice(edits, func(i, j int) bool { return edits[i].Path < edits[j].Path })
-
-	var ops []upgradeSourceWriteOp
-	patchPrefixes := upgradeSortedMapKeys(patchGroups)
-	for _, prefix := range patchPrefixes {
-		encoded, err := json.Marshal(patchGroups[prefix])
-		if err != nil {
-			return nil, nil, err
-		}
-		ops = append(ops, upgradeSourceWriteOp{kind: upgradeSourceOpPatch, path: prefix, payload: encoded})
-	}
-	sort.Slice(puts, func(i, j int) bool { return puts[i].path < puts[j].path })
-	ops = append(ops, puts...)
-	sort.Strings(deletes)
-	for _, path := range deletes {
-		ops = append(ops, upgradeSourceWriteOp{kind: upgradeSourceOpDelete, path: path})
-	}
-	return edits, ops, nil
-}
-
-func upgradeRawPathHasProtectedOrStripped(rawDoc map[string]any, dotPath string) bool {
-	if len(rawDoc) == 0 || dotPath == "" {
-		return false
-	}
-	parts := strings.Split(dotPath, ".")
-	found := false
-	upgradeForEachRawPathFold(rawDoc, "", parts, func(matchedPath string, val any) {
-		if found {
-			return
-		}
-		if upgradeRawNodeHasProtectedOrStripped(matchedPath, val) {
-			found = true
-		}
-	})
-	return found
-}
-
-func upgradeForEachRawPathFold(current any, prefix string, parts []string, visit func(string, any)) {
-	if len(parts) == 0 {
-		visit(prefix, current)
-		return
-	}
-	mapping, ok := current.(map[string]any)
-	if !ok {
-		return
-	}
-	for key, val := range mapping {
-		if strings.EqualFold(key, parts[0]) {
-			nextPrefix := key
-			if prefix != "" {
-				nextPrefix = prefix + "." + key
-			}
-			upgradeForEachRawPathFold(val, nextPrefix, parts[1:], visit)
-		}
-	}
-}
-
-func upgradeRawNodeHasProtectedOrStripped(prefix string, val any) bool {
-	if cpa.IsConfigKVMapLeaf(prefix) {
-		return false
-	}
-	switch typed := val.(type) {
-	case map[string]any:
-		subBlocked := upgradeProtectedSourceSubtrees[strings.ToLower(prefix)]
-		for key, child := range typed {
-			lower := strings.ToLower(key)
-			if prefix == "" && upgradeProtectedSourceRoots[lower] {
-				return true
-			}
-			if subBlocked != nil && subBlocked[lower] {
-				return true
-			}
-			if upgradeSensitiveSourceKeyNames[lower] {
-				return true
-			}
-			childPath := key
-			if prefix != "" {
-				childPath = prefix + "." + key
-			}
-			if upgradeRawNodeHasProtectedOrStripped(childPath, child) {
-				return true
-			}
-		}
-		return false
-	case []any:
-		itemPrefix := prefix + "[]"
-		for _, item := range typed {
-			if upgradeRawNodeHasProtectedOrStripped(itemPrefix, item) {
-				return true
-			}
-		}
-		return false
-	default:
-		return false
-	}
-}
-
-func upgradeIsPayloadRulePath(path string) bool {
-	lower := strings.ToLower(path)
-	if _, ok := cpa.LookupGatewayPageRuleFamily(strings.TrimPrefix(lower, "requests.payload.")); ok {
-		return strings.HasPrefix(lower, "requests.payload.")
-	}
-	return lower == "requests.payload"
-}
-
-func upgradeDocHasPayloadSubtree(doc map[string]any) bool {
-	for key, val := range doc {
-		if !strings.EqualFold(key, "requests") {
-			continue
-		}
-		reqMap, ok := val.(map[string]any)
-		if !ok {
-			continue
-		}
-		for childKey := range reqMap {
-			if strings.EqualFold(childKey, "payload") {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func upgradeTouchesPayloadRules(rawDoc, baselineDoc, targetDoc map[string]any, edits []freshstore.ConfigGroupEdit) bool {
-	hasPayload := upgradeDocHasPayloadSubtree(rawDoc) || upgradeDocHasPayloadSubtree(baselineDoc) || upgradeDocHasPayloadSubtree(targetDoc)
-	for _, edit := range edits {
-		lower := strings.ToLower(edit.Path)
-		if strings.HasPrefix(lower, "requests.payload.") || lower == "requests.payload" {
-			return true
-		}
-		if lower == "requests" && hasPayload {
-			return true
-		}
-	}
-	return false
-}
-
-func upgradeTargetDeletesOrNullsRequestsWithPayload(rawDoc, baselineDoc, targetDoc map[string]any) bool {
-	if !upgradeDocHasPayloadSubtree(rawDoc) && !upgradeDocHasPayloadSubtree(baselineDoc) {
-		return false
-	}
-	for key, val := range targetDoc {
-		if strings.EqualFold(key, "requests") {
-			return val == nil
-		}
-	}
-	return true
-}
-
-func upgradeValidateNoNilSourceMapLeaves(prefix string, m map[string]any) error {
-	if cpa.IsConfigKVMapLeaf(prefix) || upgradeIsPayloadRulePath(prefix) {
-		return nil
-	}
-	for _, key := range upgradeSortedMapKeys(m) {
-		path := prefix + "." + key
-		val := m[key]
-		if val == nil {
-			return freshconfig.Rejection{Code: freshconfig.CodeSourceInvalidYAML, Field: path, Message: "null values cannot be added as new keys"}
-		}
-		if child, ok := val.(map[string]any); ok {
-			if err := upgradeValidateNoNilSourceMapLeaves(path, child); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
 func upgradeSortedMapKeys[V any](m map[string]V) []string {
 	keys := make([]string, 0, len(m))
 	for k := range m {
@@ -3286,6 +2460,11 @@ func (s *upgradeConfigService) ReconcileManagedCPAMPStoreSource(ctx context.Cont
 	if !changed {
 		return nil
 	}
+	done, blocked := middleware.BeginBackgroundMutation()
+	if blocked {
+		return nil
+	}
+	defer done()
 	return freshconfig.WritePluginStoreSources(ctx, auth.transport, auth.secret, next)
 }
 
@@ -3344,8 +2523,14 @@ func (s *upgradeConfigService) ReadCPAMPStoreSourceStatus(ctx context.Context, p
 		current := freshconfig.ExtractPluginStoreSources(doc)
 		next, changed := pluginstore.ReconcileStoreSources(current, preference)
 		if changed {
-			if writeErr := freshconfig.WritePluginStoreSources(ctx, auth.transport, auth.secret, next); writeErr == nil {
-				current = next
+			done, blocked := middleware.BeginBackgroundMutation()
+			if !blocked {
+				func() {
+					defer done()
+					if writeErr := freshconfig.WritePluginStoreSources(ctx, auth.transport, auth.secret, next); writeErr == nil {
+						current = next
+					}
+				}()
 			}
 		}
 		st.Configured = freshconfig.HasConfiguredCPAMPStoreSource(current)
@@ -3772,7 +2957,10 @@ type upgradeCPAUpdateStore struct {
 	owner *upgradeCanonicalServer
 }
 
-var _ cpaupdateservice.Store = upgradeCPAUpdateStore{}
+var (
+	_ cpaupdateservice.Store                = upgradeCPAUpdateStore{}
+	_ cpaupdateservice.ReleaseMetadataStore = upgradeCPAUpdateStore{}
+)
 
 func (s upgradeCPAUpdateStore) LoadCPAUpdateCheck(ctx context.Context) ([]byte, error) {
 	if s.owner == nil || s.owner.db == nil || !s.owner.effectiveRuntimeMode(ctx).IsValid() {
@@ -3786,6 +2974,20 @@ func (s upgradeCPAUpdateStore) SaveCPAUpdateCheck(ctx context.Context, data []by
 		return errUpgradeManagedRuntimeUnavailable
 	}
 	return s.owner.db.SaveCPAUpdateCheck(ctx, data)
+}
+
+func (s upgradeCPAUpdateStore) LoadCPAUpdateReleaseMetadata(ctx context.Context) ([]byte, error) {
+	if s.owner == nil || s.owner.db == nil || !s.owner.effectiveRuntimeMode(ctx).IsValid() {
+		return nil, errUpgradeManagedRuntimeUnavailable
+	}
+	return s.owner.db.LoadCPAUpdateReleaseMetadata(ctx)
+}
+
+func (s upgradeCPAUpdateStore) SaveCPAUpdateReleaseMetadata(ctx context.Context, data []byte) error {
+	if s.owner == nil || s.owner.db == nil || !s.owner.effectiveRuntimeMode(ctx).IsValid() {
+		return errUpgradeManagedRuntimeUnavailable
+	}
+	return s.owner.db.SaveCPAUpdateReleaseMetadata(ctx, data)
 }
 
 type upgradeRuntimeClientAdapter struct {
@@ -4601,7 +3803,7 @@ func (u *upgradeCanonicalServer) serveExternalUsage(w http.ResponseWriter, r *ht
 	}
 	defer release()
 
-	report, err := cpa.ObserveExternalVersion(holdCtx, install.BaseURL, install.ManagementKey)
+	report, usage, err := cpa.ObserveExternalUsageAuthority(holdCtx, install.BaseURL, install.ManagementKey)
 	if err != nil {
 		u.recordExternalAuthFailureIfMatching(r.Context(), install, credDigest, err)
 		u.writeUpgradeExternalUsageError(w, err)
@@ -4618,6 +3820,11 @@ func (u *upgradeCanonicalServer) serveExternalUsage(w http.ResponseWriter, r *ht
 		return
 	}
 	if !enabled {
+		// Reject an unsafe poll interval before turning on statistics in CPA.
+		if err := u.validateExternalCollectorConfigWithUsage(holdCtx, install, usage, nil); err != nil {
+			u.writeUpgradeExternalUsageError(w, err)
+			return
+		}
 		if err := cpa.SetExternalUsageStatistics(holdCtx, install.BaseURL, install.ManagementKey, true); err != nil {
 			u.recordExternalAuthFailureIfMatching(r.Context(), install, credDigest, err)
 			u.writeUpgradeExternalUsageError(w, err)
@@ -4634,7 +3841,7 @@ func (u *upgradeCanonicalServer) serveExternalUsage(w http.ResponseWriter, r *ht
 			return
 		}
 	}
-	if err := u.enableAndReconcileExternalCollector(holdCtx, install, &externalUsageProbe{report: report, enabled: true}); err != nil {
+	if err := u.enableAndReconcileExternalCollector(holdCtx, install, &externalUsageProbe{report: report, usage: usage, enabled: true}); err != nil {
 		u.writeUpgradeExternalUsageError(w, err)
 		return
 	}
@@ -4650,7 +3857,7 @@ func (u *upgradeCanonicalServer) readUpgradeExternalUsageState(
 	ctx context.Context,
 	install freshkeyapply.ExternalInstall,
 ) (externalUsageState, error) {
-	report, err := cpa.ObserveExternalVersion(ctx, install.BaseURL, install.ManagementKey)
+	report, usage, err := cpa.ObserveExternalUsageAuthority(ctx, install.BaseURL, install.ManagementKey)
 	if err != nil {
 		return externalUsageState{}, err
 	}
@@ -4659,7 +3866,7 @@ func (u *upgradeCanonicalServer) readUpgradeExternalUsageState(
 		return externalUsageState{}, err
 	}
 	if enabled {
-		if err := u.reconcileCollectorWithProbe(ctx, &externalUsageProbe{report: report, enabled: enabled}); err != nil {
+		if err := u.reconcileCollectorWithProbe(ctx, &externalUsageProbe{report: report, usage: usage, enabled: enabled}); err != nil {
 			return externalUsageState{}, err
 		}
 	}
@@ -4862,16 +4069,31 @@ func (u *upgradeCanonicalServer) serveExternalRebind(w http.ResponseWriter, r *h
 	}
 
 	if !rotating {
-		if err := u.alignStoredExternalConnection(rebindCtx, canonicalURL, candidateKey); err != nil {
-			u.writeUpgradeRebindFailure(w, err)
+		var alignErr, clearErr error
+		if u.testBeforeRebindCommitLock != nil {
+			u.testBeforeRebindCommitLock()
+		}
+		u.collectorMutationMu.Lock()
+		if u.testOnRebindCommitLocked != nil {
+			u.testOnRebindCommitLocked()
+		}
+		alignErr = u.alignStoredExternalConnection(rebindCtx, canonicalURL, candidateKey)
+		if alignErr == nil {
+			u.externalRebindEpoch.Add(1)
+			clearErr = u.workspace.rejection.clear(rebindCtx)
+		}
+		u.collectorMutationMu.Unlock()
+		if alignErr != nil {
+			u.writeUpgradeRebindFailure(w, alignErr)
 			return
 		}
-		clearErr := u.workspace.rejection.clear(rebindCtx)
-		u.reconcileCollectorBestEffort(withUpgradeExternalHoldInstall(rebindCtx, freshkeyapply.ExternalInstall{
+		reconcileCtx, cancelReconcile := u.detachedReconcileContext(rebindCtx)
+		u.reconcileCollectorBestEffort(withUpgradeExternalHoldInstall(reconcileCtx, freshkeyapply.ExternalInstall{
 			Identity:      binding.Identity,
 			BaseURL:       canonicalURL,
 			ManagementKey: candidateKey,
 		}))
+		cancelReconcile()
 		if clearErr != nil {
 			u.writeUpgradeRebindFailure(w, clearErr)
 			return
@@ -4902,45 +4124,72 @@ func (u *upgradeCanonicalServer) serveExternalRebind(w http.ResponseWriter, r *h
 			return
 		}
 	}
-	tx, err := u.db.SQLDB().BeginTx(rebindCtx, nil)
-	if err != nil {
-		u.writeUpgradeRebindFailure(w, err)
-		return
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	updatedOp, updatedBinding, err := upgradeoperation.RebindCompletedExternalConnectionTx(
-		rebindCtx,
-		tx,
-		binding.ObservedAtMS,
-		sealedKey,
-		report.Version,
-		string(report.Support),
+	var (
+		updatedOp      model.UpgradeOperation
+		updatedBinding upgradeoperation.ExternalBinding
+		clearErr       error
 	)
-	if err != nil {
-		if errors.Is(err, upgradeoperation.ErrConflict) {
-			u.writeUpgradeRebindFailure(w, freshkeyapply.ErrGeneration)
-			return
+	rebindCommitErr := func() error {
+		// Serialize binding commit + refusal clear against collectorMutationMu
+		// (strictly local SQLite/rejection work, zero network I/O, released before
+		// reconcileMu) so a concurrent collector PATCH cannot commit against a
+		// stale credential or refusal snapshot.
+		if u.testBeforeRebindCommitLock != nil {
+			u.testBeforeRebindCommitLock()
 		}
-		u.writeUpgradeRebindFailure(w, err)
+		u.collectorMutationMu.Lock()
+		defer u.collectorMutationMu.Unlock()
+		if u.testOnRebindCommitLocked != nil {
+			u.testOnRebindCommitLocked()
+		}
+		tx, err := u.db.SQLDB().BeginTx(rebindCtx, nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		updatedOp, updatedBinding, err = upgradeoperation.RebindCompletedExternalConnectionTx(
+			rebindCtx,
+			tx,
+			binding.ObservedAtMS,
+			sealedKey,
+			report.Version,
+			string(report.Support),
+		)
+		if err != nil {
+			if errors.Is(err, upgradeoperation.ErrConflict) {
+				return freshkeyapply.ErrGeneration
+			}
+			return err
+		}
+		if err := u.alignStoredExternalConnectionTx(rebindCtx, tx, canonicalURL, candidateKey); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		u.syncOp(updatedOp)
+		u.externalRebindEpoch.Add(1)
+		u.pluginCapability.forget()
+		clearErr = u.workspace.rejection.clear(rebindCtx)
+		return nil
+	}()
+	if rebindCommitErr != nil {
+		u.writeUpgradeRebindFailure(w, rebindCommitErr)
 		return
 	}
-	if err := u.alignStoredExternalConnectionTx(rebindCtx, tx, canonicalURL, candidateKey); err != nil {
-		u.writeUpgradeRebindFailure(w, err)
-		return
-	}
-	if err := tx.Commit(); err != nil {
-		u.writeUpgradeRebindFailure(w, err)
-		return
-	}
-	u.syncOp(updatedOp)
-	u.pluginCapability.forget()
-	clearErr := u.workspace.rejection.clear(rebindCtx)
-	u.reconcileCollectorBestEffort(withUpgradeExternalHoldInstall(rebindCtx, freshkeyapply.ExternalInstall{
+	reboundInstall := freshkeyapply.ExternalInstall{
 		Identity:      updatedBinding.Identity,
 		BaseURL:       canonicalURL,
 		ManagementKey: candidateKey,
-	}))
+	}
+	// Stop any active collector running against the previous target/credential
+	// unconditionally after the new binding commits, independent of request
+	// cancellation or best-effort replacement failures.
+	u.stopMismatchedExternalCollector(reboundInstall)
+	reconcileCtx, cancelReconcile := u.detachedReconcileContext(rebindCtx)
+	u.reconcileCollectorBestEffort(withUpgradeExternalHoldInstall(reconcileCtx, reboundInstall))
+	cancelReconcile()
 	if clearErr != nil {
 		u.writeUpgradeRebindFailure(w, clearErr)
 		return
@@ -5218,16 +4467,37 @@ func (u *upgradeCanonicalServer) servePluginResource(w http.ResponseWriter, r *h
 		writeUpgradeAuthorityUnavailable(w)
 		return
 	}
-	if !authorized {
-		u.inner.ServeHTTP(w, r)
-		return
-	}
 	if _, err := u.loadCurrentOp(r.Context()); err != nil {
 		writeUpgradeAuthorityUnavailable(w)
 		return
 	}
-	if _, ev, ok, err := loadVerifiedCompletedUpgradeOperation(r.Context(), upgradeoperation.New(u.db.SQLDB())); err != nil || !ok || ev.TargetMode != u.targetMode {
-		writeUpgradeAuthorityUnavailable(w)
+	if !authorized {
+		if u.targetMode == model.UpgradeTargetExternal {
+			install, _, err := u.precheckExternalCredential(r.Context())
+			if err != nil {
+				w.Header().Set("Cache-Control", "no-store")
+				u.writeExternalBridgePrecheckFailure(w, err)
+				return
+			}
+			overrideCtx := proxysvc.WithUpstreamURLOverride(r.Context(), install.BaseURL)
+			u.inner.ServeHTTP(w, r.WithContext(overrideCtx))
+			return
+		}
+		if u.workspace == nil || u.runtime == nil {
+			writeUpgradeAuthorityUnavailable(w)
+			return
+		}
+		rec, _, err := u.workspace.loadManagedDestination(r.Context())
+		if err != nil {
+			writeUpgradeAuthorityUnavailable(w)
+			return
+		}
+		if _, _, _, err := verifyUpgradeManagedLiveRuntime(r.Context(), u.runtime, rec); err != nil {
+			writeUpgradeAuthorityUnavailable(w)
+			return
+		}
+		overrideCtx := proxysvc.WithUpstreamURLOverride(r.Context(), rec.BaseURL)
+		u.inner.ServeHTTP(w, r.WithContext(overrideCtx))
 		return
 	}
 	if u.targetMode == model.UpgradeTargetExternal {
@@ -5293,6 +4563,8 @@ func (u *upgradeCanonicalServer) serveBridgedLegacyResource(w http.ResponseWrite
 		parsed = &url.URL{Path: "/usage-service/config", RawQuery: r.URL.RawQuery}
 	case sub == "status" && r.Method == http.MethodGet:
 		parsed = &url.URL{Path: "/status", RawQuery: r.URL.RawQuery}
+	case (sub == "usage-service/database-maintenance/run" || sub == "usage-service/database-maintenance/cancel") && r.Method == http.MethodPost:
+		parsed = &url.URL{Path: "/" + sub, RawQuery: r.URL.RawQuery}
 	case sub == "usage" && r.Method == http.MethodGet:
 		parsed = &url.URL{Path: "/v0/management/usage", RawQuery: r.URL.RawQuery}
 	case sub == "model-prices" && (r.Method == http.MethodGet || r.Method == http.MethodPut):
@@ -5766,35 +5038,233 @@ func copyUpgradeHeaders(dst, src http.Header) {
 
 // --- Collector Reconciliation Bound Strictly to Verified Target ---
 
+type externalCollectorProbeSnapshot struct {
+	identity   string
+	credDigest string
+	baseURL    string
+	refused    bool
+	epoch      uint64
+}
+
+func (u *upgradeCanonicalServer) captureExternalCollectorProbeSnapshot(
+	ctx context.Context,
+) (freshkeyapply.ExternalInstall, externalCollectorProbeSnapshot, error) {
+	if u == nil || u.workspace == nil {
+		return freshkeyapply.ExternalInstall{}, externalCollectorProbeSnapshot{}, freshkeyapply.ErrExternalUnavailable
+	}
+	install, credDigest, err := u.loadFencedExternalInstall(ctx)
+	if err != nil {
+		return freshkeyapply.ExternalInstall{}, externalCollectorProbeSnapshot{}, err
+	}
+	refused, err := u.workspace.rejection.check(ctx, install.Identity, credDigest)
+	if err != nil {
+		return freshkeyapply.ExternalInstall{}, externalCollectorProbeSnapshot{}, cpa.ErrExternalRejectionUnavailable
+	}
+	return install, externalCollectorProbeSnapshot{
+		identity:   install.Identity,
+		credDigest: credDigest,
+		baseURL:    install.BaseURL,
+		refused:    refused,
+		epoch:      u.externalRebindEpoch.Load(),
+	}, nil
+}
+
+// probeExternalCollectorRetention reads the verified External CPA's queue
+// retention outside collectorMutationMu (under credentialGate and
+// precheckExternalCredential) and returns a pure-local validation function to
+// run inside collectorMutationMu against the freshly read SQLite state. Both
+// latched-refusal skip decisions and observed retention intervals are bound to
+// the observed credential/refusal snapshot so a concurrent rebind forces a
+// fresh probe outside collectorMutationMu.
+//
+// Lock hierarchy: credentialGate -> reconcileMu -> collectorMutationMu -> rejection.
+// collectorMutationMu is strictly local (SQLite read/validate/write only) and
+// is never held across network I/O.
+//
+// Scope boundary: this validation governs hot-start, config PATCH, enablement,
+// and reconcile paths. Cold-start boot (CollectorWorker.Start and
+// proveUpgradeCollectionStart in upgrade_usage_startup.go) still checks only
+// that CPA reports a positive queue retention window.
+func (u *upgradeCanonicalServer) probeExternalCollectorRetention(
+	ctx context.Context,
+) (func(context.Context, *int) error, error) {
+	if u == nil || u.targetMode != model.UpgradeTargetExternal || u.workspace == nil || u.db == nil || u.appCtx == nil {
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !hasUpgradeExternalHold(ctx) {
+		if !u.workspace.credentialGate.acquire(ctx) {
+			return nil, errExternalCredentialWaitCancelled
+		}
+		defer u.workspace.credentialGate.release()
+	}
+	install, snap, err := u.captureExternalCollectorProbeSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if snap.refused {
+		if u.appCtx.Collector != nil {
+			u.appCtx.Collector.Stop()
+		}
+		return func(checkCtx context.Context, _ *int) error {
+			_, liveSnap, err := u.captureExternalCollectorProbeSnapshot(checkCtx)
+			if err != nil {
+				return err
+			}
+			if liveSnap != snap {
+				return managerconfigsvc.ErrCollectorProbeStale
+			}
+			return nil
+		}, nil
+	}
+
+	probeCtx := ctx
+	var recordedRejection atomic.Bool
+	if u.workspace.rejection != nil && install.Identity != "" && snap.credDigest != "" {
+		probeCtx = cpa.WithExternalHeaderObserver(ctx, func(statusCode int, _ bool) {
+			if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
+				if recordedRejection.CompareAndSwap(false, true) {
+					errForStatus := cpa.ErrManagementRejected
+					if statusCode == http.StatusForbidden {
+						errForStatus = cpa.ErrManagementClientForbidden
+					}
+					u.recordExternalAuthFailureIfMatching(ctx, install, snap.credDigest, errForStatus)
+				}
+			}
+		})
+	}
+	report, usage, verErr := cpa.ObserveExternalUsageAuthority(probeCtx, install.BaseURL, install.ManagementKey)
+	if verErr != nil {
+		rejected := recordedRejection.Load() || errors.Is(verErr, cpa.ErrManagementRejected) || errors.Is(verErr, cpa.ErrManagementClientForbidden)
+		if !recordedRejection.Load() {
+			u.recordExternalAuthFailureIfMatching(ctx, install, snap.credDigest, verErr)
+		}
+		if rejected {
+			if u.appCtx.Collector != nil {
+				u.appCtx.Collector.Stop()
+			}
+			_, postSnap, postErr := u.captureExternalCollectorProbeSnapshot(ctx)
+			if postErr != nil {
+				return nil, postErr
+			}
+			if postSnap.identity != snap.identity || postSnap.credDigest != snap.credDigest || postSnap.baseURL != snap.baseURL || postSnap.epoch != snap.epoch {
+				return func(context.Context, *int) error {
+					return managerconfigsvc.ErrCollectorProbeStale
+				}, nil
+			}
+			return func(checkCtx context.Context, _ *int) error {
+				_, liveSnap, err := u.captureExternalCollectorProbeSnapshot(checkCtx)
+				if err != nil {
+					return err
+				}
+				if liveSnap != postSnap {
+					return managerconfigsvc.ErrCollectorProbeStale
+				}
+				return nil
+			}, nil
+		}
+		return nil, fmt.Errorf("management API config request failed: %w", verErr)
+	}
+	if report.WriteBlocked {
+		if u.appCtx.Collector != nil {
+			u.appCtx.Collector.Stop()
+		}
+		return nil, cpa.ErrExternalVersionUnsupported
+	}
+	return func(checkCtx context.Context, candidatePollMS *int) error {
+		liveInstall, liveSnap, err := u.captureExternalCollectorProbeSnapshot(checkCtx)
+		if err != nil {
+			return err
+		}
+		if liveSnap != snap {
+			return managerconfigsvc.ErrCollectorProbeStale
+		}
+		return u.validateExternalCollectorConfigWithUsage(checkCtx, liveInstall, usage, candidatePollMS)
+	}, nil
+}
+
+func (u *upgradeCanonicalServer) validateExternalCollectorConfigWithUsage(
+	ctx context.Context,
+	install freshkeyapply.ExternalInstall,
+	usage cpa.UsageConfig,
+	candidatePollMS *int,
+) error {
+	if u == nil || u.db == nil || u.appCtx == nil {
+		return errors.New("upgrade store unavailable")
+	}
+	mgrCfg, mgrOK, err := u.db.LoadManagerConfig(ctx)
+	if err != nil {
+		return err
+	}
+	if !mgrOK {
+		mgrCfg = model.ManagerConfig{}
+	}
+	if err := upgradeInheritSetupCollectorSettings(ctx, u.db, &mgrCfg, mgrOK); err != nil {
+		return err
+	}
+	if candidatePollMS != nil {
+		mgrCfg.Collector.PollIntervalMS = *candidatePollMS
+	}
+	rt := upgradeExternalCollectorConfig(mgrCfg, u.appCtx.Config, install)
+	return usage.ValidatePollInterval(int(rt.PollInterval.Milliseconds()))
+}
+
 func (u *upgradeCanonicalServer) enableAndReconcileExternalCollector(
 	ctx context.Context,
 	install freshkeyapply.ExternalInstall,
 	probe *externalUsageProbe,
 ) error {
-	if u == nil || u.db == nil {
+	if u == nil || u.db == nil || u.appCtx == nil {
 		return errors.New("upgrade store unavailable")
 	}
-	mgrCfg, ok, err := u.db.LoadManagerConfig(ctx)
-	if err != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if u.targetMode == model.UpgradeTargetExternal && u.workspace != nil && !hasUpgradeExternalHold(ctx) {
+		if !u.workspace.credentialGate.acquire(ctx) {
+			return errExternalCredentialWaitCancelled
+		}
+		defer u.workspace.credentialGate.release()
+	}
+	if probe == nil {
+		report, usage, err := cpa.ObserveExternalUsageAuthority(ctx, install.BaseURL, install.ManagementKey)
+		if err != nil {
+			return err
+		}
+		if report.WriteBlocked {
+			return cpa.ErrExternalVersionUnsupported
+		}
+		enabled, err := cpa.FetchExternalUsageStatistics(ctx, install.BaseURL, install.ManagementKey)
+		if err != nil {
+			return err
+		}
+		probe = &externalUsageProbe{report: report, usage: usage, enabled: enabled}
+	}
+	// Serialize validation and the enabled-only write under collectorMutationMu
+	// (strictly inside reconcileMu) so concurrent collector PATCHes cannot commit
+	// an over-retention interval between validation and enabling, and release
+	// collectorMutationMu before reconciling.
+	u.reconcileMu.Lock()
+	defer u.reconcileMu.Unlock()
+
+	if err := func() error {
+		u.collectorMutationMu.Lock()
+		defer u.collectorMutationMu.Unlock()
+		if err := u.validateExternalCollectorConfigWithUsage(ctx, install, probe.usage, nil); err != nil {
+			return err
+		}
+		_, err := u.db.PatchManagerCollectorEnabled(ctx, true)
+		return err
+	}(); err != nil {
 		return err
 	}
-	if !ok {
-		mgrCfg = model.ManagerConfig{}
+
+	if u.appCtx.Collector == nil {
+		return u.alignStoredExternalConnection(ctx, install.BaseURL, install.ManagementKey)
 	}
-	if err := upgradeInheritSetupCollectorSettings(ctx, u.db, &mgrCfg, ok); err != nil {
-		return err
-	}
-	enabled := true
-	mgrCfg.CPAConnection.CPABaseURL = install.BaseURL
-	mgrCfg.CPAConnection.ManagementKey = install.ManagementKey
-	mgrCfg.Collector.Enabled = &enabled
-	if err := u.db.SaveManagerConfig(ctx, mgrCfg); err != nil {
-		return err
-	}
-	if err := u.alignStoredExternalConnection(ctx, install.BaseURL, install.ManagementKey); err != nil {
-		return err
-	}
-	return u.reconcileCollectorWithProbe(ctx, probe)
+	return u.reconcileCollectorWithProbeLocked(ctx, probe)
 }
 
 func upgradeValidCollectorPopSide(raw string) string {
@@ -5893,7 +5363,33 @@ func (u *upgradeCanonicalServer) reconcileCollectorBestEffort(ctx context.Contex
 
 type externalUsageProbe struct {
 	report  cpa.ExternalVersionReport
+	usage   cpa.UsageConfig
 	enabled bool
+}
+
+// Use the same target identity as the startup observer, including the path prefix.
+func matchesUpgradeExternalInstall(rawURL, key string, install freshkeyapply.ExternalInstall) bool {
+	key = strings.TrimSpace(key)
+	if key == "" || !security.EqualHMAC(key, install.ManagementKey) {
+		return false
+	}
+	canonical, err := canonicalUpgradeUsageURL(rawURL)
+	if err != nil {
+		return false
+	}
+	target, err := canonicalUpgradeUsageURL(install.BaseURL)
+	return err == nil && canonical == target
+}
+
+func upgradeExternalCollectorConfig(saved model.ManagerConfig, base config.Config, install freshkeyapply.ExternalInstall) collector.RuntimeConfig {
+	saved.CPAConnection.CPABaseURL = install.BaseURL
+	saved.CPAConnection.ManagementKey = install.ManagementKey
+	if matchesUpgradeExternalInstall(base.CPAUpstreamURL, base.ManagementKey, install) {
+		// CollectorWorker starts from process settings. Ignore all saved overrides
+		// for this run, including an explicit TLS choice from a previous install.
+		saved.Collector = model.ManagerCollectorConfig{}
+	}
+	return collectorsvc.RuntimeConfigFromManagerConfigWithFallback(saved, base)
 }
 
 func (u *upgradeCanonicalServer) detachedReconcileContext(reqCtx context.Context) (context.Context, context.CancelFunc) {
@@ -5909,6 +5405,18 @@ func (u *upgradeCanonicalServer) detachedReconcileContext(reqCtx context.Context
 		}
 	}
 	return ctx, cancel
+}
+
+func (u *upgradeCanonicalServer) stopMismatchedExternalCollector(install freshkeyapply.ExternalInstall) {
+	if u == nil || u.appCtx == nil || u.appCtx.Collector == nil {
+		return
+	}
+	u.reconcileMu.Lock()
+	defer u.reconcileMu.Unlock()
+	if activeCfg, active := u.appCtx.Collector.ActiveRuntimeConfig(); active &&
+		!matchesUpgradeExternalInstall(activeCfg.CPAUpstreamURL, activeCfg.ManagementKey, install) {
+		u.appCtx.Collector.Stop()
+	}
 }
 
 func (u *upgradeCanonicalServer) reconcileCollector(ctx context.Context) error {
@@ -5955,7 +5463,11 @@ func (u *upgradeCanonicalServer) reconcileCollectorWithProbe(ctx context.Context
 	u.reconcileMu.Lock()
 	defer u.reconcileMu.Unlock()
 
-	mgrCfg, mgrOK, err = u.db.LoadManagerConfig(ctx)
+	return u.reconcileCollectorWithProbeLocked(ctx, probe)
+}
+
+func (u *upgradeCanonicalServer) reconcileCollectorWithProbeLocked(ctx context.Context, probe *externalUsageProbe) error {
+	mgrCfg, mgrOK, err := u.db.LoadManagerConfig(ctx)
 	if err != nil {
 		return err
 	}
@@ -5977,6 +5489,7 @@ func (u *upgradeCanonicalServer) reconcileCollectorWithProbe(ctx context.Context
 	}
 	var externalInstall freshkeyapply.ExternalInstall
 	var externalCredDigest string
+	var rtCfg collector.RuntimeConfig
 	switch u.targetMode {
 	case model.UpgradeTargetExternal:
 		install, credDigest, err := u.precheckExternalCredential(ctx)
@@ -5987,19 +5500,23 @@ func (u *upgradeCanonicalServer) reconcileCollectorWithProbe(ctx context.Context
 		if err := u.alignStoredExternalConnection(ctx, install.BaseURL, install.ManagementKey); err != nil {
 			return err
 		}
-		targetCfg := mgrCfg
-		targetCfg.CPAConnection.CPABaseURL = install.BaseURL
-		targetCfg.CPAConnection.ManagementKey = install.ManagementKey
-		targetRTCfg := collectorsvc.RuntimeConfigFromManagerConfigWithFallback(targetCfg, u.appCtx.Config)
+		rtCfg = upgradeExternalCollectorConfig(mgrCfg, u.appCtx.Config, install)
 		activeWithMatchingTarget := func() bool {
 			activeCfg, active := u.appCtx.Collector.ActiveRuntimeConfig()
-			return active && activeCfg == targetRTCfg
+			if !active || !matchesUpgradeExternalInstall(activeCfg.CPAUpstreamURL, activeCfg.ManagementKey, install) {
+				return false
+			}
+			// Startup may have used a different spelling of the same URL.
+			activeCfg.CPAUpstreamURL, activeCfg.ManagementKey = rtCfg.CPAUpstreamURL, rtCfg.ManagementKey
+			return activeCfg == rtCfg
 		}
 
 		var report cpa.ExternalVersionReport
+		var usage cpa.UsageConfig
 		var statsEnabled bool
 		if probe != nil {
 			report = probe.report
+			usage = probe.usage
 			statsEnabled = probe.enabled
 		} else {
 			probeCtx := ctx
@@ -6018,7 +5535,7 @@ func (u *upgradeCanonicalServer) reconcileCollectorWithProbe(ctx context.Context
 				})
 			}
 			var verErr error
-			report, verErr = cpa.ObserveExternalVersion(probeCtx, install.BaseURL, install.ManagementKey)
+			report, usage, verErr = cpa.ObserveExternalUsageAuthority(probeCtx, install.BaseURL, install.ManagementKey)
 			if verErr != nil {
 				rejected := recordedRejection.Load() || errors.Is(verErr, cpa.ErrManagementRejected) || errors.Is(verErr, cpa.ErrManagementClientForbidden)
 				if !recordedRejection.Load() {
@@ -6054,8 +5571,20 @@ func (u *upgradeCanonicalServer) reconcileCollectorWithProbe(ctx context.Context
 			u.appCtx.Collector.Stop()
 			return nil
 		}
-		mgrCfg.CPAConnection.CPABaseURL = install.BaseURL
-		mgrCfg.CPAConnection.ManagementKey = install.ManagementKey
+		if activeWithMatchingTarget() {
+			return nil
+		}
+		// Retention validation applies to hot-start and reconcile paths (cold-start
+		// boot in upgrade_usage_startup.go checks only positive retention). On
+		// failure, keep a healthy run only when it still matches the verified target
+		// URL and key; stop any stale-target or old-credential run immediately.
+		if err := usage.ValidatePollInterval(int(rtCfg.PollInterval.Milliseconds())); err != nil {
+			if activeCfg, active := u.appCtx.Collector.ActiveRuntimeConfig(); active &&
+				!matchesUpgradeExternalInstall(activeCfg.CPAUpstreamURL, activeCfg.ManagementKey, install) {
+				u.appCtx.Collector.Stop()
+			}
+			return err
+		}
 		externalInstall = install
 		externalCredDigest = credDigest
 	case model.UpgradeTargetManaged:
@@ -6099,20 +5628,15 @@ func (u *upgradeCanonicalServer) reconcileCollectorWithProbe(ctx context.Context
 			u.armManagedCollectorWaiter()
 			return err
 		}
+		rtCfg = collectorsvc.RuntimeConfigFromManagerConfigWithFallback(mgrCfg, u.appCtx.Config)
+		rtCfg.CollectorMode = "subscribe"
+		if activeCfg, active := u.appCtx.Collector.ActiveRuntimeConfig(); active && activeCfg == rtCfg {
+			u.cancelManagedCollectorWaiter()
+			return nil
+		}
 	default:
 		u.cancelManagedCollectorWaiter()
 		u.appCtx.Collector.Stop()
-		return nil
-	}
-
-	rtCfg := collectorsvc.RuntimeConfigFromManagerConfigWithFallback(mgrCfg, u.appCtx.Config)
-	if u.targetMode == model.UpgradeTargetManaged {
-		rtCfg.CollectorMode = "subscribe"
-	}
-	if activeCfg, active := u.appCtx.Collector.ActiveRuntimeConfig(); active && activeCfg == rtCfg {
-		if u.targetMode == model.UpgradeTargetManaged {
-			u.cancelManagedCollectorWaiter()
-		}
 		return nil
 	}
 	collectorCtx := u.hostCtx

@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -30,14 +31,21 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeyapply"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshrouting"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/legacypreflight"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/managerconfig"
 	upgradeservice "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/upgrade"
-	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 )
 
-const accessShowUsage = "Usage: cpamp access show [--db-path PATH] [--origin URL]"
+const accessShowUsage = "Usage: cpamp access show [--db-path PATH] [--origin URL] [--ingress-control-url URL]"
 
-var accessShowOpenSnapshot = upgradeservice.OpenSnapshot
+var (
+	accessShowOpenSnapshot    = upgradeservice.OpenSnapshot
+	accessShowReadSavedRoutes = readSavedAccessRoutes
+)
+
+// defaultAccessIngressControlURLs covers the Docker loopback control listener
+// first and the Native launcher listener second.
+var defaultAccessIngressControlURLs = []string{"http://127.0.0.1:9082", "http://127.0.0.1:18320"}
 
 type savedAccessRoutes struct {
 	control, inference, externalURL string
@@ -58,6 +66,7 @@ func runAccess(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	flags.Usage = func() { fmt.Fprintln(stderr, accessShowUsage); flags.PrintDefaults() }
 	database := flags.String("db-path", "", "Manager SQLite path; defaults to the Manager configuration")
 	origin := flags.String("origin", "", "public HTTP(S) origin; defaults to CPAMP_PUBLIC_ORIGIN")
+	ingressControlURL := flags.String("ingress-control-url", "", "Ingress control base URL; defaults to CPAMP_INGRESS_CONTROL_URL / CPAMP_INGRESS_CONTROL_ADDR, then loopback defaults")
 	if err := flags.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -78,6 +87,16 @@ func runAccess(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		}
 		*origin = canonical
 	}
+	ingressControlURLSet := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "ingress-control-url" {
+			ingressControlURLSet = true
+		}
+	})
+	explicitControlURL, err := resolveAccessIngressControlURL(*ingressControlURL, ingressControlURLSet)
+	if err != nil {
+		return err
+	}
 	if *database == "" {
 		cfg, err := config.LoadForInspection()
 		if err != nil {
@@ -85,7 +104,7 @@ func runAccess(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		}
 		*database = cfg.DBPath
 	}
-	// Never open the live database in place: even read-only SQLite can touch its WAL index.
+	// Use a controlled read-only direct open only when an active same-UID Manager holds a writable WAL database; otherwise inspect a private snapshot.
 	if _, lstatErr := os.Lstat(*database); lstatErr != nil && errors.Is(lstatErr, os.ErrNotExist) {
 		return fmt.Errorf("no Manager database found at %s; run \"cpamp initialize\" to start a new installation or specify --db-path", *database)
 	}
@@ -103,46 +122,87 @@ func runAccess(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		saved     savedAccessRoutes
 		errVerify = errors.New("cannot verify the saved routing record")
 	)
-	err := upgradeservice.WithSnapshotRetry(ctx, accessShowOpenSnapshot, *database, "", func(snapshot *upgradeservice.Snapshot) error {
+	err = upgradeservice.WithLiveReadOrSnapshotRetry(ctx, accessShowOpenSnapshot, *database, "", func(snapshot *upgradeservice.Snapshot) error {
 		saved = savedAccessRoutes{}
-		candidate, readErr := readSavedAccessRoutes(ctx, snapshot.DB())
+		candidate, readErr := accessShowReadSavedRoutes(ctx, snapshot.DB())
 		if readErr != nil {
-			return errVerify
+			return fmt.Errorf("%w: %w", errVerify, readErr)
 		}
 		saved = candidate
 		return nil
 	})
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		if errors.Is(err, errVerify) {
 			return errVerify
 		}
-		return errors.New("cannot read a consistent Manager database snapshot; check the database path, permissions and temporary space")
+		switch {
+		case errors.Is(err, upgradeservice.ErrSourceChanged):
+			return errors.New("cannot read a consistent Manager database snapshot: database changed during snapshot retries; retry when the Manager writer is quieter")
+		case errors.Is(err, upgradeservice.ErrSnapshotFailed):
+			detail := strings.TrimPrefix(err.Error(), upgradeservice.ErrSnapshotFailed.Error()+": ")
+			return fmt.Errorf("cannot read a consistent Manager database snapshot: temporary snapshot setup failed (%s); check permissions and temporary space", detail)
+		default:
+			return errors.New("cannot read a consistent Manager database snapshot; check the database path, permissions and temporary space")
+		}
 	}
 	if saved.control == "" {
 		_, err = fmt.Fprintln(stdout, "Routing: no saved management prefix; finish installation or upgrade first.")
 		return err
 	}
-	var active bool
+	var active, probeFailed bool
 	if saved.committed != nil {
-		// The single-image launcher sets this only in the Manager child environment;
-		// docker exec uses the same container's default loopback control listener.
-		controlURL := strings.TrimSpace(os.Getenv("CPAMP_INGRESS_CONTROL_URL"))
-		if controlURL == "" {
-			controlURL = "http://127.0.0.1:9082"
+		requireToken := freshrouting.IngressControlTokenRequiredFromEnv()
+		candidates := defaultAccessIngressControlURLs
+		controlToken := ""
+		if explicitControlURL != "" {
+			candidates = []string{explicitControlURL}
+			controlToken = resolveAccessShowIngressControlToken(*database)
 		}
-		if driver, err := freshrouting.NewHTTPDriver(freshrouting.HTTPConfig{
-			IngressControlURL: controlURL,
-			ControlToken:      resolveAccessShowIngressControlToken(*database),
-		}); err == nil {
+		if requireToken {
+			if explicitControlURL == "" {
+				return errors.New("ingress control URL is required when control token authentication is enforced; pass --ingress-control-url or set CPAMP_INGRESS_CONTROL_URL")
+			}
+			if controlToken == "" {
+				return errors.New("ingress control token is required when control token authentication is enforced; set CPAMP_INGRESS_CONTROL_TOKEN_FILE or CPAMP_INGRESS_CONTROL_TOKEN")
+			}
+		}
+		probed := false
+		responded := false
+		for _, candidate := range candidates {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			driver, driverErr := freshrouting.NewHTTPDriver(freshrouting.HTTPConfig{
+				IngressControlURL: candidate,
+				ControlToken:      controlToken,
+			})
+			if driverErr != nil {
+				continue
+			}
+			probed = true
 			// A DB override may name an offline copy; equality includes owner and revision,
 			// so a route from another installation cannot confirm this snapshot.
 			liveCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			live, err := driver.Inspect(liveCtx)
+			live, inspectErr := driver.Inspect(liveCtx)
 			cancel()
-			active = err == nil && live == *saved.committed
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			if inspectErr != nil {
+				continue
+			}
+			responded = true
+			if live == *saved.committed {
+				active = true
+				break
+			}
 		}
+		probeFailed = probed && !responded
 	}
-	return writeSavedAccessRoutes(stdout, saved, *origin, active)
+	return writeSavedAccessRoutes(stdout, saved, *origin, active, probeFailed)
 }
 
 const maxAccessShowTokenFileBytes = 4096
@@ -237,6 +297,39 @@ func readAccessShowTokenFile(path string) string {
 
 const errInvalidAccessOriginMessage = "public origin must be an HTTP(S) origin without a path, query, fragment or credentials"
 
+const errInvalidAccessIngressControlURLMessage = "ingress control URL must be an HTTP base URL without a path, query, fragment or credentials"
+
+// resolveAccessIngressControlURL returns the explicit Ingress control target,
+// or an empty string to probe the loopback defaults. Only the flag fails closed:
+// an invalid environment override keeps the previous no-probe behavior.
+func resolveAccessIngressControlURL(flagValue string, flagSet bool) (string, error) {
+	if flagSet {
+		value := strings.TrimSpace(flagValue)
+		if value == "" {
+			return "", errors.New(errInvalidAccessIngressControlURLMessage)
+		}
+		if _, err := freshrouting.NewHTTPDriver(freshrouting.HTTPConfig{IngressControlURL: value}); err != nil {
+			return "", errors.New(errInvalidAccessIngressControlURLMessage)
+		}
+		return value, nil
+	}
+	if value := strings.TrimSpace(os.Getenv("CPAMP_INGRESS_CONTROL_URL")); value != "" {
+		return value, nil
+	}
+	addr := strings.TrimSpace(os.Getenv("CPAMP_INGRESS_CONTROL_ADDR"))
+	if addr == "" {
+		return "", nil
+	}
+	lower := strings.ToLower(addr)
+	if strings.HasPrefix(lower, "http://") {
+		return "http://" + addr[len("http://"):], nil
+	}
+	if strings.HasPrefix(lower, "https://") {
+		return "https://" + addr[len("https://"):], nil
+	}
+	return "http://" + addr, nil
+}
+
 func normalizeAccessOrigin(raw string) (string, error) {
 	canonical, err := cpa.NormalizeV8BaseURL(raw)
 	if err != nil || strings.Count(canonical, "/") != 2 {
@@ -275,32 +368,48 @@ func validOriginPortNumber(port string) bool {
 }
 
 func readSavedAccessRoutes(ctx context.Context, db *sql.DB) (savedAccessRoutes, error) {
-	op, found, err := upgradeservice.ReadRecordFrom(ctx, db)
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return savedAccessRoutes{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	op, found, err := upgradeservice.ReadRecordFromTx(ctx, tx)
 	if err != nil {
 		return savedAccessRoutes{}, err
 	}
 	if found {
-		repo := upgradeoperation.New(db)
-		binding, bound, err := repo.ExternalBinding(ctx)
+		binding, bound, err := upgradeoperation.ExternalBindingTx(ctx, tx)
 		if err != nil {
 			return savedAccessRoutes{}, err
 		}
 		mode := upgradeservice.ObserveTargetMode(op, bound)
 		saved := savedAccessRoutes{control: op.ControlBasePath, inference: op.InferenceBasePath, external: mode == model.UpgradeTargetExternal}
 		if op.Stage == model.UpgradeStageComplete && upgradeOperationHasRoutingFields(op) {
-			verified, evidence, ok, err := loadVerifiedCompletedUpgradeOperation(ctx, repo)
-			if err != nil || !ok || validateCompletedUpgradeRoutingRow(verified, evidence.TargetMode) != nil {
+			evidence, ok, err := verifyCompletedUpgradeOperation(op, bound)
+			if err != nil {
+				return savedAccessRoutes{}, err
+			}
+			if !ok || validateCompletedUpgradeRoutingRow(op, evidence.TargetMode) != nil {
 				return savedAccessRoutes{}, errors.New("invalid completed upgrade routing")
 			}
 			projector := upgradeCanonicalServer{targetMode: evidence.TargetMode, sourceFingerprint: strings.TrimSpace(evidence.SourceFingerprint)}
-			state := projector.stateFor(verified)
+			state := projector.stateFor(op)
 			saved.committed = &state
 		}
 		if saved.external {
-			saved.externalURL = fencedUpgradeExternalBaseURL(ctx, db, op, binding, bound)
+			extURL, extErr := fencedUpgradeExternalBaseURL(ctx, tx, op, binding, bound)
+			if extErr != nil {
+				return savedAccessRoutes{}, extErr
+			}
+			saved.externalURL = extURL
 		}
 		return saved, nil
 	}
+	// Release the read transaction before freshstore.Load opens its own read
+	// transaction on a SetMaxOpenConns(1) pool.
+	_ = tx.Rollback()
+
 	r, err := freshstore.New(db).Load(ctx)
 	if errors.Is(err, freshstore.ErrNotFresh) {
 		return savedAccessRoutes{}, nil
@@ -328,45 +437,103 @@ func readSavedAccessRoutes(ctx context.Context, db *sql.DB) (savedAccessRoutes, 
 	return saved, nil
 }
 
+func verifyCompletedUpgradeOperation(
+	op model.UpgradeOperation,
+	hasExternalBinding bool,
+) (model.UpgradeVerification, bool, error) {
+	if op.Stage != model.UpgradeStageComplete {
+		return model.UpgradeVerification{}, false, nil
+	}
+	if op.SourceKind != legacypreflight.SourceKindUpgradedLegacy ||
+		strings.TrimSpace(op.SourceFingerprintBefore) == "" ||
+		strings.TrimSpace(op.SourceFingerprintAfter) == "" ||
+		strings.TrimSpace(op.BackupManifestSHA256) == "" ||
+		len(op.DomainsDone) == 0 {
+		return model.UpgradeVerification{}, false, nil
+	}
+	ev, err := op.VerificationEvidence()
+	if err != nil {
+		return model.UpgradeVerification{}, false, err
+	}
+	if !ev.Complete() {
+		return model.UpgradeVerification{}, false, nil
+	}
+	if strings.TrimSpace(ev.SourceFingerprint) != strings.TrimSpace(op.SourceFingerprintAfter) {
+		return model.UpgradeVerification{}, false, nil
+	}
+	for _, domain := range ev.Domains {
+		if !op.HasDomain(domain) {
+			return model.UpgradeVerification{}, false, nil
+		}
+	}
+	if !slices.Contains(ev.Domains, model.UpgradeDomainSourceCopy) ||
+		!slices.Contains(ev.Domains, model.UpgradeDomainCPAConfig) {
+		return model.UpgradeVerification{}, false, nil
+	}
+	switch ev.TargetMode {
+	case model.UpgradeTargetManaged:
+		if hasExternalBinding {
+			return model.UpgradeVerification{}, false, nil
+		}
+	case model.UpgradeTargetExternal:
+		if !slices.Contains(ev.Domains, model.UpgradeDomainIdentity) {
+			return model.UpgradeVerification{}, false, nil
+		}
+	default:
+		return model.UpgradeVerification{}, false, nil
+	}
+	return ev, true, nil
+}
+
 func fencedUpgradeExternalBaseURL(
 	ctx context.Context,
-	db *sql.DB,
+	q upgradeservice.SQLQueryer,
 	op model.UpgradeOperation,
 	binding upgradeoperation.ExternalBinding,
 	bound bool,
-) string {
-	canonical := upgradeservice.FencedExternalBaseURLForStore(ctx, db, nil, op, binding, bound)
+) (string, error) {
+	canonical := upgradeservice.FencedExternalBaseURL(op, binding, bound)
 	if canonical == "" {
-		return ""
+		return "", nil
 	}
-	st := store.New(db)
-	managerCfg, managerOK, err := st.LoadManagerConfig(ctx)
+	if q == nil {
+		return "", nil
+	}
+	settings, err := upgradeservice.LoadStoredSettingsConnection(ctx, q)
 	if err != nil {
-		return ""
+		return "", err
 	}
-	setupCfg, setupOK, err := st.LoadSetup(ctx)
+	canonical, err = upgradeservice.FencedExternalBaseURLForStoredSettings(nil, op, binding, bound, settings)
 	if err != nil {
-		return ""
+		return "", err
 	}
-	resolution, err := managerconfig.ResolveLegacyConnectionAuthority(managerCfg, managerOK, setupCfg, setupOK)
+	if canonical == "" || !settings.SettingsTablePresent || settings.ManagerConfigInvalid || settings.SetupInvalid {
+		return "", nil
+	}
+	resolution, err := managerconfig.ResolveLegacyConnectionAuthority(
+		settings.ManagerConfig,
+		settings.ManagerConfigPresent,
+		settings.Setup,
+		settings.SetupPresent,
+	)
 	if err != nil || resolution.Authority == managerconfig.LegacyConnectionAuthorityNone {
-		return ""
+		return "", nil
 	}
 	if !security.IsValidProtectedEnvelope(strings.TrimSpace(resolution.Connection.ManagementKey)) {
-		return ""
+		return "", nil
 	}
 	storedNorm, err := cpa.NormalizeV8BaseURL(strings.TrimSpace(resolution.Connection.BaseURL))
 	if err != nil {
-		return ""
+		return "", nil
 	}
 	storedCanon, err := identity.CanonicalExternalURL(storedNorm)
 	if err != nil || storedCanon != canonical {
-		return ""
+		return "", nil
 	}
-	return canonical
+	return canonical, nil
 }
 
-func writeSavedAccessRoutes(w io.Writer, saved savedAccessRoutes, origin string, active bool) error {
+func writeSavedAccessRoutes(w io.Writer, saved savedAccessRoutes, origin string, active, probeFailed bool) error {
 	if !bootstrap.ValidControlBasePath(saved.control) || routing.ReservedNamespaceCollision(saved.control) ||
 		(saved.inference != "" && (!bootstrap.ValidInferenceBasePath(saved.inference) || routing.ReservedNamespaceCollision(saved.inference))) {
 		return errors.New("saved access prefix is invalid")
@@ -393,6 +560,9 @@ func writeSavedAccessRoutes(w io.Writer, saved savedAccessRoutes, origin string,
 	}
 	if origin == "" {
 		fmt.Fprintln(&out, "These are paths. Prepend your public origin or pass --origin.")
+	}
+	if saved.committed != nil && !active && probeFailed {
+		fmt.Fprintln(&out, "Ingress control endpoint could not be queried; check that the service is running or pass --ingress-control-url (or CPAMP_INGRESS_CONTROL_URL).")
 	}
 	_, err := io.WriteString(w, out.String())
 	return err

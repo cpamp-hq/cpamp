@@ -289,6 +289,9 @@ func TestStartFiltersOnlySupervisorPrivateEnvironment(t *testing.T) {
 		"CPAMP_CPA_ARTIFACT_MANIFEST", "CPAMP_RUNTIME_FUTURE_SECRET", "CPAMP_RUNTIME_CPA_ADDR",
 		"CPAMP_RUNTIME_CPA_LISTEN_LOOPBACK", "MANAGEMENT_PASSWORD",
 		"CPAMP_INGRESS_CONTROL_TOKEN", "CPAMP_INGRESS_CONTROL_TOKEN_FILE", "CPAMP_MANAGER_INTERNAL_TOKEN",
+		"CPAMP_DEPLOYMENT_SENTINEL", "CPAMP_CPA_EXECUTABLE_SUFFIX", "CPAMP_RUNTIME",
+		"CPAMP_CUSTOM_SECRET",
+		"MYSQL_DSN", "REDIS_PASSWORD", "REDIS_URL",
 	}
 	for _, key := range private {
 		t.Setenv(key, "test-only-private-value")
@@ -297,7 +300,6 @@ func TestStartFiltersOnlySupervisorPrivateEnvironment(t *testing.T) {
 		"PATH", "TMP", "TEMP", "HOME", "TMPDIR", "USERPROFILE",
 		"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR",
 		"TZ", "LANG", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "NORMAL_SENTINEL",
-		"CPAMP_DEPLOYMENT_SENTINEL", "CPAMP_CPA_EXECUTABLE_SUFFIX", "CPAMP_RUNTIME",
 	}
 	for _, key := range inherited {
 		t.Setenv(key, child.dir)
@@ -371,16 +373,17 @@ func TestChildEnvironmentFiltersSupervisorPrivateVariables(t *testing.T) {
 				"CPAMP_RUNTIME_CPA_ADDR=127.0.0.1:8317",
 				"CPAMP_RUNTIME_CPA_LISTEN_LOOPBACK=1", "MANAGEMENT_PASSWORD=secret",
 				"CPAMP_INGRESS_CONTROL_TOKEN=ingress-secret", "CPAMP_INGRESS_CONTROL_TOKEN_FILE=/data/runtime-secret/ingress-control-token", "CPAMP_MANAGER_INTERNAL_TOKEN=manager-secret",
-				"cpamp_runtime_token=ordinary", "cpamp_cpa_executable=ordinary", "CPAMP_RUNTIME=ordinary",
+				"cpamp_runtime_token=ordinary", "cpamp_cpa_executable=ordinary",
 				"cpamp_ingress_control_token=ordinary", "cpamp_manager_internal_token=ordinary",
-				"CPAMP_DEPLOYMENT_SENTINEL=ordinary", "CPAMP_CPA_EXECUTABLE_SUFFIX=ordinary",
+				"CPAMP_CUSTOM_SECRET=secret", "CPAMP_RUNTIME=secret",
+				"CPAMP_DEPLOYMENT_SENTINEL=secret", "CPAMP_CPA_EXECUTABLE_SUFFIX=secret",
+				"MYSQL_DSN=secret", "REDIS_PASSWORD=secret", "REDIS_URL=secret",
 				"NORMAL_SENTINEL=first", "CPAMP_RUNTIME_TOKEN=duplicate-secret", "NORMAL_SENTINEL=",
 				"PATH=/bin", "HOME=/home/cpa", "HTTP_PROXY=http://proxy.invalid:3128", "TEMP= /tmp/with=equals ",
 			},
 			want: []string{
-				"cpamp_runtime_token=ordinary", "cpamp_cpa_executable=ordinary", "CPAMP_RUNTIME=ordinary",
+				"cpamp_runtime_token=ordinary", "cpamp_cpa_executable=ordinary",
 				"cpamp_ingress_control_token=ordinary", "cpamp_manager_internal_token=ordinary",
-				"CPAMP_DEPLOYMENT_SENTINEL=ordinary", "CPAMP_CPA_EXECUTABLE_SUFFIX=ordinary",
 				"NORMAL_SENTINEL=first", "NORMAL_SENTINEL=",
 				"PATH=/bin", "HOME=/home/cpa", "HTTP_PROXY=http://proxy.invalid:3128", "TEMP= /tmp/with=equals ",
 			},
@@ -396,13 +399,13 @@ func TestChildEnvironmentFiltersSupervisorPrivateVariables(t *testing.T) {
 				"CpAmP_RuNtImE_CpA_LiStEn_LoOpBaCk=1", "MaNaGeMeNt_PaSsWoRd=secret",
 				"CpAmP_InGrEsS_CoNtRoL_ToKeN=ingress-secret", "CpAmP_InGrEsS_CoNtRoL_ToKeN_FiLe=C:\\run\\ingress-control-token", "cpamp_manager_internal_token=manager-secret",
 				"CPAMP_INGRESS_CONTROL_TOKEN=ingress-secret-upper", "CPAMP_INGRESS_CONTROL_TOKEN_FILE=C:\\run\\ingress-control-token-upper", "CPAMP_MANAGER_INTERNAL_TOKEN=manager-secret-upper",
-				"Cpamp_Deployment_Sentinel=ordinary", "Cpamp_Cpa_Executable_Suffix=ordinary", "CPAMP_RUNTIME=ordinary",
+				"cpamp_custom_secret=secret", "Cpamp_Deployment_Sentinel=secret", "Cpamp_Cpa_Executable_Suffix=secret", "CPAMP_RUNTIME=secret",
+				"mysql_dsn=secret", "redis_password=secret", "redis_url=secret",
 				"Http_Proxy=http://proxy.invalid:3128", `=C:=C:\work`,
 			},
 			want: []string{
 				`Path=C:\bin`, `SystemRoot=C:\Windows`, `wInDiR=C:\Windows`, `UserProfile=C:\Users\cpa`,
 				`HomeDrive=C:`, `HomePath=\Users\cpa`, `tMp=C:\tmp`, `TeMp=C:\temp`,
-				"Cpamp_Deployment_Sentinel=ordinary", "Cpamp_Cpa_Executable_Suffix=ordinary", "CPAMP_RUNTIME=ordinary",
 				"Http_Proxy=http://proxy.invalid:3128", `=C:=C:\work`,
 			},
 		},

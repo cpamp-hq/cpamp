@@ -286,3 +286,110 @@ func TestFreshAuthorityAdmissionRemainsProvenAcrossConsoleFileLoggingToggle(t *t
 		})
 	}
 }
+
+func TestFreshAPIKeysReportsPostureMismatchOnlyOnCoreInvariantViolation(t *testing.T) {
+	harness := newManagedInstallHarnessWith(t, completedManagedInstall, true)
+
+	// 1. Healthy committed install omits postureMismatch.
+	healthyRes := harness.call(t, http.MethodGet, "api-keys", "")
+	if healthyRes.Code != http.StatusOK {
+		t.Fatalf("healthy GET api-keys = %d %s", healthyRes.Code, healthyRes.Body.String())
+	}
+	var rawHealthy map[string]any
+	if err := json.Unmarshal(healthyRes.Body.Bytes(), &rawHealthy); err != nil {
+		t.Fatal(err)
+	}
+	if rawHealthy["gatewayPending"] != false {
+		t.Fatalf("healthy gatewayPending = %v, want false", rawHealthy["gatewayPending"])
+	}
+	if _, exists := rawHealthy["postureMismatch"]; exists {
+		t.Fatalf("healthy response must omit postureMismatch, got %v", rawHealthy["postureMismatch"])
+	}
+
+	// 2. Non-core fields (server.kv-store tuning + extra access key) stay admitted with no postureMismatch.
+	harness.destination.mu.Lock()
+	harness.destination.extraRoots = map[string]any{
+		"server": map[string]any{
+			"host": "0.0.0.0",
+			"port": 8317,
+			"kv-store": map[string]any{
+				"sync-mode":             "batch",
+				"ttl-refresh-threshold": 0.5,
+			},
+		},
+		"access": map[string]any{
+			"api-keys":   harness.destination.keys,
+			"extra-flag": true,
+		},
+	}
+	harness.destination.mu.Unlock()
+	benignRes := harness.call(t, http.MethodGet, "api-keys", "")
+	if benignRes.Code != http.StatusOK {
+		t.Fatalf("benign GET api-keys = %d %s", benignRes.Code, benignRes.Body.String())
+	}
+	var rawBenign map[string]any
+	if err := json.Unmarshal(benignRes.Body.Bytes(), &rawBenign); err != nil {
+		t.Fatal(err)
+	}
+	if rawBenign["gatewayPending"] != false {
+		t.Fatalf("benign extra fields caused gatewayPending=true: %v", rawBenign)
+	}
+	if _, exists := rawBenign["postureMismatch"]; exists {
+		t.Fatalf("benign response must omit postureMismatch, got %v", rawBenign["postureMismatch"])
+	}
+
+	// 3. Core invariant violation surfaces postureMismatch {field, reason} with gatewayPending=true.
+	for _, tc := range []struct {
+		name      string
+		override  map[string]any
+		wantField string
+	}{
+		{
+			name: "server.port drift",
+			override: map[string]any{
+				"server": map[string]any{"host": "0.0.0.0", "port": 9999},
+			},
+			wantField: "server.port",
+		},
+		{
+			name: "server.kv-store.path non-empty",
+			override: map[string]any{
+				"server": map[string]any{"host": "0.0.0.0", "port": 8317, "kv-store": map[string]any{"path": "/tmp/kv.db"}},
+			},
+			wantField: "server.kv-store.path",
+		},
+		{
+			name: "server.tls.enable true",
+			override: map[string]any{
+				"server": map[string]any{"host": "0.0.0.0", "port": 8317, "tls": map[string]any{"enable": true}},
+			},
+			wantField: "server.tls.enable",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			harness.destination.mu.Lock()
+			harness.destination.extraRoots = tc.override
+			harness.destination.mu.Unlock()
+			res := harness.call(t, http.MethodGet, "api-keys", "")
+			if res.Code != http.StatusOK {
+				t.Fatalf("GET api-keys = %d %s", res.Code, res.Body.String())
+			}
+			var body struct {
+				GatewayPending  bool `json:"gatewayPending"`
+				PostureMismatch *struct {
+					Field  string `json:"field"`
+					Reason string `json:"reason"`
+				} `json:"postureMismatch"`
+			}
+			if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			if !body.GatewayPending {
+				t.Fatalf("expected gatewayPending=true on %s", tc.name)
+			}
+			if body.PostureMismatch == nil || body.PostureMismatch.Field != tc.wantField || body.PostureMismatch.Reason == "" {
+				t.Fatalf("postureMismatch = %+v, want field %q with reason", body.PostureMismatch, tc.wantField)
+			}
+		})
+	}
+}

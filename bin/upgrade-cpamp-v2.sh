@@ -10,6 +10,7 @@ say() { printf '%s\n' "$*"; }
 usage() {
   cat <<'USAGE'
 Usage: bash bin/upgrade-cpamp-v2.sh --image REPOSITORY:EXPLICIT_V2_TAG [options]
+       bash bin/upgrade-cpamp-v2.sh --status --state-dir PATH
   --manager NAME_OR_ID    select old Manager (otherwise unique Compose service)
   --source-mount PATH     old Manager mount destination (default: database parent)
   --source-version V     actual known Manager release; omit if unknown
@@ -21,9 +22,19 @@ Usage: bash bin/upgrade-cpamp-v2.sh --image REPOSITORY:EXPLICIT_V2_TAG [options]
   --public-host HOST     browser-reachable host if the published IP is wildcard
   --public-origin ORIGIN canonical http(s)://host[:port] behind a TLS/reverse proxy
   --state-dir PATH       isolated private state directory outside source/CPA mounts
+  --status               read-only manifest and Docker metadata inspection;
+                         requires --state-dir, accepts no other options
   --target-data-dir PATH opt-in single empty host directory for /data (no /runtime volume)
   --scratch-dir PATH     optional host directory mounted at /upgrade/scratch for temp staging
+  --history-mode full|deferred
+                         history migration mode: full (default) copies all history offline;
+                         deferred copies hot window offline and backfills older events online
+  --hot-window DURATION  recent history window copied offline when --history-mode deferred
+                         is selected (e.g. 7d, 24h; omit for default 7d)
   --handoff-compose      hand off a completed --target-data-dir upgrade to docker-compose.bind.yml
+  --detach-backfill-source
+                         remove read-only legacy backfill source mount from a handed-off
+                         Compose service once historical backfill status is completed
   --compose-file PATH    Compose file for --handoff-compose (default: docker-compose.bind.yml)
   --compose-project NAME Compose project name for --handoff-compose
   --handoff-env-file PATH Compose env output path for --handoff-compose
@@ -36,7 +47,6 @@ Usage: bash bin/upgrade-cpamp-v2.sh --image REPOSITORY:EXPLICIT_V2_TAG [options]
                          explicitly authorize stopping the exclusively owned CPA
                          and importing its config/auths (required for managed mode
                          with --confirm; rejected for external/--plan-only)
-
 An explicit v2 image is mandatory on first use; mutable latest/slim/full tags
 are not accepted. Release tags/digests are pulled before services stop, then
 used by immutable ID. An already-local sha256:<64hex> image ID needs no pull.
@@ -67,6 +77,141 @@ manager_v1_14_re='^[vV]?1\.14\.(0|[1-9][0-9]{0,2})$'
 v2_release_re='^[vV]?2\.[0-9]{1,9}\.[0-9]{1,9}(-[0-9A-Za-z._-]+)?(\+[0-9A-Za-z.+_-]+)?$'
 image_ref_re='^[A-Za-z0-9][A-Za-z0-9._/@:-]*$'
 release() { [[ "$2" =~ $semver_re ]] || fail "Invalid $1 release"; }
+valid_hot_window() {
+  local v="$1" norm
+  scalar --hot-window "$v"
+  norm="${v//µ[sS]/us}"
+  norm="${norm//μ[sS]/us}"
+  norm="${norm//Μ[sS]/us}"
+  HOT_WINDOW_RAW="$norm" LC_ALL=C awk '
+  BEGIN {
+    raw = ENVIRON["HOT_WINDOW_RAW"]
+    MAX_HI = 9223372036
+    MAX_LO = 854775807
+    B = 1000000000
+    s = tolower(raw)
+    if (s == "") exit 1
+    if (s ~ /^[0-9]+d$/) {
+      d = substr(s, 1, length(s) - 1)
+      sub(/^0+/, "", d)
+      if (d == "") d = "0"
+      if (length(d) > 6 || (d + 0) > 106751) exit 2
+      exit 0
+    }
+    tot_hi = 0; tot_lo = 0
+    p = 1; n = length(s)
+    while (p <= n) {
+      ip = ""
+      while (p <= n) {
+        c = substr(s, p, 1)
+        if (c >= "0" && c <= "9") { ip = ip c; p++ }
+        else break
+      }
+      fp = ""
+      if (p <= n && substr(s, p, 1) == ".") {
+        p++
+        while (p <= n) {
+          c = substr(s, p, 1)
+          if (c >= "0" && c <= "9") { fp = fp c; p++ }
+          else break
+        }
+      }
+      if (ip == "" && fp == "") exit 1
+      if (p > n) exit 1
+      unit = ""
+      if (substr(s, p, 2) == "ns") { unit = "ns"; p += 2 }
+      else if (substr(s, p, 2) == "us") { unit = "us"; p += 2 }
+      else if (substr(s, p, 2) == "ms") { unit = "ms"; p += 2 }
+      else if (substr(s, p, 1) == "s") { unit = "s"; p += 1 }
+      else if (substr(s, p, 1) == "m") { unit = "m"; p += 1 }
+      else if (substr(s, p, 1) == "h") { unit = "h"; p += 1 }
+      else exit 1
+
+      if (ip == "") ip = "0"
+      sub(/^0+/, "", ip)
+      if (ip == "") ip = "0"
+      if (length(ip) > 19) exit 2
+      if (length(ip) > 9) {
+        ihi = substr(ip, 1, length(ip) - 9) + 0
+        ilo = substr(ip, length(ip) - 8) + 0
+      } else {
+        ihi = 0
+        ilo = ip + 0
+      }
+      if (ihi > MAX_HI || (ihi == MAX_HI && ilo > MAX_LO)) exit 2
+      if (unit == "ns") {
+        shi = ihi; slo = ilo
+      } else if (unit == "us") {
+        if (ihi >= 9223373) exit 2
+        t = ilo * 1000
+        shi = ihi * 1000 + int(t / B)
+        slo = t % B
+      } else if (unit == "ms") {
+        if (ihi >= 9224) exit 2
+        t = ilo * 1000000
+        shi = ihi * 1000000 + int(t / B)
+        slo = t % B
+      } else if (unit == "s") {
+        if (ihi > 9 || (ihi == 9 && ilo > 223372036)) exit 2
+        shi = ihi * B + ilo; slo = 0
+      } else if (unit == "m") {
+        if (ihi > 0 || ilo > 153722867) exit 2
+        shi = ilo * 60; slo = 0
+      } else if (unit == "h") {
+        if (ihi > 0 || ilo > 2562047) exit 2
+        shi = ilo * 3600; slo = 0
+      }
+      if (shi > MAX_HI || (shi == MAX_HI && slo > MAX_LO)) exit 2
+      fhi = 0; flo = 0
+      if (fp != "") {
+        if (unit == "ns") {
+          unit_ns = 1.0
+        } else if (unit == "us") {
+          unit_ns = 1000.0
+        } else if (unit == "ms") {
+          unit_ns = 1000000.0
+        } else if (unit == "s") {
+          unit_ns = 1000000000.0
+        } else if (unit == "m") {
+          unit_ns = 60000000000.0
+        } else if (unit == "h") {
+          unit_ns = 3600000000000.0
+        }
+        # Match Go time.ParseDuration leadingFraction + float64(f)*(float64(unit)/scale).
+        lf_hi = 0; lf_lo = 0; sc = 1.0; lf_ov = 0
+        for (fk = 1; fk <= length(fp); fk++) {
+          fd = substr(fp, fk, 1) + 0
+          if (!lf_ov) {
+            if (lf_hi > 922337203 || (lf_hi == 922337203 && lf_lo > 685477580)) {
+              lf_ov = 1
+            } else {
+              nlo = lf_lo * 10 + fd
+              nhi = lf_hi * 10 + int(nlo / B)
+              nlo = nlo % B
+              if (nhi > MAX_HI || (nhi == MAX_HI && nlo > MAX_LO)) {
+                lf_ov = 1
+              } else {
+                lf_hi = nhi; lf_lo = nlo; sc *= 10.0
+              }
+            }
+          }
+        }
+        fns = int((lf_hi * 1e9 + lf_lo) * (unit_ns / sc))
+        fhi = int(fns / B)
+        flo = fns % B
+      }
+      slo += flo
+      if (slo >= B) { slo -= B; shi += 1 }
+      shi += fhi
+      if (shi > MAX_HI || (shi == MAX_HI && slo > MAX_LO)) exit 2
+      tot_lo += slo
+      if (tot_lo >= B) { tot_lo -= B; tot_hi += 1 }
+      tot_hi += shi
+      if (tot_hi > MAX_HI || (tot_hi == MAX_HI && tot_lo > MAX_LO)) exit 2
+    }
+    exit 0
+  }' || fail 'Invalid --hot-window duration (expected e.g. 7d, 24h, 0s, max 106751d)'
+}
 cpa_v8_supported() {
   [[ "$1" =~ $semver_re ]] || fail 'Invalid CPA release'
   local major=$((10#${BASH_REMATCH[1]})) minor=$((10#${BASH_REMATCH[2]})) patch=$((10#${BASH_REMATCH[3]})) pre="${BASH_REMATCH[4]-}"
@@ -152,7 +297,7 @@ canon_ipv6() {
     while [ -n "$rest" ]; do
       part="${rest%%:*}"; rest="${rest#*:}"
       if [ -z "$rest" ] && [[ "$lowered" != *::* ]] && [[ "$part" == *.* ]]; then
-        IFS=. read -r oct1 oct2 oct3 oct4 <<< "$part"
+        IFS=. read -r oct1 oct2 oct3 oct4 < <(printf '%s\n' "$part")
         left_words+=("$(( (10#$oct1 << 8) | 10#$oct2 ))" "$(( (10#$oct3 << 8) | 10#$oct4 ))")
       else
         left_words+=("$((16#$part))")
@@ -164,7 +309,7 @@ canon_ipv6() {
     while [ -n "$rest" ]; do
       part="${rest%%:*}"; rest="${rest#*:}"
       if [ -z "$rest" ] && [[ "$part" == *.* ]]; then
-        IFS=. read -r oct1 oct2 oct3 oct4 <<< "$part"
+        IFS=. read -r oct1 oct2 oct3 oct4 < <(printf '%s\n' "$part")
         right_words+=("$(( (10#$oct1 << 8) | 10#$oct2 ))" "$(( (10#$oct3 << 8) | 10#$oct4 ))")
       else
         right_words+=("$((16#$part))")
@@ -432,7 +577,7 @@ valid_tz_value() {
 }
 valid_inherited_env_name() {
   local k="$1"
-  [[ "$k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || fail "Invalid --inherit-env variable name: $k"
+  [[ "$k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || fail 'Invalid --inherit-env variable name'
   case "$k" in
     PATH|HOME|USER|LOGNAME|SHELL|PWD|OLDPWD|TMPDIR|TZ|IFS|ENV|BASH_ENV|PORT|HOST|HOSTNAME|HTTP_ADDR|PANEL_PATH|LISTEN_ADDR|VERSION|SOURCE_COMMIT|BUILD_DATE)
       fail "--inherit-env forbids reserved or internal variable: $k" ;;
@@ -563,13 +708,23 @@ release_state_lock() {
     state_dir_uncommitted=0
   fi
 }
+diag_err_file=''
+staged_detach_override=''
+trim_diagnostic_stderr() {
+  local err_file="$1" summary=''
+  [ -s "$err_file" ] || return 0
+  summary="$(head -c 4096 < "$err_file" | tr '\r\n\t' '   ' | tr -d '\000-\010\013\014\016-\037\177' | sed -e 's/  */ /g' -e 's/^ //' -e 's/ $//')"
+  if [ "${#summary}" -gt 400 ]; then
+    summary="${summary:0:400}..."
+  fi
+  printf '%s' "$summary"
+}
 cleanup_on_exit() {
+  [ -z "${diag_err_file:-}" ] || rm -f "$diag_err_file" 2>/dev/null || true
+  [ -z "${staged_detach_override:-}" ] || rm -f "$staged_detach_override" 2>/dev/null || true
   cleanup_mount_probe
   release_state_lock
 }
-trap cleanup_on_exit EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM HUP
 volume_identity() {
   [ "$(docker volume inspect --format '{{with index .Labels "dev.cpamp.upgrade.operation"}}{{.}}{{end}}' "$1")" = "$operation" ] || fail "Volume belongs to another operation: $1"
 }
@@ -729,7 +884,7 @@ run_storage_check_probe() {
     *) fail "Invalid storage check probe mode: $mode_flag" ;;
   esac
   check_args+=(--json)
-  out_json="$(docker run --rm --network none --user 0:0 \
+  out_json="$(docker run --rm --no-healthcheck --network none --user 0:0 \
     --mount "type=bind,src=$data_dir,dst=/data" \
     --entrypoint /usr/local/bin/cpamp-launcher \
     "$image_id" storage-check "${check_args[@]}")" ||
@@ -839,129 +994,15 @@ confirm_cpa_stop_import() {
 image=''; manager=''; source_destination=''; source_version=''; cpa=''; cpa_version=''
 mode=''; extra_network=''; public_host=''; public_origin=''; env_public_origin="${CPAMP_PUBLIC_ORIGIN:-}"
 inherited_env_names=''; target_data_dir=''; scratch_dir=''
+history_mode=''; hot_window=''; hot_window_set=0; detach_backfill_source=0
 handoff_compose=0; compose_file=''; compose_project=''; handoff_env_file=''
 state_dir=''; confirmed=0; authorize_cpa_stop_import=0; rollback=0; plan_only=0
 confirm_v2_removed=0
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --help|-h) usage; exit 0 ;;
-    --confirm) confirmed=1; shift ;;
-    --authorize-cpa-stop-import) authorize_cpa_stop_import=1; shift ;;
-    --plan-only) plan_only=1; shift ;;
-    --rollback) rollback=1; shift ;;
-    --confirm-v2-removed) confirm_v2_removed=1; shift ;;
-    --handoff-compose) handoff_compose=1; shift ;;
-    --inherit-env)
-      [ "$#" -ge 2 ] || fail "Missing value for $1"
-      scalar "$1" "$2"
-      valid_inherited_env_name "$2"
-      if [[ ",$inherited_env_names," != *",$2,"* ]]; then
-        inherited_env_names="${inherited_env_names:+$inherited_env_names,}$2"
-      fi
-      shift 2 ;;
-    --image|--manager|--source-mount|--source-version|--cpa|--cpa-version|--mode|--network|--public-host|--public-origin|--state-dir|--target-data-dir|--scratch-dir|--compose-file|--compose-project|--handoff-env-file)
-      [ "$#" -ge 2 ] || fail "Missing value for $1"
-      scalar "$1" "$2"
-      case "$1" in
-        --image) image="$2" ;; --manager) manager="$2" ;; --source-mount) source_destination="$2" ;;
-        --source-version) source_version="$2" ;; --cpa) cpa="$2" ;; --cpa-version) cpa_version="$2" ;;
-        --mode) mode="$2" ;; --network) extra_network="$2" ;; --public-host) public_host="$2" ;;
-        --public-origin) public_origin="$2" ;; --state-dir) state_dir="$2" ;;
-        --target-data-dir) target_data_dir="$2" ;;
-        --scratch-dir) scratch_dir="$2" ;;
-        --compose-file) compose_file="$2" ;;
-        --compose-project) compose_project="$2" ;;
-        --handoff-env-file) handoff_env_file="$2" ;;
-      esac
-      shift 2 ;;
-    *) fail "Unknown option: $1" ;;
-  esac
-done
-if [ "$plan_only" = 1 ]; then
-  [ "$confirmed" = 0 ] && [ "$authorize_cpa_stop_import" = 0 ] && [ "$rollback" = 0 ] && [ "$handoff_compose" = 0 ] && [ "$confirm_v2_removed" = 0 ] ||
-    fail '--plan-only cannot be combined with confirmation, CPA stop/import authorization, rollback or Compose handoff'
-fi
-if [ "$authorize_cpa_stop_import" = 1 ]; then
-  [ "$rollback" = 0 ] && [ "$handoff_compose" = 0 ] && [ "$confirm_v2_removed" = 0 ] ||
-    fail '--authorize-cpa-stop-import cannot be combined with rollback or Compose handoff'
-  [ "$mode" != external ] || fail '--authorize-cpa-stop-import cannot be combined with --mode external'
-fi
-command -v docker >/dev/null 2>&1 || fail 'Docker CLI is required'
-[ "$rollback" = 0 ] || [ "$handoff_compose" = 0 ] || fail 'Cannot combine --rollback with --handoff-compose'
-[ "$confirm_v2_removed" = 0 ] || [ "$rollback" = 1 ] || fail '--confirm-v2-removed requires --rollback'
-[ "$rollback" = 0 ] || [ -z "$scratch_dir" ] || fail '--rollback does not accept --scratch-dir'
-if [ "$handoff_compose" = 0 ] && { [ -n "$compose_file" ] || [ -n "$compose_project" ] || [ -n "$handoff_env_file" ]; }; then
-  fail '--compose-file, --compose-project, and --handoff-env-file require --handoff-compose'
-fi
-if [ "$handoff_compose" = 1 ]; then
-  if [ -n "$target_data_dir" ] || [ -n "$scratch_dir" ] || [ -n "$mode" ] || [ -n "$source_version" ] || [ -n "$cpa_version" ] ||
-     [ -n "$extra_network" ] || [ -n "$inherited_env_names" ] || [ -n "$public_host" ] ||
-     [ -n "$public_origin" ] || [ -n "$source_destination" ]; then
-    fail '--handoff-compose does not accept upgrade configuration flags; use the existing --state-dir'
-  fi
-fi
-if [ -n "$target_data_dir" ]; then
-  validate_host_bind_dir_syntax --target-data-dir "$target_data_dir"
-  [ "${target_data_dir}" = / ] || target_data_dir="${target_data_dir%/}"
-  validate_target_data_dir_ready "$target_data_dir" 0
-  target_data_dir="$(canonical_path "$target_data_dir")" || exit 1
-  [ "$target_data_dir" != / ] || fail '--target-data-dir cannot resolve to /'
-  mount_value --target-data-dir "$target_data_dir"
-fi
-if [ -n "$scratch_dir" ]; then
-  validate_scratch_dir_path "$scratch_dir"
-fi
-if [ -n "$compose_project" ]; then
-  [[ "$compose_project" =~ ^[a-z0-9][a-z0-9_-]{0,63}$ ]] || fail 'Invalid --compose-project (use lowercase letters, digits, _ or -)'
-fi
-if [ -n "$compose_file" ]; then
-  mount_value --compose-file "$compose_file"
-  [ ! -L "$compose_file" ] || fail '--compose-file must not be a symlink'
-fi
-if [ -n "$handoff_env_file" ]; then
-  mount_value --handoff-env-file "$handoff_env_file"
-  [ ! -L "$handoff_env_file" ] || fail '--handoff-env-file must not be a symlink'
-fi
-[ -z "$source_destination" ] || { mount_value source-mount "$source_destination"; source_destination="$(clean_container_path source-mount "$source_destination")"; [ "$source_destination" != / ] || fail 'source-mount cannot be /'; }
-[ -z "$source_version" ] || release Manager "$source_version"
-if [ -n "$cpa_version" ]; then release CPA "$cpa_version"; cpa_v8_supported "$cpa_version"; fi
-[ -z "$mode" ] || case "$mode" in managed|external) ;; *) fail 'Mode must be managed or external' ;; esac
-if [ -n "$extra_network" ]; then
-  object_name network "$extra_network"
-  case "$extra_network" in host|none) fail 'Host/none networking is unsupported; select a bridge-network deployment' ;; esac
-fi
-resolve_extra_network() {
-  local raw="$1" resolved
-  [ -n "$raw" ] || { resolved_extra_network=''; return 0; }
-  object_name network "$raw"
-  case "$raw" in host|none) fail 'Host/none networking is unsupported; select a bridge-network deployment' ;; esac
-  resolved="$(docker network inspect --format '{{.Name}}' "$raw")" || fail "Docker network not found: $raw"
-  object_name network "$resolved"
-  case "$resolved" in host|none) fail 'Host/none networking is unsupported; select a bridge-network deployment' ;; esac
-  resolved_extra_network="$resolved"
-}
-[ -z "$manager" ] || object_name Manager "$manager"
-[ -z "$cpa" ] || object_name CPA "$cpa"
-if [ -n "$public_host" ]; then
-  normalize_public_host --public-host "$public_host"
-  public_host="$normalized_public_host"
-fi
-if [ -n "$public_origin" ]; then
-  normalize_public_origin --public-origin "$public_origin"
-  public_origin="$normalized_origin"
-fi
-if [ -n "$env_public_origin" ]; then
-  normalize_public_origin CPAMP_PUBLIC_ORIGIN "$env_public_origin"
-  env_public_origin="$normalized_origin"
-  if [ -n "$public_origin" ] && [ "$public_origin" != "$env_public_origin" ]; then
-    fail 'Conflicting --public-origin and CPAMP_PUBLIC_ORIGIN values'
-  fi
-  public_origin="$env_public_origin"
-fi
+
 # The manifest is a data file, not an env file or a second migration journal.
 # Docker labels bind these deployment resources; upgrade_operations remains the
 # sole authority for data stages, gap decisions and completion.
-keys=(manifest_version target_topology target_data_dir target_data_daemon_source target_storage_id handoff_compose_file handoff_env_file handoff_project handoff_container_id operation manager_id manager_image source_destination source_type source_source target_source_source source_version manager_running manager_restart_policy cpa_id cpa_image cpa_running cpa_restart_policy cpa_version cpa_config_type cpa_config_source target_cpa_config_source cpa_auth_destination cpa_auth_type cpa_auth_source target_cpa_auth_source cpa_stop_import_authorized mode image_ref image_id image_revision image_version target_name target_id target_volume backup_volume runtime_volume host_ip host_ips host_port published_ports networks extra_network public_host public_origin manager_tz inherited_env_names phase)
+keys=(manifest_version target_topology target_data_dir target_data_daemon_source target_storage_id handoff_compose_file handoff_env_file handoff_project handoff_container_id handoff_backfill_active operation manager_id manager_image source_destination source_type source_source target_source_source source_version manager_running manager_restart_policy cpa_id cpa_image cpa_running cpa_restart_policy cpa_version cpa_config_type cpa_config_source target_cpa_config_source cpa_auth_destination cpa_auth_type cpa_auth_source target_cpa_auth_source cpa_stop_import_authorized mode history_mode hot_window image_ref image_id image_revision image_version target_name target_id target_volume backup_volume runtime_volume host_ip host_ips host_port published_ports networks extra_network public_host public_origin manager_tz inherited_env_names phase)
 write_state() {
   local key tmp="$state_dir/manifest.$$.new"
   [ ! -e "$tmp" ] && [ ! -L "$tmp" ] || fail 'Unexpected manifest staging file; preserve it and investigate'
@@ -997,16 +1038,20 @@ write_state() {
   state_dir_uncommitted=0
 }
 manifest_version=''; target_topology=''; target_data_daemon_source=''; target_storage_id=''
-handoff_compose_file=''; handoff_project=''; handoff_container_id=''
+handoff_compose_file=''; handoff_project=''; handoff_container_id=''; handoff_backfill_active='0'
 has_target_mount_sources=0
 has_restart_policy_keys=0
 has_handoff_keys=0
 cpa_stop_import_authorized=''
 load_state() {
-  local line key value allowed seen='|' target_mount_keys=0 restart_policy_keys=0 handoff_keys_count=0 bind_keys_count=0
   [ -f "$state_dir/manifest" ] && [ ! -L "$state_dir/manifest" ] || fail 'State manifest is not a regular file'
+  parse_state < "$state_dir/manifest"
+}
+parse_state() {
+  local line key value allowed seen='|' target_mount_keys=0 restart_policy_keys=0 handoff_keys_count=0 bind_keys_count=0
   manifest_version=''; target_topology=''; target_data_dir=''; target_data_daemon_source=''; target_storage_id=''
-  handoff_compose_file=''; handoff_env_file=''; handoff_project=''; handoff_container_id=''
+  handoff_compose_file=''; handoff_env_file=''; handoff_project=''; handoff_container_id=''; handoff_backfill_active='0'
+  history_mode='full'; hot_window=''
   public_origin=''
   cpa_auth_destination=''
   manager_restart_policy=''; cpa_restart_policy=''
@@ -1027,10 +1072,10 @@ load_state() {
     seen="$seen$key|"
     [ -z "$value" ] || scalar "$key" "$value"
     printf -v "$key" '%s' "$value"
-  done < "$state_dir/manifest"
+  done
   for key in "${keys[@]}"; do
     case "$key" in
-      manifest_version|target_topology|target_data_dir|target_data_daemon_source|target_storage_id|handoff_compose_file|handoff_env_file|handoff_project|handoff_container_id|public_origin|cpa_auth_destination|cpa_stop_import_authorized|target_source_source|target_cpa_config_source|target_cpa_auth_source|manager_restart_policy|cpa_restart_policy|host_ips|manager_tz|inherited_env_names) ;;
+      manifest_version|target_topology|target_data_dir|target_data_daemon_source|target_storage_id|handoff_compose_file|handoff_env_file|handoff_project|handoff_container_id|handoff_backfill_active|history_mode|hot_window|public_origin|cpa_auth_destination|cpa_stop_import_authorized|target_source_source|target_cpa_config_source|target_cpa_auth_source|manager_restart_policy|cpa_restart_policy|host_ips|manager_tz|inherited_env_names) ;;
       *) [[ "$seen" == *"|$key|"* ]] || fail "Missing manifest key $key" ;;
     esac
   done
@@ -1091,16 +1136,30 @@ load_state() {
   [[ "$image_version" =~ $v2_release_re ]] || fail 'Invalid recorded v2 image version'
   [[ "$image_revision" =~ ^[a-f0-9]{40}$ ]] || fail 'Invalid recorded image revision'
   case "$mode" in managed|external) ;; *) fail 'Invalid recorded mode' ;; esac
+  case "$history_mode" in full|deferred) ;; *) fail 'Invalid recorded history_mode' ;; esac
+  if [ -n "$hot_window" ]; then
+    [ "$history_mode" = deferred ] || fail 'Recorded hot_window requires deferred history_mode'
+    valid_hot_window "$hot_window"
+  fi
+  case "$handoff_backfill_active" in 0|1) ;; *) fail 'Invalid recorded handoff_backfill_active' ;; esac
   if [ -n "$manifest_version" ]; then
     case "$phase" in
-      prepared|stopped|preflighted|copied-in|reconcile-pending|reconciled|deployed|handoff-prepared|handoff-stopped|handed-off|rolled-back) ;;
+      prepared|stopped|preflighted|copied-in|reconcile-pending|reconciled|deployed|handoff-prepared|handoff-stopped|handoff-detaching|handed-off|rolled-back) ;;
       *) fail 'Invalid recorded checkpoint' ;;
     esac
     case "$phase" in
-      handoff-prepared|handoff-stopped|handed-off) [ "$has_handoff_keys" = 1 ] || fail 'Handoff checkpoint lacks recorded Compose handoff metadata' ;;
+      handoff-prepared|handoff-stopped|handoff-detaching|handed-off) [ "$has_handoff_keys" = 1 ] || fail 'Handoff checkpoint lacks recorded Compose handoff metadata' ;;
     esac
   else
     case "$phase" in prepared|stopped|preflighted|copied-in|reconcile-pending|reconciled|deployed|rolled-back) ;; *) fail 'Invalid recorded checkpoint' ;; esac
+  fi
+  if [ "$handoff_backfill_active" = 1 ]; then
+    [ "$history_mode" = deferred ] && [ "$target_topology" = single-bind-data ] && [ "$has_handoff_keys" = 1 ] ||
+      fail 'Invalid recorded handoff_backfill_active state'
+    case "$phase" in
+      handoff-prepared|handoff-stopped|handed-off) ;;
+      *) fail 'Recorded handoff_backfill_active is invalid for current phase' ;;
+    esac
   fi
   [[ "$manager_id" =~ ^[a-f0-9]{64}$ ]] || fail 'Invalid recorded Manager identity'
   [[ "$manager_image" =~ ^sha256:[a-f0-9]{64}$ ]] || fail 'Invalid recorded Manager image identity'
@@ -1200,6 +1259,10 @@ load_state() {
       [ -z "$handoff_container_id" ] || fail 'Handoff-prepared manifest must not record Compose container identity before stop' ;;
     handoff-stopped)
       [ -n "$target_id" ] || fail 'Handoff-stopped manifest lacks target container identity' ;;
+    handoff-detaching)
+      [ "$target_topology" = single-bind-data ] && [ "$history_mode" = deferred ] && [ "$handoff_backfill_active" = 0 ] ||
+        fail 'Invalid handoff-detaching checkpoint state'
+      [ -z "$target_id" ] || fail 'Handoff-detaching manifest must not record temporary target container identity' ;;
     handed-off)
       [ -n "$handoff_container_id" ] || fail 'Handed-off manifest lacks Compose container identity' ;;
   esac
@@ -1224,7 +1287,7 @@ load_state() {
     [ "$host_ip" = 0.0.0.0 ] || fail 'Recorded host_ip disagrees with dual-stack wildcard host_ips'
   else
     local recorded_ip canon_rec_ip seen_recorded_ips=',' first_recorded_ip=''
-    IFS=, read -r -a recorded_ip_list <<< "$host_ips"
+    IFS=, read -r -a recorded_ip_list < <(printf '%s\n' "$host_ips")
     [ "${#recorded_ip_list[@]}" -gt 0 ] || fail 'Invalid empty recorded host_ips'
     for recorded_ip in "${recorded_ip_list[@]}"; do
       [ -n "$recorded_ip" ] || fail 'Invalid empty IP in recorded host_ips'
@@ -1241,7 +1304,7 @@ load_state() {
   [ -z "$manager_tz" ] || valid_tz_value "$manager_tz" || fail 'Invalid recorded Manager TZ'
   if [ -n "$inherited_env_names" ]; then
     local env_item seen_env_items=','
-    IFS=, read -r -a env_item_list <<< "$inherited_env_names"
+    IFS=, read -r -a env_item_list < <(printf '%s\n' "$inherited_env_names")
     for env_item in "${env_item_list[@]}"; do
       [ -n "$env_item" ] || fail 'Invalid empty entry in recorded inherited_env_names'
       valid_inherited_env_name "$env_item"
@@ -1264,6 +1327,391 @@ load_state() {
     [ "$normalized_origin" = "$public_origin" ] || fail 'Non-canonical recorded public-origin'
   fi
 }
+
+compose_override_path_for_env() {
+  printf '%s/compose.handoff.override.yml\n' "${1:-$state_dir}"
+}
+compose_summary_override_path() {
+  local physical_state_dir
+  physical_state_dir="$(cd -P -- "$state_dir" 2>/dev/null && pwd -P)" || return 1
+  compose_override_path_for_env "$physical_state_dir"
+}
+print_compose_ps() {
+  printf 'Compose status: docker compose -f %q -f %q --project-name %q --env-file %q ps --all cpamp\n' \
+    "$handoff_compose_file" "$1" "$handoff_project" "$handoff_env_file"
+  say 'Ambient COMPOSE_* and CPAMP_* variables can override --env-file settings; check them before running Compose.'
+}
+print_storage_layout() {
+  local runtime_root
+  if [ "$target_topology" = single-bind-data ]; then
+    say "Storage: host $target_data_dir -> /data (usage.sqlite, data.key); runtime root /data/runtime."
+    say "Host files: $target_data_dir/{usage.sqlite,data.key}; runtime: $target_data_dir/runtime/."
+    runtime_root=/data/runtime
+  else
+    say "Storage: Manager data volume $target_volume -> /data (usage.sqlite, data.key, /data/runtime-secret)."
+    say "Storage: Runtime volume $runtime_volume -> /runtime. Back up BOTH the Manager data and runtime volumes."
+    runtime_root=/runtime
+  fi
+  say "Storage: Upgrade backup volume $backup_volume (separate from live data)."
+  if [ "${1:-$mode}" = external ]; then
+    say 'External CPA: no local Managed CPA credential directory for this mode.'
+  else
+    say "For Managed CPA (Fresh or Migrated), live config and OAuth credentials: $runtime_root/supervisor/destination/{config.yaml,auth/}."
+    say "Managed CPA plugins and plugin data: $runtime_root/gateway/{plugins/,data/}."
+    if [ "$target_topology" = single-bind-data ]; then
+      say 'Host paths relative to the data directory: runtime/supervisor/destination/{config.yaml,auth/}, runtime/gateway/{plugins/,data/}.'
+    fi
+    say 'Managed CPA defaults to logging-to-file=false; check container logs first.'
+  fi
+  say 'Runtime directories use numeric container ownership and modes such as 0710/0700; use sudo/root on the host to list restricted paths.'
+}
+
+status_stat() {
+  # Device, inode, size, modification/change times, UID, and mode; no atime.
+  stat -c '%d:%i:%s:%y:%z:%u:%a' -- "$1" 2>/dev/null ||
+    stat -f '%d:%i:%z:%.9Fm:%.9Fc:%u:%Lp' -- "$1" 2>/dev/null
+}
+status_private_path() {
+  local stamp="$1" name="$2" need="$3" owner perms rest
+  perms="${stamp##*:}"; rest="${stamp%:*}"; owner="${rest##*:}"
+  [ "$owner" = "$EUID" ] || fail "$name is owned by UID $owner; inspect as the owning user (use sudo for root-owned state)"
+  [[ "$perms" =~ ^[0-7]{3,4}$ ]] && (( (8#$perms & 077) == 0 && (8#$perms & need) == need )) ||
+    fail "$name must have private permissions and be accessible by its owner"
+}
+status_check_unlocked() {
+  # Don't inspect the contents or try to identify the holder of any lock path.
+  if [ -e "$state_dir/.lock" ] || [ -L "$state_dir/.lock" ]; then
+    fail 'State is busy: .lock exists; retry after the lock has been cleared by its owner'
+  fi
+}
+status_read_manifest() {
+  local state_file="$state_dir/manifest" remainder size
+  [ -f "$state_file" ] && [ ! -L "$state_file" ] || return 1
+  status_manifest_stamp="$(status_stat "$state_file")" || return 1
+  remainder="${status_manifest_stamp#*:*:}"; size="${remainder%%:*}"
+  status_manifest_bytes=''
+  # read's EOF status is expected; a NUL terminator is not. Compare the byte
+  # count so an incomplete read cannot be parsed. Preserve trailing newlines.
+  if { IFS= read -r -d '' status_manifest_bytes < "$state_file"; } 2>/dev/null; then return 1; fi
+  [ "${#status_manifest_bytes}" = "$size" ] &&
+    [ ! -L "$state_file" ] && [ "$(status_stat "$state_file")" = "$status_manifest_stamp" ]
+}
+status_inspect_container() {
+  local ref="$1" payload rc child worker
+  local fmt='{{.Id}}|{{.Name}}|{{.State.Status}}|{{.Image}}|{{with index .Config.Labels "dev.cpamp.upgrade.operation"}}{{.}}{{end}}|{{with index .Config.Labels "com.docker.compose.project"}}{{.}}{{end}}|{{with index .Config.Labels "com.docker.compose.service"}}{{.}}{{end}}'
+  status_container_state='unavailable (Docker container inspection failed)'
+  # A framed result and a timed read work on Bash 3.2 without a timeout utility
+  # or temporary files. Keep both streams private, including Docker errors.
+  {
+    worker=$!
+    if ! IFS= read -r -d '' -t 5 payload; then
+      kill -TERM "$worker" 2>/dev/null || true
+      return 1
+    fi
+  } < <(
+    docker inspect --type container --format "$fmt" "$ref" 2>&1 &
+    child=$!
+    trap 'kill -KILL "$child" 2>/dev/null || true; exit 1' TERM
+    rc=0; wait "$child" || rc=$?
+    printf '\n%s\0' "$rc"
+  )
+  rc="${payload##*$'\n'}"
+  payload="${payload%$'\n'*}"
+  payload="${payload%$'\n'}"
+  if [ "$rc" != 0 ]; then
+    while [[ "$payload" == $'\n'* ]]; do payload="${payload#$'\n'}"; done
+    while [[ "$payload" == *$'\n' ]]; do payload="${payload%$'\n'}"; done
+    case "$payload" in
+      "Error: No such object: $ref"|"Error: No such container: $ref"|"Error response from daemon: No such container: $ref"|"Error response from daemon: No such object: $ref")
+        status_container_state=missing ;;
+    esac
+    return 1
+  fi
+  local metadata_re='^([a-f0-9]{64})\|(/[A-Za-z0-9][A-Za-z0-9_.-]*)\|(created|running|paused|restarting|removing|exited|dead)\|(sha256:[a-f0-9]{64})\|([A-Za-z0-9_.-]*)\|([A-Za-z0-9_.-]*)\|([A-Za-z0-9_.-]*)$'
+  status_container_state='ambiguous (unexpected container metadata)'
+  [[ "$payload" =~ $metadata_re ]] || return 1
+  observed_id="${BASH_REMATCH[1]}"; observed_name="${BASH_REMATCH[2]}"; observed_status="${BASH_REMATCH[3]}"
+  observed_image="${BASH_REMATCH[4]}"; observed_operation="${BASH_REMATCH[5]}"
+  observed_project="${BASH_REMATCH[6]}"; observed_service="${BASH_REMATCH[7]}"
+}
+status_observe_target() {
+  local recorded_id="$1" compose="$2"
+  local observed_id observed_name observed_status observed_image observed_operation observed_project observed_service
+  if ! command -v docker >/dev/null 2>&1; then
+    status_container_state='unavailable (Docker CLI not found)'
+  elif [ -z "$recorded_id" ] && [ "$compose" = 1 ]; then
+    status_container_state='unverified (no Compose container ID recorded)'
+  elif status_inspect_container "${recorded_id:-$target_name}"; then
+    if [ -z "$recorded_id" ]; then
+      status_container_state='ambiguous (name resolves but no container ID is recorded)'
+    elif [ "$observed_id" != "$recorded_id" ]; then
+      status_container_state='replaced (container ID differs from recorded ID)'
+    elif [ "$observed_image" != "$image_id" ] || [ "$observed_operation" != "$operation" ] ||
+         { [ "$compose" = 1 ] && { [ "$observed_project" != "$handoff_project" ] || [ "$observed_service" != cpamp ]; }; } ||
+         { [ "$compose" = 0 ] && { [ "$observed_name" != "/$target_name" ] || [ -n "$observed_project$observed_service" ]; }; }; then
+      status_container_state='ambiguous (recorded ID returned with different container metadata)'
+    else
+      case "$observed_status" in
+        running) status_container_state="running (verified matching ID $recorded_id)"; status_verified_running="$recorded_id" ;;
+        created|exited|dead) status_container_state="stopped (verified matching ID $recorded_id; Docker state: $observed_status)" ;;
+        *) status_container_state="$observed_status (verified matching ID $recorded_id)" ;;
+      esac
+    fi
+  elif [ "$status_container_state" = missing ] && [ -n "$recorded_id" ] && [ "$compose" = 0 ]; then
+    if status_inspect_container "$target_name"; then
+      if [ "$observed_id" = "$recorded_id" ]; then
+        status_container_state='ambiguous (container changed during observation)'
+      else
+        status_container_state='replaced (name resolves to a different container ID)'
+      fi
+    fi
+  fi
+}
+inspect_upgrade_status() {
+  local saw_status=0 state_stamp snapshot snapshot_stamp owner=standalone-container compose=0 recorded_id override_file
+  local status_manifest_bytes status_manifest_stamp status_container_state status_verified_running='' compose_ps=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --status) [ "$saw_status" = 0 ] || fail 'Repeat of --status'; saw_status=1; shift ;;
+      --state-dir)
+        [ -z "$state_dir" ] || fail 'Repeat of --state-dir'
+        [ "$#" -ge 2 ] && [[ "$2" != -* ]] || fail '--status requires --state-dir PATH'
+        mount_value --state-dir "$2"
+        state_dir="$2"; shift 2 ;;
+      *) fail '--status accepts only --status and --state-dir PATH' ;;
+    esac
+  done
+  [ -n "$state_dir" ] || fail '--status requires --state-dir PATH'
+  while [[ "$state_dir" = */ && "$state_dir" != / ]]; do state_dir="${state_dir%/}"; done
+  case "$state_dir" in .) state_dir="$(pwd -P)" ;; ..|*/.|*/..) fail 'Specify the state directory without a trailing dot segment' ;; esac
+  case "$state_dir" in /*) ;; *) state_dir="$(pwd -P)/$state_dir" ;; esac
+  [ -d "$state_dir" ] && [ ! -L "$state_dir" ] || fail 'State directory must be an existing non-symlink directory'
+  state_stamp="$(status_stat "$state_dir")" || fail 'Cannot inspect state directory'
+  status_private_path "$state_stamp" 'State directory' 0500
+  status_check_unlocked
+  [ -f "$state_dir/manifest" ] && [ ! -L "$state_dir/manifest" ] || fail 'State manifest must be an existing regular non-symlink file'
+  status_manifest_stamp="$(status_stat "$state_dir/manifest")" || fail 'Cannot inspect state manifest'
+  status_private_path "$status_manifest_stamp" 'State manifest' 0400
+  status_read_manifest && [[ "$status_manifest_bytes" == *$'\n' ]] || fail 'State manifest is malformed, unreadable, or changed; retry after checking state'
+  snapshot="$status_manifest_bytes"; snapshot_stamp="$status_manifest_stamp"
+  status_private_path "$snapshot_stamp" 'State manifest' 0400
+  parse_state < <(printf '%s' "$snapshot")
+
+  recorded_id="$target_id"
+  case "$phase" in
+    handed-off|handoff-detaching) owner=docker-compose; compose=1; recorded_id="$handoff_container_id" ;;
+    handoff-stopped)
+      # Compose may already have a recorded container before ownership commits.
+      if [ -n "$handoff_container_id" ]; then compose=1; recorded_id="$handoff_container_id"; fi ;;
+    rolled-back)
+      owner=rolled-back
+      if [ -n "$handoff_container_id" ]; then compose=1; recorded_id="$handoff_container_id"; fi ;;
+  esac
+  status_observe_target "$recorded_id" "$compose"
+  if [ "$phase" = handed-off ]; then
+    override_file="$(compose_summary_override_path)" || override_file=''
+    if [[ "$handoff_compose_file" = /* && "$handoff_env_file" = /* && "$handoff_project" =~ ^[a-z0-9][a-z0-9_-]{0,63}$ ]] &&
+       [ -f "$handoff_compose_file" ] && [ ! -L "$handoff_compose_file" ] && [ -f "$override_file" ] && [ ! -L "$override_file" ] &&
+       [ -f "$handoff_env_file" ] && [ ! -L "$handoff_env_file" ]; then compose_ps=1; fi
+  fi
+
+  status_check_unlocked
+  if ! status_read_manifest || [ "$status_manifest_stamp" != "$snapshot_stamp" ] || [ "$status_manifest_bytes" != "$snapshot" ] ||
+     [ -L "$state_dir" ] || [ "$(status_stat "$state_dir")" != "$state_stamp" ]; then
+    fail 'Upgrade state changed; retry --status'
+  fi
+  status_check_unlocked
+
+  say "Recorded phase: $phase"
+  say "Recorded topology: ${target_topology:-named-volumes}"
+  say "Recorded management owner: $owner"
+  say "Observed container state: $status_container_state"
+  say "Recorded CPA mode: $mode (live mode not checked)"
+  say "Recorded history mode: $history_mode${hot_window:+ (hot window: $hot_window)}"
+  if [ "$history_mode" = deferred ]; then
+    case "$phase:$handoff_backfill_active" in
+      *:1) say 'Recorded Compose source mount: retained for deferred backfill at /upgrade/source (read-only).' ;;
+      handoff-detaching:0) say 'Recorded Compose source mount: detach in progress; not verified live.' ;;
+      handed-off:0) say 'Recorded Compose source mount: not retained for deferred backfill.' ;;
+      *) say 'Recorded deferred backfill: no active Compose source-mount checkpoint.' ;;
+    esac
+  fi
+  print_storage_layout
+  say 'Live upgrade activation, deferred backfill and route state: not probed in strict read-only --status (no container exec or scratch writes).'
+  if [ -n "$status_verified_running" ]; then
+    printf 'Optional upgrade diagnostic: docker exec --user 10002:10002 %q /usr/local/bin/cpamp upgrade status --json --db-path /data/usage.sqlite\n' "$status_verified_running"
+    printf 'Optional access diagnostic: docker exec --user 10002:10002 %q /usr/local/bin/cpamp access show --db-path /data/usage.sqlite --ingress-control-url http://127.0.0.1:9082\n' "$status_verified_running"
+  fi
+  case "$phase" in
+    deployed)
+      if [ "$target_topology" = single-bind-data ] && [ -n "$status_verified_running" ]; then
+        printf 'After verifying upgrade activation and routing, request Compose handoff: bash %q --state-dir %q --handoff-compose\n' "$0" "$state_dir"
+      fi ;;
+    handoff-prepared|handoff-stopped)
+      case "$phase:$compose:$status_container_state" in
+        handoff-prepared:0:running*|handoff-prepared:0:stopped*|handoff-stopped:0:stopped*|handoff-stopped:0:missing|handoff-stopped:1:running*|handoff-stopped:1:stopped*)
+          printf 'Resume recorded Compose handoff (revalidates prerequisites): bash %q --state-dir %q --handoff-compose\n' "$0" "$state_dir" ;;
+      esac ;;
+    handoff-detaching)
+      case "$status_container_state" in
+        running*|stopped*|missing|unverified*) printf 'Resume recorded source detach (revalidates prerequisites): bash %q --state-dir %q --detach-backfill-source\n' "$0" "$state_dir" ;;
+      esac ;;
+    handed-off)
+      if [ "$compose_ps" = 1 ]; then print_compose_ps "$override_file"; else say 'Compose status command omitted: recorded Compose files or project are unavailable.'; fi ;;
+  esac
+}
+
+# Dispatch before normal upgrade argument validation, discovery, and cleanup.
+for arg in "$@"; do
+  if [ "$arg" = --status ]; then
+    inspect_upgrade_status "$@"
+    exit 0
+  fi
+done
+
+trap cleanup_on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --help|-h) usage; exit 0 ;;
+    --confirm) confirmed=1; shift ;;
+    --authorize-cpa-stop-import) authorize_cpa_stop_import=1; shift ;;
+    --plan-only) plan_only=1; shift ;;
+    --rollback) rollback=1; shift ;;
+    --confirm-v2-removed) confirm_v2_removed=1; shift ;;
+    --handoff-compose) handoff_compose=1; shift ;;
+    --detach-backfill-source) detach_backfill_source=1; shift ;;
+    --inherit-env)
+      [ "$#" -ge 2 ] || fail "Missing value for $1"
+      scalar "$1" "$2"
+      valid_inherited_env_name "$2"
+      if [[ ",$inherited_env_names," != *",$2,"* ]]; then
+        inherited_env_names="${inherited_env_names:+$inherited_env_names,}$2"
+      fi
+      shift 2 ;;
+    --image|--manager|--source-mount|--source-version|--cpa|--cpa-version|--mode|--network|--public-host|--public-origin|--state-dir|--target-data-dir|--scratch-dir|--history-mode|--hot-window|--compose-file|--compose-project|--handoff-env-file)
+      [ "$#" -ge 2 ] || fail "Missing value for $1"
+      scalar "$1" "$2"
+      case "$1" in
+        --image) image="$2" ;; --manager) manager="$2" ;; --source-mount) source_destination="$2" ;;
+        --source-version) source_version="$2" ;; --cpa) cpa="$2" ;; --cpa-version) cpa_version="$2" ;;
+        --mode) mode="$2" ;; --network) extra_network="$2" ;; --public-host) public_host="$2" ;;
+        --public-origin) public_origin="$2" ;; --state-dir) state_dir="$2" ;;
+        --target-data-dir) target_data_dir="$2" ;;
+        --scratch-dir) scratch_dir="$2" ;;
+        --history-mode) history_mode="$2" ;;
+        --hot-window) hot_window="$2"; hot_window_set=1 ;;
+        --compose-file) compose_file="$2" ;;
+        --compose-project) compose_project="$2" ;;
+        --handoff-env-file) handoff_env_file="$2" ;;
+      esac
+      shift 2 ;;
+    *) fail "Unknown option: $1" ;;
+  esac
+done
+if [ -n "$history_mode" ]; then
+  case "$history_mode" in full|deferred) ;; *) fail '--history-mode must be full or deferred' ;; esac
+fi
+if [ "$hot_window_set" = 1 ] || [ -n "$hot_window" ]; then
+  [ "$history_mode" = deferred ] || fail '--hot-window is only valid with --history-mode deferred'
+  valid_hot_window "$hot_window"
+fi
+if [ "$plan_only" = 1 ]; then
+  [ "$confirmed" = 0 ] && [ "$authorize_cpa_stop_import" = 0 ] && [ "$rollback" = 0 ] && [ "$handoff_compose" = 0 ] && [ "$detach_backfill_source" = 0 ] && [ "$confirm_v2_removed" = 0 ] ||
+    fail '--plan-only cannot be combined with confirmation, CPA stop/import authorization, rollback, Compose handoff or backfill detach'
+fi
+if [ "$authorize_cpa_stop_import" = 1 ]; then
+  [ "$rollback" = 0 ] && [ "$handoff_compose" = 0 ] && [ "$detach_backfill_source" = 0 ] && [ "$confirm_v2_removed" = 0 ] ||
+    fail '--authorize-cpa-stop-import cannot be combined with rollback, Compose handoff or backfill detach'
+  [ "$mode" != external ] || fail '--authorize-cpa-stop-import cannot be combined with --mode external'
+fi
+command -v docker >/dev/null 2>&1 || fail 'Docker CLI is required'
+[ "$rollback" = 0 ] || [ "$handoff_compose" = 0 ] || fail 'Cannot combine --rollback with --handoff-compose'
+[ "$rollback" = 0 ] || [ "$detach_backfill_source" = 0 ] || fail 'Cannot combine --rollback with --detach-backfill-source'
+[ "$handoff_compose" = 0 ] || [ "$detach_backfill_source" = 0 ] || fail 'Cannot combine --handoff-compose with --detach-backfill-source'
+[ "$confirm_v2_removed" = 0 ] || [ "$rollback" = 1 ] || fail '--confirm-v2-removed requires --rollback'
+[ "$rollback" = 0 ] || [ -z "$scratch_dir" ] || fail '--rollback does not accept --scratch-dir'
+[ "$rollback" = 0 ] || { [ -z "$history_mode" ] && [ "$hot_window_set" = 0 ] && [ -z "$hot_window" ]; } || fail '--rollback does not accept --history-mode or --hot-window'
+if [ "$handoff_compose" = 0 ] && { [ -n "$compose_file" ] || [ -n "$compose_project" ] || [ -n "$handoff_env_file" ]; }; then
+  fail '--compose-file, --compose-project, and --handoff-env-file require --handoff-compose'
+fi
+if [ "$handoff_compose" = 1 ]; then
+  if [ -n "$target_data_dir" ] || [ -n "$scratch_dir" ] || [ -n "$mode" ] || [ -n "$source_version" ] || [ -n "$cpa_version" ] ||
+     [ -n "$extra_network" ] || [ -n "$inherited_env_names" ] || [ -n "$public_host" ] ||
+     [ -n "$public_origin" ] || [ -n "$source_destination" ] || [ -n "$history_mode" ] || [ "$hot_window_set" = 1 ] || [ -n "$hot_window" ]; then
+    fail '--handoff-compose does not accept upgrade configuration flags; use the existing --state-dir'
+  fi
+fi
+if [ "$detach_backfill_source" = 1 ]; then
+  [ -n "$state_dir" ] || fail '--detach-backfill-source requires --state-dir'
+  if [ -n "$image" ] || [ -n "$manager" ] || [ -n "$source_destination" ] || [ -n "$source_version" ] ||
+     [ -n "$cpa" ] || [ -n "$cpa_version" ] || [ -n "$mode" ] || [ -n "$extra_network" ] ||
+     [ -n "$inherited_env_names" ] || [ -n "$public_host" ] || [ -n "$public_origin" ] ||
+     [ -n "$target_data_dir" ] || [ -n "$scratch_dir" ] || [ -n "$history_mode" ] || [ "$hot_window_set" = 1 ] || [ -n "$hot_window" ] ||
+     [ -n "$compose_file" ] || [ -n "$compose_project" ] || [ -n "$handoff_env_file" ]; then
+    fail '--detach-backfill-source does not accept upgrade, rollback, or handoff configuration flags; pass only --state-dir'
+  fi
+fi
+if [ -n "$target_data_dir" ]; then
+  validate_host_bind_dir_syntax --target-data-dir "$target_data_dir"
+  [ "${target_data_dir}" = / ] || target_data_dir="${target_data_dir%/}"
+  validate_target_data_dir_ready "$target_data_dir" 0
+  target_data_dir="$(canonical_path "$target_data_dir")" || exit 1
+  [ "$target_data_dir" != / ] || fail '--target-data-dir cannot resolve to /'
+  mount_value --target-data-dir "$target_data_dir"
+fi
+if [ -n "$scratch_dir" ]; then
+  validate_scratch_dir_path "$scratch_dir"
+fi
+if [ -n "$compose_project" ]; then
+  [[ "$compose_project" =~ ^[a-z0-9][a-z0-9_-]{0,63}$ ]] || fail 'Invalid --compose-project (use lowercase letters, digits, _ or -)'
+fi
+if [ -n "$compose_file" ]; then
+  mount_value --compose-file "$compose_file"
+  [ ! -L "$compose_file" ] || fail '--compose-file must not be a symlink'
+fi
+if [ -n "$handoff_env_file" ]; then
+  mount_value --handoff-env-file "$handoff_env_file"
+  [ ! -L "$handoff_env_file" ] || fail '--handoff-env-file must not be a symlink'
+fi
+[ -z "$source_destination" ] || { mount_value source-mount "$source_destination"; source_destination="$(clean_container_path source-mount "$source_destination")"; [ "$source_destination" != / ] || fail 'source-mount cannot be /'; }
+[ -z "$source_version" ] || release Manager "$source_version"
+if [ -n "$cpa_version" ]; then release CPA "$cpa_version"; cpa_v8_supported "$cpa_version"; fi
+[ -z "$mode" ] || case "$mode" in managed|external) ;; *) fail 'Mode must be managed or external' ;; esac
+if [ -n "$extra_network" ]; then
+  object_name network "$extra_network"
+  case "$extra_network" in host|none) fail 'Host/none networking is unsupported; select a bridge-network deployment' ;; esac
+fi
+resolve_extra_network() {
+  local raw="$1" resolved
+  [ -n "$raw" ] || { resolved_extra_network=''; return 0; }
+  object_name network "$raw"
+  case "$raw" in host|none) fail 'Host/none networking is unsupported; select a bridge-network deployment' ;; esac
+  resolved="$(docker network inspect --format '{{.Name}}' "$raw")" || fail "Docker network not found: $raw"
+  object_name network "$resolved"
+  case "$resolved" in host|none) fail 'Host/none networking is unsupported; select a bridge-network deployment' ;; esac
+  resolved_extra_network="$resolved"
+}
+[ -z "$manager" ] || object_name Manager "$manager"
+[ -z "$cpa" ] || object_name CPA "$cpa"
+if [ -n "$public_host" ]; then
+  normalize_public_host --public-host "$public_host"
+  public_host="$normalized_public_host"
+fi
+if [ -n "$public_origin" ]; then
+  normalize_public_origin --public-origin "$public_origin"
+  public_origin="$normalized_origin"
+fi
+if [ -n "$env_public_origin" ]; then
+  normalize_public_origin CPAMP_PUBLIC_ORIGIN "$env_public_origin"
+  env_public_origin="$normalized_origin"
+  if [ -n "$public_origin" ] && [ "$public_origin" != "$env_public_origin" ]; then
+    fail 'Conflicting --public-origin and CPAMP_PUBLIC_ORIGIN values'
+  fi
+  public_origin="$env_public_origin"
+fi
+
 canonical_paths_overlap() {
   local state_candidate="$1" bind_candidate="$2" canon_s canon_b
   [ -n "$state_candidate" ] && [ -n "$bind_candidate" ] || return 1
@@ -1533,6 +1981,13 @@ restore_always_restart_policies() {
     [ "$resolved_restart_policy" = always ] || fail 'Original Manager restart policy could not be restored to always'
   fi
 }
+req_image="$image"; req_manager="$manager"; req_source_destination="$source_destination"
+req_source_version="$source_version"; req_cpa="$cpa"; req_cpa_version="$cpa_version"
+req_mode="$mode"; req_history_mode="$history_mode"; req_hot_window="$hot_window"
+req_extra_network="$extra_network"; req_public_host="$public_host"
+req_public_origin="$public_origin"; req_inherited_env_names="$inherited_env_names"
+req_target_data_dir="$target_data_dir"
+req_compose_file="$compose_file"; req_compose_project="$compose_project"; req_handoff_env_file="$handoff_env_file"
 if [ -z "$state_dir" ]; then
   if [ -z "$manager" ]; then
     candidates="$(docker ps -aq --filter label=com.docker.compose.service=cpa-manager-plus)"
@@ -1547,14 +2002,7 @@ if [ -z "$state_dir" ]; then
   selected_id="$(inspect "$manager" '{{.Id}}')"
   [[ "$selected_id" =~ ^[a-f0-9]{64}$ ]] || fail 'Invalid Manager container identity'
   state_dir="$(pwd -P)/.cpamp-v2-${selected_id:0:16}"
-fi
-req_image="$image"; req_manager="$manager"; req_source_destination="$source_destination"
-req_source_version="$source_version"; req_cpa="$cpa"; req_cpa_version="$cpa_version"
-req_mode="$mode"; req_extra_network="$extra_network"; req_public_host="$public_host"
-req_public_origin="$public_origin"; req_inherited_env_names="$inherited_env_names"
-req_target_data_dir="$target_data_dir"
-req_compose_file="$compose_file"; req_compose_project="$compose_project"; req_handoff_env_file="$handoff_env_file"
-if [ -n "$state_dir" ]; then
+else
   mount_value state-dir "$state_dir"
   [ ! -L "$state_dir" ] || fail 'State directory must not be a symlink'
 fi
@@ -1588,6 +2036,8 @@ if [ -n "$state_dir" ] && [ -e "$state_dir/manifest" ]; then
   [ -z "$req_source_version" ] || [ "$req_source_version" = "$source_version" ] || fail 'Conflicting --source-version for existing state directory'
   [ -z "$req_cpa_version" ] || [ "$req_cpa_version" = "$cpa_version" ] || fail 'Conflicting --cpa-version for existing state directory'
   [ -z "$req_mode" ] || [ "$req_mode" = "$mode" ] || fail 'Conflicting --mode for existing state directory'
+  [ -z "$req_history_mode" ] || [ "$req_history_mode" = "$history_mode" ] || fail 'Conflicting --history-mode for existing state directory'
+  [ -z "$req_hot_window" ] || [ "$req_hot_window" = "$hot_window" ] || fail 'Conflicting --hot-window for existing state directory'
   [ "$authorize_cpa_stop_import" = 0 ] || [ "$mode" = managed ] || fail '--authorize-cpa-stop-import is only valid for managed mode'
   if [ "$rollback" = 0 ] && [ -n "$extra_network" ]; then
     resolve_extra_network "$extra_network"
@@ -1624,7 +2074,11 @@ if [ -n "$state_dir" ] && [ -e "$state_dir/manifest" ]; then
   fi
 else
   [ "$handoff_compose" = 0 ] || fail '--handoff-compose requires an existing completed --state-dir'
+  [ "$detach_backfill_source" = 0 ] || fail '--detach-backfill-source requires an existing handed-off --state-dir'
   [ "$rollback" = 0 ] || fail 'Rollback requires the original --state-dir'
+  history_mode="${req_history_mode:-full}"
+  hot_window="$req_hot_window"
+  handoff_backfill_active='0'
   [ -n "$image" ] || fail 'Choose an explicit v2 image with --image'
   valid_image_ref "$image"
   if [ -n "$extra_network" ]; then
@@ -1918,7 +2372,97 @@ if [ -n "$image_id" ]; then
 else
   say "Target: $image_ref (will pull and verify v2 release identity after confirmation, before stopping any source service)"
 fi
+file_size_bytes() {
+  local p="$1" sz=''
+  [ -f "$p" ] && [ ! -L "$p" ] || { printf '0\n'; return 0; }
+  sz="$(stat -c '%s' "$p" 2>/dev/null || stat -f '%z' "$p" 2>/dev/null || printf '0')"
+  [[ "$sz" =~ ^[0-9]+$ ]] || sz=0
+  printf '%s\n' "$sz"
+}
+
+format_size_human() {
+  local bytes="${1:-0}"
+  awk -v b="$bytes" 'BEGIN {
+    if (b >= 1073741824) printf "%.2f GiB\n", b / 1073741824;
+    else if (b >= 1048576) printf "%.1f MiB\n", b / 1048576;
+    else if (b >= 1024) printf "%.1f KiB\n", b / 1024;
+    else printf "%d B\n", b;
+  }'
+}
+
+print_source_size_guidance() {
+  local db_bytes="${1:-0}" wal_bytes="${2:-0}" total_bytes threshold_bytes=536870912 human_total wal_note=''
+  [[ "$db_bytes" =~ ^[0-9]+$ ]] || db_bytes=0
+  [[ "$wal_bytes" =~ ^[0-9]+$ ]] || wal_bytes=0
+  total_bytes=$((db_bytes + wal_bytes))
+  [ "$total_bytes" -gt 0 ] || return 0
+  human_total="$(format_size_human "$total_bytes")"
+  if [ "$wal_bytes" -gt 0 ]; then
+    wal_note=" (includes WAL $(format_size_human "$wal_bytes"); a running Manager typically checkpoints WAL on stop)"
+  fi
+  say "Source database size (estimated before stop): ${human_total}${wal_note}"
+  if [ "$total_bytes" -ge "$threshold_bytes" ]; then
+    if [ "$history_mode" = deferred ]; then
+      say "Deferred history mode selected for large database (${human_total}): recent window copies offline and older history backfills in the background while keeping the legacy source mounted read-only."
+    else
+      say "Large database notice (${human_total} >= 512 MiB): full history mode copies and verifies the entire database offline, which can take several minutes of Manager downtime."
+      say "Tip: consider --history-mode deferred (copies recent 7d hot window offline, backfills older history in background while keeping /upgrade/source mounted read-only; requires no existing usage archives and no in-progress migration, verified during offline preflight)."
+    fi
+  fi
+}
+
+is_local_docker_daemon() {
+  local ctx_host=''
+  ctx_host="$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)"
+  case "$ctx_host" in
+    unix://*|npipe://*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+verify_managed_image_has_cpa() {
+  local img="$1" probe_out='' probe_rc=0
+  [ "$mode" = managed ] || return 0
+  set +e
+  probe_out="$(docker run --rm --no-healthcheck --network none --user 0:0 \
+    --entrypoint /bin/sh "$img" -ceu \
+    'if [ -f /usr/local/bin/cli-proxy-api ] && [ -x /usr/local/bin/cli-proxy-api ]; then printf "present\n"; else printf "missing\n"; fi' 2>/dev/null)"
+  probe_rc=$?
+  set -e
+  if [ "$probe_rc" -eq 0 ] && [ "$probe_out" = present ]; then
+    return 0
+  fi
+  if [ "$probe_rc" -eq 0 ] && [ "$probe_out" = missing ]; then
+    fail 'Target image does not include bundled /usr/local/bin/cli-proxy-api required for --mode managed; use the full v2 image or pass --mode external. No source service was stopped.'
+  fi
+  fail 'Unable to verify bundled /usr/local/bin/cli-proxy-api in target image; inspect Docker daemon/image health and retry. No source service was stopped.'
+}
+
+estimate_volume_source_size_prestop() {
+  local img="$1" out='' db_bytes=0 wal_bytes=0
+  [ "$source_type" = volume ] || return 0
+  out="$(docker run --rm --no-healthcheck --network none --user 0:0 \
+    --mount "type=volume,src=$source_source,dst=/upgrade/source,readonly,volume-nocopy" \
+    --entrypoint /bin/sh "$img" -ceu \
+    's1=0; s2=0; [ -f /upgrade/source/usage.sqlite ] && [ ! -L /upgrade/source/usage.sqlite ] && s1="$(stat -c %s /upgrade/source/usage.sqlite 2>/dev/null || echo 0)"; [ -f /upgrade/source/usage.sqlite-wal ] && [ ! -L /upgrade/source/usage.sqlite-wal ] && s2="$(stat -c %s /upgrade/source/usage.sqlite-wal 2>/dev/null || echo 0)"; printf "%s %s\n" "$s1" "$s2"' 2>/dev/null || true)"
+  if [[ "$out" =~ ^([0-9]+)[[:space:]]+([0-9]+)$ ]]; then
+    db_bytes="${BASH_REMATCH[1]}"
+    wal_bytes="${BASH_REMATCH[2]}"
+    print_source_size_guidance "$db_bytes" "$wal_bytes"
+  fi
+}
+
 say "Mode: $mode; associated CPA: ${cpa_id:-not identified (external connection must be proven in UI)}; observed release: ${cpa_version:-unknown}"
+say "History mode: $history_mode${hot_window:+ (hot window: $hot_window)}"
+if [ "$source_type" = bind ]; then
+  if is_local_docker_daemon; then
+    print_source_size_guidance "$(file_size_bytes "$source_source/usage.sqlite")" "$(file_size_bytes "$source_source/usage.sqlite-wal")"
+  else
+    say "Source database size (estimated before stop): unavailable for remote Docker host; size will be checked during offline preflight."
+  fi
+else
+  say "Source database size (estimated before stop): named volume ($source_source); size will be checked before stopping the Manager."
+fi
 if [ "$mode" = managed ]; then
   say "Will stop original Manager ($manager_id) AND associated CPA ($cpa_id) after separate authorizations (clearing --restart always until explicit rollback). Source data remains intact."
 else
@@ -2038,6 +2582,14 @@ target_identity() {
   env_assert_absent_or_empty 'Target CPAMP_LEGACY_ROOT' "$ref" CPAMP_LEGACY_ROOT 'Target must not set CPAMP_LEGACY_ROOT'
   [ "$(env_value "$ref" CPAMP_PUBLIC_ORIGIN)" = "$public_origin" ] || fail 'Target CPAMP_PUBLIC_ORIGIN env differs from recorded public-origin'
   [ "$(env_value "$ref" CPAMP_UPGRADE_CPA_VERSION)" = "$cpa_version" ] || fail 'Target CPAMP_UPGRADE_CPA_VERSION env differs'
+  env_scalar_value 'Target CPAMP_BACKFILL_READER_SOCKET' "$ref" CPAMP_BACKFILL_READER_SOCKET
+  if [ "$history_mode" = deferred ]; then
+    [ "$resolved_env_defined" = 1 ] && [ "$resolved_env_value" = /run/cpamp-backfill/reader.sock ] ||
+      fail 'Target CPAMP_BACKFILL_READER_SOCKET env differs'
+  else
+    [ "$resolved_env_defined" = 0 ] || [ -z "$resolved_env_value" ] ||
+      fail 'Full-mode target must not set CPAMP_BACKFILL_READER_SOCKET'
+  fi
   if [ "$mode" = managed ]; then
     [ "$(env_value "$ref" CPAMP_UPGRADE_CPA_ROOT)" = /upgrade/cpa ] || fail 'Target CPAMP_UPGRADE_CPA_ROOT env differs'
     [ "$(env_value "$ref" CPAMP_UPGRADE_CPA_AUTH_ROOT)" = /upgrade/auths ] || fail 'Target CPAMP_UPGRADE_CPA_AUTH_ROOT env differs'
@@ -2251,9 +2803,6 @@ paths_overlap_or_nested() {
   canon_r="$(canonical_path "$right")" || exit 1
   paths_overlap "$canon_l" "$canon_r"
 }
-compose_override_path_for_env() {
-  printf '%s/compose.handoff.override.yml\n' "$state_dir"
-}
 compose_baseline_path_for_state() {
   printf '%s/compose.baseline.bind.yml\n' "$state_dir"
 }
@@ -2441,10 +2990,13 @@ strip_compose_service_build_block() {
   '
 }
 build_handoff_compose_cmd() {
-  local override_file
+  local override_file="${1:-$(compose_override_path_for_env)}"
   compose_cmd=(docker compose -f "$handoff_compose_file")
-  override_file="$(compose_override_path_for_env)"
-  if [ -f "$override_file" ] && [ ! -L "$override_file" ]; then
+  [ ! -L "$override_file" ] || fail "Compose override file must not be a symlink: $override_file"
+  if [ -n "${1:-}" ]; then
+    [ -f "$override_file" ] || fail "Missing Compose override file: $override_file"
+    compose_cmd+=(-f "$override_file")
+  elif [ -f "$override_file" ]; then
     compose_cmd+=(-f "$override_file")
   fi
   compose_cmd+=(--project-name "$handoff_project" --env-file "$handoff_env_file")
@@ -2490,30 +3042,9 @@ run_handoff_compose_with_inherited_env() {
     env ${compose_unset_args[@]+"${compose_unset_args[@]}"} "$@"
   fi
 }
-write_handoff_env_and_override() {
-  local allow_existing_managed="${1:-0}"
-  local tmp_env="${handoff_env_file}.$$.new" override_file tmp_override
-  validate_handoff_env_file_path "$handoff_env_file" "$allow_existing_managed"
-  [ ! -e "$tmp_env" ] && [ ! -L "$tmp_env" ] || fail "Unexpected staging env file: $tmp_env"
-  (
-    set -C
-    umask 077
-    {
-      printf '# Managed by CPAMP (%s)\n' "$operation"
-      printf 'CPAMP_DATA_DIR=%s\n' "$(dotenv_quote target_data_dir "$target_data_dir")"
-      printf 'CPAMP_STORAGE_ID=%s\n' "$(dotenv_quote target_storage_id "$target_storage_id")"
-      printf 'CPAMP_IMAGE=%s\n' "$(dotenv_quote image_id "$image_id")"
-      printf 'CPAMP_PUBLIC_PORT=%s\n' "$(dotenv_quote host_port "$host_port")"
-      printf 'CPAMP_PUBLIC_ORIGIN=%s\n' "$(dotenv_quote_allow_empty public_origin "$public_origin")"
-    } > "$tmp_env"
-  )
-  chmod 600 "$tmp_env"
-  mv "$tmp_env" "$handoff_env_file"
-  [ ! -L "$handoff_env_file" ] || fail "Compose env file became a symlink: $handoff_env_file"
-
-  override_file="$(resolve_non_symlink_file_path 'Compose override path' "$(compose_override_path_for_env)")" || exit 1
-  tmp_override="${override_file}.$$.new"
-  [ ! -e "$tmp_override" ] && [ ! -L "$tmp_override" ] || fail "Unexpected staging Compose override file: $tmp_override"
+write_handoff_override_content() {
+  local dest_file="$1" h_ip h_ip_list h_env h_env_list h_seen=',' h_net h_net_list
+  [ ! -e "$dest_file" ] && [ ! -L "$dest_file" ] || fail "Unexpected staging Compose override file: $dest_file"
   (
     set -C
     umask 077
@@ -2531,7 +3062,7 @@ write_handoff_env_and_override() {
           printf "      - '%s:%s:18317'\n" "$h_ip" "$host_port"
         done
       fi
-      if [ -n "$manager_tz" ] || [ -n "$inherited_env_names" ]; then
+      if [ -n "$manager_tz" ] || [ -n "$inherited_env_names" ] || [ "${handoff_backfill_active:-0}" = 1 ]; then
         printf '    environment:\n'
         if [ -n "$manager_tz" ]; then
           printf '      TZ: %s\n' "$(yaml_single_quote TZ "$manager_tz")"
@@ -2542,11 +3073,24 @@ write_handoff_env_and_override() {
             printf "      %s: '\${%s}'\n" "$h_env" "$h_env"
           done
         fi
+        if [ "${handoff_backfill_active:-0}" = 1 ]; then
+          printf "      CPAMP_BACKFILL_READER_SOCKET: '/run/cpamp-backfill/reader.sock'\n"
+        fi
+      fi
+      if [ "${handoff_backfill_active:-0}" = 1 ]; then
+        printf '    volumes:\n'
+        printf '      - type: %s\n' "$source_type"
+        printf '        source: %s\n' "$(yaml_single_quote source_source "$source_source")"
+        printf '        target: /upgrade/source\n'
+        printf '        read_only: true\n'
+        if [ "$source_type" = bind ]; then
+          printf '        bind:\n'
+          printf '          create_host_path: false\n'
+        fi
       fi
       if [ "$networks" = bridge ] && [ -z "$extra_network" ]; then
         printf '    network_mode: bridge\n'
       else
-        local h_seen=',' h_net
         printf '    networks: !override\n'
         IFS=, read -r -a h_net_list <<< "$networks"
         for h_net in "${h_net_list[@]}"; do
@@ -2570,9 +3114,37 @@ write_handoff_env_and_override() {
           printf '  %s:\n    external: true\n' "$extra_network"
         fi
       fi
-    } > "$tmp_override"
+      if [ "${handoff_backfill_active:-0}" = 1 ] && [ "$source_type" = volume ]; then
+        printf 'volumes:\n  %s:\n    external: true\n' "$(yaml_single_quote source_source "$source_source")"
+      fi
+    } > "$dest_file"
   )
-  chmod 600 "$tmp_override"
+  chmod 600 "$dest_file"
+}
+write_handoff_env_and_override() {
+  local allow_existing_managed="${1:-0}"
+  local tmp_env="${handoff_env_file}.$$.new" override_file tmp_override
+  validate_handoff_env_file_path "$handoff_env_file" "$allow_existing_managed"
+  [ ! -e "$tmp_env" ] && [ ! -L "$tmp_env" ] || fail "Unexpected staging env file: $tmp_env"
+  (
+    set -C
+    umask 077
+    {
+      printf '# Managed by CPAMP (%s)\n' "$operation"
+      printf 'CPAMP_DATA_DIR=%s\n' "$(dotenv_quote target_data_dir "$target_data_dir")"
+      printf 'CPAMP_STORAGE_ID=%s\n' "$(dotenv_quote target_storage_id "$target_storage_id")"
+      printf 'CPAMP_IMAGE=%s\n' "$(dotenv_quote image_id "$image_id")"
+      printf 'CPAMP_PUBLIC_PORT=%s\n' "$(dotenv_quote host_port "$host_port")"
+      printf 'CPAMP_PUBLIC_ORIGIN=%s\n' "$(dotenv_quote_allow_empty public_origin "$public_origin")"
+    } > "$tmp_env"
+  )
+  chmod 600 "$tmp_env"
+  mv "$tmp_env" "$handoff_env_file"
+  [ ! -L "$handoff_env_file" ] || fail "Compose env file became a symlink: $handoff_env_file"
+
+  override_file="$(resolve_non_symlink_file_path 'Compose override path' "$(compose_override_path_for_env)")" || exit 1
+  tmp_override="${override_file}.$$.new"
+  write_handoff_override_content "$tmp_override"
   mv "$tmp_override" "$override_file"
   [ ! -L "$override_file" ] || fail "Compose override file became a symlink: $override_file"
   local baseline_dest
@@ -2585,7 +3157,7 @@ write_handoff_env_and_override() {
   fi
 }
 validate_handoff_compose_project_and_config() {
-  local existing_project_ids cid full_cid cid_op cid_svc rendered_cfg expected_nets_csv='' awk_err=''
+  local override_file="${1:-$(compose_override_path_for_env)}" existing_project_ids cid full_cid cid_op cid_svc rendered_cfg expected_nets_csv='' awk_err=''
   existing_project_ids="$(docker ps -aq --filter "label=com.docker.compose.project=$handoff_project")" ||
     fail 'Failed to query existing Docker Compose project containers'
   while IFS= read -r cid; do
@@ -2631,6 +3203,10 @@ validate_handoff_compose_project_and_config() {
     WANT_BRIDGE="$([ "$networks" = bridge ] && [ -z "$extra_network" ] && printf 1 || printf 0)" \
     WANT_NETS="$expected_nets_csv" \
     WANT_INH="${inherited_env_names:-}" \
+    WANT_BF_ACTIVE="${handoff_backfill_active:-0}" \
+    WANT_BF_SRC_TYPE="$source_type" \
+    WANT_BF_SRC="$source_source" \
+    WANT_BF_SOCK="/run/cpamp-backfill/reader.sock" \
     awk '
     BEGIN {
       want_image = ENVIRON["WANT_IMAGE"]
@@ -2644,6 +3220,10 @@ validate_handoff_compose_project_and_config() {
       want_bridge = ENVIRON["WANT_BRIDGE"]
       want_nets = ENVIRON["WANT_NETS"]
       want_inh = ENVIRON["WANT_INH"]
+      want_bf_active = ENVIRON["WANT_BF_ACTIVE"]
+      want_bf_src_type = ENVIRON["WANT_BF_SRC_TYPE"]
+      want_bf_src = ENVIRON["WANT_BF_SRC"]
+      want_bf_sock = ENVIRON["WANT_BF_SOCK"]
     }
     function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
     function unquote_yaml(s,   n, out, i, ch, nxt) {
@@ -2673,19 +3253,39 @@ validate_handoff_compose_project_and_config() {
     function flush_vol() {
       if (!in_vol_item) return
       vol_count++
-      if (v_type != "bind") err = "Compose volume #" vol_count " must be type=bind (got " v_type ")"
-      else if (v_target != "/data") err = "Compose volume #" vol_count " must target /data (got " v_target ")"
-      else if (v_source != want_data) err = "Compose /data bind source (" v_source ") differs from target_data_dir (" want_data ")"
-      else if (v_ro == "true") err = "Compose /data bind mount must not be read-only"
-      else if (v_chp == "true") err = "Compose /data bind mount must set create_host_path: false"
+      if (want_bf_active == "1") {
+        if (v_target == "/data") {
+          if (seen_data_vol) { if (err == "") err = "Duplicate Compose /data bind mount" }
+          else seen_data_vol = 1
+          if (v_type != "bind") { if (err == "") err = "Compose /data volume must be type=bind (got " v_type ")" }
+          else if (v_source != want_data) { if (err == "") err = "Compose /data bind source (" v_source ") differs from target_data_dir (" want_data ")" }
+          else if (tolower(v_ro) == "true") { if (err == "") err = "Compose /data bind mount must not be read-only" }
+          else if (tolower(v_chp) == "true") { if (err == "") err = "Compose /data bind mount must set create_host_path: false" }
+        } else if (v_target == "/upgrade/source") {
+          if (seen_bf_vol) { if (err == "") err = "Duplicate Compose /upgrade/source mount" }
+          else seen_bf_vol = 1
+          if (v_type != want_bf_src_type) { if (err == "") err = "Compose /upgrade/source mount type (" v_type ") differs from " want_bf_src_type }
+          else if (v_source != want_bf_src) { if (err == "") err = "Compose /upgrade/source mount source (" v_source ") differs from " want_bf_src }
+          else if (tolower(v_ro) != "true") { if (err == "") err = "Compose /upgrade/source mount must be read-only" }
+          else if (v_type == "bind" && v_chp != "" && tolower(v_chp) != "false") { if (err == "") err = "Compose /upgrade/source bind mount must set create_host_path: false" }
+        } else {
+          if (err == "") err = "Compose volume #" vol_count " has unexpected target " v_target
+        }
+      } else {
+        if (v_type != "bind") { if (err == "") err = "Compose volume #" vol_count " must be type=bind (got " v_type ")" }
+        else if (v_target != "/data") { if (err == "") err = "Compose volume #" vol_count " must target /data (got " v_target ")" }
+        else if (v_source != want_data) { if (err == "") err = "Compose /data bind source (" v_source ") differs from target_data_dir (" want_data ")" }
+        else if (tolower(v_ro) == "true") { if (err == "") err = "Compose /data bind mount must not be read-only" }
+        else if (tolower(v_chp) == "true") { if (err == "") err = "Compose /data bind mount must set create_host_path: false" }
+      }
       in_vol_item = 0; v_type = ""; v_source = ""; v_target = ""; v_ro = ""; v_chp = ""
     }
     function flush_port() {
       if (!in_port_item) return
       port_count++
-      if (p_target != "18317") err = "Compose port #" port_count " must target 18317 (got " p_target ")"
-      else if (p_pub != want_port) err = "Compose port #" port_count " published port (" p_pub ") differs from " want_port
-      else if (p_proto != "" && p_proto != "tcp") err = "Compose port #" port_count " must use tcp protocol"
+      if (p_target != "18317") { if (err == "") err = "Compose port #" port_count " must target 18317 (got " p_target ")" }
+      else if (p_pub != want_port) { if (err == "") err = "Compose port #" port_count " published port (" p_pub ") differs from " want_port }
+      else if (p_proto != "" && p_proto != "tcp") { if (err == "") err = "Compose port #" port_count " must use tcp protocol" }
       ip_key = (p_ip == "") ? "*" : p_ip
       seen_ips[ip_key] = 1
       in_port_item = 0; p_target = ""; p_pub = ""; p_ip = ""; p_proto = ""
@@ -2694,8 +3294,46 @@ validate_handoff_compose_project_and_config() {
       flush_vol(); flush_port()
       top = $1; sub(/:$/, "", top)
       svc = ""; sec = ""
-      if (top == "volumes") { err = "Compose configuration must not declare top-level named volumes"; exit 1 }
+      if (top == "volumes") {
+        if (want_bf_active != "1" || want_bf_src_type != "volume") {
+          err = "Compose configuration must not declare top-level named volumes"; exit 1
+        }
+        colon_idx = index($0, ":")
+        if (colon_idx <= 0 || trim(substr($0, colon_idx + 1)) !~ /^(#.*)?$/) {
+          err = "Unexpected inline value for top-level volumes"; exit 1
+        }
+      }
       next
+    }
+    top == "volumes" && /^  [^[:space:]#]/ {
+      line = substr($0, 3)
+      idx = index(line, ":")
+      if (idx <= 0) { err = "Malformed top-level volume declaration"; exit 1 }
+      vkey = unquote_yaml(substr(line, 1, idx - 1))
+      vrest = trim(substr(line, idx + 1))
+      top_vol_count++
+      if (top_vol_count > 1 || vkey != want_bf_src) {
+        err = "Compose configuration may only declare external volume " want_bf_src; exit 1
+      }
+      top_vol_seen = vkey
+      if (vrest != "" && vrest !~ /^#/) {
+        err = "Unexpected inline value for top-level volume " vkey; exit 1
+      }
+      next
+    }
+    top == "volumes" && /^    [^[:space:]#]/ {
+      line = trim($0)
+      idx = index(line, ":")
+      if (idx <= 0) { err = "Malformed top-level volume attribute"; exit 1 }
+      vk = unquote_yaml(substr(line, 1, idx - 1))
+      vv = unquote_yaml(substr(line, idx + 1))
+      if (vk == "external") top_vol_ext = tolower(vv)
+      else if (vk == "name") top_vol_name = vv
+      else { err = "Unexpected top-level Compose volume attribute: " vk; exit 1 }
+      next
+    }
+    top == "volumes" && /^    [[:space:]]+[^[:space:]#]/ {
+      err = "Unexpected nested structure in top-level Compose volume"; exit 1
     }
     top == "services" && /^  [A-Za-z0-9._-]+:[[:space:]]*$/ {
       flush_vol(); flush_port()
@@ -2786,9 +3424,11 @@ validate_handoff_compose_project_and_config() {
       else if (k == "read_only") v_ro = v
       next
     }
-    top == "services" && svc == "cpamp" && sec == "volumes" && in_vol_item && /^          create_host_path:/ {
+    top == "services" && svc == "cpamp" && sec == "volumes" && in_vol_item && /^          [A-Za-z0-9_]+:/ {
       line = trim($0); idx = index(line, ":")
-      v_chp = unquote_yaml(substr(line, idx + 1))
+      k = substr(line, 1, idx - 1); v = unquote_yaml(substr(line, idx + 1))
+      if (k == "create_host_path") v_chp = v
+      else { if (err == "") err = "Compose volume #" (vol_count + 1) " has unexpected nested option: " k }
       next
     }
     top == "services" && svc == "cpamp" && sec == "ports" && /^      - / {
@@ -2842,7 +3482,16 @@ validate_handoff_compose_project_and_config() {
       if (want_bridge == "0" && got_netmode != "") { print "Compose service has unexpected network_mode: " got_netmode; exit 1 }
       if (labels["dev.cpamp.upgrade.operation"] != want_op) { print "Compose service missing matching dev.cpamp.upgrade.operation label"; exit 1 }
       if (!has_hgw || eh_count != 1) { print "Compose service must define only host.docker.internal:host-gateway in extra_hosts"; exit 1 }
-      if (vol_count != 1) { print "Compose service must define exactly 1 bind mount (/data), found " (vol_count + 0); exit 1 }
+      if (want_bf_active == "1") {
+        if (vol_count != 2 || !seen_data_vol || !seen_bf_vol) { print "Compose service must define exactly 2 mounts (/data and /upgrade/source), found " (vol_count + 0); exit 1 }
+        if (want_bf_src_type == "volume") {
+          if (top_vol_count != 1 || top_vol_seen != want_bf_src || top_vol_ext != "true" || (top_vol_name != "" && top_vol_name != want_bf_src)) {
+            print "Compose configuration missing valid external top-level volume for " want_bf_src; exit 1
+          }
+        }
+      } else {
+        if (vol_count != 1) { print "Compose service must define exactly 1 bind mount (/data), found " (vol_count + 0); exit 1 }
+      }
       if (port_count < 1) { print "Compose service must publish port 18317"; exit 1 }
       if (want_ips == "*") {
         if (port_count != 1 || !("*" in seen_ips)) { print "Compose wildcard port binding mismatch"; exit 1 }
@@ -2866,6 +3515,11 @@ validate_handoff_compose_project_and_config() {
         if (envs["TZ"] != want_tz) { print "Compose environment TZ mismatch"; exit 1 }
       } else if ("TZ" in env_has) {
         print "Compose environment unexpectedly defines TZ"; exit 1
+      }
+      if (want_bf_active == "1") {
+        if (!("CPAMP_BACKFILL_READER_SOCKET" in env_has) || envs["CPAMP_BACKFILL_READER_SOCKET"] != want_bf_sock) {
+          print "Compose environment CPAMP_BACKFILL_READER_SOCKET mismatch"; exit 1
+        }
       }
       if (("CPAMP_RUNTIME_DATA_DIR" in env_has) || ("CPAMP_LEGACY_ROOT" in env_has) || ("HTTP_ADDR" in env_has) || ("PANEL_PATH" in env_has) || ("CPA_MANAGEMENT_KEY" in env_has) || ("CPA_MANAGEMENT_KEY_FILE" in env_has) || ("CPAMP_CONFIG" in env_has) || ("CPA_MANAGER_CONFIG" in env_has)) {
         print "Compose environment defines forbidden legacy or multi-volume override variable"
@@ -2891,6 +3545,7 @@ validate_handoff_compose_project_and_config() {
       for (ek in env_has) {
         if (ek ~ /^(CPAMP_PUBLIC_ORIGIN|CPAMP_DRAIN_TIMEOUT|CPAMP_STORAGE_ID|USAGE_COLLECTOR_MODE|USAGE_RESP_QUEUE|USAGE_RESP_POP_SIDE|USAGE_BATCH_SIZE|USAGE_POLL_INTERVAL_MS|USAGE_QUERY_LIMIT|USAGE_CORS_ORIGINS|CPAMP_RUNTIME_TOKEN_FILE|USAGE_DATA_DIR|USAGE_DB_PATH|CPAMP_DATA_KEY_PATH|CPA_MANAGER_DATA_KEY_PATH|CPA_CONFIG_PATH|HOST|PORT)$/) continue
         if (ek == "TZ" && want_tz != "") continue
+        if (ek == "CPAMP_BACKFILL_READER_SOCKET" && want_bf_active == "1") continue
         if (ek in allowed_inh) continue
         print "Compose environment defines unexpected variable: " ek
         exit 1
@@ -2901,12 +3556,20 @@ validate_handoff_compose_project_and_config() {
   fi
   # Also compare the entire normalized configuration, including nested fields
   # such as healthcheck.test and network options. Do not log rendered secrets.
-  local baseline_file baseline_cmd=("${compose_cmd[@]}") baseline_cfg norm_rendered norm_baseline
+  local baseline_file baseline_cmd baseline_cfg norm_rendered norm_baseline
   baseline_file="$(resolve_non_symlink_file_path 'Compose baseline path' "$(compose_baseline_path_for_state)")" || exit 1
   [ "$handoff_compose_file" != "$baseline_file" ] ||
     fail "Compose file path collides with reserved baseline file: $baseline_file"
   ensure_canonical_bind_compose_file 'Compose baseline file' "$baseline_file"
-  baseline_cmd[3]="$baseline_file"
+  [ ! -L "$override_file" ] || fail "Compose override file must not be a symlink: $override_file"
+  baseline_cmd=(docker compose -f "$baseline_file")
+  if [ -n "${1:-}" ]; then
+    [ -f "$override_file" ] || fail "Missing Compose override file: $override_file"
+    baseline_cmd+=(-f "$override_file")
+  elif [ -f "$override_file" ]; then
+    baseline_cmd+=(-f "$override_file")
+  fi
+  baseline_cmd+=(--project-name "$handoff_project" --env-file "$handoff_env_file")
   baseline_cfg="$(run_handoff_compose_with_inherited_env "${baseline_cmd[@]}" config)" || fail 'Cannot render the baseline bind Compose configuration'
   norm_rendered="$(strip_compose_service_build_block <<< "$rendered_cfg")" || fail 'Failed to normalize rendered Compose configuration'
   norm_baseline="$(strip_compose_service_build_block <<< "$baseline_cfg")" || fail 'Failed to normalize baseline Compose configuration'
@@ -2941,16 +3604,40 @@ verify_compose_container_identity() {
   done <<< "$extra_hosts_out"
   [ "$has_host_gateway" = 1 ] && [ "$eh_count" = 1 ] || fail 'Compose container extra_hosts differs from host.docker.internal:host-gateway'
 
-  local m_lines m_count=0 m_type m_name m_dst m_rw m_src
+  local m_lines m_count=0 m_type m_name m_dst m_rw m_src seen_data=0 seen_backfill_src=0
   m_lines="$(mounts "$ref")"
   while IFS=$'\t' read -r m_type m_name m_src m_dst m_rw; do
     [ -n "$m_type" ] || continue
     m_count=$((m_count + 1))
-    [ "$m_dst" = /data ] || fail "Compose container has unexpected mount destination: $m_dst"
-    [ "$m_type:$m_src:$m_rw" = "bind:${target_data_daemon_source:-$target_data_dir}:true" ] ||
-      fail 'Compose container /data mount differs from upgraded target data directory'
+    case "$m_dst" in
+      /data)
+        [ "$seen_data" = 0 ] || fail 'Compose container has duplicate /data mount'
+        seen_data=1
+        [ "$m_type:$m_src:$m_rw" = "bind:${target_data_daemon_source:-$target_data_dir}:true" ] ||
+          fail 'Compose container /data mount differs from upgraded target data directory' ;;
+      /upgrade/source)
+        [ "${handoff_backfill_active:-0}" = 1 ] ||
+          fail "Compose container has unexpected mount destination: $m_dst"
+        [ "$seen_backfill_src" = 0 ] || fail 'Compose container has duplicate /upgrade/source mount'
+        seen_backfill_src=1
+        if [ "$source_type" = bind ]; then
+          [ "$m_type:$m_src:$m_rw" = "bind:${target_source_source:-$source_source}:false" ] ||
+            fail 'Compose container /upgrade/source bind mount differs from recorded source or is not read-only'
+        else
+          [ "$m_type:$m_name:$m_rw" = "volume:$source_source:false" ] ||
+            fail 'Compose container /upgrade/source volume mount differs from recorded source volume or is not read-only'
+        fi ;;
+      *)
+        fail "Compose container has unexpected mount destination: $m_dst" ;;
+    esac
   done <<< "$m_lines"
-  [ "$m_count" = 1 ] || fail "Compose container must have exactly 1 mount (/data), found $m_count"
+  if [ "${handoff_backfill_active:-0}" = 1 ]; then
+    [ "$m_count" = 2 ] && [ "$seen_data" = 1 ] && [ "$seen_backfill_src" = 1 ] ||
+      fail "Compose container must have exactly 2 mounts (/data and /upgrade/source), found $m_count"
+  else
+    [ "$m_count" = 1 ] && [ "$seen_data" = 1 ] ||
+      fail "Compose container must have exactly 1 mount (/data), found $m_count"
+  fi
   local compose_tmpfs
   compose_tmpfs="$(tmpfs_destinations "$ref")" || fail 'Cannot inspect Compose container tmpfs mounts'
   [ -z "$compose_tmpfs" ] || fail 'Compose container has unexpected tmpfs mounts'
@@ -2966,6 +3653,14 @@ verify_compose_container_identity() {
     [ "$resolved_env_defined" = 1 ] && [ "$resolved_env_value" = "$manager_tz" ] || fail 'Compose container TZ differs from recorded TZ'
   else
     [ "$resolved_env_defined" = 0 ] || fail 'Compose container unexpectedly defines TZ'
+  fi
+  env_scalar_value 'Compose CPAMP_BACKFILL_READER_SOCKET' "$ref" CPAMP_BACKFILL_READER_SOCKET
+  if [ "${handoff_backfill_active:-0}" = 1 ]; then
+    [ "$resolved_env_defined" = 1 ] && [ "$resolved_env_value" = /run/cpamp-backfill/reader.sock ] ||
+      fail 'Compose container CPAMP_BACKFILL_READER_SOCKET differs from /run/cpamp-backfill/reader.sock'
+  else
+    [ "$resolved_env_defined" = 0 ] || [ -z "$resolved_env_value" ] ||
+      fail 'Compose container unexpectedly defines CPAMP_BACKFILL_READER_SOCKET'
   fi
   if [ -n "$inherited_env_names" ]; then
     local v_inh_list v_inh expected_inh_val
@@ -3034,6 +3729,8 @@ verify_compose_container_identity() {
         continue ;;
       TZ)
         [ -n "$manager_tz" ] && continue ;;
+      CPAMP_BACKFILL_READER_SOCKET)
+        [ "${handoff_backfill_active:-0}" = 1 ] && continue ;;
     esac
     if [ -n "$inherited_env_names" ] && [[ ",$inherited_env_names," == *",$ckey,"* ]]; then
       continue
@@ -3074,6 +3771,331 @@ verify_compose_container_identity() {
   done <<< "$actual_nets"
   [ "$actual_count" -eq "$expected_count" ] ||
     fail "Compose container network count ($actual_count) differs from expected ($expected_count)"
+}
+parse_upgrade_status_backfill() {
+  local json="$1" parsed=''
+  status_recorded=0; status_op_present=0; status_op_stage=''; status_routing_committed=0
+  backfill_present=0; backfill_status=''; backfill_can_remove=0
+  [ -n "$json" ] || fail 'Empty upgrade status JSON output'
+  parsed="$(LC_ALL=C awk '
+  BEGIN {
+    for (i = 1; i <= 255; i++) ord[sprintf("%c", i)] = i
+    for (i = 1; i <= 31; i++) ctrl[sprintf("%c", i)] = 1
+  }
+  function valid_utf8(s, len,   i, b1, b2, b3, b4) {
+    i = 1
+    while (i <= len) {
+      b1 = ord[substr(s, i, 1)]
+      if (b1 == 0) return 0
+      if (b1 <= 127) { i++; continue }
+      if (b1 >= 194 && b1 <= 223) {
+        if (i + 1 > len) return 0
+        b2 = ord[substr(s, i + 1, 1)]
+        if (b2 < 128 || b2 > 191) return 0
+        i += 2; continue
+      }
+      if (b1 >= 224 && b1 <= 239) {
+        if (i + 2 > len) return 0
+        b2 = ord[substr(s, i + 1, 1)]
+        b3 = ord[substr(s, i + 2, 1)]
+        if (b2 < 128 || b2 > 191 || b3 < 128 || b3 > 191) return 0
+        if (b1 == 224 && b2 < 160) return 0
+        if (b1 == 237 && b2 >= 160) return 0
+        i += 3; continue
+      }
+      if (b1 >= 240 && b1 <= 244) {
+        if (i + 3 > len) return 0
+        b2 = ord[substr(s, i + 1, 1)]
+        b3 = ord[substr(s, i + 2, 1)]
+        b4 = ord[substr(s, i + 3, 1)]
+        if (b2 < 128 || b2 > 191 || b3 < 128 || b3 > 191 || b4 < 128 || b4 > 191) return 0
+        if (b1 == 240 && b2 < 144) return 0
+        if (b1 == 244 && b2 > 143) return 0
+        i += 4; continue
+      }
+      return 0
+    }
+    return 1
+  }
+  function skip_ws(p,   c) {
+    while (p <= n) {
+      c = substr(buf, p, 1)
+      if (c == " " || c == "\t" || c == "\r" || c == "\n") p++
+      else break
+    }
+    return p
+  }
+  function hex_val(h,   i, d, v) {
+    v = 0
+    h = tolower(h)
+    for (i = 1; i <= 4; i++) {
+      d = index("0123456789abcdef", substr(h, i, 1)) - 1
+      if (d < 0) return -1
+      v = v * 16 + d
+    }
+    return v
+  }
+  function read_str(p,   c, out, hex, code) {
+    if (substr(buf, p, 1) != "\"") return -1
+    p++
+    out = ""
+    while (p <= n) {
+      c = substr(buf, p, 1)
+      if (c == "\"") { tok = out; return p + 1 }
+      if (c in ctrl) return -1
+      if (c == "\\") {
+        p++
+        if (p > n) return -1
+        c = substr(buf, p, 1)
+        if (c == "\"") out = out "\""
+        else if (c == "\\") out = out "\\"
+        else if (c == "/") out = out "/"
+        else if (c == "b") out = out "\b"
+        else if (c == "f") out = out "\f"
+        else if (c == "n") out = out "\n"
+        else if (c == "r") out = out "\r"
+        else if (c == "t") out = out "\t"
+        else if (c == "u") {
+          if (p + 4 > n) return -1
+          hex = substr(buf, p + 1, 4)
+          if (length(hex) != 4 || hex !~ /^[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]$/) return -1
+          code = hex_val(hex)
+          if (code < 0) return -1
+          if (code >= 32 && code <= 126) out = out sprintf("%c", code)
+          else if (code == 8) out = out "\b"
+          else if (code == 9) out = out "\t"
+          else if (code == 10) out = out "\n"
+          else if (code == 12) out = out "\f"
+          else if (code == 13) out = out "\r"
+          else out = out "\\u" hex
+          p += 4
+        } else {
+          return -1
+        }
+        p++
+        continue
+      }
+      out = out c
+      p++
+    }
+    return -1
+  }
+  function read_prim(p,   c, start) {
+    start = p
+    while (p <= n) {
+      c = substr(buf, p, 1)
+      if (c == "," || c == "}" || c == "]" || c == " " || c == "\t" || c == "\r" || c == "\n") break
+      p++
+    }
+    if (p == start) return -1
+    tok = substr(buf, start, p - start)
+    if (tok == "true" || tok == "false" || tok == "null") return p
+    if (tok ~ /^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$/) return p
+    return -1
+  }
+  function skip_arr(p, depth,   c) {
+    if (depth > 256 || substr(buf, p, 1) != "[") return -1
+    p = skip_ws(p + 1)
+    if (p > n) return -1
+    if (substr(buf, p, 1) == "]") return p + 1
+    while (1) {
+      p = skip_val(p, depth)
+      if (p < 0) return -1
+      p = skip_ws(p)
+      if (p > n) return -1
+      c = substr(buf, p, 1)
+      if (c == ",") { p = skip_ws(p + 1); continue }
+      if (c == "]") return p + 1
+      return -1
+    }
+  }
+  function skip_obj(p, depth,   c) {
+    if (depth > 256 || substr(buf, p, 1) != "{") return -1
+    p = skip_ws(p + 1)
+    if (p > n) return -1
+    if (substr(buf, p, 1) == "}") return p + 1
+    while (1) {
+      p = skip_ws(p)
+      p = read_str(p); if (p < 0) return -1
+      p = skip_ws(p)
+      if (substr(buf, p, 1) != ":") return -1
+      p = skip_ws(p + 1)
+      p = skip_val(p, depth); if (p < 0) return -1
+      p = skip_ws(p)
+      if (p > n) return -1
+      c = substr(buf, p, 1)
+      if (c == ",") { p = skip_ws(p + 1); continue }
+      if (c == "}") return p + 1
+      return -1
+    }
+  }
+  function skip_val(p, depth,   c) {
+    p = skip_ws(p)
+    if (p > n) return -1
+    c = substr(buf, p, 1)
+    if (c == "\"") return read_str(p)
+    if (c == "{") return skip_obj(p, depth + 1)
+    if (c == "[") return skip_arr(p, depth + 1)
+    return read_prim(p)
+  }
+  { buf = buf $0 "\n" }
+  END {
+    n = length(buf)
+    if (!valid_utf8(buf, n)) exit 2
+    p = skip_ws(1)
+    if (substr(buf, p, 1) != "{") exit 2
+    p = skip_ws(p + 1)
+    rec_val = 0; seen_rec = 0
+    op_present = 0; op_stage = ""; op_routing = 0; seen_op = 0; seen_op_stage = 0; seen_op_routing = 0
+    bf_present = 0; bf_status = ""; bf_can = 0; seen_bf = 0; seen_status = 0; seen_can = 0
+    if (substr(buf, p, 1) == "}") { p = skip_ws(p + 1) }
+    else {
+      while (1) {
+        p = skip_ws(p)
+        p = read_str(p); if (p < 0) exit 2
+        k = tok
+        p = skip_ws(p)
+        if (substr(buf, p, 1) != ":") exit 2
+        p = skip_ws(p + 1)
+        if (k == "recorded") {
+          if (seen_rec) exit 2
+          seen_rec = 1
+          p = read_prim(p); if (p < 0) exit 2
+          if (tok == "true") rec_val = 1
+          else if (tok == "false") rec_val = 0
+          else exit 2
+        } else if (k == "operation") {
+          if (seen_op) exit 2
+          seen_op = 1
+          if (substr(buf, p, 1) == "{") {
+            op_present = 1
+            seen_op_stage = 0; seen_op_routing = 0
+            p = skip_ws(p + 1)
+            if (substr(buf, p, 1) == "}") { p++ }
+            else {
+              while (1) {
+                p = skip_ws(p)
+                p = read_str(p); if (p < 0) exit 2
+                ok = tok
+                p = skip_ws(p)
+                if (substr(buf, p, 1) != ":") exit 2
+                p = skip_ws(p + 1)
+                if (ok == "stage") {
+                  if (seen_op_stage) exit 2
+                  seen_op_stage = 1
+                  p = read_str(p); if (p < 0) exit 2
+                  op_stage = tok
+                } else if (ok == "routingCommitted") {
+                  if (seen_op_routing) exit 2
+                  seen_op_routing = 1
+                  p = read_prim(p); if (p < 0) exit 2
+                  if (tok == "true") op_routing = 1
+                  else if (tok == "false") op_routing = 0
+                  else exit 2
+                } else {
+                  p = skip_val(p, 1); if (p < 0) exit 2
+                }
+                p = skip_ws(p)
+                c = substr(buf, p, 1)
+                if (c == ",") { p++; continue }
+                if (c == "}") { p++; break }
+                exit 2
+              }
+            }
+          } else {
+            op_present = 0
+            p = read_prim(p); if (p < 0 || tok != "null") exit 2
+          }
+        } else if (k == "historicalBackfill") {
+          if (seen_bf) exit 2
+          seen_bf = 1
+          if (substr(buf, p, 1) == "{") {
+            bf_present = 1
+            seen_status = 0; seen_can = 0
+            p = skip_ws(p + 1)
+            if (substr(buf, p, 1) == "}") { p++ }
+            else {
+              while (1) {
+                p = skip_ws(p)
+                p = read_str(p); if (p < 0) exit 2
+                sk = tok
+                p = skip_ws(p)
+                if (substr(buf, p, 1) != ":") exit 2
+                p = skip_ws(p + 1)
+                if (sk == "status") {
+                  if (seen_status) exit 2
+                  seen_status = 1
+                  p = read_str(p); if (p < 0) exit 2
+                  bf_status = tok
+                } else if (sk == "canRemoveSourceMount") {
+                  if (seen_can) exit 2
+                  seen_can = 1
+                  p = read_prim(p); if (p < 0) exit 2
+                  if (tok == "true") bf_can = 1
+                  else if (tok == "false") bf_can = 0
+                  else exit 2
+                } else {
+                  p = skip_val(p, 1); if (p < 0) exit 2
+                }
+                p = skip_ws(p)
+                c = substr(buf, p, 1)
+                if (c == ",") { p++; continue }
+                if (c == "}") { p++; break }
+                exit 2
+              }
+            }
+          } else {
+            bf_present = 0
+            p = read_prim(p); if (p < 0 || tok != "null") exit 2
+          }
+        } else {
+          p = skip_val(p, 1); if (p < 0) exit 2
+        }
+        p = skip_ws(p)
+        c = substr(buf, p, 1)
+        if (c == ",") { p++; continue }
+        if (c == "}") { p++; break }
+        exit 2
+      }
+      p = skip_ws(p)
+    }
+    if (p <= n) exit 2
+    if (bf_present) {
+      if (bf_status !~ /^(pending|running|paused|verifying|completed|failed)$/) exit 3
+      if (!seen_can) bf_can = 0
+      if (bf_status != "completed") bf_can = 0
+    } else {
+      bf_status = ""
+      bf_can = 0
+    }
+    op_stage_out = (op_stage ~ /^[A-Za-z0-9_.-]+$/) ? op_stage : (op_stage == "" ? "" : "__non_enum__")
+    printf "%d|%d|%s|%d|%d|%s|%d\n", rec_val, op_present, op_stage_out, op_routing, bf_present, bf_status, bf_can
+  }' <<< "$json")" || fail 'Failed to parse upgrade status JSON historicalBackfill state'
+  IFS='|' read -r status_recorded status_op_present status_op_stage status_routing_committed backfill_present backfill_status backfill_can_remove <<< "$parsed"
+  case "$status_recorded" in 0|1) ;; *) fail 'Invalid parsed upgrade recorded flag' ;; esac
+  case "$status_op_present" in 0|1) ;; *) fail 'Invalid parsed upgrade operation presence flag' ;; esac
+  case "$status_routing_committed" in 0|1) ;; *) fail 'Invalid parsed routing committed flag' ;; esac
+  case "$backfill_present" in 0|1) ;; *) fail 'Invalid parsed backfill presence flag' ;; esac
+  case "$backfill_can_remove" in 0|1) ;; *) fail 'Invalid parsed backfill detach readiness flag' ;; esac
+}
+query_container_upgrade_status_json() {
+  local ref="$1" context="$2" rc=0
+  queried_status_json=''; queried_status_err=''
+  diag_err_file="$(mktemp)" || diag_err_file=''
+  if [ -n "$diag_err_file" ]; then
+    queried_status_json="$(docker exec --user 10002:10002 "$ref" /usr/local/bin/cpamp upgrade status --json --db-path /data/usage.sqlite 2>"$diag_err_file")" || rc=$?
+    queried_status_err="$(trim_diagnostic_stderr "$diag_err_file")"
+    rm -f "$diag_err_file"
+    diag_err_file=''
+  else
+    queried_status_json="$(docker exec --user 10002:10002 "$ref" /usr/local/bin/cpamp upgrade status --json --db-path /data/usage.sqlite)" || rc=$?
+  fi
+  if [ "$rc" -ne 0 ]; then
+    if [ -n "$queried_status_err" ]; then
+      fail "Failed to inspect upgrade status before $context (exit $rc): $queried_status_err"
+    fi
+    fail "Failed to inspect upgrade status before $context (exit $rc)"
+  fi
 }
 parse_cpa_host_port() {
   local url="$1" allow_loopback="${2:-0}" rest authority default_port=80 host='' port=''
@@ -3121,8 +4143,28 @@ parse_cpa_host_port() {
   return 0
 }
 probe_external_cpa_from_container() {
-  local container_ref="$1" access_out line url='' local_route=0 local_active=0
-  access_out="$(docker exec "$container_ref" /usr/local/bin/cpamp access show --db-path /data/usage.sqlite)" || return 1
+  local container_ref="$1" access_out access_err='' line url='' local_route=0 local_active=0
+  diag_err_file="$(mktemp)" || diag_err_file=''
+  if [ -n "$diag_err_file" ]; then
+    if ! access_out="$(docker exec --user 10002:10002 "$container_ref" /usr/local/bin/cpamp access show --db-path /data/usage.sqlite --ingress-control-url http://127.0.0.1:9082 2>"$diag_err_file")"; then
+      access_err="$(trim_diagnostic_stderr "$diag_err_file")"
+      rm -f "$diag_err_file"
+      diag_err_file=''
+      if [ -n "$access_err" ]; then
+        printf 'access show failed in container %s: %s\n' "$container_ref" "$access_err" >&2
+      else
+        printf 'access show failed in container %s (no stderr output)\n' "$container_ref" >&2
+      fi
+      return 1
+    fi
+    rm -f "$diag_err_file"
+    diag_err_file=''
+  else
+    if ! access_out="$(docker exec --user 10002:10002 "$container_ref" /usr/local/bin/cpamp access show --db-path /data/usage.sqlite --ingress-control-url http://127.0.0.1:9082)"; then
+      printf 'access show failed in container %s\n' "$container_ref" >&2
+      return 1
+    fi
+  fi
   while IFS= read -r line; do
     case "$line" in
       'Configured External CPA base (direct): '*)
@@ -3158,7 +4200,7 @@ probe_external_cpa_from_container() {
   return 1
 }
 wait_for_target_readiness() {
-  local probe_container="$1" attempt status_json status_control_path candidate_path route_json
+  local probe_container="$1" attempt status_json status_rc status_err status_err_captured=0 last_status_err='' last_status_rc=0 last_status_err_captured=0 status_control_path candidate_path route_json
   ready=0; ready_surface=''; active_control_path=''
   local target_json_re='"target"[[:space:]]*:[[:space:]]*"([^"]*)"'
   local ctrl_json_re='"controlBasePath"[[:space:]]*:[[:space:]]*"([^"]*)"'
@@ -3171,8 +4213,30 @@ wait_for_target_readiness() {
       ready=1; ready_surface=bootstrap; break
     fi
     if docker exec "$probe_container" wget -qO /dev/null http://127.0.0.1:18317/health >/dev/null 2>&1; then
-      status_json="$(docker exec "$probe_container" /usr/local/bin/cpamp upgrade status --json --db-path /data/usage.sqlite 2>/dev/null || true)"
-      if [[ "$status_json" =~ $recorded_true_re ]] &&
+      status_rc=0
+      status_err=''
+      status_err_captured=0
+      diag_err_file="$(mktemp)" || diag_err_file=''
+      if [ -n "$diag_err_file" ]; then
+        status_err_captured=1
+        status_json="$(docker exec --user 10002:10002 "$probe_container" /usr/local/bin/cpamp upgrade status --json --db-path /data/usage.sqlite 2>"$diag_err_file")" || status_rc=$?
+        status_err="$(trim_diagnostic_stderr "$diag_err_file")"
+        rm -f "$diag_err_file"
+        diag_err_file=''
+      else
+        status_json="$(docker exec --user 10002:10002 "$probe_container" /usr/local/bin/cpamp upgrade status --json --db-path /data/usage.sqlite)" || status_rc=$?
+      fi
+      if [ "$status_rc" -eq 0 ]; then
+        last_status_err=''
+        last_status_rc=0
+        last_status_err_captured=0
+      else
+        last_status_rc="$status_rc"
+        last_status_err="$status_err"
+        last_status_err_captured="$status_err_captured"
+      fi
+      if [ "$status_rc" -eq 0 ] &&
+         [[ "$status_json" =~ $recorded_true_re ]] &&
          [[ "$status_json" =~ $stage_complete_re ]] &&
          [[ "$status_json" =~ $routing_committed_re ]]; then
         status_control_path=''
@@ -3200,6 +4264,15 @@ wait_for_target_readiness() {
     [ "$(inspect "$probe_container" '{{.State.Running}}')" = true ] || break
     sleep 2
   done
+  if [ "$ready" != 1 ] && [ "$last_status_rc" -ne 0 ]; then
+    if [ -n "$last_status_err" ]; then
+      printf 'Last upgrade status stderr (exit %s) in container %s: %s\n' "$last_status_rc" "$probe_container" "$last_status_err" >&2
+    elif [ "$last_status_err_captured" -eq 1 ]; then
+      printf 'Last upgrade status exited with status %s in container %s (no stderr output)\n' "$last_status_rc" "$probe_container" >&2
+    else
+      printf 'Last upgrade status exited with status %s in container %s\n' "$last_status_rc" "$probe_container" >&2
+    fi
+  fi
 }
 verify_handoff_rollback_member() {
   local cid="$1" mount_spec
@@ -3306,7 +4379,7 @@ if [ "$rollback" = 1 ]; then
   fi
   if [ "$has_rollback_target" = 1 ]; then
     case "$phase" in
-      reconcile-pending|reconciled|deployed|handoff-prepared|handoff-stopped|handed-off|rolled-back) ;;
+      reconcile-pending|reconciled|deployed|handoff-prepared|handoff-stopped|handoff-detaching|handed-off|rolled-back) ;;
       *) fail 'Target container already exists before offline migration completed; preserve state and inspect' ;;
     esac
     if [ "$has_target_mount_sources" = 1 ]; then
@@ -3348,7 +4421,7 @@ if [ "$rollback" = 1 ]; then
   fi
   if [ "$rb_target_present" = 1 ]; then
     case "$phase" in
-      reconcile-pending|reconciled|deployed|handoff-prepared|handoff-stopped|handed-off|rolled-back) ;;
+      reconcile-pending|reconciled|deployed|handoff-prepared|handoff-stopped|handoff-detaching|handed-off|rolled-back) ;;
       *) fail 'Target container already exists before offline migration completed; preserve state and inspect' ;;
     esac
     if [ "$has_target_mount_sources" = 0 ]; then
@@ -3399,7 +4472,7 @@ if [ "$rollback" = 1 ]; then
     require_no_target_bind_holders -q
   fi
   # Persist the no-resume boundary before an original service can write again.
-  phase=rolled-back; write_state
+  handoff_backfill_active=0; phase=rolled-back; write_state
   restore_always_restart_policies
   if [ "$mode" = managed ] && [ "$cpa_running" = true ] && [ "$(inspect "$cpa_id" '{{.State.Running}}')" != true ]; then
     docker start "$cpa_id" >/dev/null
@@ -3421,20 +4494,7 @@ if [ "$rollback" = 1 ]; then
   exit 0
 fi
 [ "$phase" != rolled-back ] || fail 'Original service may have written after rollback; this migration cannot resume'
-if [ "$handoff_compose" = 1 ]; then
-  [ "$target_topology" = single-bind-data ] && [ "$manifest_version" = 2 ] ||
-    fail 'Compose handoff is supported only for --target-data-dir (single-bind-data) operations; use bin/cpamp-docker-storage.sh migrate for volume deployments'
-  case "$phase" in
-    deployed|handoff-prepared|handoff-stopped|handed-off) ;;
-    *) fail "Upgrade must reach deployed phase before Compose handoff (current phase: $phase)" ;;
-  esac
-  docker compose version >/dev/null 2>&1 || fail 'Docker Compose v2 CLI (docker compose) is required for Compose handoff'
-  [ "$(docker image inspect --format '{{.Id}}' "$image_id")" = "$image_id" ] || fail 'Pinned target image is not locally available; restore that exact image'
-  check_source_identity
-  verify_original_stopped_posture active_upgrade
-  verify_original_restart_policies neutralized
-  validate_target_data_dir_ready "$target_data_dir" 0
-
+validate_handoff_files_and_project() {
   materialize_standalone_compose_file=0
   local_default_compose="$(cd -- "$(dirname -- "$0")/.." && pwd -P)/docker-compose.bind.yml"
   [ -f "$local_default_compose" ] && [ ! -L "$local_default_compose" ] || local_default_compose="$(pwd -P)/docker-compose.bind.yml"
@@ -3482,34 +4542,234 @@ if [ "$handoff_compose" = 1 ]; then
   fi
   [ ! -L "$handoff_env_file" ] || fail "Compose env file must not be a symlink: $handoff_env_file"
   validate_handoff_env_file_path "$handoff_env_file" "$has_handoff_keys"
-
+}
+cleanup_leftover_retired_target() {
+  local leftover_target=''
+  if [ -n "$target_id" ]; then
+    leftover_target="$(docker ps -aq --filter "id=$target_id")" || fail 'Failed to query temporary upgrade container during handed-off cleanup'
+    if [ -n "$leftover_target" ]; then
+      [ "$(inspect "$target_id" '{{.State.Running}}')" = false ] || fail 'Temporary upgrade container must remain stopped during handed-off cleanup'
+      docker container rm "$target_id" >/dev/null || fail 'Failed to remove temporary upgrade container'
+    fi
+    target_id=''
+    write_state
+  fi
+}
+verify_handed_off_compose_live() {
+  verify_compose_container_identity "$handoff_container_id"
+  if [ "$(inspect "$handoff_container_id" '{{.State.Running}}')" != true ]; then
+    fail 'Handed-off Compose container is not running; start it with docker compose'
+  fi
+  wait_for_target_readiness "$handoff_container_id"
+  [ "$ready" = 1 ] && [ "$ready_surface" = activated ] ||
+    fail 'Handed-off Compose container is not ready'
+  probe_external_cpa_from_container "$handoff_container_id" ||
+    fail 'Handed-off Compose container cannot reach the configured external CPA endpoint or shared network'
+}
+print_handoff_summary() {
+  local override_file
+  override_file="$(compose_summary_override_path || compose_override_path_for_env)"
+  say "Compose file: $handoff_compose_file"
+  say "Compose override file: $override_file"
+  say "Compose project: $handoff_project"
+  say "Compose env file: $handoff_env_file"
+  say "Compose container ID: $handoff_container_id"
+  say "Target data directory: $target_data_dir"
+  say "Storage ID: $target_storage_id"
+  say "Backup volume: $backup_volume"
+  print_compose_ps "$override_file"
+  if [ -n "$inherited_env_names" ]; then
+    say "Inherited environment variable names: $inherited_env_names"
+    say 'Recreating with up -d requires supplying the original trusted values for these variables; they are not in the Compose env file.'
+  fi
+  say 'CPAMP_IMAGE is pinned to the immutable image ID. Use the in-app hot-update slots for routine CPAMP updates, not docker compose pull && up -d.'
+  print_storage_layout managed
+  printf 'Read-only upgrade inspection: bash %q --status --state-dir %q\n' "$0" "$state_dir"
+}
+perform_backfill_source_detach() {
+  local existing_cid_match='' needs_remove=0 compose_cid='' override_file='' staged_override='' source_mount_entry=''
+  handoff_backfill_active='0'
+  override_file="$(resolve_non_symlink_file_path 'Compose override path' "$(compose_override_path_for_env)")" || exit 1
+  [ ! -d "$override_file" ] || fail "Compose override path cannot be a directory: $override_file"
+  staged_override="${override_file}.$$.detach-stage"
+  [ ! -e "$staged_override" ] && [ ! -L "$staged_override" ] || fail "Unexpected staging Compose override file: $staged_override"
+  staged_detach_override="$staged_override"
+  write_handoff_override_content "$staged_override"
+  build_handoff_compose_cmd "$staged_override"
+  validate_handoff_compose_project_and_config "$staged_override"
   if [ "$phase" = handed-off ]; then
-    if [ -n "$target_id" ]; then
-      leftover_target="$(docker ps -aq --filter "id=$target_id")" || fail 'Failed to query temporary upgrade container during handed-off cleanup'
-      if [ -n "$leftover_target" ]; then
-        [ "$(inspect "$target_id" '{{.State.Running}}')" = false ] || fail 'Temporary upgrade container must remain stopped during handed-off cleanup'
-        docker container rm "$target_id" >/dev/null || fail 'Failed to remove temporary upgrade container'
-      fi
-      target_id=''
+    phase=handoff-detaching
+    write_state
+  fi
+  [ ! -L "$override_file" ] || fail "Compose override file must not be a symlink: $override_file"
+  mv "$staged_override" "$override_file"
+  staged_detach_override=''
+  [ ! -L "$override_file" ] || fail "Compose override file became a symlink: $override_file"
+  build_handoff_compose_cmd "$override_file"
+  if [ -n "$handoff_container_id" ]; then
+    existing_cid_match="$(docker ps -aq --filter "id=$handoff_container_id")" ||
+      fail 'Failed to query handed-off Compose container during backfill source detach'
+    if [ -z "$existing_cid_match" ]; then
+      handoff_container_id=''
       write_state
+    else
+      source_mount_entry="$(mount_at "$handoff_container_id" /upgrade/source)" ||
+        fail 'Failed to inspect Compose container mounts during backfill source detach'
+      if [ -n "$source_mount_entry" ]; then
+        needs_remove=1
+      else
+        env_scalar_value 'Compose CPAMP_BACKFILL_READER_SOCKET' "$handoff_container_id" CPAMP_BACKFILL_READER_SOCKET
+        if [ "$resolved_env_defined" = 1 ] && [ -n "$resolved_env_value" ]; then
+          needs_remove=1
+        fi
+      fi
+      if [ "$needs_remove" = 1 ]; then
+        docker update --restart no "$handoff_container_id" >/dev/null
+        if [ "$(inspect "$handoff_container_id" '{{.State.Running}}')" = true ]; then
+          docker stop --time 150 "$handoff_container_id" >/dev/null
+        fi
+        [ "$(inspect "$handoff_container_id" '{{.State.Running}}')" = false ] ||
+          fail 'Handed-off Compose container did not stop cleanly for backfill source detach'
+        docker container rm "$handoff_container_id" >/dev/null
+        handoff_container_id=''
+        write_state
+      fi
+    fi
+  fi
+  if [ -z "$handoff_container_id" ]; then
+    compose_cid="$(run_handoff_compose "${compose_cmd[@]}" ps -aq cpamp)"
+    if [ -z "$compose_cid" ]; then
+      run_handoff_compose_with_inherited_env "${compose_cmd[@]}" up --no-deps --no-build --no-start cpamp >/dev/null
+      compose_cid="$(run_handoff_compose "${compose_cmd[@]}" ps -aq cpamp)"
+    fi
+    [[ "$compose_cid" =~ ^[a-f0-9]{64}$ ]] ||
+      fail "Docker Compose did not return a valid single container ID for cpamp (got: ${compose_cid:-empty})"
+    verify_compose_container_identity "$compose_cid"
+    handoff_container_id="$compose_cid"
+    write_state
+  else
+    compose_cid="$handoff_container_id"
+    verify_compose_container_identity "$compose_cid"
+  fi
+  if [ "$(inspect "$compose_cid" '{{.State.Running}}')" != true ]; then
+    docker start "$compose_cid" >/dev/null
+  fi
+  [ "$(docker inspect --format '{{.Id}}|{{.State.Running}}' "$compose_cid")" = "$compose_cid|true" ] ||
+    fail 'Verified detached Compose container is not running'
+  wait_for_target_readiness "$handoff_container_id"
+  [ "$ready" = 1 ] && [ "$ready_surface" = activated ] ||
+    fail 'Detached Compose-managed v2 container did not become active; inspect container logs and re-run --detach-backfill-source'
+  probe_external_cpa_from_container "$handoff_container_id" ||
+    fail 'Detached Compose-managed v2 container is not reachable from external CPA network or upstream endpoint'
+  phase=handed-off
+  write_state
+}
+detach_handed_off_backfill_source() {
+  [ "$target_topology" = single-bind-data ] && [ "$manifest_version" = 2 ] ||
+    fail 'Backfill source detach is supported only for --target-data-dir (single-bind-data) operations'
+  case "$phase" in
+    handed-off|handoff-detaching) ;;
+    *) fail "Backfill source detach requires handed-off phase (current phase: $phase)" ;;
+  esac
+  docker compose version >/dev/null 2>&1 || fail 'Docker Compose v2 CLI (docker compose) is required'
+  [ "$(docker image inspect --format '{{.Id}}' "$image_id")" = "$image_id" ] ||
+    fail 'Pinned target image is not locally available; restore that exact image'
+  check_source_identity
+  verify_original_stopped_posture active_upgrade
+  verify_original_restart_policies neutralized
+  validate_target_data_dir_ready "$target_data_dir" 0
+  validate_handoff_files_and_project
+  cleanup_leftover_retired_target
+  if [ "$phase" = handed-off ]; then
+    if [ "${handoff_backfill_active:-0}" = 0 ]; then
+      verify_handed_off_compose_live
+      say 'Backfill source mount is already detached.'
+      print_handoff_summary
+      exit 0
     fi
     verify_compose_container_identity "$handoff_container_id"
-    if [ "$(inspect "$handoff_container_id" '{{.State.Running}}')" != true ]; then
-      fail 'Handed-off Compose container is not running; start it with docker compose'
-    fi
-    wait_for_target_readiness "$handoff_container_id"
-    [ "$ready" = 1 ] && [ "$ready_surface" = activated ] ||
-      fail 'Handed-off Compose container is not ready'
+    [ "$(inspect "$handoff_container_id" '{{.State.Running}}')" = true ] ||
+      fail 'Handed-off Compose container is not running; start it with docker compose before detaching backfill source'
+    query_container_upgrade_status_json "$handoff_container_id" 'backfill source detach'
+    parse_upgrade_status_backfill "$queried_status_json"
+    [ "$backfill_present" = 1 ] && [ "$backfill_status" = completed ] && [ "$backfill_can_remove" = 1 ] ||
+      fail "Cannot detach backfill source mount yet: historical backfill status is '${backfill_status:-absent}' (canRemoveSourceMount=$backfill_can_remove); wait until status is completed with canRemoveSourceMount=true"
     probe_external_cpa_from_container "$handoff_container_id" ||
-      fail 'Handed-off Compose container cannot reach the configured external CPA endpoint or shared network'
+      fail 'Cannot verify CPA routing and reachability before detaching backfill source mount'
+  fi
+  perform_backfill_source_detach
+  ui_origin="$(resolve_ui_origin)"
+  say 'Detached completed historical backfill source mount; Compose service now runs with clean /data mount.'
+  say "Management console: ${ui_origin}${active_control_path}"
+  print_handoff_summary
+  exit 0
+}
+if [ "$detach_backfill_source" = 1 ]; then
+  detach_handed_off_backfill_source
+fi
+if [ "$handoff_compose" = 1 ]; then
+  [ "$target_topology" = single-bind-data ] && [ "$manifest_version" = 2 ] ||
+    fail 'Compose handoff is supported only for --target-data-dir (single-bind-data) operations; use bin/cpamp-docker-storage.sh migrate for volume deployments'
+  case "$phase" in
+    deployed|handoff-prepared|handoff-stopped|handoff-detaching|handed-off) ;;
+    *) fail "Upgrade must reach deployed phase before Compose handoff (current phase: $phase)" ;;
+  esac
+  docker compose version >/dev/null 2>&1 || fail 'Docker Compose v2 CLI (docker compose) is required for Compose handoff'
+  [ "$(docker image inspect --format '{{.Id}}' "$image_id")" = "$image_id" ] || fail 'Pinned target image is not locally available; restore that exact image'
+  check_source_identity
+  verify_original_stopped_posture active_upgrade
+  verify_original_restart_policies neutralized
+  validate_target_data_dir_ready "$target_data_dir" 0
+  validate_handoff_files_and_project
+
+  if [ "$phase" = handoff-detaching ]; then
+    cleanup_leftover_retired_target
+    perform_backfill_source_detach
+    ui_origin="$(resolve_ui_origin)"
+    say 'Compose handoff is complete and completed backfill source mount has been detached.'
+    say "Management console: ${ui_origin}${active_control_path}"
+    print_handoff_summary
+    exit 0
+  fi
+
+  if [ "$phase" = handed-off ]; then
+    cleanup_leftover_retired_target
+    if [ "${handoff_backfill_active:-0}" = 1 ]; then
+      verify_compose_container_identity "$handoff_container_id"
+      if [ "$(inspect "$handoff_container_id" '{{.State.Running}}')" != true ]; then
+        fail 'Handed-off Compose container is not running; start it with docker compose'
+      fi
+      query_container_upgrade_status_json "$handoff_container_id" 'Compose handoff'
+      parse_upgrade_status_backfill "$queried_status_json"
+      [ "$backfill_present" = 1 ] ||
+        fail 'Deferred upgrade status is missing historicalBackfill metadata; inspect upgrade status before Compose handoff'
+      if [ "$backfill_status" = failed ]; then
+        fail 'Deferred historical backfill entered terminal failed state; inspect cpamp upgrade status and container logs'
+      fi
+      if [ "$backfill_can_remove" = 1 ]; then
+        probe_external_cpa_from_container "$handoff_container_id" ||
+          fail 'Cannot verify CPA routing and reachability before detaching backfill source mount'
+        perform_backfill_source_detach
+        ui_origin="$(resolve_ui_origin)"
+        say 'Compose handoff is complete and completed backfill source mount has been detached.'
+        say "Management console: ${ui_origin}${active_control_path}"
+        print_handoff_summary
+        exit 0
+      fi
+      wait_for_target_readiness "$handoff_container_id"
+      [ "$ready" = 1 ] && [ "$ready_surface" = activated ] ||
+        fail 'Handed-off Compose container is not ready'
+      probe_external_cpa_from_container "$handoff_container_id" ||
+        fail 'Handed-off Compose container cannot reach the configured external CPA endpoint or shared network'
+      say 'Compose handoff is already complete (deferred historical backfill active).'
+      say "Historical backfill status: ${backfill_status:-unknown}"
+      print_handoff_summary
+      printf 'Once backfill completes, detach the legacy source mount: bash %q --state-dir %q --detach-backfill-source\n' "$0" "$state_dir"
+      exit 0
+    fi
+    verify_handed_off_compose_live
     say 'Compose handoff is already complete.'
-    say "Compose file: $handoff_compose_file"
-    say "Compose project: $handoff_project"
-    say "Compose env file: $handoff_env_file"
-    say "Compose container ID: $handoff_container_id"
-    say "Target data directory: $target_data_dir"
-    say "Storage ID: $target_storage_id"
-    say "Backup volume: $backup_volume"
+    print_handoff_summary
     exit 0
   fi
 
@@ -3519,15 +4779,40 @@ if [ "$handoff_compose" = 1 ]; then
     target_identity
     [ "$(inspect "$target_id" '{{.State.Running}}')" = true ] ||
       fail 'Upgrade target container is not running; resume normal upgrade first before Compose handoff'
-    handoff_status_json="$(docker exec "$target_id" /usr/local/bin/cpamp upgrade status --json --db-path /data/usage.sqlite 2>/dev/null || true)"
-    [[ "$handoff_status_json" =~ \"recorded\"[[:space:]]*:[[:space:]]*true ]] &&
-      [[ "$handoff_status_json" =~ \"stage\"[[:space:]]*:[[:space:]]*\"complete\" ]] &&
-      [[ "$handoff_status_json" =~ \"routingCommitted\"[[:space:]]*:[[:space:]]*true ]] ||
+    query_container_upgrade_status_json "$target_id" 'Compose handoff'
+    handoff_status_json="$queried_status_json"
+    handoff_status_err="$queried_status_err"
+    parse_upgrade_status_backfill "$handoff_status_json"
+    if [ "$status_recorded" != 1 ] || [ "$status_op_present" != 1 ] || [ "$status_op_stage" != complete ] || [ "$status_routing_committed" != 1 ]; then
+      if [ -n "$handoff_status_err" ]; then
+        fail "Upgrade has not completed reconciliation and activation yet; finish in the Upgrade UI before Compose handoff ($handoff_status_err)"
+      fi
       fail 'Upgrade has not completed reconciliation and activation yet; finish in the Upgrade UI before Compose handoff'
+    fi
+    next_handoff_backfill_active='0'
+    if [ "$history_mode" = deferred ]; then
+      [ "$backfill_present" = 1 ] ||
+        fail 'Deferred upgrade status is missing historicalBackfill metadata; inspect upgrade status before Compose handoff'
+      if [ "$backfill_status" = failed ]; then
+        fail 'Deferred historical backfill is in failed state; inspect upgrade status and logs before Compose handoff'
+      elif [ "$backfill_can_remove" = 1 ]; then
+        next_handoff_backfill_active='0'
+      else
+        next_handoff_backfill_active='1'
+      fi
+    else
+      if [ "$backfill_present" = 1 ] && { [ "$backfill_status" != completed ] || [ "$backfill_can_remove" != 1 ]; }; then
+        fail "Full-mode upgrade unexpectedly has incomplete deferred historical backfill (status: ${backfill_status:-unknown})"
+      fi
+    fi
     run_storage_check_probe "$target_data_dir" expect-storage-id "$target_storage_id"
     probe_external_cpa_from_container "$target_id" || fail 'Cannot verify CPA routing and reachability before Compose handoff'
+    if [ "$next_handoff_backfill_active" = 1 ]; then
+      say "Deferred historical backfill status is '${backfill_status}'; Compose handoff will keep $source_type:$source_source mounted read-only at /upgrade/source."
+    fi
     confirm 'Type HANDOFF to stop the temporary upgrade container and hand off to Docker Compose:' HANDOFF
     handoff_confirmed=1
+    handoff_backfill_active="$next_handoff_backfill_active"
     write_handoff_env_and_override "$has_handoff_keys"
     build_handoff_compose_cmd
     validate_handoff_compose_project_and_config
@@ -3610,21 +4895,21 @@ if [ "$handoff_compose" = 1 ]; then
     ui_origin="$(resolve_ui_origin)"
     say 'Compose handoff complete: v2 service is now managed by Docker Compose.'
     say "Management console: ${ui_origin}${active_control_path}"
-    say "Compose file: $handoff_compose_file"
-    say "Compose project: $handoff_project"
-    say "Compose env file: $handoff_env_file"
-    say "Compose container ID: $handoff_container_id"
-    say "Target data directory: $target_data_dir"
-    say "Storage ID: $target_storage_id"
-    say "Backup volume (preserved): $backup_volume"
+    print_handoff_summary
+    if [ "${handoff_backfill_active:-0}" = 1 ]; then
+      say 'Deferred historical backfill is active; legacy source remains mounted read-only at /upgrade/source.'
+      printf 'Once backfill completes, detach the legacy source mount: bash %q --state-dir %q --detach-backfill-source\n' "$0" "$state_dir"
+    fi
     exit 0
   fi
 fi
 case "$phase" in
   handoff-prepared|handoff-stopped)
-    fail 'Compose handoff is already in progress; re-run with --handoff-compose and the same --state-dir (or --rollback)' ;;
+    fail 'Compose handoff is already in progress; use --status with the same --state-dir for read-only inspection, --handoff-compose to complete handoff, or --rollback for recovery' ;;
+  handoff-detaching)
+    fail 'Backfill source detach is already in progress; use --status with the same --state-dir for read-only inspection, --detach-backfill-source or --handoff-compose to complete detach, or --rollback for recovery' ;;
   handed-off)
-    fail 'Upgrade has already handed off to Docker Compose; manage via docker compose, pass --handoff-compose to inspect, or --rollback for recovery' ;;
+    fail 'Upgrade has already handed off to Docker Compose; use --status with the same --state-dir for read-only inspection, or --rollback for recovery' ;;
 esac
 if [ "$resume" = 0 ]; then
   confirm 'Type UPGRADE to stop the identified Manager and prepare the new deployment:' UPGRADE
@@ -3643,6 +4928,7 @@ if [ "$resume" = 0 ]; then
     extra_network="$resolved_extra_network"
   fi
   [ "$(docker image inspect --format '{{.Id}}' "$image_id")" = "$image_id" ] || fail 'Pinned target image is not locally available; restore that exact image'
+  verify_managed_image_has_cpa "$image_id"
   check_source_identity
   verify_original_stopped_posture recorded_only
   verify_original_restart_policies exact_recorded
@@ -3704,6 +4990,10 @@ else
   [ "$mode" != managed ] || [ "$cpa_stop_import_authorized" = 1 ] || fail 'Managed mode requires explicit CPA stop/import authorization'
   check_source_identity
   if [ "$phase" = prepared ]; then
+    if [ "$resume" = 1 ]; then
+      verify_managed_image_has_cpa "$image_id"
+    fi
+    estimate_volume_source_size_prestop "$image_id"
     if [ "$target_topology" = single-bind-data ]; then
       if [ "$resume" = 1 ]; then
         saved_daemon_data_src="$target_data_daemon_source"
@@ -3766,19 +5056,27 @@ else
       run_storage_check_probe "$target_data_dir" expect-storage-id "$target_storage_id"
     fi
     ensure_volume "$backup_volume"
-    common=(--rm --network none --user 0:0 --mount "$(mount_arg "$source_type" "$source_source" /upgrade/source ,readonly)" --mount "type=bind,src=$target_data_dir,dst=/data" --mount "type=volume,src=$backup_volume,dst=/upgrade/backup" ${scratch_mount[@]+"${scratch_mount[@]}"} --env USAGE_DB_PATH=/data/usage.sqlite --env CPAMP_DATA_KEY_PATH=/data/data.key --entrypoint /usr/local/bin/cpamp "$image_id")
+    common=(--rm --no-healthcheck --network none --user 0:0 --mount "$(mount_arg "$source_type" "$source_source" /upgrade/source ,readonly)" --mount "type=bind,src=$target_data_dir,dst=/data" --mount "type=volume,src=$backup_volume,dst=/upgrade/backup" ${scratch_mount[@]+"${scratch_mount[@]}"} --env USAGE_DB_PATH=/data/usage.sqlite --env CPAMP_DATA_KEY_PATH=/data/data.key --entrypoint /usr/local/bin/cpamp "$image_id")
   else
     ensure_volume "$target_volume"; ensure_volume "$backup_volume"; ensure_volume "$runtime_volume"
-    common=(--rm --network none --user 0:0 --mount "$(mount_arg "$source_type" "$source_source" /upgrade/source ,readonly)" --mount "type=volume,src=$target_volume,dst=/data" --mount "type=volume,src=$backup_volume,dst=/upgrade/backup" ${scratch_mount[@]+"${scratch_mount[@]}"} --env USAGE_DB_PATH=/data/usage.sqlite --env CPAMP_DATA_KEY_PATH=/data/data.key --entrypoint /usr/local/bin/cpamp "$image_id")
+    common=(--rm --no-healthcheck --network none --user 0:0 --mount "$(mount_arg "$source_type" "$source_source" /upgrade/source ,readonly)" --mount "type=volume,src=$target_volume,dst=/data" --mount "type=volume,src=$backup_volume,dst=/upgrade/backup" ${scratch_mount[@]+"${scratch_mount[@]}"} --env USAGE_DB_PATH=/data/usage.sqlite --env CPAMP_DATA_KEY_PATH=/data/data.key --entrypoint /usr/local/bin/cpamp "$image_id")
   fi
   version_args=(); [ -z "$source_version" ] || version_args=(--source-version "$source_version")
+  history_args=()
+  if [ "$history_mode" = deferred ]; then
+    history_args=(--history-mode deferred)
+    [ -z "$hot_window" ] || history_args+=(--hot-window "$hot_window")
+  fi
   # No acknowledgement flags: any decision belongs to the authenticated UI.
   if [ "$phase" = stopped ]; then
-    docker run "${common[@]}" upgrade preflight --legacy /upgrade/source --target-dir /data --bundle /upgrade/backup/bundle ${scratch_args[@]+"${scratch_args[@]}"} ${version_args[@]+"${version_args[@]}"}
+    say '[Upgrade] Original Manager stopped. Running offline preflight...'
+    docker run "${common[@]}" upgrade preflight --legacy /upgrade/source --target-dir /data --bundle /upgrade/backup/bundle ${scratch_args[@]+"${scratch_args[@]}"} ${version_args[@]+"${version_args[@]}"} ${history_args[@]+"${history_args[@]}"}
     phase=preflighted; write_state
   fi
-  docker run "${common[@]}" upgrade run --legacy /upgrade/source --target /data --bundle /upgrade/backup/bundle ${scratch_args[@]+"${scratch_args[@]}"} ${version_args[@]+"${version_args[@]}"}
+  say '[Upgrade] Preflight ready. Running offline copy-in and backup verification (live progress streams to stderr)...'
+  docker run "${common[@]}" upgrade run --legacy /upgrade/source --target /data --bundle /upgrade/backup/bundle ${scratch_args[@]+"${scratch_args[@]}"} ${version_args[@]+"${version_args[@]}"} ${history_args[@]+"${history_args[@]}"}
   if [ "$phase" = preflighted ]; then phase=copied-in; write_state; fi
+  say '[Upgrade] Copy-in finished. Running offline reconciliation...'
   reconcile_code=0
   reconcile_json="$(docker run "${common[@]}" upgrade reconcile --legacy /upgrade/source --target /data --bundle /upgrade/backup/bundle ${scratch_args[@]+"${scratch_args[@]}"} ${version_args[@]+"${version_args[@]}"} --json)" || reconcile_code=$?
   reconcile_error_code=''
@@ -3835,6 +5133,9 @@ else
     "${publish_args[@]}" "${target_mount_args[@]}"
     --env CPAMP_UPGRADE_WORKER_SOCKET=/run/cpamp-upgrade/worker.sock --env CPAMP_UPGRADE_SOURCE_ROOT=/upgrade/source
     --add-host host.docker.internal:host-gateway)
+  if [ "$history_mode" = deferred ]; then
+    deployment+=(--env CPAMP_BACKFILL_READER_SOCKET=/run/cpamp-backfill/reader.sock)
+  fi
   if [ "$mode" = managed ]; then
     deployment+=(--env CPAMP_UPGRADE_CPA_ROOT=/upgrade/cpa)
     if [ -n "$cpa_auth_source" ]; then deployment+=(--env CPAMP_UPGRADE_CPA_AUTH_ROOT=/upgrade/auths); fi
@@ -3886,6 +5187,11 @@ else
   say "Target volume: $target_volume"
   say "Backup volume: $backup_volume"
   say "Runtime volume: $runtime_volume"
+fi
+print_storage_layout managed
+printf 'Read-only upgrade inspection: bash %q --status --state-dir %q\n' "$0" "$state_dir"
+if [ "$history_mode" = deferred ]; then
+  say "Deferred historical backfill: background backfill starts after UI activation; keep legacy source mount until completed."
 fi
 printf 'Resume: bash %q --state-dir %q\n' "$0" "$state_dir"
 printf 'Explicit rollback (v2-only writes are not merged): bash %q --state-dir %q --rollback\n' "$0" "$state_dir"

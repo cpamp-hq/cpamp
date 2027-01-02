@@ -141,7 +141,9 @@ export const refreshQuotaWithConfig = async <TState, TData>({
           message,
           errorStatus,
           file,
-          previousState
+          previousState,
+          undefined,
+          error
         );
         return {
           ...previous,

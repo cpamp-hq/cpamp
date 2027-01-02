@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { PageControlBar } from '@/components/common/PageControlBar';
@@ -9,6 +9,7 @@ import { Modal } from '../components/ui/Modal';
 import { SegmentedTabs, type SegmentedTabItem } from '../components/ui/SegmentedTabs';
 import { IconRefreshCw } from '../components/ui/icons';
 import { Select } from '../components/ui/Select';
+import { ConfigSectionSkeleton, Skeleton } from '../components/ui/Skeleton';
 import { ToggleSwitch } from '../components/ui/ToggleSwitch';
 import { AccountProcessingPolicySection } from '../features/config/components/AccountProcessingPolicySection';
 import { usePanelFeatureAvailability } from '../hooks/usePanelFeatureAvailability';
@@ -22,6 +23,14 @@ import {
   type ManagerRetentionConfig,
   type UsageMaintenanceStatus,
 } from '../services/api/usageService';
+import {
+  buildSwrScopeKey,
+  captureSwrWriteToken,
+  invalidateSwr,
+  readSwrSnapshot,
+  trackSwrActivity,
+  writeSwrSnapshot,
+} from '../services/cache/swrCache';
 import { useAuthStore, useNotificationStore } from '../stores';
 import { copyToClipboard } from '../utils/clipboard';
 import { STORAGE_KEY_AUTH, STORAGE_KEY_QUOTA_CACHE } from '../utils/constants';
@@ -33,7 +42,32 @@ import type { PublicApiClient } from './publicApi';
 
 type SystemConfigTab = 'monitoring' | 'storage';
 
+const MANAGER_CONFIG_SWR_QUERY_KEY = ['system-manager-config'] as const;
+const MAINTENANCE_STATUS_SWR_QUERY_KEY = ['system-maintenance-status'] as const;
 
+function parseManagerConfigFields(res: ManagerConfigResponse) {
+  const col = res.config.collector;
+  const ret = res.config.retention;
+  return {
+    configSource: res.source ?? ('' as const),
+    cpaBaseUrl: res.config.cpaConnection?.cpaBaseUrl || '',
+    cpaKeyConfigured: Boolean(res.config.cpaConnection?.managementKeyConfigured),
+    hasCollector: Boolean(col),
+    collectorMode: col?.collectorMode || 'auto',
+    pollIntervalMs: String(col?.pollIntervalMs || 500),
+    batchSize: String(col?.batchSize || 100),
+    queryLimit: String(col?.queryLimit || 50000),
+    queue: col?.queue || 'usage',
+    popSide: col?.popSide || 'right',
+    tlsSkipVerify: Boolean(col?.tlsSkipVerify),
+    hasRetention: Boolean(ret),
+    retentionEnabled: Boolean(ret?.enabled),
+    retentionDays: String(ret && ret.retentionDays > 0 ? ret.retentionDays : 30),
+    retentionEnvLocked: Boolean(ret?.envLocked),
+    retentionEnabledEnvLocked: Boolean(ret?.enabledEnvLocked),
+    retentionDaysEnvLocked: Boolean(ret?.retentionDaysEnvLocked),
+  };
+}
 function isUsageServiceAuthError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
   const candidate = error as {
@@ -72,6 +106,7 @@ export function FreshSystemWorkspace({
   const { i18n, t } = useTranslation();
   const requestMonitoring = useRequestMonitoringSwitch();
   const { managerServiceBase } = usePanelFeatureAvailability();
+  const apiBase = useAuthStore((state) => state.apiBase);
   const authManagementKey = useAuthStore((state) => state.managementKey);
   const authLogout = useAuthStore((state) => state.logout);
   const { showConfirmation, showNotification } = useNotificationStore();
@@ -86,8 +121,30 @@ export function FreshSystemWorkspace({
   const [usageBlocker, setUsageBlocker] = useState<ExternalBlocker | null>(null);
   const [copiedPath, setCopiedPath] = useState(false);
 
+  const effectiveKey = authManagementKey || credential || '';
+  const managerEditable = Boolean(managerServiceBase && effectiveKey);
+  const managerSwrScopeKey = useMemo(
+    () => buildSwrScopeKey([apiBase, managerServiceBase, effectiveKey]),
+    [apiBase, effectiveKey, managerServiceBase]
+  );
+  const initialConfigSnapshot = managerEditable
+    ? readSwrSnapshot<ManagerConfigResponse>(managerSwrScopeKey, MANAGER_CONFIG_SWR_QUERY_KEY)
+    : null;
+  const initialMaintenanceSnapshot = managerEditable
+    ? readSwrSnapshot<UsageMaintenanceStatus>(
+        managerSwrScopeKey,
+        MAINTENANCE_STATUS_SWR_QUERY_KEY
+      )
+    : null;
+  const initialConfigFields = initialConfigSnapshot
+    ? parseManagerConfigFields(initialConfigSnapshot.data)
+    : null;
+
   // Manager config (connection + collector + retention)
-  const [configLoaded, setConfigLoaded] = useState(false);
+  const [configLoaded, setConfigLoaded] = useState(() => Boolean(initialConfigSnapshot));
+  const [configLoading, setConfigLoading] = useState(
+    () => managerEditable && !initialConfigSnapshot
+  );
   const [savedBaseline, setSavedBaseline] = useState<{
     collectorMode: string;
     pollIntervalMs: string;
@@ -98,28 +155,62 @@ export function FreshSystemWorkspace({
     tlsSkipVerify: boolean;
     retentionEnabled: boolean;
     retentionDays: string;
-  } | null>(null);
-  const [configSource, setConfigSource] = useState<'env' | 'db' | ''>('');
-  const [cpaBaseUrl, setCpaBaseUrl] = useState('');
-  const [cpaKeyConfigured, setCpaKeyConfigured] = useState(false);
-  const [collectorMode, setCollectorMode] = useState('auto');
-  const [pollIntervalMs, setPollIntervalMs] = useState('500');
-  const [batchSize, setBatchSize] = useState('100');
-  const [queryLimit, setQueryLimit] = useState('50000');
-  const [queue, setQueue] = useState('usage');
-  const [popSide, setPopSide] = useState('right');
-  const [tlsSkipVerify, setTlsSkipVerify] = useState(false);
+  } | null>(() =>
+    initialConfigFields
+      ? {
+          collectorMode: initialConfigFields.collectorMode,
+          pollIntervalMs: initialConfigFields.pollIntervalMs,
+          batchSize: initialConfigFields.batchSize,
+          queryLimit: initialConfigFields.queryLimit,
+          queue: initialConfigFields.queue,
+          popSide: initialConfigFields.popSide,
+          tlsSkipVerify: initialConfigFields.tlsSkipVerify,
+          retentionEnabled: initialConfigFields.retentionEnabled,
+          retentionDays: initialConfigFields.retentionDays,
+        }
+      : null
+  );
+  const [configSource, setConfigSource] = useState<'env' | 'db' | ''>(
+    () => initialConfigFields?.configSource ?? ''
+  );
+  const [cpaBaseUrl, setCpaBaseUrl] = useState(() => initialConfigFields?.cpaBaseUrl ?? '');
+  const [cpaKeyConfigured, setCpaKeyConfigured] = useState(
+    () => initialConfigFields?.cpaKeyConfigured ?? false
+  );
+  const [collectorMode, setCollectorMode] = useState(
+    () => initialConfigFields?.collectorMode ?? 'auto'
+  );
+  const [pollIntervalMs, setPollIntervalMs] = useState(
+    () => initialConfigFields?.pollIntervalMs ?? '500'
+  );
+  const [batchSize, setBatchSize] = useState(() => initialConfigFields?.batchSize ?? '100');
+  const [queryLimit, setQueryLimit] = useState(() => initialConfigFields?.queryLimit ?? '50000');
+  const [queue, setQueue] = useState(() => initialConfigFields?.queue ?? 'usage');
+  const [popSide, setPopSide] = useState(() => initialConfigFields?.popSide ?? 'right');
+  const [tlsSkipVerify, setTlsSkipVerify] = useState(
+    () => initialConfigFields?.tlsSkipVerify ?? false
+  );
   const [collectorSaving, setCollectorSaving] = useState(false);
   const [collectorMessage, setCollectorMessage] = useState<{
     tone: 'ok' | 'warn';
     text: string;
   } | null>(null);
 
-  const [retentionEnabled, setRetentionEnabled] = useState(false);
-  const [retentionDays, setRetentionDays] = useState('30');
-  const [retentionEnvLocked, setRetentionEnvLocked] = useState(false);
-  const [retentionEnabledEnvLocked, setRetentionEnabledEnvLocked] = useState(false);
-  const [retentionDaysEnvLocked, setRetentionDaysEnvLocked] = useState(false);
+  const [retentionEnabled, setRetentionEnabled] = useState(
+    () => initialConfigFields?.retentionEnabled ?? false
+  );
+  const [retentionDays, setRetentionDays] = useState(
+    () => initialConfigFields?.retentionDays ?? '30'
+  );
+  const [retentionEnvLocked, setRetentionEnvLocked] = useState(
+    () => initialConfigFields?.retentionEnvLocked ?? false
+  );
+  const [retentionEnabledEnvLocked, setRetentionEnabledEnvLocked] = useState(
+    () => initialConfigFields?.retentionEnabledEnvLocked ?? false
+  );
+  const [retentionDaysEnvLocked, setRetentionDaysEnvLocked] = useState(
+    () => initialConfigFields?.retentionDaysEnvLocked ?? false
+  );
   const [retentionSaving, setRetentionSaving] = useState(false);
   const [retentionMessage, setRetentionMessage] = useState<{
     tone: 'ok' | 'warn';
@@ -127,12 +218,15 @@ export function FreshSystemWorkspace({
   } | null>(null);
 
   // Archive maintenance & runs
-  const [maintenanceStatus, setMaintenanceStatus] = useState<UsageMaintenanceStatus | null>(null);
+  const [maintenanceStatus, setMaintenanceStatus] = useState<UsageMaintenanceStatus | null>(
+    () => initialMaintenanceSnapshot?.data ?? null
+  );
+  const [maintenanceLoading, setMaintenanceLoading] = useState(
+    () => managerEditable && !initialMaintenanceSnapshot
+  );
   const [reloading, setReloading] = useState(false);
   const reloadingRef = useRef(false);
   const docsLanguage = i18n.resolvedLanguage?.startsWith('zh') ? '' : 'en/';
-  const effectiveKey = authManagementKey || credential || '';
-  const managerEditable = Boolean(managerServiceBase && effectiveKey);
   const showExternalUsage =
     strategy === 'connect_external' && Boolean(client && credential && onUnauthorized);
   const showQueueAndTlsFields =
@@ -156,60 +250,141 @@ export function FreshSystemWorkspace({
 
   const applyManagerResponse = useCallback(
     (res: ManagerConfigResponse, scope: 'all' | 'collector' | 'retention' = 'all') => {
+      const parsed = parseManagerConfigFields(res);
       setConfigLoaded(true);
-      setConfigSource(res.source ?? '');
-      setCpaBaseUrl(res.config.cpaConnection?.cpaBaseUrl || '');
-      setCpaKeyConfigured(Boolean(res.config.cpaConnection?.managementKeyConfigured));
-      const col = res.config.collector;
-      const nextCollectorMode = col?.collectorMode || 'auto';
-      const nextPollIntervalMs = String(col?.pollIntervalMs || 500);
-      const nextBatchSize = String(col?.batchSize || 100);
-      const nextQueryLimit = String(col?.queryLimit || 50000);
-      const nextQueue = col?.queue || 'usage';
-      const nextPopSide = col?.popSide || 'right';
-      const nextTlsSkipVerify = Boolean(col?.tlsSkipVerify);
-      const updateCollector = (scope === 'all' || scope === 'collector') && Boolean(col);
+      setConfigSource(parsed.configSource);
+      setCpaBaseUrl(parsed.cpaBaseUrl);
+      setCpaKeyConfigured(parsed.cpaKeyConfigured);
+      const updateCollector = (scope === 'all' || scope === 'collector') && parsed.hasCollector;
       if (updateCollector) {
-        setCollectorMode(nextCollectorMode);
-        setPollIntervalMs(nextPollIntervalMs);
-        setBatchSize(nextBatchSize);
-        setQueryLimit(nextQueryLimit);
-        setQueue(nextQueue);
-        setPopSide(nextPopSide);
-        setTlsSkipVerify(nextTlsSkipVerify);
+        setCollectorMode(parsed.collectorMode);
+        setPollIntervalMs(parsed.pollIntervalMs);
+        setBatchSize(parsed.batchSize);
+        setQueryLimit(parsed.queryLimit);
+        setQueue(parsed.queue);
+        setPopSide(parsed.popSide);
+        setTlsSkipVerify(parsed.tlsSkipVerify);
       }
-      const ret = res.config.retention;
-      const nextRetentionEnabled = Boolean(ret?.enabled);
-      const nextRetentionDays = String(ret && ret.retentionDays > 0 ? ret.retentionDays : 30);
-      const updateRetention = (scope === 'all' || scope === 'retention') && Boolean(ret);
-      if (updateRetention && ret) {
-        setRetentionEnabled(nextRetentionEnabled);
-        setRetentionDays(nextRetentionDays);
-        setRetentionEnvLocked(Boolean(ret.envLocked));
-        setRetentionEnabledEnvLocked(Boolean(ret.enabledEnvLocked));
-        setRetentionDaysEnvLocked(Boolean(ret.retentionDaysEnvLocked));
+      const updateRetention = (scope === 'all' || scope === 'retention') && parsed.hasRetention;
+      if (updateRetention) {
+        setRetentionEnabled(parsed.retentionEnabled);
+        setRetentionDays(parsed.retentionDays);
+        setRetentionEnvLocked(parsed.retentionEnvLocked);
+        setRetentionEnabledEnvLocked(parsed.retentionEnabledEnvLocked);
+        setRetentionDaysEnvLocked(parsed.retentionDaysEnvLocked);
       }
       setSavedBaseline((prev) => ({
-        collectorMode: updateCollector ? nextCollectorMode : (prev?.collectorMode ?? nextCollectorMode),
-        pollIntervalMs: updateCollector ? nextPollIntervalMs : (prev?.pollIntervalMs ?? nextPollIntervalMs),
-        batchSize: updateCollector ? nextBatchSize : (prev?.batchSize ?? nextBatchSize),
-        queryLimit: updateCollector ? nextQueryLimit : (prev?.queryLimit ?? nextQueryLimit),
-        queue: updateCollector ? nextQueue : (prev?.queue ?? nextQueue),
-        popSide: updateCollector ? nextPopSide : (prev?.popSide ?? nextPopSide),
-        tlsSkipVerify: updateCollector ? nextTlsSkipVerify : (prev?.tlsSkipVerify ?? nextTlsSkipVerify),
+        collectorMode: updateCollector
+          ? parsed.collectorMode
+          : (prev?.collectorMode ?? parsed.collectorMode),
+        pollIntervalMs: updateCollector
+          ? parsed.pollIntervalMs
+          : (prev?.pollIntervalMs ?? parsed.pollIntervalMs),
+        batchSize: updateCollector ? parsed.batchSize : (prev?.batchSize ?? parsed.batchSize),
+        queryLimit: updateCollector ? parsed.queryLimit : (prev?.queryLimit ?? parsed.queryLimit),
+        queue: updateCollector ? parsed.queue : (prev?.queue ?? parsed.queue),
+        popSide: updateCollector ? parsed.popSide : (prev?.popSide ?? parsed.popSide),
+        tlsSkipVerify: updateCollector
+          ? parsed.tlsSkipVerify
+          : (prev?.tlsSkipVerify ?? parsed.tlsSkipVerify),
         retentionEnabled: updateRetention
-          ? nextRetentionEnabled
-          : (prev?.retentionEnabled ?? nextRetentionEnabled),
-        retentionDays: updateRetention ? nextRetentionDays : (prev?.retentionDays ?? nextRetentionDays),
+          ? parsed.retentionEnabled
+          : (prev?.retentionEnabled ?? parsed.retentionEnabled),
+        retentionDays: updateRetention
+          ? parsed.retentionDays
+          : (prev?.retentionDays ?? parsed.retentionDays),
       }));
     },
     []
   );
   const mountedRef = useRef(true);
   const managerConfigSeqRef = useRef(0);
+  const maintenanceSeqRef = useRef(0);
+  const configLoadedRef = useRef(configLoaded);
+  configLoadedRef.current = configLoaded;
+  const maintenanceStatusRef = useRef(maintenanceStatus);
+  maintenanceStatusRef.current = maintenanceStatus;
   const copyTimerRef = useRef<number | null>(null);
   const onDirtyChangeRef = useRef(onDirtyChange);
   onDirtyChangeRef.current = onDirtyChange;
+  const managerSwrScopeKeyRef = useRef(managerSwrScopeKey);
+  const scopeIdentity = `${managerEditable ? '1' : '0'}:${managerSwrScopeKey}`;
+  const prevScopeIdentityRef = useRef(scopeIdentity);
+
+  useLayoutEffect(() => {
+    if (prevScopeIdentityRef.current === scopeIdentity) {
+      return;
+    }
+    prevScopeIdentityRef.current = scopeIdentity;
+    managerSwrScopeKeyRef.current = managerSwrScopeKey;
+    managerConfigSeqRef.current += 1;
+    maintenanceSeqRef.current += 1;
+    setCollectorSaving(false);
+    setRetentionSaving(false);
+    setCollectorMessage(null);
+    setRetentionMessage(null);
+    if (!managerEditable) {
+      setConfigLoaded(false);
+      setConfigLoading(false);
+      setSavedBaseline(null);
+      setConfigSource('');
+      setCpaBaseUrl('');
+      setCpaKeyConfigured(false);
+      setCollectorMode('auto');
+      setPollIntervalMs('500');
+      setBatchSize('100');
+      setQueryLimit('50000');
+      setQueue('usage');
+      setPopSide('right');
+      setTlsSkipVerify(false);
+      setRetentionEnabled(false);
+      setRetentionDays('30');
+      setRetentionEnvLocked(false);
+      setRetentionEnabledEnvLocked(false);
+      setRetentionDaysEnvLocked(false);
+      setMaintenanceStatus(null);
+      setMaintenanceLoading(false);
+      return;
+    }
+    const nextConfig = readSwrSnapshot<ManagerConfigResponse>(
+      managerSwrScopeKey,
+      MANAGER_CONFIG_SWR_QUERY_KEY
+    );
+    if (nextConfig) {
+      applyManagerResponse(nextConfig.data, 'all');
+      setConfigLoading(false);
+    } else {
+      setConfigLoaded(false);
+      setConfigLoading(true);
+      setSavedBaseline(null);
+      setConfigSource('');
+      setCpaBaseUrl('');
+      setCpaKeyConfigured(false);
+      setCollectorMode('auto');
+      setPollIntervalMs('500');
+      setBatchSize('100');
+      setQueryLimit('50000');
+      setQueue('usage');
+      setPopSide('right');
+      setTlsSkipVerify(false);
+      setRetentionEnabled(false);
+      setRetentionDays('30');
+      setRetentionEnvLocked(false);
+      setRetentionEnabledEnvLocked(false);
+      setRetentionDaysEnvLocked(false);
+    }
+    const nextMaintenance = readSwrSnapshot<UsageMaintenanceStatus>(
+      managerSwrScopeKey,
+      MAINTENANCE_STATUS_SWR_QUERY_KEY
+    );
+    if (nextMaintenance) {
+      setMaintenanceStatus(nextMaintenance.data);
+      setMaintenanceLoading(false);
+    } else {
+      setMaintenanceStatus(null);
+      setMaintenanceLoading(true);
+    }
+  }, [applyManagerResponse, managerEditable, managerSwrScopeKey, scopeIdentity]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -252,39 +427,99 @@ export function FreshSystemWorkspace({
   const loadManagerConfig = useCallback(async () => {
     if (!managerServiceBase || !effectiveKey) return;
     const seq = ++managerConfigSeqRef.current;
+    const requestScopeKey = managerSwrScopeKey;
+    const cached = readSwrSnapshot<ManagerConfigResponse>(
+      requestScopeKey,
+      MANAGER_CONFIG_SWR_QUERY_KEY
+    );
+    if (!cached && !configLoadedRef.current) {
+      setConfigLoading(true);
+    }
+    const swrWriteToken = captureSwrWriteToken(requestScopeKey, MANAGER_CONFIG_SWR_QUERY_KEY);
     try {
-      const res = await usageServiceApi.getManagerConfig(managerServiceBase, effectiveKey);
-      if (mountedRef.current && managerConfigSeqRef.current === seq) {
+      const res = await trackSwrActivity(
+        usageServiceApi.getManagerConfig(managerServiceBase, effectiveKey)
+      );
+      if (
+        mountedRef.current &&
+        managerConfigSeqRef.current === seq &&
+        managerSwrScopeKeyRef.current === requestScopeKey
+      ) {
+        writeSwrSnapshot(requestScopeKey, MANAGER_CONFIG_SWR_QUERY_KEY, res, swrWriteToken);
         applyManagerResponse(res, 'all');
+        setConfigLoading(false);
       }
     } catch (error) {
-      if (mountedRef.current && managerConfigSeqRef.current === seq) {
-        handleUsageAuthError(error);
+      if (
+        mountedRef.current &&
+        managerConfigSeqRef.current === seq &&
+        managerSwrScopeKeyRef.current === requestScopeKey
+      ) {
+        setConfigLoading(false);
+        if (handleUsageAuthError(error)) {
+          invalidateSwr('system-manager-config', requestScopeKey);
+        }
       }
     }
-  }, [applyManagerResponse, effectiveKey, handleUsageAuthError, managerServiceBase]);
+  }, [
+    applyManagerResponse,
+    effectiveKey,
+    handleUsageAuthError,
+    managerServiceBase,
+    managerSwrScopeKey,
+  ]);
 
   const refreshArchiveData = useCallback(async () => {
     if (!managerServiceBase || !effectiveKey) return;
+    const seq = ++maintenanceSeqRef.current;
+    const requestScopeKey = managerSwrScopeKey;
+    const cached = readSwrSnapshot<UsageMaintenanceStatus>(
+      requestScopeKey,
+      MAINTENANCE_STATUS_SWR_QUERY_KEY
+    );
+    if (!cached && !maintenanceStatusRef.current) {
+      setMaintenanceLoading(true);
+    }
+    const swrWriteToken = captureSwrWriteToken(requestScopeKey, MAINTENANCE_STATUS_SWR_QUERY_KEY);
     try {
-      const maint = await usageServiceApi.getMaintenanceStatus(managerServiceBase, effectiveKey);
-      if (!mountedRef.current) return;
+      const maint = await trackSwrActivity(
+        usageServiceApi.getMaintenanceStatus(managerServiceBase, effectiveKey)
+      );
+      if (
+        !mountedRef.current ||
+        maintenanceSeqRef.current !== seq ||
+        managerSwrScopeKeyRef.current !== requestScopeKey
+      ) {
+        return;
+      }
+      writeSwrSnapshot(requestScopeKey, MAINTENANCE_STATUS_SWR_QUERY_KEY, maint, swrWriteToken);
       setMaintenanceStatus(maint);
+      setMaintenanceLoading(false);
     } catch (error) {
-      if (!mountedRef.current) return;
-      if (handleUsageAuthError(error)) return;
+      if (
+        !mountedRef.current ||
+        maintenanceSeqRef.current !== seq ||
+        managerSwrScopeKeyRef.current !== requestScopeKey
+      ) {
+        return;
+      }
+      setMaintenanceLoading(false);
+      if (handleUsageAuthError(error)) {
+        invalidateSwr('system-maintenance-status', requestScopeKey);
+        return;
+      }
       // Optional panel refresh; leave silent if endpoint unavailable on older builds
     }
-  }, [effectiveKey, handleUsageAuthError, managerServiceBase]);
+  }, [effectiveKey, handleUsageAuthError, managerServiceBase, managerSwrScopeKey]);
 
   useEffect(() => {
     void loadManagerConfig();
     void refreshArchiveData();
     return () => {
       managerConfigSeqRef.current += 1;
+      maintenanceSeqRef.current += 1;
     };
   }, [loadManagerConfig, refreshArchiveData]);
-
   const isBusy = reloading || collectorSaving || retentionSaving || requestMonitoring.saving;
 
   const handleReload = useCallback(async () => {
@@ -306,6 +541,8 @@ export function FreshSystemWorkspace({
     setReloading(true);
     setCollectorMessage(null);
     setRetentionMessage(null);
+    invalidateSwr('system-manager-config', managerSwrScopeKey);
+    invalidateSwr('system-maintenance-status', managerSwrScopeKey);
     try {
       await Promise.all([loadManagerConfig(), refreshArchiveData()]);
     } finally {
@@ -319,6 +556,7 @@ export function FreshSystemWorkspace({
     effectiveKey,
     loadManagerConfig,
     managerServiceBase,
+    managerSwrScopeKey,
     refreshArchiveData,
     requestMonitoring.saving,
     retentionSaving,
@@ -401,6 +639,7 @@ export function FreshSystemWorkspace({
       setCollectorMessage({ tone: 'warn', text: c('collectorQueueRequired') });
       return;
     }
+    const requestScopeKey = managerSwrScopeKey;
     setCollectorSaving(true);
     setCollectorMessage(null);
     managerConfigSeqRef.current += 1;
@@ -424,12 +663,14 @@ export function FreshSystemWorkspace({
         },
         effectiveKey
       );
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || managerSwrScopeKeyRef.current !== requestScopeKey) return;
       managerConfigSeqRef.current += 1;
+      invalidateSwr('system-manager-config', requestScopeKey);
+      writeSwrSnapshot(requestScopeKey, MANAGER_CONFIG_SWR_QUERY_KEY, res);
       applyManagerResponse(res, 'collector');
       setCollectorMessage({ tone: 'ok', text: c('collectorSaved') });
     } catch (error) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || managerSwrScopeKeyRef.current !== requestScopeKey) return;
       if (handleUsageAuthError(error)) return;
       const code = getUsageServiceErrorCode(error);
       setCollectorMessage({
@@ -439,7 +680,9 @@ export function FreshSystemWorkspace({
           : c('collectorSaveFailed'),
       });
     } finally {
-      if (mountedRef.current) setCollectorSaving(false);
+      if (mountedRef.current && managerSwrScopeKeyRef.current === requestScopeKey) {
+        setCollectorSaving(false);
+      }
     }
   };
 
@@ -461,6 +704,7 @@ export function FreshSystemWorkspace({
       retentionPatch.retentionDays = days;
     }
     if (Object.keys(retentionPatch).length === 0) return;
+    const requestScopeKey = managerSwrScopeKey;
     setRetentionSaving(true);
     setRetentionMessage(null);
     managerConfigSeqRef.current += 1;
@@ -472,12 +716,14 @@ export function FreshSystemWorkspace({
         },
         effectiveKey
       );
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || managerSwrScopeKeyRef.current !== requestScopeKey) return;
       managerConfigSeqRef.current += 1;
+      invalidateSwr('system-manager-config', requestScopeKey);
+      writeSwrSnapshot(requestScopeKey, MANAGER_CONFIG_SWR_QUERY_KEY, res);
       applyManagerResponse(res, 'retention');
       setRetentionMessage({ tone: 'ok', text: c('retentionSaved') });
     } catch (error) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || managerSwrScopeKeyRef.current !== requestScopeKey) return;
       if (handleUsageAuthError(error)) return;
       const code = getUsageServiceErrorCode(error);
       setRetentionMessage({
@@ -487,7 +733,9 @@ export function FreshSystemWorkspace({
           : c('retentionSaveFailed'),
       });
     } finally {
-      if (mountedRef.current) setRetentionSaving(false);
+      if (mountedRef.current && managerSwrScopeKeyRef.current === requestScopeKey) {
+        setRetentionSaving(false);
+      }
     }
   };
 
@@ -600,6 +848,7 @@ export function FreshSystemWorkspace({
         <div className="stack">
           {usageBlocker && (
             <FreshExternalBlocker
+              floating
               state={usageBlocker}
               onRebind={showExternalUsage ? () => setRebindOpen(true) : undefined}
               onReload={() => setExternalUsageReloadToken((token) => token + 1)}
@@ -636,6 +885,7 @@ export function FreshSystemWorkspace({
                     ariaLabel={c('requestMonitoring')}
                     onChange={(next) => {
                       void requestMonitoring.setEnabled(next).then(() => {
+                        invalidateSwr('system-manager-config', managerSwrScopeKey);
                         if (showExternalUsage && mountedRef.current) {
                           setExternalUsageReloadToken((token) => token + 1);
                         }
@@ -802,6 +1052,15 @@ export function FreshSystemWorkspace({
                   </Button>
                 </SectionActionFooter>
 
+              </div>
+            ) : managerEditable && configLoading ? (
+              <div className="system-collector-subpanel" data-testid="system-collector-skeleton">
+                <ConfigSectionSkeleton
+                  sections={1}
+                  rowsPerSection={7}
+                  testId="system-collector-loading-skeleton"
+                  label={t('common.loading')}
+                />
               </div>
             ) : null}
           </section>
@@ -1036,6 +1295,20 @@ export function FreshSystemWorkspace({
                     <strong>{maintenanceStatus.raw_deleted_event_count.toLocaleString()}</strong>
                   </div>
                 </div>
+              ) : maintenanceLoading ? (
+                <div
+                  className="system-archive-stats"
+                  role="status"
+                  aria-label={t('common.loading')}
+                  data-testid="system-archive-stats-skeleton"
+                >
+                  {[0, 1, 2].map((index) => (
+                    <div key={index} className="system-stat-tile">
+                      <Skeleton width="60%" height={12} radius="xs" row={index} />
+                      <Skeleton width="45%" height={18} radius="xs" row={index} />
+                    </div>
+                  ))}
+                </div>
               ) : null}
 
               {maintenanceStatus && !maintenanceStatus.readiness.archive_delete_enabled ? (
@@ -1097,6 +1370,7 @@ export function FreshSystemWorkspace({
           onRebound={() => {
             setUsageBlocker(null);
             setExternalUsageReloadToken((token) => token + 1);
+            invalidateSwr('system-manager-config', managerSwrScopeKey);
             void loadManagerConfig();
           }}
           onUnauthorized={onUnauthorized}
@@ -1131,7 +1405,7 @@ export function FreshSystemWorkspace({
           <p>
             <a
               href={
-                'https://cpamp-docs.seakee.dev/next/' +
+                'https://cpamp-docs.seakee.dev/' +
                 docsLanguage +
                 'operations/reset-admin-key.html'
               }

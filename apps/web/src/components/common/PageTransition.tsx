@@ -2,6 +2,7 @@ import { ReactNode, useCallback, useLayoutEffect, useRef, useState } from 'react
 import { useLocation, type Location } from 'react-router-dom';
 import { animate } from 'motion/mini';
 import type { AnimationPlaybackControlsWithThen } from 'motion-dom';
+import { RouteActivityContext, useIsRouteActive } from '@/router/routeActivity';
 import {
   PAGE_TRANSITION_LAYER_CONTEXT_VALUES,
   PageTransitionLayerContext,
@@ -14,11 +15,12 @@ interface PageTransitionProps {
   getRouteOrder?: (pathname: string) => number | null;
   getTransitionVariant?: (fromPathname: string, toPathname: string) => TransitionVariant;
   scrollContainerRef?: React.RefObject<HTMLElement | null>;
+  suppressScroll?: boolean;
 }
 
-const VERTICAL_TRANSITION_DURATION = 0.35;
-const VERTICAL_TRAVEL_DISTANCE = 60;
-const IOS_TRANSITION_DURATION = 0.42;
+const VERTICAL_TRANSITION_DURATION = 0.16;
+const VERTICAL_TRAVEL_DISTANCE = 10;
+const IOS_TRANSITION_DURATION = 0.26;
 const IOS_ENTER_FROM_X_PERCENT = 100;
 const IOS_EXIT_TO_X_PERCENT_FORWARD = -30;
 const IOS_EXIT_TO_X_PERCENT_BACKWARD = 100;
@@ -32,6 +34,11 @@ const easeCircOut = (progress: number) => Math.sqrt(1 - (progress - 1) ** 2);
 const buildVerticalTransform = (y: number) => `translate3d(0px, ${y}px, 0px)`;
 const buildIosTransform = (xPercent: number, y: number) => `translate3d(${xPercent}%, ${y}px, 0px)`;
 
+const prefersReducedMotion = () =>
+  typeof window !== 'undefined' &&
+  typeof window.matchMedia === 'function' &&
+  window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
 const clearLayerStyles = (element: HTMLElement | null) => {
   if (!element) return;
   element.style.removeProperty('transform');
@@ -43,6 +50,7 @@ type Layer = {
   key: string;
   location: Location;
   status: LayerStatus;
+  enterTransition?: boolean;
 };
 
 type TransitionDirection = 'forward' | 'backward';
@@ -54,8 +62,10 @@ export function PageTransition({
   getRouteOrder,
   getTransitionVariant,
   scrollContainerRef,
+  suppressScroll = false,
 }: PageTransitionProps) {
   const location = useLocation();
+  const parentRouteActive = useIsRouteActive();
   const currentLayerRef = useRef<HTMLDivElement>(null);
   const exitingLayerRef = useRef<HTMLDivElement>(null);
   const transitionDirectionRef = useRef<TransitionDirection>('forward');
@@ -64,6 +74,8 @@ export function PageTransition({
   const enterScrollOffsetRef = useRef(0);
   const scrollPositionsRef = useRef(new Map<string, number>());
   const nextLayersRef = useRef<Layer[] | null>(null);
+  const settledLocationKeyRef = useRef<string>(location.key);
+  const settledLocationPathnameRef = useRef<string>(location.pathname);
 
   const [isAnimating, setIsAnimating] = useState(false);
   const [layers, setLayers] = useState<Layer[]>(() => [
@@ -71,6 +83,7 @@ export function PageTransition({
       key: location.key,
       location,
       status: 'current',
+      enterTransition: false,
     },
   ]);
   const currentLayer =
@@ -97,17 +110,105 @@ export function PageTransition({
     return document.scrollingElement as HTMLElement | null;
   }, [scrollContainerRef]);
 
+  const currentIndex = layers.findIndex((layer) => layer.status === 'current');
+  const resolvedCurrentIndex = currentIndex === -1 ? layers.length - 1 : currentIndex;
+  const keepStackedIndex = layers
+    .slice(0, resolvedCurrentIndex)
+    .map((layer, index) => ({ layer, index }))
+    .reverse()
+    .find(({ layer }) => layer.status === 'stacked')?.index;
+
+  const renderedLayers = layers.map((layer, index) => ({
+    layer,
+    index,
+    shouldKeepStacked: layer.status === 'stacked' && index === keepStackedIndex,
+    content: render(layer.location),
+  }));
+  const currentLayerContent = renderedLayers[resolvedCurrentIndex]?.content;
+  const isCurrentLayerEmpty =
+    currentLayerContent === null ||
+    currentLayerContent === undefined ||
+    currentLayerContent === false;
+  const isRouteNavigation =
+    location.key !== currentLayerKey && currentLayerPathname !== location.pathname;
+  const immediateVariant: TransitionVariant = !isRouteNavigation
+    ? 'vertical'
+    : prefersReducedMotion()
+      ? 'none'
+      : getTransitionVariant
+        ? getTransitionVariant(currentLayerPathname ?? '', location.pathname)
+        : 'vertical';
+  const incomingContent =
+    isRouteNavigation && !isCurrentLayerEmpty && (isAnimating || immediateVariant !== 'none')
+      ? render(location)
+      : undefined;
+  const isIncomingLayerEmpty =
+    isRouteNavigation &&
+    !isCurrentLayerEmpty &&
+    (isAnimating || immediateVariant !== 'none') &&
+    (incomingContent === null || incomingContent === undefined || incomingContent === false);
+  const shouldSettleImmediately =
+    isRouteNavigation && (immediateVariant === 'none' || isCurrentLayerEmpty || isIncomingLayerEmpty);
+
+  if (shouldSettleImmediately) {
+    setLayers([
+      {
+        key: location.key,
+        location,
+        status: 'current',
+        enterTransition: !prefersReducedMotion(),
+      },
+    ]);
+    if (isAnimating) {
+      setIsAnimating(false);
+    }
+  }
+
   useLayoutEffect(() => {
     if (isAnimating) return;
+    nextLayersRef.current = null;
+    if (settledLocationKeyRef.current === location.key) return;
+    if (settledLocationPathnameRef.current === location.pathname) {
+      settledLocationKeyRef.current = location.key;
+      return;
+    }
+    if (currentLayerKey !== location.key) return;
+    const scrollContainer = resolveScrollContainer();
+    const exitScrollOffset = scrollContainer?.scrollTop ?? 0;
+    scrollPositionsRef.current.set(settledLocationKeyRef.current, exitScrollOffset);
+    settledLocationKeyRef.current = location.key;
+    settledLocationPathnameRef.current = location.pathname;
+    if (suppressScroll) return;
+    const enterScrollOffset = scrollPositionsRef.current.get(location.key) ?? 0;
+    if (scrollContainer && exitScrollOffset !== enterScrollOffset) {
+      scrollContainer.scrollTo({ top: enterScrollOffset, left: 0, behavior: 'auto' });
+    }
+  }, [
+    currentLayerKey,
+    isAnimating,
+    location.key,
+    location.pathname,
+    resolveScrollContainer,
+    suppressScroll,
+  ]);
+
+  useLayoutEffect(() => {
+    if (isAnimating) return;
+    if (shouldSettleImmediately) return;
     if (location.key === currentLayerKey) return;
     if (currentLayerPathname === location.pathname) return;
+    const nextVariant = immediateVariant;
     const scrollContainer = resolveScrollContainer();
     const exitScrollOffset = scrollContainer?.scrollTop ?? 0;
     exitScrollOffsetRef.current = exitScrollOffset;
     scrollPositionsRef.current.set(currentLayerKey, exitScrollOffset);
+    if (settledLocationKeyRef.current !== currentLayerKey) {
+      scrollPositionsRef.current.set(settledLocationKeyRef.current, exitScrollOffset);
+    }
+    settledLocationKeyRef.current = location.key;
+    settledLocationPathnameRef.current = location.pathname;
 
     enterScrollOffsetRef.current = scrollPositionsRef.current.get(location.key) ?? 0;
-    const enterScrollOffset = enterScrollOffsetRef.current;
     const resolveOrderIndex = (pathname?: string) => {
       if (!getRouteOrder || !pathname) return null;
       const index = getRouteOrder(pathname);
@@ -115,30 +216,6 @@ export function PageTransition({
     };
     const fromIndex = resolveOrderIndex(currentLayerPathname);
     const toIndex = resolveOrderIndex(location.pathname);
-    const nextVariant: TransitionVariant = getTransitionVariant
-      ? getTransitionVariant(currentLayerPathname ?? '', location.pathname)
-      : 'vertical';
-
-    if (nextVariant === 'none') {
-      const nextCurrent: Layer = { key: location.key, location, status: 'current' };
-      nextLayersRef.current = null;
-      let cancelled = false;
-      queueMicrotask(() => {
-        if (cancelled) return;
-        setLayers((prev) => {
-          const previousCurrent = prev.find((layer) => layer.status === 'current');
-          if (previousCurrent?.key === nextCurrent.key) return prev;
-          return [nextCurrent];
-        });
-      });
-      if (scrollContainer && exitScrollOffset !== enterScrollOffset) {
-        scrollContainer.scrollTo({ top: enterScrollOffset, left: 0, behavior: 'auto' });
-      }
-      return () => {
-        cancelled = true;
-      };
-    }
-
     let nextDirection: TransitionDirection =
       fromIndex === null || toIndex === null || fromIndex === toIndex
         ? 'forward'
@@ -177,9 +254,14 @@ export function PageTransition({
       const previousCurrent = prev[resolvedCurrentIndex];
       const previousStack: Layer[] = prev
         .filter((_, idx) => idx !== resolvedCurrentIndex)
-        .map((layer): Layer => ({ ...layer, status: 'stacked' }));
+        .map((layer): Layer => ({ ...layer, status: 'stacked', enterTransition: false }));
 
-      const nextCurrent: Layer = { key: location.key, location, status: 'current' };
+      const nextCurrent: Layer = {
+        key: location.key,
+        location,
+        status: 'current',
+        enterTransition: false,
+      };
 
       if (!previousCurrent) {
         nextLayersRef.current = [nextCurrent];
@@ -188,8 +270,16 @@ export function PageTransition({
 
       if (variant === 'ios') {
         if (direction === 'forward') {
-          const exitingLayer: Layer = { ...previousCurrent, status: 'exiting' };
-          const stackedLayer: Layer = { ...previousCurrent, status: 'stacked' };
+          const exitingLayer: Layer = {
+            ...previousCurrent,
+            status: 'exiting',
+            enterTransition: false,
+          };
+          const stackedLayer: Layer = {
+            ...previousCurrent,
+            status: 'stacked',
+            enterTransition: false,
+          };
 
           nextLayersRef.current = [...previousStack, stackedLayer, nextCurrent];
           return [...previousStack, exitingLayer, nextCurrent];
@@ -203,6 +293,7 @@ export function PageTransition({
               ...layer,
               location: isTarget ? location : layer.location,
               status: isTarget ? 'current' : 'stacked',
+              enterTransition: false,
             };
           });
 
@@ -211,7 +302,11 @@ export function PageTransition({
             return targetStack;
           }
 
-          const exitingLayer: Layer = { ...previousCurrent, status: 'exiting' };
+          const exitingLayer: Layer = {
+            ...previousCurrent,
+            status: 'exiting',
+            enterTransition: false,
+          };
           nextLayersRef.current = targetStack;
           return [...targetStack, exitingLayer];
         }
@@ -222,7 +317,11 @@ export function PageTransition({
         return [nextCurrent];
       }
 
-      const exitingLayer: Layer = { ...previousCurrent, status: 'exiting' };
+      const exitingLayer: Layer = {
+        ...previousCurrent,
+        status: 'exiting',
+        enterTransition: false,
+      };
 
       nextLayersRef.current = [nextCurrent];
       return [exitingLayer, nextCurrent];
@@ -230,11 +329,12 @@ export function PageTransition({
     setIsAnimating(true);
   }, [
     isAnimating,
+    shouldSettleImmediately,
+    immediateVariant,
     location,
     currentLayerKey,
     currentLayerPathname,
     getRouteOrder,
-    getTransitionVariant,
     resolveScrollContainer,
     layers,
   ]);
@@ -390,28 +490,10 @@ export function PageTransition({
     };
   }, [isAnimating, resolveScrollContainer]);
 
-  const currentIndex = layers.findIndex((layer) => layer.status === 'current');
-  const resolvedCurrentIndex = currentIndex === -1 ? layers.length - 1 : currentIndex;
-  const keepStackedIndex = layers
-    .slice(0, resolvedCurrentIndex)
-    .map((layer, index) => ({ layer, index }))
-    .reverse()
-    .find(({ layer }) => layer.status === 'stacked')?.index;
-
-  const renderedLayers = layers.map((layer, index) => ({
-    layer,
-    index,
-    shouldKeepStacked: layer.status === 'stacked' && index === keepStackedIndex,
-    content: render(layer.location),
-  }));
-  const allLayersEmpty = renderedLayers.every(
-    ({ content }) => content === null || content === undefined || content === false
-  );
-
   return (
     <div
-      className={`page-transition${isAnimating ? ' page-transition--animating' : ''}${
-        allLayersEmpty ? ' page-transition--empty' : ''
+      className={`page-transition${isAnimating && !isCurrentLayerEmpty ? ' page-transition--animating' : ''}${
+        isCurrentLayerEmpty ? ' page-transition--empty' : ''
       }`}
     >
       {renderedLayers.map(({ layer, shouldKeepStacked, content }) => (
@@ -419,6 +501,12 @@ export function PageTransition({
           key={layer.key}
           className={[
             'page-transition__layer',
+            layer.status === 'current' &&
+            !isAnimating &&
+            !isCurrentLayerEmpty &&
+            layer.enterTransition
+              ? 'page-transition__layer--enter'
+              : '',
             layer.status === 'exiting' ? 'page-transition__layer--exit' : '',
             layer.status === 'stacked' ? 'page-transition__layer--stacked' : '',
             shouldKeepStacked ? 'page-transition__layer--stacked-keep' : '',
@@ -435,14 +523,16 @@ export function PageTransition({
                 : undefined
           }
         >
-          <PageTransitionLayerContext.Provider
-            value={{
-              ...PAGE_TRANSITION_LAYER_CONTEXT_VALUES[layer.status],
-              isAnimating,
-            }}
-          >
-            {content}
-          </PageTransitionLayerContext.Provider>
+          <RouteActivityContext.Provider value={parentRouteActive && layer.status === 'current'}>
+            <PageTransitionLayerContext.Provider
+              value={{
+                ...PAGE_TRANSITION_LAYER_CONTEXT_VALUES[layer.status],
+                isAnimating,
+              }}
+            >
+              {content}
+            </PageTransitionLayerContext.Provider>
+          </RouteActivityContext.Provider>
         </div>
       ))}
     </div>

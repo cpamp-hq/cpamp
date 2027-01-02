@@ -885,6 +885,7 @@ func catchUpArchiveFixture(t *testing.T, st *store.Store) {
 	catchUp("identity", func() (bool, error) { r, e := st.CatchUpIdentityProjection(ctx, 16, nowMS); return r.Pending, e })
 	catchUp("aggregate", func() (bool, error) { r, e := st.CatchUpUsageHourlyAggregate(ctx, 16, nowMS); return r.Pending, e })
 	catchUp("pricing", func() (bool, error) { r, e := st.CatchUpUsagePricing(ctx, 16, nowMS); return r.Pending, e })
+	catchUp("analytics cube", func() (bool, error) { r, e := st.CatchUpUsageAnalyticsCube(ctx, 16, nowMS); return r.Pending, e })
 	for _, run := range []func(context.Context, int, int64) (store.UsageMonitoringCatchUpResult, error){
 		st.CatchUpUsageMonitoringStats, st.CatchUpUsageMonitoringMetadata,
 		st.CatchUpUsageMonitoringProjection, st.CatchUpCodexLegacyIdentityEvidence,

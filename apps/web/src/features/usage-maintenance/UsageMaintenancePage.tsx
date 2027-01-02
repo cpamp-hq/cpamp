@@ -1,11 +1,15 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useSearchParams } from 'react-router-dom';
-import { MetricSummaryGrid, type MetricSummaryCardProps } from '@/components/common/MetricSummaryCard';
+import {
+  MetricSummaryGrid,
+  type MetricSummaryCardProps,
+} from '@/components/common/MetricSummaryCard';
 import { PageControlBar } from '@/components/common/PageControlBar';
 import { LocalizedPaginationFooter } from '@/components/common/LocalizedPaginationFooter';
 import { WorkspaceListPanel } from '@/components/common/WorkspaceListPanel';
 import { SplashScreen } from '@/components/common/SplashScreen';
+import { useDatabaseMaintenance } from '@/components/common/useDatabaseMaintenance';
 import {
   DRAWER_WIDTH,
   DrawerActionFooter,
@@ -23,12 +27,15 @@ import { EmptyState } from '@/components/ui/EmptyState';
 import { Modal } from '@/components/ui/Modal';
 import { SegmentedTabs, type SegmentedTabItem } from '@/components/ui/SegmentedTabs';
 import { Select } from '@/components/ui/Select';
+import { WorkspaceTableSkeleton } from '@/components/ui/Skeleton';
 import {
   IconCheck,
   IconChevronRight,
   IconCircleHelp,
   IconClock,
   IconCopy,
+  IconEye,
+  IconEyeOff,
   IconPlus,
   IconRefreshCw,
   IconSearch,
@@ -38,6 +45,12 @@ import {
 } from '@/components/ui/icons';
 import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
+import { useIsRouteActive } from '@/router/routeActivity';
+import { normalizeHistoricalBackfillPercent } from '@/services/api/historicalBackfill';
+import {
+  isCredentialHistoryUpgradeWaiting,
+  type CredentialHistoryDisplayMode,
+} from '@/services/api/credentialHistory';
 import {
   getUsageServiceErrorCode,
   usageServiceApi,
@@ -47,9 +60,36 @@ import {
   type UsageMaintenanceStatus,
   type UsageServiceStatus,
 } from '@/services/api/usageService';
+import {
+  buildSwrScopeKey,
+  captureSwrWriteToken,
+  invalidateSwr,
+  readSwrSnapshot,
+  trackSwrActivity,
+  writeSwrSnapshot,
+} from '@/services/cache/swrCache';
+import { invalidateUsageAnalyticsCaches } from '@/services/cache/swrInvalidation';
 import { useAuthStore, useNotificationStore } from '@/stores';
+import {
+  usePluginCatalogStore,
+  type PluginCatalogSelectorState,
+} from '@/stores/usePluginCatalogStore';
+import { useThemeStore } from '@/stores/useThemeStore';
 import { copyToClipboard } from '@/utils/clipboard';
 import { formatDateTime, formatFileSize } from '@/utils/format';
+import {
+  CredentialHistoryPanel,
+  type CredentialHistoryConfirmOptions,
+} from './components/CredentialHistoryPanel';
+import { CredentialHistoryToolbar } from './components/CredentialHistoryToolbar';
+import {
+  buildHistoryFilterTabs,
+  buildHistoryProviderOptions,
+  filterHistoryItemsByScope,
+  sortCredentialHistoryItems,
+  type HistoryFilterGroup,
+} from './components/credentialHistoryModel';
+import { useCredentialHistory } from './hooks/useCredentialHistory';
 import { UsageMaintenanceCreateDrawerContent } from './UsageMaintenanceCreateDrawerContent';
 import { UsageMaintenanceDiagnosticsSection } from './UsageMaintenanceDiagnosticsSection';
 import {
@@ -150,47 +190,148 @@ function UsageMaintenanceSubViewEscape({
 
 function UsageMaintenancePageContent() {
   const { t, i18n } = useTranslation();
+  const isRouteActive = useIsRouteActive();
   const [searchParams, setSearchParams] = useSearchParams();
+  const sessionMode = useAuthStore((state) => state.sessionMode);
+  const apiBase = useAuthStore((state) => state.apiBase);
   const managementKey = useAuthStore((state) => state.managementKey);
-  const { showNotification } = useNotificationStore();
+  const connectionStatus = useAuthStore((state) => state.connectionStatus);
+  const showNotification = useNotificationStore((state) => state.showNotification);
+  const showConfirmation = useNotificationStore((state) => state.showConfirmation);
+  const hideConfirmation = useNotificationStore((state) => state.hideConfirmation);
   const featureAvailability = usePanelFeatureAvailability();
+  const maintenanceContext = useDatabaseMaintenance();
   const managerBase = featureAvailability.managerServiceBase;
 
   const activeTab = parseUsageMaintenanceTab(searchParams.get('tab'));
-  const selectedRunId = searchParams.get('run');
+  const isAccountLinksTab = activeTab === 'account-links';
+  const selectedRunId = isAccountLinksTab ? null : searchParams.get('run');
+  const activeTabRef = useRef<UsageMaintenanceTab>(activeTab);
+  activeTabRef.current = activeTab;
+  const [documentVisible, setDocumentVisible] = useState(
+    () => typeof document === 'undefined' || document.visibilityState !== 'hidden'
+  );
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const updateVisibility = () => setDocumentVisible(document.visibilityState !== 'hidden');
+    document.addEventListener('visibilitychange', updateVisibility);
+    return () => document.removeEventListener('visibilitychange', updateVisibility);
+  }, []);
+
+  const [accountDisplayMode, setAccountDisplayMode] =
+    useState<CredentialHistoryDisplayMode>('masked');
+  const [historySearchQuery, setHistorySearchQuery] = useState('');
+  const [historyProviderFilter, setHistoryProviderFilter] = useState('all');
+  const [historyFilterGroup, setHistoryFilterGroup] = useState<HistoryFilterGroup>('all');
+  const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
+  const pluginsEnabled = usePluginCatalogStore((state) => state.pluginsEnabled);
+  const plugins = usePluginCatalogStore((state) => state.plugins);
+  const manifestsByPluginId = usePluginCatalogStore((state) => state.manifestsByPluginId);
+  const historyPluginCatalog = useMemo<PluginCatalogSelectorState>(
+    () => ({ pluginsEnabled, plugins, manifestsByPluginId }),
+    [manifestsByPluginId, plugins, pluginsEnabled]
+  );
+
+  const credentialHistoryEnabled =
+    !__PANEL_LITE__ &&
+    !featureAvailability.checking &&
+    connectionStatus === 'connected' &&
+    featureAvailability.managerServiceAvailable === true &&
+    Boolean(managerBase) &&
+    Boolean(managementKey);
+  const credentialHistory = useCredentialHistory({
+    enabled: credentialHistoryEnabled,
+    serviceBase: managerBase,
+    managementKey,
+    active: isRouteActive && documentVisible,
+    displayMode: accountDisplayMode,
+    onNotify: showNotification,
+    t,
+  });
+  const accountLinksUnavailable = !credentialHistoryEnabled || credentialHistory.unavailable;
+  const refreshCredentialHistory = credentialHistory.refresh;
+  const prevActiveTabRef = useRef<UsageMaintenanceTab>(activeTab);
+  useEffect(() => {
+    const becameAccountLinks =
+      prevActiveTabRef.current !== 'account-links' && activeTab === 'account-links';
+    prevActiveTabRef.current = activeTab;
+    if (becameAccountLinks && !accountLinksUnavailable && isRouteActive && documentVisible) {
+      void refreshCredentialHistory();
+    }
+  }, [
+    accountLinksUnavailable,
+    activeTab,
+    documentVisible,
+    isRouteActive,
+    refreshCredentialHistory,
+  ]);
+  const sortedHistoryItems = useMemo(
+    () =>
+      accountLinksUnavailable
+        ? []
+        : sortCredentialHistoryItems(credentialHistory.status?.items ?? []),
+    [accountLinksUnavailable, credentialHistory.status?.items]
+  );
+  const historyProviderOptions = useMemo(
+    () =>
+      buildHistoryProviderOptions({
+        items: sortedHistoryItems,
+        providerFilter: historyProviderFilter,
+        resolvedTheme,
+        locale: i18n.language,
+        pluginCatalog: historyPluginCatalog,
+        apiBase,
+        t,
+      }),
+    [
+      apiBase,
+      historyPluginCatalog,
+      historyProviderFilter,
+      i18n.language,
+      resolvedTheme,
+      sortedHistoryItems,
+      t,
+    ]
+  );
+  const scopedHistoryItems = useMemo(
+    () =>
+      filterHistoryItemsByScope({
+        items: sortedHistoryItems,
+        providerFilter: historyProviderFilter,
+        searchQuery: historySearchQuery,
+        displayMode: accountDisplayMode,
+      }),
+    [accountDisplayMode, historyProviderFilter, historySearchQuery, sortedHistoryItems]
+  );
+  const historyFilterTabs = useMemo(
+    () =>
+      buildHistoryFilterTabs({
+        items: sortedHistoryItems,
+        scopedItems: scopedHistoryItems,
+        filterGroup: historyFilterGroup,
+        t,
+      }),
+    [historyFilterGroup, scopedHistoryItems, sortedHistoryItems, t]
+  );
+  const resetHistoryFilters = useCallback(() => {
+    setHistorySearchQuery('');
+    setHistoryProviderFilter('all');
+    setHistoryFilterGroup('all');
+  }, []);
+  const needsReviewCount = useMemo(() => {
+    if (accountLinksUnavailable) return 0;
+    const items = credentialHistory.status?.items;
+    if (!items || items.length === 0) return 0;
+    let count = 0;
+    for (const item of items) {
+      if (item.state === 'needs_review') count += 1;
+    }
+    return count;
+  }, [accountLinksUnavailable, credentialHistory.status?.items]);
   const formatTimestamp = useCallback(
     (value?: number) => (value ? formatDateTime(new Date(value), i18n.language) : '—'),
     [i18n.language]
   );
-
-  const [maintenance, setMaintenance] = useState<UsageMaintenanceStatus | null>(null);
-  const [serviceStatus, setServiceStatus] = useState<UsageServiceStatus | null>(null);
-  const [runs, setRuns] = useState<UsageArchiveRunSummary[]>([]);
-  const [runsTotal, setRunsTotal] = useState(0);
-  const [statusCounts, setStatusCounts] = useState<Record<string, number> | undefined>(undefined);
-  const [nextCursor, setNextCursor] = useState<string | undefined>(undefined);
-  const [loaded, setLoaded] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
-  const [unsupported, setUnsupported] = useState(false);
-  const [loadError, setLoadError] = useState('');
-
-  // Create archive drawer state
-  const [createDrawerOpen, setCreateDrawerOpen] = useState(false);
-  const [createConfirmStep, setCreateConfirmStep] = useState(false);
-  const [createIntent, setCreateIntent] = useState<MaintenanceIntent>('archive');
-  const [retentionSelection, setRetentionSelection] = useState<RetentionSelection>(30);
-  const [referenceNowMS, setReferenceNowMS] = useState(() => Date.now());
-  const [customCutoff, setCustomCutoff] = useState(() =>
-    toLocalDateTimeValue(Date.now() - 30 * 24 * 60 * 60 * 1000)
-  );
-  const [preview, setPreview] = useState<UsageArchivePreview | null>(null);
-  const [previewLoading, setPreviewLoading] = useState(false);
-  const [previewError, setPreviewError] = useState<string | null>(null);
-  const [previewRefreshToken, setPreviewRefreshToken] = useState(0);
-  const [createWorking, setCreateWorking] = useState(false);
-  const createAbortRef = useRef<AbortController | null>(null);
-  const previewAbortRef = useRef<AbortController | null>(null);
 
   // Archive history filters & cursor pagination
   const initialUiState = useMemo(() => readUsageMaintenanceUiState(), []);
@@ -209,6 +350,131 @@ function UsageMaintenancePageContent() {
     writeUsageMaintenanceUiState({ pageSize, statusFilter, sourceFilter });
   }, [pageSize, sourceFilter, statusFilter]);
 
+  const swrScopeKey = buildSwrScopeKey([apiBase, managerBase, managementKey]);
+  const swrQueryKey = useMemo(
+    () =>
+      [
+        'usage-maintenance',
+        {
+          pageSize,
+          statusFilter,
+          sourceFilter,
+          currentCursor: currentCursor ?? '',
+        },
+      ] as const,
+    [currentCursor, pageSize, sourceFilter, statusFilter]
+  );
+
+  interface UsageMaintenanceCachePayload {
+    maintenance: UsageMaintenanceStatus;
+    runs: UsageArchiveRunSummary[];
+    runsTotal: number;
+    statusCounts?: Record<string, number>;
+    nextCursor?: string;
+    serviceStatus: UsageServiceStatus | null;
+  }
+
+  const [initialCacheSnapshot] = useState(() =>
+    managerBase && managementKey
+      ? readSwrSnapshot<UsageMaintenanceCachePayload>(swrScopeKey, swrQueryKey)
+      : null
+  );
+
+  const [maintenance, setMaintenance] = useState<UsageMaintenanceStatus | null>(
+    () => initialCacheSnapshot?.data.maintenance ?? null
+  );
+  const [serviceStatus, setServiceStatus] = useState<UsageServiceStatus | null>(
+    () => initialCacheSnapshot?.data.serviceStatus ?? null
+  );
+  const [runs, setRuns] = useState<UsageArchiveRunSummary[]>(
+    () => initialCacheSnapshot?.data.runs ?? []
+  );
+  const [runsTotal, setRunsTotal] = useState(() => initialCacheSnapshot?.data.runsTotal ?? 0);
+  const [statusCounts, setStatusCounts] = useState<Record<string, number> | undefined>(
+    () => initialCacheSnapshot?.data.statusCounts
+  );
+  const [nextCursor, setNextCursor] = useState<string | undefined>(
+    () => initialCacheSnapshot?.data.nextCursor
+  );
+  const [loaded, setLoaded] = useState(() => Boolean(initialCacheSnapshot));
+  const [loading, setLoading] = useState(() =>
+    Boolean(
+      !initialCacheSnapshot &&
+      !featureAvailability.checking &&
+      featureAvailability.managerServiceAvailable &&
+      !isAccountLinksTab
+    )
+  );
+  const [refreshing, setRefreshing] = useState(false);
+  const [unsupported, setUnsupported] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const prevSwrScopeKeyRef = useRef(swrScopeKey);
+  const swrQueryKeyRef = useRef(swrQueryKey);
+  useLayoutEffect(() => {
+    swrQueryKeyRef.current = swrQueryKey;
+  }, [swrQueryKey]);
+  useLayoutEffect(() => {
+    if (prevSwrScopeKeyRef.current === swrScopeKey) {
+      return;
+    }
+    prevSwrScopeKeyRef.current = swrScopeKey;
+    requestSeqRef.current += 1;
+    const nextSnapshot =
+      managerBase && managementKey
+        ? readSwrSnapshot<UsageMaintenanceCachePayload>(swrScopeKey, swrQueryKeyRef.current)
+        : null;
+    if (nextSnapshot) {
+      setMaintenance(nextSnapshot.data.maintenance);
+      setServiceStatus(nextSnapshot.data.serviceStatus);
+      setRuns(nextSnapshot.data.runs);
+      setRunsTotal(nextSnapshot.data.runsTotal);
+      setStatusCounts(nextSnapshot.data.statusCounts);
+      setNextCursor(nextSnapshot.data.nextCursor);
+      setLoaded(true);
+      setLoading(false);
+    } else {
+      setMaintenance(null);
+      setServiceStatus(null);
+      setRuns([]);
+      setRunsTotal(0);
+      setStatusCounts(undefined);
+      setNextCursor(undefined);
+      setLoaded(false);
+      setLoading(
+        Boolean(
+          !featureAvailability.checking &&
+          featureAvailability.managerServiceAvailable &&
+          activeTabRef.current !== 'account-links'
+        )
+      );
+    }
+    setUnsupported(false);
+    setLoadError('');
+    setRefreshing(false);
+  }, [
+    featureAvailability.checking,
+    featureAvailability.managerServiceAvailable,
+    managementKey,
+    managerBase,
+    swrScopeKey,
+  ]);
+
+  // Create archive drawer state
+  const [createDrawerOpen, setCreateDrawerOpen] = useState(false);
+  const [createConfirmStep, setCreateConfirmStep] = useState(false);
+  const [createIntent, setCreateIntent] = useState<MaintenanceIntent>('archive');
+  const [retentionSelection, setRetentionSelection] = useState<RetentionSelection>(30);
+  const [referenceNowMS, setReferenceNowMS] = useState(() => Date.now());
+  const [customCutoff, setCustomCutoff] = useState(() =>
+    toLocalDateTimeValue(Date.now() - 30 * 24 * 60 * 60 * 1000)
+  );
+  const [preview, setPreview] = useState<UsageArchivePreview | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewRefreshToken, setPreviewRefreshToken] = useState(0);
+  const [createWorking, setCreateWorking] = useState(false);
+  const createAbortRef = useRef<AbortController | null>(null);
+  const previewAbortRef = useRef<AbortController | null>(null);
   // Run actions, detail drawer, delete & cancel confirmations
   const [actingRunId, setActingRunId] = useState('');
   const [detailStatus, setDetailStatus] = useState<UsageArchiveStatusSummary | null>(null);
@@ -232,6 +498,142 @@ function UsageMaintenancePageContent() {
     };
   }, []);
 
+  type AccountLinksConfirmationOptions = CredentialHistoryConfirmOptions & {
+    onCancel?: () => void;
+  };
+
+  const accountLinksConnectionKey = `${sessionMode}\u001f${apiBase}\u001f${managerBase}\u001f${managementKey}\u001f${connectionStatus}`;
+  const isRouteActiveRef = useRef(isRouteActive);
+  const managerBaseRef = useRef(managerBase);
+  const accountLinksUnavailableRef = useRef(accountLinksUnavailable);
+  const accountLinksConnectionKeyRef = useRef(accountLinksConnectionKey);
+  isRouteActiveRef.current = isRouteActive;
+  managerBaseRef.current = managerBase;
+  accountLinksUnavailableRef.current = accountLinksUnavailable;
+  accountLinksConnectionKeyRef.current = accountLinksConnectionKey;
+
+  const accountLinksConfirmGenerationRef = useRef(0);
+  const ownedAccountLinksConfirmationRef = useRef<AccountLinksConfirmationOptions | null>(null);
+
+  const closeOwnedAccountLinksConfirmation = useCallback(() => {
+    accountLinksConfirmGenerationRef.current += 1;
+    const owned = ownedAccountLinksConfirmationRef.current;
+    ownedAccountLinksConfirmationRef.current = null;
+    if (!owned) return;
+    const current = useNotificationStore.getState().confirmation;
+    if (current.isOpen && current.options === owned) {
+      hideConfirmation();
+    }
+  }, [hideConfirmation]);
+
+  const handleShowAccountLinksConfirmation = useCallback(
+    (options: CredentialHistoryConfirmOptions) => {
+      if (
+        !mountedRef.current ||
+        !isRouteActiveRef.current ||
+        activeTabRef.current !== 'account-links' ||
+        accountLinksUnavailableRef.current
+      ) {
+        return;
+      }
+
+      const generation = ++accountLinksConfirmGenerationRef.current;
+      const expectedConnectionKey = accountLinksConnectionKeyRef.current;
+      let settled = false;
+
+      const wrappedOptions: AccountLinksConfirmationOptions = {
+        ...options,
+        onCancel: () => {
+          if (ownedAccountLinksConfirmationRef.current === wrappedOptions) {
+            ownedAccountLinksConfirmationRef.current = null;
+          }
+          if (accountLinksConfirmGenerationRef.current === generation) {
+            accountLinksConfirmGenerationRef.current += 1;
+          }
+        },
+        onConfirm: async () => {
+          if (settled) return;
+          const liveAuth = useAuthStore.getState();
+          const liveConnectionKey = `${liveAuth.sessionMode}\u001f${liveAuth.apiBase}\u001f${managerBaseRef.current}\u001f${liveAuth.managementKey}\u001f${liveAuth.connectionStatus}`;
+          if (
+            !mountedRef.current ||
+            !isRouteActiveRef.current ||
+            activeTabRef.current !== 'account-links' ||
+            accountLinksUnavailableRef.current ||
+            accountLinksConfirmGenerationRef.current !== generation ||
+            accountLinksConnectionKeyRef.current !== expectedConnectionKey ||
+            liveConnectionKey !== expectedConnectionKey ||
+            ownedAccountLinksConfirmationRef.current !== wrappedOptions ||
+            useNotificationStore.getState().confirmation.options !== wrappedOptions
+          ) {
+            return;
+          }
+          settled = true;
+          accountLinksConfirmGenerationRef.current += 1;
+          try {
+            await options.onConfirm();
+          } finally {
+            if (ownedAccountLinksConfirmationRef.current === wrappedOptions) {
+              ownedAccountLinksConfirmationRef.current = null;
+            }
+          }
+        },
+      };
+
+      ownedAccountLinksConfirmationRef.current = wrappedOptions;
+      showConfirmation(wrappedOptions);
+      if (useNotificationStore.getState().confirmation.options !== wrappedOptions) {
+        if (ownedAccountLinksConfirmationRef.current === wrappedOptions) {
+          ownedAccountLinksConfirmationRef.current = null;
+        }
+        if (accountLinksConfirmGenerationRef.current === generation) {
+          accountLinksConfirmGenerationRef.current += 1;
+        }
+      }
+    },
+    [showConfirmation]
+  );
+
+  useLayoutEffect(() => {
+    return () => {
+      closeOwnedAccountLinksConfirmation();
+    };
+  }, [closeOwnedAccountLinksConfirmation]);
+
+  const prevAccountLinksConfirmContextRef = useRef({
+    isAccountLinksTab,
+    isRouteActive,
+    connectionKey: accountLinksConnectionKey,
+    unavailable: accountLinksUnavailable,
+  });
+  useLayoutEffect(() => {
+    const prev = prevAccountLinksConfirmContextRef.current;
+    prevAccountLinksConfirmContextRef.current = {
+      isAccountLinksTab,
+      isRouteActive,
+      connectionKey: accountLinksConnectionKey,
+      unavailable: accountLinksUnavailable,
+    };
+    const leftTab = prev.isAccountLinksTab && !isAccountLinksTab;
+    const deactivatedRoute = prev.isRouteActive && !isRouteActive;
+    const connectionChanged = prev.connectionKey !== accountLinksConnectionKey;
+    const becameUnavailable = !prev.unavailable && accountLinksUnavailable;
+    if (leftTab || deactivatedRoute || connectionChanged || becameUnavailable) {
+      closeOwnedAccountLinksConfirmation();
+      if (accountDisplayMode === 'full') {
+        setAccountDisplayMode('masked');
+        setHistorySearchQuery('');
+      }
+    }
+  }, [
+    accountDisplayMode,
+    accountLinksConnectionKey,
+    accountLinksUnavailable,
+    closeOwnedAccountLinksConfirmation,
+    isAccountLinksTab,
+    isRouteActive,
+  ]);
+
   const resolveApiError = useCallback(
     (error: unknown, fallbackKey = 'usage_service_errors.request_failed') => {
       const code = getUsageServiceErrorCode(error);
@@ -253,22 +655,63 @@ function UsageMaintenancePageContent() {
   const loadWorkspace = useCallback(
     async (isBackground = false) => {
       if (!managerBase || !managementKey) return;
+      if (
+        !mountedRef.current ||
+        !isRouteActiveRef.current ||
+        activeTabRef.current === 'account-links'
+      ) {
+        if (isBackground) {
+          requestSeqRef.current += 1;
+          invalidateSwr('usage-maintenance', swrScopeKey);
+          if (mountedRef.current) {
+            setLoading(false);
+            setRefreshing(false);
+          }
+        }
+        return;
+      }
       const reqId = ++requestSeqRef.current;
-      if (isBackground) setRefreshing(true);
-      else setLoading(true);
+      const cached = readSwrSnapshot<UsageMaintenanceCachePayload>(swrScopeKey, swrQueryKey);
+      if (!isBackground && cached) {
+        setUnsupported(false);
+        setMaintenance(cached.data.maintenance);
+        setRuns(cached.data.runs);
+        setRunsTotal(cached.data.runsTotal);
+        setStatusCounts(cached.data.statusCounts);
+        setNextCursor(cached.data.nextCursor);
+        if (cached.data.serviceStatus) setServiceStatus(cached.data.serviceStatus);
+        setLoaded(true);
+        if (!cached.isStale) {
+          setLoadError('');
+          setLoading(false);
+          setRefreshing(false);
+          return;
+        }
+      }
+      if (isBackground) {
+        invalidateSwr('usage-maintenance', swrScopeKey);
+        setRefreshing(true);
+      } else if (cached) {
+        setRefreshing(true);
+      } else {
+        setLoading(true);
+      }
       setLoadError('');
+      const swrWriteToken = captureSwrWriteToken(swrScopeKey, swrQueryKey);
 
       try {
-        const [maintRes, listRes, statusRes] = await Promise.all([
-          usageServiceApi.getMaintenanceStatus(managerBase, managementKey),
-          usageServiceApi.listArchives(managerBase, managementKey, {
-            limit: pageSize,
-            status: archiveHistoryFilterStatus(statusFilter),
-            mode: sourceFilter === 'all' ? undefined : sourceFilter,
-            ...(currentCursor ? { cursor: currentCursor } : {}),
-          }),
-          usageServiceApi.getStatus(managerBase, managementKey).catch(() => null),
-        ]);
+        const [maintRes, listRes, statusRes] = await trackSwrActivity(
+          Promise.all([
+            usageServiceApi.getMaintenanceStatus(managerBase, managementKey),
+            usageServiceApi.listArchives(managerBase, managementKey, {
+              limit: pageSize,
+              status: archiveHistoryFilterStatus(statusFilter),
+              mode: sourceFilter === 'all' ? undefined : sourceFilter,
+              ...(currentCursor ? { cursor: currentCursor } : {}),
+            }),
+            usageServiceApi.getStatus(managerBase, managementKey).catch(() => null),
+          ])
+        );
         if (!mountedRef.current || reqId !== requestSeqRef.current) return;
         setUnsupported(false);
         setMaintenance(maintRes);
@@ -278,6 +721,19 @@ function UsageMaintenancePageContent() {
         setNextCursor(listRes.next_cursor);
         if (statusRes) setServiceStatus(statusRes);
         setLoaded(true);
+        writeSwrSnapshot<UsageMaintenanceCachePayload>(
+          swrScopeKey,
+          swrQueryKey,
+          {
+            maintenance: maintRes,
+            runs: listRes.runs,
+            runsTotal: listRes.total,
+            statusCounts: listRes.status_counts,
+            nextCursor: listRes.next_cursor,
+            serviceStatus: statusRes ?? null,
+          },
+          swrWriteToken
+        );
       } catch (err) {
         if (!mountedRef.current || reqId !== requestSeqRef.current) return;
         if (extractHttpStatus(err) === 404) {
@@ -293,26 +749,85 @@ function UsageMaintenancePageContent() {
         }
       }
     },
-    [currentCursor, managementKey, managerBase, pageSize, resolveApiError, sourceFilter, statusFilter]
+    [
+      currentCursor,
+      managementKey,
+      managerBase,
+      pageSize,
+      resolveApiError,
+      sourceFilter,
+      statusFilter,
+      swrQueryKey,
+      swrScopeKey,
+    ]
   );
 
   useEffect(() => {
-    if (featureAvailability.checking || !featureAvailability.managerServiceAvailable) return;
+    if (
+      !isRouteActive ||
+      isAccountLinksTab ||
+      featureAvailability.checking ||
+      !featureAvailability.managerServiceAvailable
+    ) {
+      return;
+    }
     void loadWorkspace(false);
   }, [
     featureAvailability.checking,
     featureAvailability.managerServiceAvailable,
+    isAccountLinksTab,
+    isRouteActive,
     loadWorkspace,
   ]);
 
+  const wasBackfillBlocked = useRef(false);
+  const manualStatusReads = useRef(0);
+
+  const refreshWorkspace = async () => {
+    manualStatusReads.current++;
+    let nextStatus: UsageServiceStatus | null | void;
+    try {
+      nextStatus = await maintenanceContext.refresh();
+      if (
+        nextStatus &&
+        (!nextStatus.historicalBackfill || nextStatus.historicalBackfill.status === 'completed')
+      ) {
+        wasBackfillBlocked.current = false;
+      }
+    } finally {
+      manualStatusReads.current--;
+    }
+    await loadWorkspace(true);
+    return nextStatus !== null;
+  };
+
   useHeaderRefresh(
-    () => loadWorkspace(true),
-    !featureAvailability.checking && featureAvailability.managerServiceAvailable
+    async () => {
+      if (isAccountLinksTab) {
+        if (!accountLinksUnavailable) {
+          await refreshCredentialHistory();
+        }
+        return;
+      }
+      if (!(await refreshWorkspace())) throw new Error(t('usage_service_errors.request_failed'));
+    },
+    !featureAvailability.checking &&
+      featureAvailability.managerServiceAvailable &&
+      (!isAccountLinksTab || !accountLinksUnavailable)
   );
 
   const refreshRunDetail = useCallback(
     async (runId: string) => {
-      if (!managerBase || !managementKey || !runId) return;
+      if (
+        !managerBase ||
+        !managementKey ||
+        !runId ||
+        !mountedRef.current ||
+        !isRouteActiveRef.current ||
+        activeTabRef.current === 'account-links'
+      ) {
+        return;
+      }
       setDetailLoading(true);
       setDetailError('');
       try {
@@ -337,8 +852,9 @@ function UsageMaintenancePageContent() {
       setDetailError('');
       return;
     }
+    if (!isRouteActive) return;
     void refreshRunDetail(selectedRunId);
-  }, [refreshRunDetail, selectedRunId]);
+  }, [isRouteActive, refreshRunDetail, selectedRunId]);
 
   const activeBackgroundRun = useMemo(
     () =>
@@ -354,9 +870,11 @@ function UsageMaintenancePageContent() {
   );
 
   const shouldPollActive = Boolean(
-    maintenance?.active_lock ||
+    isRouteActive &&
+    !isAccountLinksTab &&
+    (maintenance?.active_lock ||
       activeBackgroundRun ||
-      (selectedRunId && detailStatus && isArchiveRunActiveStatus(detailStatus.run.status))
+      (selectedRunId && detailStatus && isArchiveRunActiveStatus(detailStatus.run.status)))
   );
 
   useEffect(() => {
@@ -369,14 +887,27 @@ function UsageMaintenancePageContent() {
   }, [loadWorkspace, refreshRunDetail, selectedRunId, shouldPollActive]);
 
   const setActiveTab = (tab: UsageMaintenanceTab) => {
+    activeTabRef.current = tab;
+    if (activeTab === 'account-links' && tab !== 'account-links') {
+      closeOwnedAccountLinksConfirmation();
+    }
     if (tab !== 'archives') {
       setDeleteTargetRun(null);
       setDeleteAcknowledged(false);
+    }
+    if (tab === 'account-links') {
+      previewAbortRef.current?.abort();
+      setCreateDrawerOpen(false);
+      setCreateConfirmStep(false);
+      setCancelTargetRun(null);
     }
     setSearchParams((prev: URLSearchParams) => {
       const next = new URLSearchParams(prev);
       if (tab === 'archives') {
         next.delete('tab');
+        if (activeTab === 'account-links') {
+          next.delete('run');
+        }
       } else {
         next.set('tab', tab);
         next.delete('run');
@@ -420,19 +951,56 @@ function UsageMaintenancePageContent() {
     return recommendRetentionDays(rawRange, referenceNowMS);
   }, [maintenance, rawRange, referenceNowMS]);
 
-  const resolvedCutoffMS = resolveRetentionCutoff(
-    retentionSelection,
-    customCutoff,
-    referenceNowMS
-  );
+  const resolvedCutoffMS = resolveRetentionCutoff(retentionSelection, customCutoff, referenceNowMS);
   const hasActiveMutex =
     Boolean(maintenance?.active_run && isArchiveRunActiveStatus(maintenance.active_run.status)) ||
     Boolean(maintenance?.active_lock);
   const archiveReadinessBlocked = Boolean(maintenance && !maintenance.readiness.migration_ready);
+  // A successful scoped poll is authoritative, even when it omits backfill metadata.
+  const historicalBackfill = (maintenanceContext.status ?? serviceStatus)?.historicalBackfill;
+  const archiveBackfillBlocked = Boolean(
+    maintenanceContext.archiveBlockedByConflict ||
+    (historicalBackfill && historicalBackfill.status !== 'completed')
+  );
+  const backfillFailed = historicalBackfill?.status === 'failed';
+  const backfillNotice = backfillFailed
+    ? t('usage_maintenance.historical_backfill_failed_notice')
+    : archiveBackfillBlocked && historicalBackfill && historicalBackfill.status !== 'completed'
+      ? t('usage_maintenance.historical_backfill_pending_progress', {
+          copied: Number.isFinite(historicalBackfill.copiedEvents)
+            ? historicalBackfill.copiedEvents.toLocaleString(i18n.language)
+            : '—',
+          total: Number.isFinite(historicalBackfill.totalEvents)
+            ? historicalBackfill.totalEvents.toLocaleString(i18n.language)
+            : '—',
+          percent: normalizeHistoricalBackfillPercent(historicalBackfill).toLocaleString(
+            i18n.language,
+            { maximumFractionDigits: 1 }
+          ),
+        })
+      : archiveBackfillBlocked
+        ? t('usage_service_errors.historical_backfill_pending')
+        : '';
+
+  useEffect(() => {
+    if (!isRouteActive || isAccountLinksTab) return;
+    const wasBlocked = wasBackfillBlocked.current;
+    wasBackfillBlocked.current = archiveBackfillBlocked;
+    if (wasBlocked && !archiveBackfillBlocked && manualStatusReads.current === 0)
+      void loadWorkspace(true);
+  }, [archiveBackfillBlocked, isAccountLinksTab, isRouteActive, loadWorkspace]);
 
   // Auto-preview whenever Create Drawer is open and cutoff changes
   useEffect(() => {
+    if (archiveBackfillBlocked) {
+      setCreateConfirmStep(false);
+      setPreview(null);
+      setPreviewError(null);
+      setPreviewLoading(false);
+      return;
+    }
     if (
+      isAccountLinksTab ||
       !createDrawerOpen ||
       createConfirmStep ||
       createWorking ||
@@ -498,6 +1066,8 @@ function UsageMaintenancePageContent() {
     createConfirmStep,
     createDrawerOpen,
     createWorking,
+    archiveBackfillBlocked,
+    isAccountLinksTab,
     loaded,
     managementKey,
     managerBase,
@@ -511,6 +1081,7 @@ function UsageMaintenancePageContent() {
   ]);
 
   const openCreateDrawer = () => {
+    if (archiveBackfillBlocked) return;
     setReferenceNowMS(Date.now());
     setCreateConfirmStep(false);
     setPreview(null);
@@ -535,6 +1106,7 @@ function UsageMaintenancePageContent() {
       }),
       'warning'
     );
+    invalidateUsageAnalyticsCaches();
     void loadWorkspace(true);
   };
 
@@ -544,11 +1116,16 @@ function UsageMaintenancePageContent() {
       !managementKey ||
       createWorking ||
       hasActiveMutex ||
-      archiveReadinessBlocked
+      archiveReadinessBlocked ||
+      archiveBackfillBlocked ||
+      !preview ||
+      preview.event_count <= 0 ||
+      previewLoading ||
+      previewError
     ) {
       return;
     }
-    const cutoff = preview?.cutoff_timestamp_ms ?? resolvedCutoffMS;
+    const cutoff = preview.cutoff_timestamp_ms;
     if (!cutoff) {
       showNotification(t('usage_maintenance.invalid_cutoff'), 'warning');
       return;
@@ -574,7 +1151,9 @@ function UsageMaintenancePageContent() {
       setDetailStatus(latest);
       setCreateDrawerOpen(false);
       setCreateConfirmStep(false);
-      openRunDetail(runId);
+      if (activeTabRef.current !== 'account-links') {
+        openRunDetail(runId);
+      }
 
       if (latest.run.status === 'previewed') {
         latest = await usageServiceApi.resumeArchive(
@@ -610,10 +1189,15 @@ function UsageMaintenancePageContent() {
         }),
         'success'
       );
+      invalidateUsageAnalyticsCaches();
       await loadWorkspace(true);
     } catch (err) {
       if (!mountedRef.current || controller.signal.aborted) return;
       showNotification(resolveApiError(err), 'error');
+      if (getUsageServiceErrorCode(err) === 'historical_backfill_pending') {
+        void maintenanceContext.refresh({ archiveConflict: true });
+      }
+      invalidateUsageAnalyticsCaches();
       await loadWorkspace(true);
     } finally {
       if (createAbortRef.current === controller) createAbortRef.current = null;
@@ -628,7 +1212,13 @@ function UsageMaintenancePageContent() {
     run: UsageArchiveRunSummary,
     action: 'verify' | 'delete' | 'resume' | 'cancel'
   ) => {
-    if (!managerBase || !managementKey || actingRunId) return;
+    if (
+      !managerBase ||
+      !managementKey ||
+      actingRunId ||
+      (archiveBackfillBlocked && action !== 'cancel')
+    )
+      return;
     const expectedStage = action === 'resume' ? resumeExpectedStage(run) : null;
     if (action === 'resume' && !expectedStage) {
       showNotification(t('usage_maintenance.archive_response_invalid'), 'error');
@@ -667,10 +1257,27 @@ function UsageMaintenancePageContent() {
           setDetailStatus((prev) => pickFreshestArchiveStatus(updated, prev));
         }
       }
+      const mutatesUsageRows =
+        action === 'delete' ||
+        action === 'cancel' ||
+        (action === 'resume' && expectedStage === 'deleting');
+      if (mutatesUsageRows) {
+        invalidateUsageAnalyticsCaches();
+      }
       await loadWorkspace(true);
     } catch (err) {
+      if (
+        action === 'delete' ||
+        action === 'cancel' ||
+        (action === 'resume' && expectedStage === 'deleting')
+      ) {
+        invalidateUsageAnalyticsCaches();
+      }
       if (!mountedRef.current) return;
       showNotification(resolveApiError(err), 'error');
+      if (getUsageServiceErrorCode(err) === 'historical_backfill_pending') {
+        void maintenanceContext.refresh({ archiveConflict: true });
+      }
     } finally {
       if (mountedRef.current) {
         setActingRunId('');
@@ -690,7 +1297,7 @@ function UsageMaintenancePageContent() {
   };
 
   const handleConfirmDeleteRun = async () => {
-    if (!deleteTargetRun || !deleteAcknowledged) return;
+    if (!deleteTargetRun || !deleteAcknowledged || archiveBackfillBlocked) return;
     const target = deleteTargetRun;
     setDeleteTargetRun(null);
     setDeleteAcknowledged(false);
@@ -743,14 +1350,9 @@ function UsageMaintenancePageContent() {
     return <SplashScreen variant="content" />;
   }
 
-  if (!featureAvailability.managerServiceAvailable || unsupported) {
+  if (!featureAvailability.managerServiceAvailable) {
     return (
-      <div
-        className={styles.page}
-        data-testid={
-          unsupported ? 'usage-maintenance-api-unsupported' : 'usage-maintenance-unsupported'
-        }
-      >
+      <div className={styles.page} data-testid="usage-maintenance-unsupported">
         <section className={styles.panel}>
           <EmptyState
             variant="canvas"
@@ -813,9 +1415,27 @@ function UsageMaintenancePageContent() {
     },
   ];
 
+  const accountLinksTitle = t('monitoring.credential_history.title');
   const mainTabs: SegmentedTabItem<UsageMaintenanceTab>[] = [
     { id: 'archives', label: t('usage_maintenance.archive_management') },
     { id: 'transfer', label: t('usage_maintenance.workspace_transfer') },
+    {
+      id: 'account-links',
+      label: (
+        <span className={styles.tabLabelWithBadge}>
+          <span>{accountLinksTitle}</span>
+          {needsReviewCount > 0 ? (
+            <span
+              className={styles.tabCountBadge}
+              data-testid="usage-maintenance-account-links-badge"
+            >
+              {needsReviewCount.toLocaleString(i18n.language)}
+            </span>
+          ) : null}
+        </span>
+      ),
+      ariaLabel: needsReviewCount > 0 ? `${accountLinksTitle} (${needsReviewCount})` : undefined,
+    },
     { id: 'diagnostics', label: t('usage_maintenance.diagnostics_title') },
   ];
 
@@ -865,7 +1485,7 @@ function UsageMaintenancePageContent() {
             variant="secondary"
             size="xs"
             loading={rowBusy}
-            disabled={Boolean(actingRunId) || migrationBlocked}
+            disabled={Boolean(actingRunId) || migrationBlocked || archiveBackfillBlocked}
             title={migrationBlocked ? t('usage_maintenance.archive_readiness_pending') : undefined}
             onClick={() => void executeRunAction(run, 'verify')}
           >
@@ -877,7 +1497,7 @@ function UsageMaintenancePageContent() {
             variant="danger"
             size="xs"
             loading={rowBusy}
-            disabled={Boolean(actingRunId) || deleteBlocked}
+            disabled={Boolean(actingRunId) || deleteBlocked || archiveBackfillBlocked}
             title={deleteBlocked ? t('usage_maintenance.delete_disabled') : undefined}
             onClick={() => openDeleteConfirmation(run)}
           >
@@ -890,7 +1510,7 @@ function UsageMaintenancePageContent() {
             variant="secondary"
             size="xs"
             loading={rowBusy}
-            disabled={Boolean(actingRunId) || migrationBlocked}
+            disabled={Boolean(actingRunId) || migrationBlocked || archiveBackfillBlocked}
             title={migrationBlocked ? t('usage_maintenance.archive_readiness_pending') : undefined}
             onClick={() => void executeRunAction(run, 'resume')}
           >
@@ -928,13 +1548,37 @@ function UsageMaintenancePageContent() {
   );
 
   const showFloatingProgress = Boolean(
-    activeBackgroundRun && (!selectedRunId || selectedRunId !== activeBackgroundRun.id)
+    !isAccountLinksTab &&
+    activeBackgroundRun &&
+    (!selectedRunId || selectedRunId !== activeBackgroundRun.id)
   );
   const activeRunProgress = activeBackgroundRun
     ? resolveArchiveProgressPresentation(activeBackgroundRun)
     : null;
 
   const deleteBlocked = !maintenance?.readiness.archive_delete_enabled;
+  const accountLinksRefreshDisabled =
+    accountLinksUnavailable ||
+    credentialHistory.loading ||
+    credentialHistory.pendingAction !== null;
+  const accountLinksRescanDisabled =
+    accountLinksUnavailable ||
+    credentialHistory.loading ||
+    credentialHistory.pendingAction !== null ||
+    credentialHistory.status?.state === 'scanning' ||
+    credentialHistory.status?.state === 'idle' ||
+    isCredentialHistoryUpgradeWaiting(credentialHistory.status);
+  const accountLinksInitialLoading =
+    !accountLinksUnavailable &&
+    credentialHistory.loading &&
+    !credentialHistory.status &&
+    !credentialHistory.loadError;
+  const accountDisplayHint = t(
+    accountDisplayMode === 'masked'
+      ? 'monitoring.credential_history.display_show_full_hint'
+      : 'monitoring.credential_history.display_show_masked_hint'
+  );
+  const AccountDisplayIcon = accountDisplayMode === 'masked' ? IconEyeOff : IconEye;
 
   return (
     <div className={styles.page} data-testid="usage-maintenance-page">
@@ -949,7 +1593,7 @@ function UsageMaintenancePageContent() {
               ariaLabel={t('usage_maintenance.title')}
               idBase="usage-maintenance-tabs"
             />
-            {maintenance?.active_lock ? (
+            {!isAccountLinksTab && !unsupported && maintenance?.active_lock ? (
               <span className={`${styles.statusPill} ${styles.statusWarning}`}>
                 <span className={styles.statusDot} aria-hidden="true" />
                 <span>
@@ -957,7 +1601,7 @@ function UsageMaintenancePageContent() {
                   {maintenance.active_lock.operation}
                 </span>
               </span>
-            ) : archiveReadinessBlocked ? (
+            ) : !isAccountLinksTab && !unsupported && archiveReadinessBlocked ? (
               <span className={`${styles.statusPill} ${styles.statusWarning}`}>
                 <span className={styles.statusDot} aria-hidden="true" />
                 <span>{t('usage_maintenance.migration_status_pending')}</span>
@@ -966,34 +1610,84 @@ function UsageMaintenancePageContent() {
           </div>
         }
         actions={
-          <div className={styles.controlBarActions}>
-            <Button
-              variant="secondary"
-              size="sm"
-              loading={refreshing || loading}
-              onClick={() => void loadWorkspace(true)}
-              data-testid="usage-maintenance-refresh-btn"
-            >
-              <IconRefreshCw size={15} aria-hidden="true" />
-              <span>{t('common.refresh')}</span>
-            </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={loading || createWorking}
-              onClick={openCreateDrawer}
-              data-testid="usage-maintenance-open-create-btn"
-            >
-              <IconPlus size={15} aria-hidden="true" />
-              <span>{t('usage_maintenance.new_archive')}</span>
-            </Button>
-          </div>
+          isAccountLinksTab ? (
+            <div className={styles.controlBarActions}>
+              <Button
+                variant="secondary"
+                size="sm"
+                className={
+                  accountDisplayMode === 'full' ? styles.accountDisplayModeButtonActive : ''
+                }
+                disabled={accountLinksUnavailable || !credentialHistory.status}
+                aria-pressed={accountDisplayMode === 'full'}
+                title={accountDisplayHint}
+                aria-label={accountDisplayHint}
+                onClick={() => {
+                  if (accountDisplayMode === 'full') setHistorySearchQuery('');
+                  setAccountDisplayMode(accountDisplayMode === 'masked' ? 'full' : 'masked');
+                }}
+                data-testid="usage-maintenance-account-links-display-toggle"
+              >
+                <AccountDisplayIcon size={15} aria-hidden="true" />
+                <span>
+                  {t(
+                    accountDisplayMode === 'masked'
+                      ? 'monitoring.credential_history.display_masked'
+                      : 'monitoring.credential_history.display_full'
+                  )}
+                </span>
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                loading={credentialHistory.loading && credentialHistory.pendingAction === null}
+                disabled={accountLinksRefreshDisabled}
+                onClick={() => void refreshCredentialHistory()}
+                data-testid="usage-maintenance-refresh-btn"
+              >
+                <IconRefreshCw size={15} aria-hidden="true" />
+                <span>{t('common.refresh')}</span>
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                loading={credentialHistory.pendingAction?.kind === 'rescan'}
+                disabled={accountLinksRescanDisabled}
+                onClick={() => void credentialHistory.rescan()}
+                data-testid="usage-maintenance-account-links-rescan-btn"
+              >
+                <span>{t('monitoring.credential_history.action_rescan')}</span>
+              </Button>
+            </div>
+          ) : (
+            <div className={styles.controlBarActions}>
+              <Button
+                variant="secondary"
+                size="sm"
+                loading={refreshing || loading}
+                onClick={() => void refreshWorkspace()}
+                data-testid="usage-maintenance-refresh-btn"
+              >
+                <IconRefreshCw size={15} aria-hidden="true" />
+                <span>{t('common.refresh')}</span>
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={loading || createWorking || archiveBackfillBlocked || unsupported}
+                onClick={openCreateDrawer}
+                data-testid="usage-maintenance-open-create-btn"
+              >
+                <IconPlus size={15} aria-hidden="true" />
+                <span>{t('usage_maintenance.new_archive')}</span>
+              </Button>
+            </div>
+          )
         }
         toolbar={
-          activeTab === 'archives' ? (
+          activeTab === 'archives' && !unsupported ? (
             <div className={styles.controlToolbar}>
               <div className={styles.searchWrap}>
-                <IconSearch size={14} className={styles.searchIcon} aria-hidden="true" />
                 <input
                   type="search"
                   className={styles.searchInput}
@@ -1016,7 +1710,9 @@ function UsageMaintenancePageContent() {
                   >
                     <IconX size={12} />
                   </button>
-                ) : null}
+                ) : (
+                  <IconSearch size={14} className={styles.searchIcon} aria-hidden="true" />
+                )}
               </div>
               <SegmentedTabs<ArchiveHistorySource>
                 variant="joined"
@@ -1045,22 +1741,46 @@ function UsageMaintenancePageContent() {
                 />
               </div>
             </div>
+          ) : isAccountLinksTab && !accountLinksUnavailable ? (
+            <CredentialHistoryToolbar
+              searchQuery={historySearchQuery}
+              onSearchChange={setHistorySearchQuery}
+              providerFilter={historyProviderFilter}
+              providerOptions={historyProviderOptions}
+              onProviderChange={setHistoryProviderFilter}
+              filterGroup={historyFilterGroup}
+              filterTabs={historyFilterTabs}
+              onFilterGroupChange={setHistoryFilterGroup}
+              disabled={accountLinksInitialLoading}
+              t={t}
+            />
           ) : undefined
         }
       />
 
-      {loadError ? (
+      {!isAccountLinksTab && !unsupported && backfillNotice ? (
+        <div
+          className={`${styles.alertBanner} ${backfillFailed ? styles.alertDanger : styles.alertWarn}`}
+          role={backfillFailed ? 'alert' : undefined}
+        >
+          {backfillNotice}
+        </div>
+      ) : null}
+
+      {!isAccountLinksTab && !unsupported && (loadError || maintenanceContext.error) ? (
         <div className={`${styles.alertBanner} ${styles.alertDanger}`} role="alert">
-          <span>{loadError}</span>
-          <Button variant="secondary" size="xs" onClick={() => void loadWorkspace(true)}>
+          <span>{loadError || maintenanceContext.error}</span>
+          <Button variant="secondary" size="xs" onClick={() => void refreshWorkspace()}>
             {t('common.refresh')}
           </Button>
         </div>
       ) : null}
 
-      <MetricSummaryGrid cards={summaryCards} columns={4} />
+      {!isAccountLinksTab && !unsupported ? (
+        <MetricSummaryGrid cards={summaryCards} columns={4} />
+      ) : null}
 
-      {postDeleteNoticeVisible ? (
+      {!isAccountLinksTab && !unsupported && postDeleteNoticeVisible ? (
         <div
           className={`${styles.alertBanner} ${styles.alertInfo}`}
           role="status"
@@ -1083,18 +1803,16 @@ function UsageMaintenancePageContent() {
             <Button size="xs" variant="secondary" onClick={() => setActiveTab('diagnostics')}>
               {t('usage_maintenance.cleanup_complete_open_advanced')}
             </Button>
-            <Button
-              size="xs"
-              variant="ghost"
-              onClick={() => setPostDeleteNoticeVisible(false)}
-            >
+            <Button size="xs" variant="ghost" onClick={() => setPostDeleteNoticeVisible(false)}>
               {t('common.close')}
             </Button>
           </div>
         </div>
       ) : null}
 
-      {!postDeleteNoticeVisible &&
+      {!isAccountLinksTab &&
+      !unsupported &&
+      !postDeleteNoticeVisible &&
       reclaimableBytes > 50 * 1024 * 1024 &&
       storageTotalBytes > 0 ? (
         <div
@@ -1113,7 +1831,22 @@ function UsageMaintenancePageContent() {
         </div>
       ) : null}
 
-      {activeTab === 'archives' ? (
+      {!isAccountLinksTab && unsupported ? (
+        <section className={styles.panel} data-testid="usage-maintenance-api-unsupported">
+          <EmptyState
+            variant="canvas"
+            title={t('usage_maintenance.title')}
+            description={t('usage_maintenance.unsupported')}
+            action={
+              <Link to="/system" className="btn btn-primary btn-sm">
+                {t('nav.system_config', { defaultValue: 'System Config' })}
+              </Link>
+            }
+          />
+        </section>
+      ) : null}
+
+      {activeTab === 'archives' && !unsupported ? (
         <>
           {pendingContinuationRun && selectedRunId !== pendingContinuationRun.id ? (
             <div
@@ -1156,7 +1889,16 @@ function UsageMaintenancePageContent() {
             testId="usage-maintenance-runs-card"
             summary={t('usage_maintenance.archive_records')}
             hint={t('usage_maintenance.workspace_cleanup_hint')}
-            empty={filteredRuns.length === 0}
+            loading={!loaded && loading}
+            loadingFallback={
+              <WorkspaceTableSkeleton
+                rows={6}
+                columns={5}
+                testId="usage-maintenance-loading-skeleton"
+                label={t('common.loading')}
+              />
+            }
+            empty={loaded && filteredRuns.length === 0}
             emptyFallback={
               <EmptyState
                 variant="canvas"
@@ -1174,7 +1916,12 @@ function UsageMaintenancePageContent() {
                       {t('common.clear', { defaultValue: 'Clear filter' })}
                     </Button>
                   ) : (
-                    <Button variant="primary" size="sm" onClick={openCreateDrawer}>
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={loading || createWorking || archiveBackfillBlocked}
+                      onClick={openCreateDrawer}
+                    >
                       <IconPlus size={14} aria-hidden="true" />
                       <span>{t('usage_maintenance.new_archive')}</span>
                     </Button>
@@ -1186,6 +1933,7 @@ function UsageMaintenancePageContent() {
               <LocalizedPaginationFooter
                 variant="flush"
                 showPageJump={false}
+                className={styles.paginationFooterSlot}
                 currentPage={currentPage}
                 totalPages={totalPages}
                 totalCount={totalCount}
@@ -1318,14 +2066,17 @@ function UsageMaintenancePageContent() {
                                 })}
                               </span>
                             </td>
-                            <td className={styles.mono}>{formatTimestamp(run.cutoff_timestamp_ms)}</td>
+                            <td className={styles.mono}>
+                              {formatTimestamp(run.cutoff_timestamp_ms)}
+                            </td>
                             <td>
                               <div className={styles.identityCell}>
                                 <strong className={styles.mono}>
                                   {run.event_count.toLocaleString(i18n.language)}{' '}
                                   {t('usage_maintenance.events_suffix')}
                                 </strong>
-                                {run.deleted_event_count >= run.event_count && run.event_count > 0 ? (
+                                {run.deleted_event_count >= run.event_count &&
+                                run.event_count > 0 ? (
                                   <span
                                     className={`${styles.semanticMeta} ${styles.semanticMetaSuccess}`}
                                   >
@@ -1340,7 +2091,9 @@ function UsageMaintenancePageContent() {
                                     className={`${styles.semanticMeta} ${styles.semanticMetaWarning}`}
                                   >
                                     {t('usage_maintenance.meta_partially_cleaned', {
-                                      deleted: run.deleted_event_count.toLocaleString(i18n.language),
+                                      deleted: run.deleted_event_count.toLocaleString(
+                                        i18n.language
+                                      ),
                                       total: run.event_count.toLocaleString(i18n.language),
                                     })}
                                   </span>
@@ -1433,15 +2186,45 @@ function UsageMaintenancePageContent() {
         </>
       ) : null}
 
-      {activeTab === 'transfer' ? (
+      {activeTab === 'transfer' && !unsupported ? (
         <UsageMaintenanceTransferSection
           managerBase={managerBase}
           managementKey={managementKey}
-          onUsageChanged={() => void loadWorkspace(true)}
+          onUsageChanged={() => {
+            invalidateUsageAnalyticsCaches();
+            void loadWorkspace(true);
+          }}
         />
       ) : null}
 
-      {activeTab === 'diagnostics' ? (
+      {isAccountLinksTab ? (
+        <CredentialHistoryPanel
+          status={credentialHistory.status}
+          loading={credentialHistory.loading}
+          loadError={credentialHistory.loadError}
+          actionError={credentialHistory.actionError}
+          pendingAction={credentialHistory.pendingAction}
+          unavailable={accountLinksUnavailable}
+          displayMode={accountDisplayMode}
+          showToolbar={false}
+          searchQuery={historySearchQuery}
+          onSearchQueryChange={setHistorySearchQuery}
+          providerFilter={historyProviderFilter}
+          onProviderFilterChange={setHistoryProviderFilter}
+          filterGroup={historyFilterGroup}
+          onFilterGroupChange={setHistoryFilterGroup}
+          onResetFilters={resetHistoryFilters}
+          locale={i18n.language}
+          t={t}
+          onRefresh={credentialHistory.refresh}
+          onConfirm={credentialHistory.confirm}
+          onRevoke={credentialHistory.revoke}
+          onRestore={credentialHistory.restore}
+          onShowConfirmation={handleShowAccountLinksConfirmation}
+        />
+      ) : null}
+
+      {activeTab === 'diagnostics' && !unsupported ? (
         <UsageMaintenanceDiagnosticsSection
           maintenance={maintenance}
           serviceStatus={serviceStatus}
@@ -1451,10 +2234,14 @@ function UsageMaintenancePageContent() {
       ) : null}
 
       <UsageMaintenanceSubViewEscape
-        createConfirmStep={createConfirmStep && createDrawerOpen}
+        createConfirmStep={
+          isRouteActive && !isAccountLinksTab && createConfirmStep && createDrawerOpen
+        }
         createWorking={createWorking}
         onBackCreateConfirm={() => setCreateConfirmStep(false)}
-        deleteStepOpen={Boolean(selectedRunId && deleteTargetRun)}
+        deleteStepOpen={
+          isRouteActive && !isAccountLinksTab && Boolean(selectedRunId && deleteTargetRun)
+        }
         deleteWorking={Boolean(actingRunId)}
         onBackDeleteConfirm={() => {
           setDeleteTargetRun(null);
@@ -1463,7 +2250,7 @@ function UsageMaintenancePageContent() {
       />
 
       <Drawer
-        open={createDrawerOpen}
+        open={createDrawerOpen && isRouteActive && !isAccountLinksTab}
         onClose={closeCreateDrawer}
         width={DRAWER_WIDTH.MD}
         title={
@@ -1505,7 +2292,15 @@ function UsageMaintenancePageContent() {
                   variant="primary"
                   size="sm"
                   loading={createWorking}
-                  disabled={hasActiveMutex || archiveReadinessBlocked}
+                  disabled={
+                    hasActiveMutex ||
+                    archiveReadinessBlocked ||
+                    archiveBackfillBlocked ||
+                    !preview ||
+                    preview.event_count <= 0 ||
+                    previewLoading ||
+                    Boolean(previewError)
+                  }
                   onClick={() => void handleExecuteCreateArchive()}
                   data-testid="usage-maintenance-create-confirm-btn"
                 >
@@ -1537,7 +2332,8 @@ function UsageMaintenancePageContent() {
                       previewLoading ||
                       Boolean(previewError) ||
                       hasActiveMutex ||
-                      archiveReadinessBlocked
+                      archiveReadinessBlocked ||
+                      archiveBackfillBlocked
                     }
                     onClick={() => setCreateConfirmStep(true)}
                     data-testid="usage-maintenance-create-btn"
@@ -1568,6 +2364,8 @@ function UsageMaintenancePageContent() {
                 working={createWorking}
                 hasActiveMutex={hasActiveMutex}
                 archiveReadinessBlocked={archiveReadinessBlocked}
+                backfillNotice={backfillNotice}
+                backfillFailed={backfillFailed}
                 confirmStep={createConfirmStep}
                 onChangeIntent={setCreateIntent}
                 onSelectRetention={(next) => {
@@ -1589,7 +2387,7 @@ function UsageMaintenancePageContent() {
       </Drawer>
 
       <Drawer
-        open={Boolean(selectedRunId)}
+        open={Boolean(selectedRunId) && isRouteActive && !isAccountLinksTab}
         onClose={closeRunDrawer}
         width={DRAWER_WIDTH.MD}
         title={
@@ -1656,7 +2454,12 @@ function UsageMaintenancePageContent() {
                   variant="danger"
                   size="sm"
                   loading={actingRunId === deleteTargetRun.id}
-                  disabled={deleteBlocked || !deleteAcknowledged || Boolean(actingRunId)}
+                  disabled={
+                    deleteBlocked ||
+                    !deleteAcknowledged ||
+                    Boolean(actingRunId) ||
+                    archiveBackfillBlocked
+                  }
                   onClick={() => void handleConfirmDeleteRun()}
                   data-testid="usage-maintenance-confirm-delete-btn"
                 >
@@ -1713,12 +2516,22 @@ function UsageMaintenancePageContent() {
         <DrawerBodyShell>
           <DrawerViewport>
             {deleteTargetRun ? (
-              <UsageMaintenanceDeleteConfirmationView
-                run={deleteTargetRun}
-                deletionEnabled={Boolean(maintenance?.readiness.archive_delete_enabled)}
-                acknowledged={deleteAcknowledged}
-                onToggleAcknowledged={setDeleteAcknowledged}
-              />
+              <>
+                {backfillNotice ? (
+                  <div
+                    className={`${styles.alertBanner} ${backfillFailed ? styles.alertDanger : styles.alertWarn}`}
+                    role={backfillFailed ? 'alert' : undefined}
+                  >
+                    {backfillNotice}
+                  </div>
+                ) : null}
+                <UsageMaintenanceDeleteConfirmationView
+                  run={deleteTargetRun}
+                  deletionEnabled={Boolean(maintenance?.readiness.archive_delete_enabled)}
+                  acknowledged={deleteAcknowledged}
+                  onToggleAcknowledged={setDeleteAcknowledged}
+                />
+              </>
             ) : detailLoading && !freshestDetail ? (
               <SplashScreen variant="content" />
             ) : detailError && !freshestDetail ? (
@@ -1744,7 +2557,7 @@ function UsageMaintenancePageContent() {
       </Drawer>
 
       <Modal
-        open={Boolean(cancelTargetRun)}
+        open={Boolean(cancelTargetRun) && isRouteActive && !isAccountLinksTab}
         title={t('usage_maintenance.cancel_confirm_title')}
         onClose={() => setCancelTargetRun(null)}
         footer={

@@ -77,6 +77,7 @@ type Lock struct {
 	file         *os.File
 	databasePath string
 	lockPath     string
+	mode         lockMode
 	closeOnce    sync.Once
 	closeErr     error
 	createdNew   bool
@@ -119,7 +120,8 @@ func AcquireExistingReadOnly(databasePath string) (*Lock, error) {
 type lockMode int
 
 const (
-	lockExclusive lockMode = iota
+	lockUnknown lockMode = iota
+	lockExclusive
 	lockShared
 )
 
@@ -144,7 +146,7 @@ func acquireExisting(databasePath string, flags int, mode lockMode) (*Lock, erro
 		_ = file.Close()
 		return nil, err
 	}
-	lock := &Lock{file: file, databasePath: absolutePath, lockPath: lockPath}
+	lock := &Lock{file: file, databasePath: absolutePath, lockPath: lockPath, mode: mode}
 	if err := lock.Validate(); err != nil {
 		_ = errors.Join(unlockFile(file), file.Close())
 		return nil, err
@@ -389,7 +391,7 @@ func acquire(databasePath string, exclusive bool) (*Lock, error) {
 				}
 				return nil, fmt.Errorf("acquire manager database process lock %s: %w", lockPath, lockErr)
 			}
-			lock := &Lock{file: file, databasePath: absolutePath, lockPath: lockPath}
+			lock := &Lock{file: file, databasePath: absolutePath, lockPath: lockPath, mode: lockExclusive}
 			if valErr := lock.Validate(); valErr != nil {
 				_ = errors.Join(unlockFile(file), file.Close())
 				if (errors.Is(valErr, os.ErrNotExist) || errors.Is(valErr, errReplacedLockInode)) && attempt < maxAcquireOpenAttempts-1 {
@@ -447,7 +449,7 @@ func finalizeCreatedLock(file *os.File, absolutePath, lockPath string, exclusive
 		cleanupCreatedLockFile(file, lockPath, false)
 		return nil, fmt.Errorf("acquire manager database process lock %s: %w", lockPath, err)
 	}
-	lock := &Lock{file: file, databasePath: absolutePath, lockPath: lockPath, createdNew: exclusive}
+	lock := &Lock{file: file, databasePath: absolutePath, lockPath: lockPath, mode: lockExclusive, createdNew: exclusive}
 	if err := lock.Validate(); err != nil {
 		cleanupCreatedLockFile(file, lockPath, true)
 		return nil, err
@@ -474,6 +476,28 @@ func cleanupCreatedLockFile(file *os.File, lockPath string, locked bool) {
 		_ = unlockFile(file)
 	}
 	_ = file.Close()
+}
+
+func rejectHardLinkedDatabaseNoOpen(databasePath string) error {
+	info, err := os.Lstat(databasePath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect manager database type: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return ErrSymlinkedDatabase
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: manager database is not a regular file", ErrInvalidLockFile)
+	}
+	if multiple, err := hasMultipleLinksPath(databasePath); err != nil {
+		return err
+	} else if multiple {
+		return ErrHardLinked
+	}
+	return nil
 }
 
 func rejectHardLinkedDatabase(databasePath string) error {
@@ -590,8 +614,12 @@ func (l *Lock) Tighten() error {
 	return nil
 }
 
-// Validate detects a closed fence or replacement of its persistent lock file.
-func (l *Lock) Validate() error {
+// validateHeldMarker checks the held lock file descriptor and pathname without
+// opening or closing l.databasePath. Callers that finalize receipts while a
+// live SQLite pool holds POSIX fcntl record locks on l.databasePath must use
+// this plus rejectHardLinkedDatabaseNoOpen so closing a probe descriptor on the
+// database inode cannot drop SQLite's process-scoped POSIX record locks.
+func (l *Lock) validateHeldMarker() error {
 	if l == nil || l.file == nil {
 		return errors.New("manager ownership lock is unavailable")
 	}
@@ -616,6 +644,18 @@ func (l *Lock) Validate() error {
 		return err
 	} else if multiple {
 		return ErrHardLinked
+	}
+	return nil
+}
+
+// IsExclusive reports whether the lock was acquired exclusively. Use Validate
+// to check that the fence is still held and its marker has not been replaced.
+func (l *Lock) IsExclusive() bool { return l != nil && l.file != nil && l.mode == lockExclusive }
+
+// Validate detects a closed fence or replacement of its persistent lock file.
+func (l *Lock) Validate() error {
+	if err := l.validateHeldMarker(); err != nil {
+		return err
 	}
 	return rejectHardLinkedDatabase(l.databasePath)
 }

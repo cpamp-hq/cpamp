@@ -281,6 +281,20 @@ func TestFreshNewInstallationWiresDatabaseStatusAndCPAUpdateEndpoints(t *testing
 		t.Fatalf("expected unobserved checkpoint mode in Fresh /cpamp/status payload, got %+v", dbSnapshot["checkpoint"])
 	}
 
+	scoped := harness.call(http.MethodGet, "cpamp/status?scope=database-maintenance", "")
+	var scopedPayload map[string]json.RawMessage
+	if scoped.Code != http.StatusOK || json.Unmarshal(scoped.Body.Bytes(), &scopedPayload) != nil || len(scopedPayload) != 1 || !strings.Contains(string(scopedPayload["databaseMaintenance"]), `"execution"`) {
+		t.Fatalf("scoped maintenance status = %d %s", scoped.Code, scoped.Body)
+	}
+	run := harness.call(http.MethodPost, "cpamp/usage-service/database-maintenance/run", `{}`)
+	if run.Code != http.StatusOK || !strings.Contains(run.Body.String(), `"required":false`) {
+		t.Fatalf("run on clean installation = %d %s", run.Code, run.Body)
+	}
+	cancel := harness.call(http.MethodPost, "cpamp/usage-service/database-maintenance/cancel", `{"operationId":"dm-not-active"}`)
+	if cancel.Code != http.StatusConflict || !strings.Contains(cancel.Body.String(), `"operation_mismatch"`) {
+		t.Fatalf("cancel with no active operation = %d %s", cancel.Code, cancel.Body)
+	}
+
 	updatesRec := harness.call("GET", "cpamp/usage-service/runtime/updates", "")
 	if updatesRec.Code != http.StatusOK {
 		t.Fatalf("GET /control/api/v2/cpamp/usage-service/runtime/updates status=%d body=%s", updatesRec.Code, updatesRec.Body.String())

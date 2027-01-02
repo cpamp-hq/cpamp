@@ -175,7 +175,7 @@ func ResolveAPIKeyAccountKeysBatch(
 				on r.auth_index = t.auth_index
 			where lower(trim(coalesce(r.source, ''))) not like '%.json'
 				and r.account_key not like 'usage-account-history:%:codex-%'
-				and ` + normalizedProviderCaseSQL(`coalesce(r.auth_provider_snapshot, '')`) + ` = t.provider`
+				and ` + NormalizedProviderCaseSQL(`coalesce(r.auth_provider_snapshot, '')`) + ` = t.provider`
 		if err := collectBatchedResolvedAccountKeys(ctx, queryer, seenByIndex, rollupQuery, args...); err != nil {
 			if !isMissingRollupTableError(err) {
 				return nil, err
@@ -194,7 +194,7 @@ func ResolveAPIKeyAccountKeysBatch(
 				and coalesce(trim(e.auth_file_snapshot), '') = ''
 				and coalesce(trim(e.auth_account_id_snapshot), '') = ''
 				and lower(trim(coalesce(e.source, ''))) not like '%.json'
-				and ` + normalizedProviderCaseSQL(`coalesce(nullif(trim(e.auth_provider_snapshot), ''), e.provider, '')`) + ` = t.provider`
+				and ` + NormalizedEventProviderSQL("e.") + ` = t.provider`
 		if err := collectBatchedResolvedAccountKeys(ctx, queryer, seenByIndex, rawTailQuery, args...); err != nil {
 			if isMissingRollupTableError(err) {
 				fallbackRawQuery := `
@@ -208,7 +208,7 @@ func ResolveAPIKeyAccountKeysBatch(
 					where coalesce(trim(e.auth_file_snapshot), '') = ''
 						and coalesce(trim(e.auth_account_id_snapshot), '') = ''
 						and lower(trim(coalesce(e.source, ''))) not like '%.json'
-						and ` + normalizedProviderCaseSQL(`coalesce(nullif(trim(e.auth_provider_snapshot), ''), e.provider, '')`) + ` = t.provider`
+						and ` + NormalizedEventProviderSQL("e.") + ` = t.provider`
 				if fallbackErr := collectBatchedResolvedAccountKeys(ctx, queryer, seenByIndex, fallbackRawQuery, args...); fallbackErr != nil {
 					return nil, fallbackErr
 				}

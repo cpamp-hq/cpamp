@@ -9,6 +9,7 @@ import type {
 } from 'echarts/components';
 import type { ComposeOption } from 'echarts/core';
 import { EChartsView } from '@/components/charts/EChartsView';
+import { ChartCardSkeleton } from '@/components/ui/Skeleton';
 import { useThemeStore } from '@/stores';
 import type {
   DashboardTodayRequestHealthTimeline,
@@ -319,7 +320,14 @@ export function TrafficOverviewCard({
               {!hasData && !loading && (
                 <div className={styles.empty}>{t('dashboard.no_traffic_data')}</div>
               )}
-              {loading && !hasData && <div className={styles.empty}>...</div>}
+              {loading && !hasData && (
+                <ChartCardSkeleton
+                  variant="chart"
+                  bare
+                  height={164}
+                  testId="dashboard-traffic-skeleton"
+                />
+              )}
             </div>
           </div>
         </div>
@@ -386,7 +394,13 @@ export function TrafficOverviewCard({
               <div className={styles.healthEmptyState}>{t('dashboard.request_health_no_data')}</div>
             ) : null}
             {healthPoints.length === 0 && loading ? (
-              <div className={styles.healthEmptyState}>...</div>
+              <ChartCardSkeleton
+                variant="matrix"
+                lines={4}
+                bare
+                height={148}
+                testId="dashboard-health-matrix-skeleton"
+              />
             ) : null}
           </div>
           <div className={styles.healthLegend}>
@@ -406,57 +420,69 @@ export function TrafficOverviewCard({
         </div>
         <div className={styles.cardBody}>
           <div className={styles.tokenRankSection}>
-          <div className={styles.tokenSummary}>
-            <span>{t('dashboard.total_tokens')}</span>
-            <strong>{loading && !hasTokenMixData ? '...' : formatCompactNumber(displayTotalTokens)}</strong>
-          </div>
-          {hasTokenMixData ? (
-            <div className={styles.tokenRankList}>
-              {rankedTokenMix.map((segment) => (
-                <button
-                  type="button"
-                  key={segment.key}
-                  className={`${styles.tokenRankRow} ${
-                    activeTokenSegment?.key === segment.key ? styles.tokenRankRowActive : ''
-                  }`}
-                  onMouseEnter={() => setActiveTokenSegment(segment)}
-                  onMouseLeave={() => setActiveTokenSegment(null)}
-                  onFocus={() => setActiveTokenSegment(segment)}
-                  onBlur={() => setActiveTokenSegment(null)}
-                  aria-label={`${t(tokenLabelMap[segment.key] || segment.key)} ${formatCompactNumber(segment.tokens)} ${(segment.share * 100).toFixed(1)}%`}
-                >
-                  <span className={styles.tokenRankHeader}>
-                    <span className={styles.tokenRankIdentity}>
-                      <i
-                        className={styles.tokenRankSwatch}
-                        style={{ background: tokenColorMap[segment.key] || dataPalette.slateMuted }}
-                        aria-hidden="true"
-                      />
-                      <span>{t(tokenLabelMap[segment.key] || segment.key)}</span>
-                    </span>
-                    <span className={styles.tokenRankMeta}>
-                      <strong>{formatCompactNumber(segment.tokens)}</strong>
-                      <span>{(segment.share * 100).toFixed(1)}%</span>
-                    </span>
-                  </span>
-                  <span className={styles.tokenRankTrack}>
-                    <span
-                      className={styles.tokenRankBar}
-                      style={
-                        {
-                          '--rank-share': maxTokenMixTokens > 0 ? segment.tokens / maxTokenMixTokens : 0,
-                          '--rank-color': tokenColorMap[segment.key] || dataPalette.slateMuted,
-                        } as TokenRankStyle
-                      }
-                    />
-                  </span>
-                </button>
-              ))}
-            </div>
+          {loading && !hasTokenMixData ? (
+            <ChartCardSkeleton
+              variant="list"
+              lines={4}
+              bare
+              height={148}
+              testId="dashboard-token-mix-skeleton"
+            />
           ) : (
-            <div className={styles.tokenEmptyState}>
-              {loading ? '...' : t('dashboard.no_token_mix_data')}
-            </div>
+            <>
+              <div className={styles.tokenSummary}>
+                <span>{t('dashboard.total_tokens')}</span>
+                <strong>{formatCompactNumber(displayTotalTokens)}</strong>
+              </div>
+              {hasTokenMixData ? (
+                <div className={styles.tokenRankList}>
+                  {rankedTokenMix.map((segment) => (
+                    <button
+                      type="button"
+                      key={segment.key}
+                      className={`${styles.tokenRankRow} ${
+                        activeTokenSegment?.key === segment.key ? styles.tokenRankRowActive : ''
+                      }`}
+                      onMouseEnter={() => setActiveTokenSegment(segment)}
+                      onMouseLeave={() => setActiveTokenSegment(null)}
+                      onFocus={() => setActiveTokenSegment(segment)}
+                      onBlur={() => setActiveTokenSegment(null)}
+                      aria-label={`${t(tokenLabelMap[segment.key] || segment.key)} ${formatCompactNumber(segment.tokens)} ${(segment.share * 100).toFixed(1)}%`}
+                    >
+                      <span className={styles.tokenRankHeader}>
+                        <span className={styles.tokenRankIdentity}>
+                          <i
+                            className={styles.tokenRankSwatch}
+                            style={{ background: tokenColorMap[segment.key] || dataPalette.slateMuted }}
+                            aria-hidden="true"
+                          />
+                          <span>{t(tokenLabelMap[segment.key] || segment.key)}</span>
+                        </span>
+                        <span className={styles.tokenRankMeta}>
+                          <strong>{formatCompactNumber(segment.tokens)}</strong>
+                          <span>{(segment.share * 100).toFixed(1)}%</span>
+                        </span>
+                      </span>
+                      <span className={styles.tokenRankTrack}>
+                        <span
+                          className={styles.tokenRankBar}
+                          style={
+                            {
+                              '--rank-share': maxTokenMixTokens > 0 ? segment.tokens / maxTokenMixTokens : 0,
+                              '--rank-color': tokenColorMap[segment.key] || dataPalette.slateMuted,
+                            } as TokenRankStyle
+                          }
+                        />
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <div className={styles.tokenEmptyState}>
+                  {t('dashboard.no_token_mix_data')}
+                </div>
+              )}
+            </>
           )}
           </div>
         </div>

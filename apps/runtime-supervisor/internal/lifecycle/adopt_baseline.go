@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/artifact"
@@ -148,7 +149,7 @@ func verifyBaselineExecutable(candidate selection.Descriptor, pinned ArtifactPin
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+	if !info.Mode().IsRegular() || (runtime.GOOS != "windows" && info.Mode().Perm()&0o111 == 0) {
 		return artifact.ErrExecutableUnavailable
 	}
 	observer := artifact.NewObserver(candidate.ExecutablePath, candidate.MetadataPath)

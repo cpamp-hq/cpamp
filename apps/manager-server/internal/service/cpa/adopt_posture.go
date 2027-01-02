@@ -1,10 +1,7 @@
 package cpa
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"strings"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/model"
 )
@@ -23,37 +20,6 @@ import (
 // in. The proof itself is shared and unchanged: the authenticated read succeeded
 // with the install-derived credential, and CPA rewrote that credential into its
 // own bcrypt digest.
-
-// adoptRoots is the closed set of top-level sections an adopted CPA v8 document
-// may carry. All 16 CPA v8 roots (`v8AllowedRoots()` in CPA config_v8.go) are
-// enumerated explicitly: the 7 Supervisor-staged required sections plus the 9
-// optional operator/source sections (`api-keys`, `routing`, `requests`,
-// `upstream`, `client`, `multimedia`, `models`, `credentials`, `quota-exceeded`).
-var adoptRoots = map[string]bool{
-	"config-version": true,
-	"api-keys":       true,
-	"plugins":        true,
-	"quota-exceeded": true,
-	"client":         true,
-	"models":         true,
-	"server":         true,
-	"management":     true,
-	"access":         true,
-	"credentials":    true,
-	"routing":        true,
-	"requests":       true,
-	"oauth":          true,
-	"upstream":       true,
-	"multimedia":     true,
-	"observability":  true,
-}
-
-// adoptRequiredRoots are the roots the Supervisor's destination template writes
-// and no adoption removes: the version stamp, the listening server, the remote
-// management block carrying the install-derived credential, the adopted client
-// key list, the destination auth directory, the Supervisor-owned plugin root and
-// the usage switch. Their absence is a document this Manager did not stage.
-var adoptRequiredRoots = []string{"config-version", "server", "management", "access", "oauth", "plugins", "observability"}
 
 // adoptProofPosture is the adopted destination: the Supervisor template keyed by
 // the install-derived management credential, carrying the adopted client list and
@@ -148,140 +114,10 @@ func (t *Transport) postureOf() proofPosture {
 	return base
 }
 
-// matchesAdopt accepts the adopted destination posture: the same proof as the
-// managed template — the authenticated read, the bcrypt management digest CPA
-// rewrote, the Supervisor-owned auth and plugin roots, usage statistics on —
-// minus the three rules an adoption legitimately breaks.
-func (p proofPosture) matchesAdopt(data []byte) bool {
-	var root map[string]json.RawMessage
-	if json.Unmarshal(data, &root) != nil || root == nil {
-		return false
-	}
-	requiredSet := make(map[string]bool, len(adoptRequiredRoots))
-	for _, name := range adoptRequiredRoots {
-		if _, ok := root[name]; !ok {
-			return false
-		}
-		requiredSet[name] = true
-	}
-	for name, raw := range root {
-		if requiredSet[name] {
-			continue
-		}
-		if disallowedLegacyRootKeys[strings.ToLower(name)] || !isJSONObject(raw) {
-			return false
-		}
-		if !adoptRoots[name] && (isUnsafeExtensionKey(name) || !safeExtensionObject(raw)) {
-			return false
-		}
-	}
-	if !exactJSONInt(root["config-version"], 8) {
-		return false
-	}
-	boundHost, ok := matchesAdoptServer(root["server"])
-	if !ok || !p.matchesManagedManagement(root["management"], boundHost) {
-		return false
-	}
-	var access map[string]json.RawMessage
-	// The adopted client list is the source's, so only its shape is checked here;
-	// the key policy is `validKeys`, which `KeySnapshot` applies before blanking
-	// `access.api-keys`. An extra access key is still refused.
-	if json.Unmarshal(root["access"], &access) != nil || len(access) != 1 || !isStringSlice(access["api-keys"]) {
-		return false
-	}
-	if !p.matchesManagedOAuth(root["oauth"]) ||
-		!p.matchesManagedPlugins(root["plugins"]) ||
-		!p.matchesManagedObservability(root["observability"]) {
-		return false
-	}
-	return true
-}
-
-// matchesAdoptServer enforces Supervisor's listener bind/port and disabled
-// TLS/mDNS/custom-path KV invariants while retaining safe source CPA `server.*`
-// settings that an adopted instance may carry:
-//   - Enforced: `host` + `port` (= 8317, paired with `management.allow-remote`).
-//   - Enforced disabled / confined: `tls` (`enable` absent or false),
-//     `discovery` (`enabled` absent or false), `kv-store` (`disabled` bool,
-//     `path` absent or empty so bbolt stays inside `<oauth.auth-dir>/kv.db`).
-//   - Retained safe source settings: `commercial-mode` (bool),
-//     `max-request-body-bytes` (non-negative int), `trusted-proxies` ([]string),
-//     `response-compression` ({enabled?: bool, min-bytes?: int}),
-//     `github-token` (string).
-//   - Rejected: enabled `tls` or `discovery`, non-empty `kv-store.path`, and
-//     every unknown `server` key.
-func matchesAdoptServer(raw json.RawMessage) (string, bool) {
-	return matchesSupervisorServer(raw, true)
-}
-
-func matchesAdoptKVStore(raw json.RawMessage) bool {
-	var kv map[string]json.RawMessage
-	if json.Unmarshal(raw, &kv) != nil || kv == nil {
-		return false
-	}
-	for key, val := range kv {
-		switch key {
-		case "disabled":
-			if _, ok := parseExactJSONBool(val); !ok {
-				return false
-			}
-		case "path":
-			var p string
-			if json.Unmarshal(val, &p) != nil || p != "" {
-				return false
-			}
-		default:
-			return false
-		}
-	}
-	return true
-}
-
-func matchesResponseCompression(raw json.RawMessage) bool {
-	var rc map[string]json.RawMessage
-	if json.Unmarshal(raw, &rc) != nil || rc == nil {
-		return false
-	}
-	for key, val := range rc {
-		switch key {
-		case "enabled":
-			if _, ok := parseExactJSONBool(val); !ok {
-				return false
-			}
-		case "min-bytes":
-			if !exactJSONInt64(val) {
-				return false
-			}
-		default:
-			if isUnsafeExtensionKey(key) || !safeExtensionValue(val, 0) {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func exactJSONInt64(raw json.RawMessage) bool {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || (trimmed[0] != '-' && (trimmed[0] < '0' || trimmed[0] > '9')) {
-		return false
-	}
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.UseNumber()
-	var num json.Number
-	if dec.Decode(&num) != nil || dec.More() {
-		return false
-	}
-	_, err := num.Int64()
-	return err == nil
-}
-
-func exactJSONNonNegativeInt64(raw json.RawMessage) bool {
-	if !exactJSONInt64(raw) {
-		return false
-	}
-	var v int64
-	return json.Unmarshal(raw, &v) == nil && v >= 0
+// diagnoseAdopt validates the adopted destination posture against the 5 core
+// managed invariants while accepting the adopted client key list shape.
+func (p proofPosture) diagnoseAdopt(data []byte) (bool, string, string) {
+	return p.diagnoseManagedCore(data, false)
 }
 
 // validKeys is the client-key policy of one posture. An adopted destination
@@ -338,11 +174,13 @@ func (p proofPosture) validKeys(keys []string) bool {
 //
 // It runs the production proof rather than a subset of it: the adopted posture on
 // a transport of its own, then `KeySnapshot`, which is the same function gateway
-// admission and the Adopt completion path call. Every rule of the adopted
-// destination is therefore exercised here — host and port, the disabled panels,
-// the Supervisor auth directory and plugin root, the plugin key set, the usage
-// and log switches, the client-key policy and the advertised key list — and a
-// document that fails one of them is refused exactly as the product refuses it.
+// admission and the Adopt completion path call. Every core invariant of the
+// adopted destination is therefore exercised here — config-version 8, listener
+// host/port and disabled TLS, management authority (bcrypt secret, disabled
+// panels, and allow-remote bind mode), the access api-keys list and client-key
+// policy, and the three sandboxed paths (oauth.auth-dir, plugins.dir, and empty
+// server.kv-store.path) — and a document that fails one of them is refused
+// exactly as the product refuses it.
 //
 // The posture is a package constant of this proof, not a caller input: this
 // function has no record to read, and the whole point is that the document alone

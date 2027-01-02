@@ -1256,10 +1256,15 @@ export const normalizeInspectionAutoActionMode = (
   return 'none';
 };
 
+export type InspectionConfigValidationOptions = {
+  strictServerThreshold?: boolean;
+};
+
 // 字段级即时校验,边界与 normalizeConfigurableSettings 保持一致,作为两模式单一校验源。
 export const validateInspectionConfigFields = (
   draft: SharedInspectionConfigDraft,
-  t: TFunction
+  t: TFunction,
+  options?: InspectionConfigValidationOptions
 ): InspectionConfigFieldErrors => {
   const errors: InspectionConfigFieldErrors = {};
 
@@ -1294,8 +1299,17 @@ export const validateInspectionConfigFields = (
   checkInteger('retries', 0, 'monitoring.codex_inspection_settings_retries_label');
   checkInteger('sampleSize', 0, 'monitoring.codex_inspection_settings_sample_size_label');
 
-  const threshold = Number(draft.usedPercentThreshold.trim());
-  if (!Number.isFinite(threshold) || threshold < 0 || threshold > 100) {
+  const rawThreshold = draft.usedPercentThreshold.trim();
+  const threshold = Number(rawThreshold);
+  const normalizedThreshold =
+    Number.isFinite(threshold) && threshold > 0 && threshold <= 1 ? threshold * 100 : threshold;
+  const isInvalidThreshold =
+    rawThreshold === '' ||
+    !Number.isFinite(threshold) ||
+    (options?.strictServerThreshold
+      ? threshold <= 0 || threshold > 100 || normalizedThreshold <= 1
+      : threshold < 0 || threshold > 100);
+  if (isInvalidThreshold) {
     errors.usedPercentThreshold = t('monitoring.codex_inspection_settings_invalid_threshold', {
       field: t('monitoring.codex_inspection_settings_used_percent_threshold_label'),
     });
@@ -1309,9 +1323,10 @@ export const hasInspectionConfigFieldErrors = (errors: InspectionConfigFieldErro
 
 export const validateInspectionConfigDraft = (
   draft: SharedInspectionConfigDraft,
-  t: TFunction
+  t: TFunction,
+  options?: InspectionConfigValidationOptions
 ): InspectionConfigDraftValidation => {
-  const errors = validateInspectionConfigFields(draft, t);
+  const errors = validateInspectionConfigFields(draft, t, options);
   if (hasInspectionConfigFieldErrors(errors)) {
     return { ok: false, errors, values: null };
   }

@@ -6,6 +6,14 @@ import type * as LegacyManager from '../services/api/usageService';
 import { normalizeApiBase } from '../utils/connection';
 
 export {
+  ANALYTICS_CUBE_COLUMNS,
+  ANALYTICS_TELEMETRY_DIMENSIONS,
+  ANALYTICS_TELEMETRY_FAILURE_LANES,
+  ANALYTICS_TPS_MODES,
+  type AnalyticsCubeColumn,
+  type AnalyticsTelemetryDimension,
+  type AnalyticsTelemetryFailureLane,
+  type AnalyticsTpsMode,
   LEGACY_USAGE_SERVICE_ID,
   LEGACY_USAGE_SERVICE_IDS,
   LEGACY_USAGE_SERVICE_LAST_CPA_BASE_KEY,

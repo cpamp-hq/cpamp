@@ -21,7 +21,6 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/freshkeyapply"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/managerconfig"
-	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/store"
 )
 
 // AccessRoutingOptions configures Upgrade access prefixes on the single
@@ -108,6 +107,157 @@ func FencedExternalBaseURL(op model.UpgradeOperation, binding upgradeoperation.E
 	return canonical
 }
 
+// SQLQueryer is the read-only query interface satisfied by *sql.DB, *sql.Tx,
+// and *sql.Conn.
+type SQLQueryer interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// StoredSettingsConnection holds the raw settings connection rows observed in a
+// single database read snapshot (without unprotecting stored credentials).
+type StoredSettingsConnection struct {
+	SettingsTablePresent bool
+	ManagerConfig        model.ManagerConfig
+	ManagerConfigPresent bool
+	ManagerConfigInvalid bool
+	Setup                model.Setup
+	SetupPresent         bool
+	SetupInvalid         bool
+}
+
+// IsSettingsJSONDecodeError reports whether err is a JSON syntax or type
+// decoding error returned while unmarshaling stored settings JSON.
+func IsSettingsJSONDecodeError(err error) bool {
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	return errors.As(err, &syntaxErr) || errors.As(err, &typeErr)
+}
+
+var upgradeOperationRequiredColumns = []string{
+	"stage", "domains_done", "source_kind", "source_version", "source_root",
+	"source_fingerprint_before", "source_fingerprint_after", "backup_manifest_sha256",
+	"reconciliation", "verification", "manual_items", "error_code", "error_detail",
+	"rollback_image", "rollback_image_source", "rollback_image_form",
+	"rollback_status_url", "rollback_source_fingerprint", "rollback_observed_at_ms",
+	"created_at_ms", "updated_at_ms",
+}
+
+func tablePresentOn(ctx context.Context, q SQLQueryer, name string) (bool, error) {
+	var count int
+	if err := q.QueryRowContext(ctx, `select count(*) from sqlite_master
+		where type = 'table' and name = ?`, name).Scan(&count); err != nil {
+		return false, err
+	}
+	return count == 1, nil
+}
+
+func missingUpgradeOperationColumns(ctx context.Context, q SQLQueryer) ([]string, error) {
+	rows, err := q.QueryContext(ctx, `select name from pragma_table_info('upgrade_operations')`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	present := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		present[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	missing := make([]string, 0, len(upgradeOperationRequiredColumns))
+	for _, column := range upgradeOperationRequiredColumns {
+		if !present[column] {
+			missing = append(missing, column)
+		}
+	}
+	return missing, nil
+}
+
+// ReadRecordFromTx reads the single recorded operation inside the caller's
+// transaction so read-only callers can observe upgrade_operations alongside
+// related tables under one consistent WAL snapshot.
+func ReadRecordFromTx(ctx context.Context, tx *sql.Tx) (model.UpgradeOperation, bool, error) {
+	if tx == nil {
+		return model.UpgradeOperation{}, false, errors.New("invalid upgrade operation transaction")
+	}
+	present, err := tablePresentOn(ctx, tx, "upgrade_operations")
+	if err != nil || !present {
+		return model.UpgradeOperation{}, false, err
+	}
+	operation, found, err := upgradeoperation.GetTx(ctx, tx)
+	if errors.Is(err, upgradeoperation.ErrRollbackEvidenceMissing) {
+		return model.UpgradeOperation{}, false, newUpgradeError(UpgradeErrorStoreSchemaOutdated,
+			"this Manager store records a rolled_back operation without the observation that justified it, which this build refuses on every write path, so the operation cannot be read as recorded and opening the store does not repair it; copy the 1.x source into a new v2 data root with `upgrade run` and decide against that record", nil)
+	}
+	if err != nil && strings.Contains(err.Error(), "no such column") {
+		if missing, colErr := missingUpgradeOperationColumns(ctx, tx); colErr == nil && len(missing) > 0 {
+			return model.UpgradeOperation{}, false, newUpgradeError(UpgradeErrorStoreSchemaOutdated,
+				fmt.Sprintf("this Manager store predates the current build's upgrade table (missing %s), so its operation cannot be read read-only; stop the v2 Manager and run `cpamp upgrade migrate`, which opens the store writable under the v2 process lock and adds them (it refuses a store that carries no recorded copy-in)",
+					strings.Join(missing, ", ")), nil)
+		}
+	}
+	return operation, found, err
+}
+
+// LoadStoredSettingsConnection reads sqlite_master (settings existence) and the
+// manager_config_v1 / setup rows once from q. JSON decode errors are recorded
+// on the returned value instead of masquerading as database errors.
+func LoadStoredSettingsConnection(ctx context.Context, q SQLQueryer) (StoredSettingsConnection, error) {
+	if q == nil {
+		return StoredSettingsConnection{}, nil
+	}
+	present, err := tablePresentOn(ctx, q, "settings")
+	if err != nil {
+		return StoredSettingsConnection{}, err
+	}
+	if !present {
+		return StoredSettingsConnection{}, nil
+	}
+	out := StoredSettingsConnection{SettingsTablePresent: true}
+
+	var rawManager string
+	switch err := q.QueryRowContext(ctx, `select value from settings where key = 'manager_config_v1'`).Scan(&rawManager); {
+	case err == nil:
+		if unmarshalErr := json.Unmarshal([]byte(rawManager), &out.ManagerConfig); unmarshalErr != nil {
+			if IsSettingsJSONDecodeError(unmarshalErr) {
+				out.ManagerConfigInvalid = true
+			} else {
+				return StoredSettingsConnection{}, unmarshalErr
+			}
+		} else {
+			out.ManagerConfig.Retention.EnvLocked = false
+			out.ManagerConfig.Retention.EnabledEnvLocked = false
+			out.ManagerConfig.Retention.RetentionDaysEnvLocked = false
+			out.ManagerConfigPresent = true
+		}
+	case !errors.Is(err, sql.ErrNoRows):
+		return StoredSettingsConnection{}, err
+	}
+
+	var rawSetup string
+	switch err := q.QueryRowContext(ctx, `select value from settings where key = 'setup'`).Scan(&rawSetup); {
+	case err == nil:
+		if unmarshalErr := json.Unmarshal([]byte(rawSetup), &out.Setup); unmarshalErr != nil {
+			if IsSettingsJSONDecodeError(unmarshalErr) {
+				out.SetupInvalid = true
+			} else {
+				return StoredSettingsConnection{}, unmarshalErr
+			}
+		} else {
+			out.SetupPresent = true
+		}
+	case !errors.Is(err, sql.ErrNoRows):
+		return StoredSettingsConnection{}, err
+	}
+
+	return out, nil
+}
+
 // FencedExternalBaseURLForStore extends FencedExternalBaseURL by verifying the
 // sealed credential (when protector is supplied) and checking that any stored
 // Manager connection rows (manager_config / setup) still agree with the
@@ -120,41 +270,113 @@ func FencedExternalBaseURLForStore(
 	binding upgradeoperation.ExternalBinding,
 	hasBinding bool,
 ) string {
+	canonical, err := FencedExternalBaseURLForStoreChecked(ctx, db, protector, op, binding, hasBinding)
+	if err != nil {
+		return ""
+	}
+	return canonical
+}
+
+// FencedExternalBaseURLForStoreChecked behaves like FencedExternalBaseURLForStore
+// except database errors while reading stored settings are returned instead of
+// collapsed into an empty URL.
+func FencedExternalBaseURLForStoreChecked(
+	ctx context.Context,
+	db *sql.DB,
+	protector *security.Protector,
+	op model.UpgradeOperation,
+	binding upgradeoperation.ExternalBinding,
+	hasBinding bool,
+) (string, error) {
+	if db == nil {
+		return FencedExternalBaseURLForQueryerChecked(ctx, nil, protector, op, binding, hasBinding)
+	}
+	return FencedExternalBaseURLForQueryerChecked(ctx, db, protector, op, binding, hasBinding)
+}
+
+// FencedExternalBaseURLForQueryerChecked behaves like
+// FencedExternalBaseURLForStoreChecked while reading from any SQLQueryer (such
+// as a read-only *sql.Tx) to stay within a single WAL snapshot.
+func FencedExternalBaseURLForQueryerChecked(
+	ctx context.Context,
+	q SQLQueryer,
+	protector *security.Protector,
+	op model.UpgradeOperation,
+	binding upgradeoperation.ExternalBinding,
+	hasBinding bool,
+) (string, error) {
 	canonical := FencedExternalBaseURL(op, binding, hasBinding)
 	if canonical == "" {
-		return ""
+		return "", nil
+	}
+	if protector != nil {
+		unprotected, err := protector.UnprotectString(strings.TrimSpace(binding.ManagementKey))
+		if err != nil || !cpa.ValidV8ManagementKey(strings.TrimSpace(unprotected)) {
+			return "", nil
+		}
+	}
+	if q == nil {
+		return canonical, nil
+	}
+	settings, err := LoadStoredSettingsConnection(ctx, q)
+	if err != nil {
+		return "", err
+	}
+	return FencedExternalBaseURLForStoredSettings(protector, op, binding, hasBinding, settings)
+}
+
+// FencedExternalBaseURLForStoredSettings evaluates External URL fencing against
+// pre-loaded settings rows without issuing additional database queries.
+func FencedExternalBaseURLForStoredSettings(
+	protector *security.Protector,
+	op model.UpgradeOperation,
+	binding upgradeoperation.ExternalBinding,
+	hasBinding bool,
+	settings StoredSettingsConnection,
+) (string, error) {
+	canonical := FencedExternalBaseURL(op, binding, hasBinding)
+	if canonical == "" {
+		return "", nil
 	}
 	var secret string
 	if protector != nil {
 		unprotected, err := protector.UnprotectString(strings.TrimSpace(binding.ManagementKey))
 		if err != nil || !cpa.ValidV8ManagementKey(strings.TrimSpace(unprotected)) {
-			return ""
+			return "", nil
 		}
 		secret = strings.TrimSpace(unprotected)
 	}
-	if db == nil {
-		return canonical
+	if !settings.SettingsTablePresent {
+		return canonical, nil
 	}
 	if protector != nil {
-		var tbl int
-		if err := db.QueryRowContext(ctx, `select count(*) from sqlite_master where type = 'table' and name = 'settings'`).Scan(&tbl); err != nil {
-			return ""
+		if settings.ManagerConfigInvalid {
+			return "", nil
 		}
-		if tbl == 0 {
-			return canonical
+		managerCfg := settings.ManagerConfig
+		managerOK := settings.ManagerConfigPresent
+		if managerOK {
+			unprotected, err := protector.UnprotectString(managerCfg.CPAConnection.ManagementKey)
+			if err != nil {
+				return "", err
+			}
+			managerCfg.CPAConnection.ManagementKey = unprotected
 		}
-		st := store.New(db, protector)
-		managerCfg, managerOK, err := st.LoadManagerConfig(ctx)
-		if err != nil {
-			return ""
+		if settings.SetupInvalid {
+			return "", nil
 		}
-		setupCfg, setupOK, err := st.LoadSetup(ctx)
-		if err != nil {
-			return ""
+		setupCfg := settings.Setup
+		setupOK := settings.SetupPresent
+		if setupOK {
+			unprotected, err := protector.UnprotectString(setupCfg.ManagementKey)
+			if err != nil {
+				return "", err
+			}
+			setupCfg.ManagementKey = unprotected
 		}
 		conn, hasAuthority, err := resolveStrictStoredConnection(managerCfg, managerOK, setupCfg, setupOK)
 		if err != nil {
-			return ""
+			return "", nil
 		}
 		checkStrictURL := func(rawURL string) bool {
 			trimmed := strings.TrimSpace(rawURL)
@@ -166,32 +388,32 @@ func FencedExternalBaseURLForStore(
 		}
 		if hasAuthority {
 			if !checkStrictURL(conn.BaseURL) || !security.EqualHMAC(strings.TrimSpace(conn.ManagementKey), secret) {
-				return ""
+				return "", nil
 			}
-			return canonical
+			return canonical, nil
 		}
 		if managerOK {
 			if !checkStrictURL(managerCfg.CPAConnection.CPABaseURL) {
-				return ""
+				return "", nil
 			}
 			if k := strings.TrimSpace(managerCfg.CPAConnection.ManagementKey); k != "" && !security.EqualHMAC(k, secret) {
-				return ""
+				return "", nil
 			}
 		}
 		if setupOK {
 			if !checkStrictURL(setupCfg.CPAUpstreamURL) {
-				return ""
+				return "", nil
 			}
 			if k := strings.TrimSpace(setupCfg.ManagementKey); k != "" && !security.EqualHMAC(k, secret) {
-				return ""
+				return "", nil
 			}
 		}
-		return canonical
+		return canonical, nil
 	}
-	if !storedSettingsConnectionAddressesMatch(ctx, db, canonical) {
-		return ""
+	if !storedSettingsConnectionAddressesMatchLoaded(settings, canonical) {
+		return "", nil
 	}
-	return canonical
+	return canonical, nil
 }
 
 // resolveStrictStoredConnection resolves the stored CPA connection from raw
@@ -251,12 +473,22 @@ func resolveStrictStoredConnection(
 }
 
 func storedSettingsConnectionAddressesMatch(ctx context.Context, db *sql.DB, canonical string) bool {
-	var tbl int
-	if err := db.QueryRowContext(ctx, `select count(*) from sqlite_master where type = 'table' and name = 'settings'`).Scan(&tbl); err != nil {
+	if db == nil {
+		return true
+	}
+	settings, err := LoadStoredSettingsConnection(ctx, db)
+	if err != nil {
 		return false
 	}
-	if tbl == 0 {
+	return storedSettingsConnectionAddressesMatchLoaded(settings, canonical)
+}
+
+func storedSettingsConnectionAddressesMatchLoaded(settings StoredSettingsConnection, canonical string) bool {
+	if !settings.SettingsTablePresent {
 		return true
+	}
+	if settings.ManagerConfigInvalid || settings.SetupInvalid {
+		return false
 	}
 	checkRawURL := func(rawURL string) bool {
 		trimmed := strings.TrimSpace(rawURL)
@@ -270,31 +502,15 @@ func storedSettingsConnectionAddressesMatch(ctx context.Context, db *sql.DB, can
 		canon, err := identity.CanonicalExternalURL(norm)
 		return err == nil && canon == canonical
 	}
-	var rawManager string
-	var manager model.ManagerConfig
-	if err := db.QueryRowContext(ctx, `select value from settings where key = 'manager_config_v1'`).Scan(&rawManager); err == nil {
-		if json.Unmarshal([]byte(rawManager), &manager) != nil {
-			return false
-		}
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		return false
-	}
-	var rawSetup string
-	var setup model.Setup
-	if err := db.QueryRowContext(ctx, `select value from settings where key = 'setup'`).Scan(&rawSetup); err == nil {
-		if json.Unmarshal([]byte(rawSetup), &setup) != nil {
-			return false
-		}
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		return false
-	}
 	// Complete manager_config_v1 is authoritative over a leftover 1.x setup.
 	// Without a protector only URL consistency and credential presence can be
 	// checked: ciphertext equality is not plaintext credential equality.
-	if strings.TrimSpace(manager.CPAConnection.CPABaseURL) != "" && strings.TrimSpace(manager.CPAConnection.ManagementKey) != "" {
-		return checkRawURL(manager.CPAConnection.CPABaseURL)
+	if settings.ManagerConfigPresent &&
+		strings.TrimSpace(settings.ManagerConfig.CPAConnection.CPABaseURL) != "" &&
+		strings.TrimSpace(settings.ManagerConfig.CPAConnection.ManagementKey) != "" {
+		return checkRawURL(settings.ManagerConfig.CPAConnection.CPABaseURL)
 	}
-	return checkRawURL(manager.CPAConnection.CPABaseURL) && checkRawURL(setup.CPAUpstreamURL)
+	return checkRawURL(settings.ManagerConfig.CPAConnection.CPABaseURL) && checkRawURL(settings.Setup.CPAUpstreamURL)
 }
 
 // ConfigureAccessRouting persists operator-confirmed Upgrade prefixes onto the

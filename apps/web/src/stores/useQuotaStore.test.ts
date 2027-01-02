@@ -409,4 +409,286 @@ describe('useQuotaStore persistence', () => {
     useQuotaStore.getState().clearQuotaCache();
     expect(useQuotaStore.getState().genericQuota).toEqual({});
   });
+
+  it('keeps Antigravity validation URLs transient across persist and rehydrate even when embedded in error text', async () => {
+    // Re-import after vi.resetModules() to exercise persistence hydration boundary.
+    const { useQuotaStore } = await import('./useQuotaStore');
+    const verifyUrl = 'https://accounts.google.com/signin/continue?sarp=1&scc=1&plt=ephemeral';
+
+    useQuotaStore.getState().activateQuotaCacheScope('scope-ag-transient');
+    useQuotaStore.getState().setAntigravityQuota({
+      'ag.json': {
+        status: 'error',
+        groups: [
+          {
+            id: 'gemini',
+            label: 'Gemini',
+            models: ['gemini-2.5-pro'],
+            buckets: [
+              {
+                id: 'gemini-5h',
+                label: '5h',
+                remainingFraction: 0.7,
+                resetTime: '2026-12-25T00:00:00Z',
+              },
+            ],
+          },
+        ],
+        error: `Verify your account to continue: ${verifyUrl}`,
+        errorStatus: 403,
+        validation: {
+          url: verifyUrl,
+          kind: 'validation',
+        },
+        authFileKey: 'ag.json',
+        authFileIdentityVerified: true,
+        failedAtMs: 5_000,
+      },
+    });
+
+    expect(useQuotaStore.getState().antigravityQuota['ag.json']?.validation?.url).toBe(verifyUrl);
+
+    const persisted = (await readPersistedQuotaState()) as {
+      antigravityQuota?: Record<string, { groups?: unknown[]; validation?: unknown; error?: string }>;
+    };
+    expect(persisted.antigravityQuota?.['ag.json']?.groups).toHaveLength(1);
+    expect(persisted.antigravityQuota?.['ag.json']?.error).toBe('Verify your account to continue');
+    expect(persisted.antigravityQuota?.['ag.json']?.error).not.toContain('accounts.google.com');
+    expect(persisted.antigravityQuota?.['ag.json']?.validation).toBeUndefined();
+
+    // Full rehydrate round trip: reload module and verify no URL returns on hydration.
+    vi.resetModules();
+    const { useQuotaStore: rehydratedStore } = await import('./useQuotaStore');
+    await rehydratedStore.persist.rehydrate();
+    const hydrated = rehydratedStore.getState().antigravityQuota['ag.json'];
+    expect(hydrated?.groups).toHaveLength(1);
+    expect(hydrated?.validation).toBeUndefined();
+    expect(hydrated?.error).toBe('Verify your account to continue');
+    expect(hydrated?.error).not.toContain('accounts.google.com');
+  });
+
+  it('strips rejected Antigravity validation URLs containing sensitive query params across persist and rehydrate', async () => {
+    const { useQuotaStore } = await import('./useQuotaStore');
+    const rejectedUrl =
+      'https://accounts.google.com/signin/continue?sarp=1&access_token=super-secret-value';
+
+    useQuotaStore.getState().activateQuotaCacheScope('scope-ag-rejected-url');
+    useQuotaStore.getState().setAntigravityQuota({
+      'ag-rejected.json': {
+        status: 'error',
+        groups: [
+          {
+            id: 'gemini',
+            label: 'Gemini',
+            models: ['gemini-2.5-pro'],
+            buckets: [
+              {
+                id: 'gemini-5h',
+                label: '5h',
+                remainingFraction: 0.7,
+                resetTime: '2026-12-25T00:00:00Z',
+              },
+            ],
+          },
+        ],
+        error: `Verify your account to continue: ${rejectedUrl}`,
+        errorStatus: 403,
+        authFileKey: 'ag-rejected.json',
+        authFileIdentityVerified: true,
+        failedAtMs: 5_000,
+      },
+    });
+
+    const persisted = (await readPersistedQuotaState()) as {
+      antigravityQuota?: Record<string, { groups?: unknown[]; validation?: unknown; error?: string }>;
+    };
+    expect(persisted.antigravityQuota?.['ag-rejected.json']?.error).toBe(
+      'Verify your account to continue'
+    );
+    expect(persisted.antigravityQuota?.['ag-rejected.json']?.error).not.toContain(
+      'accounts.google.com'
+    );
+    expect(persisted.antigravityQuota?.['ag-rejected.json']?.error).not.toContain(
+      'super-secret-value'
+    );
+
+    vi.resetModules();
+    const { useQuotaStore: rehydratedStore } = await import('./useQuotaStore');
+    await rehydratedStore.persist.rehydrate();
+    const hydrated = rehydratedStore.getState().antigravityQuota['ag-rejected.json'];
+    expect(hydrated?.groups).toHaveLength(1);
+    expect(hydrated?.validation).toBeUndefined();
+    expect(hydrated?.error).toBe('Verify your account to continue');
+    expect(hydrated?.error).not.toContain('accounts.google.com');
+    expect(hydrated?.error).not.toContain('super-secret-value');
+  });
+
+  it('strips Unicode-escaped Antigravity validation URLs in raw JSON errors across persist and rehydrate', async () => {
+    const { useQuotaStore } = await import('./useQuotaStore');
+    const rawJsonError =
+      '{"error":{"details":[{"metadata":{"validation_url":"https\\u003a\\u002f\\u002faccounts.google.com\\u002fsignin\\u002fcontinue\\u003fsarp\\u003d1\\u0026access_token\\u003dsuper-secret-value"}}]}}';
+
+    useQuotaStore.getState().activateQuotaCacheScope('scope-ag-unicode-escaped-url');
+    useQuotaStore.getState().setAntigravityQuota({
+      'ag-unicode-rejected.json': {
+        status: 'error',
+        groups: [
+          {
+            id: 'gemini',
+            label: 'Gemini',
+            models: ['gemini-2.5-pro'],
+            buckets: [
+              {
+                id: 'gemini-5h',
+                label: '5h',
+                remainingFraction: 0.7,
+                resetTime: '2026-12-25T00:00:00Z',
+              },
+            ],
+          },
+        ],
+        error: rawJsonError,
+        errorStatus: 403,
+        authFileKey: 'ag-unicode-rejected.json',
+        authFileIdentityVerified: true,
+        failedAtMs: 5_000,
+      },
+    });
+
+    const persisted = (await readPersistedQuotaState()) as {
+      antigravityQuota?: Record<string, { groups?: unknown[]; validation?: unknown; error?: string }>;
+    };
+    expect(persisted.antigravityQuota?.['ag-unicode-rejected.json']?.error).not.toContain(
+      'accounts.google.com'
+    );
+    expect(persisted.antigravityQuota?.['ag-unicode-rejected.json']?.error).not.toContain(
+      'super-secret-value'
+    );
+    expect(persisted.antigravityQuota?.['ag-unicode-rejected.json']?.validation).toBeUndefined();
+
+    vi.resetModules();
+    const { useQuotaStore: rehydratedStore } = await import('./useQuotaStore');
+    await rehydratedStore.persist.rehydrate();
+    const hydrated = rehydratedStore.getState().antigravityQuota['ag-unicode-rejected.json'];
+    expect(hydrated?.groups).toHaveLength(1);
+    expect(hydrated?.validation).toBeUndefined();
+    expect(hydrated?.error).not.toContain('accounts.google.com');
+    expect(hydrated?.error).not.toContain('super-secret-value');
+  });
+
+  it('strips structured validation_url values containing embedded JSON escapes like \\n across persist and rehydrate', async () => {
+    const { useQuotaStore } = await import('./useQuotaStore');
+    const rawJsonError =
+      '{"error":{"details":[{"metadata":{"validation_url":"https\\u003a\\u002f\\u002faccounts.google.com\\u002fsignin\\u002fcontinue\\n?sarp=1&access_token=super-secret-value"}}]}}';
+
+    useQuotaStore.getState().activateQuotaCacheScope('scope-ag-escaped-newline-url');
+    useQuotaStore.getState().setAntigravityQuota({
+      'ag-escaped-newline.json': {
+        status: 'error',
+        groups: [
+          {
+            id: 'gemini',
+            label: 'Gemini',
+            models: ['gemini-2.5-pro'],
+            buckets: [
+              {
+                id: 'gemini-5h',
+                label: '5h',
+                remainingFraction: 0.7,
+                resetTime: '2026-12-25T00:00:00Z',
+              },
+            ],
+          },
+        ],
+        error: rawJsonError,
+        errorStatus: 403,
+        authFileKey: 'ag-escaped-newline.json',
+        authFileIdentityVerified: true,
+        failedAtMs: 5_000,
+      },
+    });
+
+    const persisted = (await readPersistedQuotaState()) as {
+      antigravityQuota?: Record<string, { groups?: unknown[]; validation?: unknown; error?: string }>;
+    };
+    expect(persisted.antigravityQuota?.['ag-escaped-newline.json']?.error).toBe(
+      '{"error":{"details":[{"metadata":{"validation_url":""}}]}}'
+    );
+    expect(persisted.antigravityQuota?.['ag-escaped-newline.json']?.error).not.toContain(
+      'accounts.google.com'
+    );
+    expect(persisted.antigravityQuota?.['ag-escaped-newline.json']?.error).not.toContain(
+      'super-secret-value'
+    );
+    expect(persisted.antigravityQuota?.['ag-escaped-newline.json']?.validation).toBeUndefined();
+
+    vi.resetModules();
+    const { useQuotaStore: rehydratedStore } = await import('./useQuotaStore');
+    await rehydratedStore.persist.rehydrate();
+    const hydrated = rehydratedStore.getState().antigravityQuota['ag-escaped-newline.json'];
+    expect(hydrated?.groups).toHaveLength(1);
+    expect(hydrated?.validation).toBeUndefined();
+    expect(hydrated?.error).toBe('{"error":{"details":[{"metadata":{"validation_url":""}}]}}');
+    expect(hydrated?.error).not.toContain('accounts.google.com');
+    expect(hydrated?.error).not.toContain('super-secret-value');
+  });
+
+  it('strips structured JSON URL values even when the property key is Unicode-escaped across persist and rehydrate', async () => {
+    const { useQuotaStore } = await import('./useQuotaStore');
+    const rawJsonError =
+      '{"error":{"details":[{"metadata":{"validation\\u005furl":"https\\u003a\\u002f\\u002faccounts.google.com\\u002fsignin\\u002fcontinue\\n?sarp=1&access_token=super-secret-value"}}]}}';
+
+    useQuotaStore.getState().activateQuotaCacheScope('scope-ag-escaped-key-url');
+    useQuotaStore.getState().setAntigravityQuota({
+      'ag-escaped-key.json': {
+        status: 'error',
+        groups: [
+          {
+            id: 'gemini',
+            label: 'Gemini',
+            models: ['gemini-2.5-pro'],
+            buckets: [
+              {
+                id: 'gemini-5h',
+                label: '5h',
+                remainingFraction: 0.7,
+                resetTime: '2026-12-25T00:00:00Z',
+              },
+            ],
+          },
+        ],
+        error: rawJsonError,
+        errorStatus: 403,
+        authFileKey: 'ag-escaped-key.json',
+        authFileIdentityVerified: true,
+        failedAtMs: 5_000,
+      },
+    });
+
+    const persisted = (await readPersistedQuotaState()) as {
+      antigravityQuota?: Record<string, { groups?: unknown[]; validation?: unknown; error?: string }>;
+    };
+    expect(persisted.antigravityQuota?.['ag-escaped-key.json']?.error).toBe(
+      '{"error":{"details":[{"metadata":{"validation\\u005furl":""}}]}}'
+    );
+    expect(persisted.antigravityQuota?.['ag-escaped-key.json']?.error).not.toContain(
+      'accounts.google.com'
+    );
+    expect(persisted.antigravityQuota?.['ag-escaped-key.json']?.error).not.toContain(
+      'super-secret-value'
+    );
+    expect(persisted.antigravityQuota?.['ag-escaped-key.json']?.validation).toBeUndefined();
+
+    vi.resetModules();
+    const { useQuotaStore: rehydratedStore } = await import('./useQuotaStore');
+    await rehydratedStore.persist.rehydrate();
+    const hydrated = rehydratedStore.getState().antigravityQuota['ag-escaped-key.json'];
+    expect(hydrated?.groups).toHaveLength(1);
+    expect(hydrated?.validation).toBeUndefined();
+    expect(hydrated?.error).toBe(
+      '{"error":{"details":[{"metadata":{"validation\\u005furl":""}}]}}'
+    );
+    expect(hydrated?.error).not.toContain('accounts.google.com');
+    expect(hydrated?.error).not.toContain('super-secret-value');
+  });
 });

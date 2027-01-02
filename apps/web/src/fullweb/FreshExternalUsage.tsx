@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Modal } from '../components/ui/Modal';
 import { FullWebIcon } from './FullWebIcon';
 import {
@@ -14,6 +14,16 @@ import {
   parseExternalUsageState,
   type ExternalUsageState,
 } from './externalState';
+import {
+  buildSwrScopeKey,
+  captureSwrWriteToken,
+  invalidateSwr,
+  readSwrSnapshot,
+  trackSwrActivity,
+  writeSwrSnapshot,
+} from '../services/cache/swrCache';
+
+const EXTERNAL_USAGE_SWR_QUERY_KEY = ['external-usage'] as const;
 
 
 // A Collector that never started is not coverage with zero calls: the page says
@@ -45,8 +55,19 @@ export function FreshExternalUsage({
   /** Renders as an inline subpanel inside the request-monitoring card. */
   embedded?: boolean;
 }) {
-  const [state, setState] = useState<ExternalUsageState | null>(null);
+  const origin =
+    typeof window !== 'undefined' && window.location ? window.location.origin : '';
+  const swrScopeKey = buildSwrScopeKey([origin, credential]);
+  const initialSnapshot = readSwrSnapshot<ExternalUsageState>(
+    swrScopeKey,
+    EXTERNAL_USAGE_SWR_QUERY_KEY
+  );
+  const [state, setState] = useState<ExternalUsageState | null>(
+    () => initialSnapshot?.data ?? null
+  );
   const [readError, setReadError] = useState('');
+  const prevSwrScopeRef = useRef(swrScopeKey);
+  const prevReloadTokenRef = useRef(reloadToken);
   // A failed confirmation keeps the panel and its facts: replacing them with a
   // bare error would hide the state the operator is trying to change and leave no
   // way to ask again.
@@ -76,17 +97,37 @@ export function FreshExternalUsage({
     };
   }, []);
 
+  useLayoutEffect(() => {
+    if (prevSwrScopeRef.current === swrScopeKey) return;
+    prevSwrScopeRef.current = swrScopeKey;
+    generation.current += 1;
+    requestId.current = '';
+    const nextSnapshot = readSwrSnapshot<ExternalUsageState>(
+      swrScopeKey,
+      EXTERNAL_USAGE_SWR_QUERY_KEY
+    );
+    setState(nextSnapshot?.data ?? null);
+    setReadError('');
+    setConfirmFailed(false);
+    setConfirming(false);
+    setNotice('');
+  }, [swrScopeKey]);
+
   async function read() {
     // A new state read retires any earlier read or confirmation and discards any
     // pre-reload requestId so a future confirmation starts fresh.
     requestId.current = '';
     const ticket = ++generation.current;
+    const swrWriteToken = captureSwrWriteToken(swrScopeKey, EXTERNAL_USAGE_SWR_QUERY_KEY);
     try {
       const parsed = parseExternalUsageState(
-        await client.get<unknown>('external/usage', { kind: 'admin', value: credential })
+        await trackSwrActivity(
+          client.get<unknown>('external/usage', { kind: 'admin', value: credential })
+        )
       );
       if (!alive.current || generation.current !== ticket) return;
       if (!parsed) throw new Error('invalid usage state');
+      writeSwrSnapshot(swrScopeKey, EXTERNAL_USAGE_SWR_QUERY_KEY, parsed, swrWriteToken);
       setState(parsed);
       setReadError('');
       setConfirmFailed(false);
@@ -102,9 +143,11 @@ export function FreshExternalUsage({
     } catch (err) {
       if (!alive.current || generation.current !== ticket) return;
       if (err instanceof PublicApiError && err.kind === 'authentication') {
+        invalidateSwr('external-usage', swrScopeKey);
         onUnauthorized();
         return;
       }
+      invalidateSwr('external-usage', swrScopeKey);
       setState(null);
       if (err instanceof PublicApiError && err.code) onBlocker?.(err.code);
       setReadError(x('usageReadFailed'));
@@ -114,8 +157,12 @@ export function FreshExternalUsage({
   // Mounted once, so a rebind that resolves the blocker has to re-read here too:
   // otherwise the panel keeps the refusal it saw before the fix.
   useEffect(() => {
+    if (prevReloadTokenRef.current !== reloadToken) {
+      prevReloadTokenRef.current = reloadToken;
+      invalidateSwr('external-usage', swrScopeKey);
+    }
     void read();
-  }, [reloadToken]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [reloadToken, swrScopeKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   async function confirmEnable() {
     if (confirmingNow.current) return;
@@ -139,6 +186,8 @@ export function FreshExternalUsage({
       if (!alive.current || generation.current !== ticket) return;
       if (!parsed) throw new Error('invalid usage state');
       const blockedReason = parsed.blockedReason;
+      invalidateSwr('external-usage', swrScopeKey);
+      writeSwrSnapshot(swrScopeKey, EXTERNAL_USAGE_SWR_QUERY_KEY, parsed);
       setState(parsed);
       setReadError('');
       setConfirming(false);
@@ -188,7 +237,10 @@ export function FreshExternalUsage({
             className="btn btn-secondary btn-sm"
             type="button"
             data-testid="external-usage-reload"
-            onClick={() => void read()}
+            onClick={() => {
+              invalidateSwr('external-usage', swrScopeKey);
+              void read();
+            }}
           >
             {x('usageConfirmRetry')}
           </button>
@@ -200,6 +252,7 @@ export function FreshExternalUsage({
     return (
       <section
         className={embedded ? 'fresh-external-usage is-embedded' : 'card fresh-external-usage'}
+        style={embedded ? { minHeight: 68 } : undefined}
         role="status"
         data-testid="external-usage"
       >

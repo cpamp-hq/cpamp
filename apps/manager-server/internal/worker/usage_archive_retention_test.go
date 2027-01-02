@@ -664,6 +664,20 @@ func catchUpRetentionWorkerReadiness(t *testing.T, st *store.Store) {
 	if !pricingComplete {
 		t.Fatal("usage pricing catch-up did not complete")
 	}
+	cubeComplete := false
+	for attempt := range 100 {
+		result, err := st.CatchUpUsageAnalyticsCube(ctx, 100, nowMS+150+int64(attempt))
+		if err != nil {
+			t.Fatalf("catch up usage analytics cube: %v", err)
+		}
+		if !result.Pending {
+			cubeComplete = true
+			break
+		}
+	}
+	if !cubeComplete {
+		t.Fatal("usage analytics cube catch-up did not complete")
+	}
 
 	for _, catchUp := range []struct {
 		name string

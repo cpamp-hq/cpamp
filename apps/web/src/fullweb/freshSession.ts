@@ -1,5 +1,6 @@
 import { refreshPanelFeatureAvailability } from '../hooks/usePanelFeatureAvailability';
 import { apiClient } from '../services/api/client';
+import { clearSwrCache } from '../services/cache/swrCache';
 import { useAuthStore } from '../stores/useAuthStore';
 import { useConfigStore } from '../stores/useConfigStore';
 import { useModelsStore } from '../stores/useModelsStore';
@@ -68,6 +69,9 @@ export function activateFreshSession(
     clearFreshSession();
   } else if (!state.isAuthenticated) {
     try {
+      clearSwrCache();
+    } catch { /* Cache reset must not block session activation. */ }
+    try {
       refreshPanelFeatureAvailability();
     } catch { /* Availability cache reset must not block session activation. */ }
   }
@@ -106,6 +110,7 @@ export function clearFreshSession() {
     for (const clear of [
       () => useConfigStore.getState().clearCache(),
       () => useModelsStore.getState().clearCache(),
+      () => clearSwrCache(),
       () => usePluginCatalogStore.getState().clearCatalog(),
       () => useQuotaStore.getState().clearQuotaCache(),
       () => useUsageServiceStore.getState().clearUsageServiceConfig(),

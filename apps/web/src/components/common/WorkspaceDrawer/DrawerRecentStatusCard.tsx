@@ -20,6 +20,7 @@ export interface DrawerRecentStatusCardProps {
   emptyMessage?: ReactNode;
   failureBannerTitle?: ReactNode;
   failureBannerMessage?: ReactNode;
+  failureBannerAction?: ReactNode;
   coverageNotice?: ReactNode;
   timelineDataAttributes?: Record<string, string | boolean | undefined>;
   emptyDataAttributes?: Record<string, string | boolean | undefined>;
@@ -43,6 +44,7 @@ export function DrawerRecentStatusCard({
   emptyMessage,
   failureBannerTitle,
   failureBannerMessage,
+  failureBannerAction,
   coverageNotice,
   timelineDataAttributes,
   emptyDataAttributes,
@@ -106,10 +108,13 @@ export function DrawerRecentStatusCard({
             <DrawerEmptyBox dataAttributes={emptyDataAttributes}>{emptyMessage}</DrawerEmptyBox>
           ) : null}
 
-          {failureBannerMessage ? (
+          {failureBannerMessage || failureBannerAction ? (
             <div className={styles.recentStatusMessage} {...messageDataAttributes}>
               {failureBannerTitle ? <span>{failureBannerTitle}</span> : null}
-              <p>{failureBannerMessage}</p>
+              {failureBannerMessage ? <p>{failureBannerMessage}</p> : null}
+              {failureBannerAction ? (
+                <div className={styles.recentStatusAction}>{failureBannerAction}</div>
+              ) : null}
             </div>
           ) : null}
 

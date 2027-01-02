@@ -1,10 +1,21 @@
+import { useId } from 'react';
 import { useTranslation } from 'react-i18next';
+import { DatabaseMaintenanceOfflineSteps } from '@/components/common/DatabaseMaintenanceOfflineSteps';
+import {
+  getDatabaseMaintenanceProgressPercent,
+  isDatabaseMaintenanceExecutionActive,
+  resolveDatabaseMaintenanceErrorLabel,
+  resolveDatabaseMaintenanceReasonLabel,
+  useDatabaseMaintenance,
+} from '@/components/common/useDatabaseMaintenance';
+import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { IconDatabaseZap } from '@/components/ui/icons';
+import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
+import { normalizeHistoricalBackfillPercent } from '@/services/api/historicalBackfill';
 import type { UsageServiceStatus } from '@/services/api/usageService';
 import { formatFileSize } from '@/utils/format';
 import styles from './DatabaseStatusCard.module.scss';
-
 interface DatabaseStatusCardProps {
   status: UsageServiceStatus | null;
   loading: boolean;
@@ -47,8 +58,30 @@ const formatWalUsagePercent = (walBytes: number | undefined, limitBytes: number 
 
 export function DatabaseStatusCard({ status, loading, error }: DatabaseStatusCardProps) {
   const { t, i18n } = useTranslation();
+  const { managerServiceAvailable } = usePanelFeatureAvailability();
+  const maintenanceContext = useDatabaseMaintenance();
   const database = status?.database;
-  const databaseMaintenance = status?.databaseMaintenance;
+  const databaseMaintenance =
+    maintenanceContext.status?.databaseMaintenance ?? status?.databaseMaintenance;
+  const execution = databaseMaintenance?.execution;
+  const maintenanceActive = isDatabaseMaintenanceExecutionActive(execution);
+  const maintenanceCompleted = Boolean(
+    execution?.state === 'completed' && !databaseMaintenance?.required
+  );
+  const showMaintenanceSection = Boolean(
+    databaseMaintenance?.required || maintenanceActive || maintenanceCompleted
+  );
+  const canOperateMaintenance =
+    !__PANEL_LITE__ && Boolean(managerServiceAvailable && maintenanceContext.canControl);
+  const backfill = (maintenanceContext.status ?? status)?.historicalBackfill;
+  const maintenanceTitleId = useId();
+  const backfillTitleId = useId();
+  const backfillPercent = normalizeHistoricalBackfillPercent(backfill);
+  const backfillProgressText = backfill ? t('database_maintenance.backfill_progress', {
+    copied: formatCount(backfill.copiedEvents, i18n.language),
+    total: formatCount(backfill.totalEvents, i18n.language),
+    percent: backfillPercent.toLocaleString(i18n.language, { maximumFractionDigits: 1 }),
+  }) : '';
   const checkpoint = database?.checkpoint;
   const checkpointError = checkpoint?.error;
   const statusError = !database ? error : '';
@@ -83,15 +116,64 @@ export function DatabaseStatusCard({ status, loading, error }: DatabaseStatusCar
     databaseMaintenance?.deferredIndexes
   );
   const maintenanceOfflineJobs = normalizeMaintenanceCount(databaseMaintenance?.offlineJobs);
+  const maintenanceOnlineCount = execution
+    ? normalizeMaintenanceCount(execution.onlineEligibleCount)
+    : maintenanceDeferredIndexes;
+  const maintenanceOfflineCount = execution
+    ? normalizeMaintenanceCount(execution.offlineOnlyCount)
+    : maintenanceOfflineJobs;
   const maintenanceDeferredIndexLabel = t('database_maintenance.query_index_count', {
-    count: maintenanceDeferredIndexes,
-    formattedCount: formatCount(maintenanceDeferredIndexes, i18n.language),
+    count: maintenanceOnlineCount,
+    formattedCount: formatCount(maintenanceOnlineCount, i18n.language),
   });
   const maintenanceOfflineJobLabel = t('database_maintenance.offline_job_count', {
-    count: maintenanceOfflineJobs,
-    formattedCount: formatCount(maintenanceOfflineJobs, i18n.language),
+    count: maintenanceOfflineCount,
+    formattedCount: formatCount(maintenanceOfflineCount, i18n.language),
   });
-
+  const maintenanceTotalSteps = normalizeMaintenanceCount(execution?.totalSteps);
+  const maintenanceDisplayTotalSteps =
+    maintenanceTotalSteps > 0 ? maintenanceTotalSteps : Math.max(maintenanceOnlineCount, 1);
+  const maintenanceCompletedSteps = normalizeMaintenanceCount(execution?.completedSteps);
+  const maintenancePercent = getDatabaseMaintenanceProgressPercent(execution);
+  const maintenanceBlockedLabel = resolveDatabaseMaintenanceReasonLabel(
+    execution?.blockedReasonCode,
+    t
+  );
+  const maintenanceLastErrorLabel = resolveDatabaseMaintenanceErrorLabel(
+    execution?.lastErrorCode,
+    '',
+    t
+  );
+  const maintenanceActionErrorLabel = resolveDatabaseMaintenanceErrorLabel(
+    maintenanceContext.actionErrorCode,
+    maintenanceContext.actionError,
+    t
+  );
+  const maintenanceStateTone = maintenanceCompleted
+    ? styles.maintenanceBadge_completed
+    : maintenanceActive
+      ? styles.maintenanceBadge_active
+      : execution?.state === 'failed'
+        ? styles.maintenanceBadge_failed
+        : execution?.state === 'offline_only'
+          ? styles.maintenanceBadge_neutral
+          : styles.maintenanceBadge_warn;
+  const maintenanceStateLabel = execution
+    ? t(`database_maintenance.status_${execution.state}`, { defaultValue: execution.state })
+    : '';
+  const maintenanceActionPending = Boolean(maintenanceContext.actionPending);
+  const showStartMaintenance = Boolean(
+    canOperateMaintenance && execution?.canStart && !maintenanceActive
+  );
+  const showSubscribeGapNotice = Boolean(
+    showStartMaintenance && execution?.subscribeGapWarning
+  );
+  const showCancelMaintenance = Boolean(
+    canOperateMaintenance &&
+      execution &&
+      maintenanceActive &&
+      (execution.canCancel || execution.cancelRequested)
+  );
   const checkpointMode = (() => {
     switch (checkpointModeRaw) {
       case 'passive':
@@ -276,18 +358,155 @@ export function DatabaseStatusCard({ status, loading, error }: DatabaseStatusCar
         ))}
       </div>
 
-      {databaseMaintenance?.required ? (
-        <div className={styles.maintenanceNotice} role="status" aria-live="polite">
-          <strong>{t('system_info.database_maintenance_title')}</strong>
-          <span>
-            {t('system_info.database_maintenance_counts', {
-              indexes: maintenanceDeferredIndexLabel,
-              jobs: maintenanceOfflineJobLabel,
-            })}
-          </span>
-          <span>{t('system_info.database_maintenance_hint')}</span>
+      {showMaintenanceSection ? (
+        <div
+          className={`${styles.maintenanceNotice} ${
+            maintenanceCompleted
+              ? styles.maintenanceCompleted
+              : maintenanceActive
+                ? styles.maintenanceActive
+                : execution?.state === 'failed'
+                  ? styles.maintenanceFailed
+                  : ''
+          }`}
+          role="status"
+          aria-live="polite"
+        >
+          <div className={styles.maintenanceHeader}>
+            <strong id={maintenanceTitleId}>
+              {maintenanceCompleted
+                ? t('database_maintenance.completed_summary')
+                : t('system_info.database_maintenance_title')}
+            </strong>
+            {maintenanceStateLabel ? (
+              <span className={`${styles.maintenanceBadge} ${maintenanceStateTone}`}>
+                {maintenanceStateLabel}
+              </span>
+            ) : null}
+          </div>
+          {databaseMaintenance?.required ? (
+            <span>
+              {t('system_info.database_maintenance_counts', {
+                indexes: maintenanceDeferredIndexLabel,
+                jobs: maintenanceOfflineJobLabel,
+              })}
+            </span>
+          ) : null}
+          {maintenanceActive && execution ? (
+            <>
+              <div
+                className={styles.maintenanceProgress}
+                role="progressbar"
+                aria-labelledby={maintenanceTitleId}
+                aria-valuenow={maintenancePercent}
+                aria-valuemin={0}
+                aria-valuemax={100}
+              >
+                <div style={{ width: `${maintenancePercent}%` }} />
+              </div>
+              <span>
+                {execution.state === 'pausing'
+                  ? t('database_maintenance.pausing_progress_summary', {
+                      completed: maintenanceCompletedSteps,
+                      total: maintenanceDisplayTotalSteps,
+                    })
+                  : execution.mode === 'auto' || execution.state === 'auto_pending'
+                    ? t('database_maintenance.auto_progress_summary', {
+                        completed: maintenanceCompletedSteps,
+                        total: maintenanceDisplayTotalSteps,
+                      })
+                    : t('database_maintenance.manual_progress_summary', {
+                        completed: maintenanceCompletedSteps,
+                        total: maintenanceDisplayTotalSteps,
+                      })}
+              </span>
+            </>
+          ) : null}
+          {execution && !execution.diskSpaceOk ? (
+            <span className={styles.maintenanceError}>
+              {t('database_maintenance.detail_disk_low')}
+            </span>
+          ) : maintenanceBlockedLabel &&
+            !(showSubscribeGapNotice && execution?.blockedReasonCode === 'subscribe_mode') ? (
+            <span>{maintenanceBlockedLabel}</span>
+          ) : null}
+          {showSubscribeGapNotice ? (
+            <span>{t('database_maintenance.subscribe_gap_confirm_text')}</span>
+          ) : null}
+          {maintenanceLastErrorLabel ? (
+            <span className={styles.maintenanceError}>{maintenanceLastErrorLabel}</span>
+          ) : null}
+          {maintenanceActionErrorLabel ? (
+            <span className={styles.maintenanceError}>{maintenanceActionErrorLabel}</span>
+          ) : null}
+          {showStartMaintenance || showCancelMaintenance ? (
+            <div className={styles.maintenanceActions}>
+              {showStartMaintenance ? (
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="xs"
+                  loading={maintenanceActionPending}
+                  disabled={maintenanceActionPending}
+                  onClick={() =>
+                    void maintenanceContext.runMaintenance?.({
+                      acknowledgeSubscribeGap: Boolean(execution?.subscribeGapWarning),
+                    })
+                  }
+                >
+                  {execution?.state === 'failed'
+                    ? t('database_maintenance.action_retry')
+                    : t('database_maintenance.action_start')}
+                </Button>
+              ) : null}
+              {showCancelMaintenance ? (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="xs"
+                  disabled={maintenanceActionPending || execution?.cancelRequested}
+                  onClick={() => void maintenanceContext.cancelMaintenance?.()}
+                >
+                  {execution?.cancelRequested
+                    ? t('database_maintenance.action_stopping')
+                    : t('database_maintenance.action_stop_remaining')}
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+          {!execution ||
+          execution.eligibility === 'offline_only' ||
+          normalizeMaintenanceCount(execution.offlineOnlyCount) > 0 ||
+          maintenanceOfflineJobs > 0 ? (
+            <span>{t('system_info.database_maintenance_hint')}</span>
+          ) : null}
+          {databaseMaintenance?.required ? (
+            <details className={styles.maintenanceDetails}>
+              <summary>{t('database_maintenance.offline_steps_title')}</summary>
+              <DatabaseMaintenanceOfflineSteps compact />
+            </details>
+          ) : null}
         </div>
       ) : null}
+      {backfill ? (
+        <section className={`${styles.backfill} ${styles[`backfill_${backfill.status}`] ?? ''}`} aria-labelledby={backfillTitleId}>
+          <div className={styles.backfillHeading}>
+            <h3 id={backfillTitleId}>{t('system_info.database_backfill_title')}</h3>
+            <span className={styles.backfillBadge}>
+              {t(`database_maintenance.backfill_status_${backfill.status}`, { defaultValue: backfill.status })}
+            </span>
+          </div>
+          <div className={styles.backfillProgress} role="progressbar" aria-labelledby={backfillTitleId} aria-valuetext={backfillProgressText} aria-valuenow={backfillPercent} aria-valuemin={0} aria-valuemax={100}>
+            <div style={{ width: `${backfillPercent}%` }} />
+          </div>
+          <span>{backfillProgressText}</span>
+          {backfill.skippedDuplicates > 0 ? <span>{t('system_info.database_backfill_skipped', { duplicates: formatCount(backfill.skippedDuplicates, i18n.language) })}</span> : null}
+          {backfill.lastError?.trim() ? <span className={styles.backfillError}>{backfill.lastError}</span> : null}
+          {backfill.status === 'failed' ? <span>{t('database_maintenance.backfill_failed_hint')}</span> : null}
+          {backfill.status === 'completed' && backfill.canRemoveSourceMount ? <span className={styles.backfillSuccess}>{t('system_info.database_backfill_detach')}</span> : null}
+        </section>
+      ) : null}
+
 
       {checkpointError || statusError ? (
         <div className={styles.errorStack}>

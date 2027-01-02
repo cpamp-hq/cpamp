@@ -79,6 +79,13 @@ const t = ((key: string, options?: Record<string, unknown>) => {
     'monitoring.provider_rate_limit_tokens': 'Tokens',
     'monitoring.provider_data_policy': 'Data policy',
     'monitoring.provider_zero_retention': 'Zero retention',
+    'monitoring.header_quota': 'Header Quota',
+    'monitoring.header_recover_at': 'recovers',
+    'monitoring.header_claude_quota_5h': '5h',
+    'monitoring.header_claude_quota_7d': '7d',
+    'monitoring.header_claude_quota_status': 'Status',
+    'monitoring.header_claude_quota_claim': 'Claim',
+    'monitoring.header_claude_quota_overage': 'Overage',
     'monitoring.service_tier_short': 'Tier',
     'monitoring.request_service_tier_short': 'Requested tier',
     'monitoring.response_service_tier_short': 'Reported tier',
@@ -891,9 +898,10 @@ describe('RealtimeEventsPanel', () => {
     ] as const;
 
     for (const locale of [enLocale, zhCNLocale, zhTWLocale, ruLocale]) {
-      const monitoring = locale.monitoring as Record<string, string>;
+      const monitoring = locale.monitoring as Record<string, unknown>;
       for (const key of keys) {
-        expect(monitoring[key]?.trim().length).toBeGreaterThan(0);
+        const value = monitoring[key];
+        expect(typeof value === 'string' && value.trim().length > 0).toBe(true);
       }
     }
   });
@@ -927,5 +935,138 @@ describe('RealtimeEventsPanel', () => {
     expect(markup).toContain('API Key: Production Key');
     expect(markup).not.toContain(`<span>h:${validHash}</span>`);
     expect(markup).not.toContain('<span>k:');
+  });
+
+  it('renders a clickable verification link in the failure tooltip for Antigravity 403 VALIDATION_REQUIRED errors', () => {
+    const verifyUrl = 'https://accounts.google.com/signin/continue?sarp=1&scc=1&plt=abc123';
+    const markup = renderPanel(
+      baseRow({
+        provider: 'antigravity',
+        failed: true,
+        failStatusCode: 403,
+        failSummary: JSON.stringify({
+          error: {
+            code: 403,
+            message: 'Verify your account to continue.',
+            details: [
+              {
+                reason: 'VALIDATION_REQUIRED',
+                metadata: { validation_url: verifyUrl },
+              },
+            ],
+          },
+        }),
+      })
+    );
+
+    expect(markup).toContain('data-error-action-link="validation"');
+    expect(markup).toContain('target="_blank"');
+    expect(markup).toContain('rel="noopener noreferrer"');
+    expect(markup).toContain(
+      'href="https://accounts.google.com/signin/continue?sarp=1&amp;scc=1&amp;plt=abc123"'
+    );
+
+    const untrustedMarkup = renderPanel(
+      baseRow({
+        provider: 'antigravity',
+        failed: true,
+        failStatusCode: 403,
+        failSummary: JSON.stringify({
+          error: {
+            details: [
+              {
+                reason: 'VALIDATION_REQUIRED',
+                metadata: { validation_url: 'https://accounts.google.com.evil.example/verify' },
+              },
+            ],
+          },
+        }),
+      })
+    );
+    expect(untrustedMarkup).not.toContain('data-error-action-link=');
+  });
+
+  it('defines Antigravity error action link labels across all four locales', () => {
+    const keys = [
+      'verify_account',
+      'open_verification_link',
+      'open_appeal_link',
+    ] as const;
+
+    for (const locale of [enLocale, zhCNLocale, zhTWLocale, ruLocale]) {
+      const antigravityQuota = locale.antigravity_quota as Record<string, unknown>;
+      for (const key of keys) {
+        const value = antigravityQuota[key];
+        expect(typeof value === 'string' && value.trim().length > 0).toBe(true);
+      }
+    }
+  });
+
+  it('omits trailing masked suffix from API Key line when a distinct key name is present', () => {
+    const markup = renderPanel(
+      baseRow({
+        apiKeyHash: 'aabbccddeeff0011',
+        apiKeyLabel: 'OMP',
+        apiKeyMasked: '…i671',
+        apiKeyDisplayName: 'OMP (…i671)',
+      })
+    );
+
+    expect(markup).toContain('>API Key: OMP</small>');
+    expect(markup).not.toContain('API Key: OMP (…i671)');
+    expect(markup).toContain('Masked key: …i671');
+  });
+
+  it('keeps Claude header quota diagnostics out of the status cell and inside failed request tooltips only', () => {
+    const claudeMetadata = {
+      claude_quota: {
+        five_hour: {
+          used_percent: 28,
+          reset_at_ms: 1_794_542_400_000,
+          status: 'allowed',
+        },
+        seven_day: {
+          used_percent: 32,
+          reset_at_ms: 1_794_654_000_000,
+          status: 'allowed_warning',
+        },
+        representative_claim: 'five_hour',
+        overage_status: 'rejected',
+        overage_disabled_reason: 'org_level_disabled',
+      },
+    };
+
+    const okMarkup = renderPanel(
+      baseRow({
+        provider: 'claude',
+        failed: false,
+        responseMetadata: claudeMetadata,
+      })
+    );
+    expect(okMarkup).toContain('Success');
+    expect(okMarkup).not.toContain('data-claude-quota-diagnostics');
+    expect(okMarkup).not.toContain('5h 28%');
+    expect(okMarkup).not.toContain('7d 32%');
+    expect(okMarkup).not.toContain('org_level_disabled');
+    expect(okMarkup).not.toContain(styles.realtimeFailureTooltip);
+
+    const failedMarkup = renderPanel(
+      baseRow({
+        provider: 'claude',
+        failed: true,
+        failStatusCode: 429,
+        responseMetadata: claudeMetadata,
+      })
+    );
+    expect(failedMarkup).not.toContain('data-claude-quota-diagnostics');
+    expect(failedMarkup).not.toContain('>5h 28% (allowed)');
+    expect(failedMarkup).toContain(styles.realtimeFailureTooltip);
+    expect(failedMarkup).toContain('HTTP 429');
+    expect(failedMarkup).toContain(
+      `<span class="${styles.realtimeFailureTooltipBody}">Header Quota: 5h 28% (allowed)`
+    );
+    expect(failedMarkup).toContain('7d 32% (allowed_warning)');
+    expect(failedMarkup).toContain('Claim: five_hour');
+    expect(failedMarkup).toContain('Overage: rejected (org_level_disabled)');
   });
 });

@@ -176,3 +176,30 @@ func TestBoundaryChecksTestsAndOtherPlatforms(t *testing.T) {
 		})
 	}
 }
+
+func TestBoundaryScopesRecoveryPathHints(t *testing.T) {
+	const adapter = "cmd/cpamp-launcher/recovery_paths.go"
+	for _, tc := range []struct {
+		file, value string
+		allowed     bool
+	}{
+		{adapter, "USAGE_DB_PATH", true},
+		{adapter, "usage.sqlite", true},
+		{adapter, "USAGE_REDIS_PASSWORD", false},
+		{adapter, "CPA_MANAGER_DATA_KEY", false},
+		{adapter, "CPAMP_ADMIN_KEY", false},
+		{adapter, "data.key", false},
+		{adapter, "/data/usage.sqlite", false},
+		{"cmd/cpamp-launcher/slot_recover.go", "USAGE_DB_PATH", false},
+		{"cmd/cpamp-launcher/recovery_paths_test.go", "CPAMP_CONFIG", false},
+		{"cmd/other/recovery_paths.go", "usage.sqlite", false},
+	} {
+		root := fixture(t, map[string]string{
+			"apps/runtime-supervisor/" + tc.file: "package main\nconst ref = \"" + tc.value + "\"\n",
+		})
+		err := checkBoundary(root)
+		if tc.allowed && err != nil || !tc.allowed && (err == nil || !strings.Contains(err.Error(), "Manager-owned storage/config reference")) {
+			t.Errorf("%s: %s: allowed=%v, got %v", tc.file, tc.value, tc.allowed, err)
+		}
+	}
+}

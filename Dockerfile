@@ -296,6 +296,8 @@ COPY --from=slim-evidence /image/usr/local/share/licenses/ /usr/local/share/lice
 COPY --from=slim-evidence /image/usr/local/share/cpamp/ /usr/local/share/cpamp/
 COPY docker/runtime/config.v8.default.seed.yaml /usr/local/share/cpamp/runtime/config.seed.yaml
 COPY docker/runtime/seed-lineage.json /usr/local/share/cpamp/runtime/seed-lineage.json
+# The launcher locks this directory before bootstrap, even without a data mount.
+RUN mkdir -m 0700 /data
 RUN chmod 0444 /usr/local/share/cpamp/runtime/config.seed.yaml /usr/local/share/cpamp/runtime/seed-lineage.json
 ENV USAGE_DATA_DIR=/data \
     CPA_UPSTREAM_URL=http://127.0.0.1:8317 \

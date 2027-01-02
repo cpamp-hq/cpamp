@@ -2,6 +2,7 @@ import type { TFunction } from 'i18next';
 import { describe, expect, it } from 'vitest';
 import type { CodexQuotaState } from '@/types';
 import { buildCodexQuotaWindowInfos, CODEX_SPARK_MODEL_ID } from '@/utils/quota/codexQuota';
+import { AntigravityValidationError } from '@/utils/antigravityErrorLinks';
 import {
   ANTIGRAVITY_CONFIG,
   buildObservedCodexQuotaState,
@@ -1716,5 +1717,37 @@ describe('Codex plan precedence', () => {
         },
       },
     ]);
+  });
+
+  it('stores Antigravity validation metadata on failure and clears stale validation on subsequent non-validation errors', () => {
+    const verifyUrl = 'https://accounts.google.com/signin/continue?sarp=1&scc=1&plt=abc';
+    const validationErr = new AntigravityValidationError(
+      'Verify your account to continue.',
+      verifyUrl,
+      'validation'
+    );
+
+    const initialError = buildQuotaFailureState(
+      ANTIGRAVITY_CONFIG,
+      validationErr.message,
+      validationErr.status,
+      { name: 'ag.json', type: 'antigravity' },
+      undefined,
+      1_700_000_000_000,
+      validationErr
+    );
+    expect(initialError.validation).toEqual({ url: verifyUrl, kind: 'validation' });
+
+    const subsequentError = buildQuotaFailureState(
+      ANTIGRAVITY_CONFIG,
+      'Request timed out',
+      504,
+      { name: 'ag.json', type: 'antigravity' },
+      initialError,
+      1_700_000_060_000,
+      new Error('Request timed out')
+    );
+    expect(subsequentError.error).toBe('Request timed out');
+    expect(subsequentError.validation).toBeUndefined();
   });
 });

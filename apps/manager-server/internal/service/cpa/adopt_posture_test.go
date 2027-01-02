@@ -20,14 +20,14 @@ func TestAdoptPostureAcceptsTheAdoptedDestination(t *testing.T) {
 	if !adopt.matches([]byte(adoptDestinationConfig)) {
 		t.Fatal("adopted destination rejected")
 	}
-	// An adoption may also carry protected source server credentials (such as
-	// github-token) that Supervisor never stages on a New Managed listener.
-	adoptedServer := strings.Replace(adoptDestinationConfig, `"port":8317`, `"port":8317,"github-token":"ghp_example"`, 1)
+	// Both Adopt and New Managed allow non-core server fields such as
+	// github-token and kv-store tuning under the 5 core invariants.
+	adoptedServer := strings.Replace(adoptDestinationConfig, `"port":8317`, `"port":8317,"github-token":"ghp_example","kv-store":{"sync-mode":"batch","ttl-refresh-threshold":0.5}`, 1)
 	if !adopt.matches([]byte(adoptedServer)) {
-		t.Fatal("adopted destination with source github-token rejected")
+		t.Fatal("adopted destination with github-token and kv-store tuning rejected")
 	}
-	if managedProofPosture.matches([]byte(adoptedServer)) {
-		t.Fatal("managed posture accepted a source-only server github-token")
+	if !managedProofPosture.matches([]byte(adoptedServer)) {
+		t.Fatal("managed posture rejected non-core server fields")
 	}
 	// The plugin switch is the operator's: the plugin page opens for an adopted
 	// installation, so saving either value must leave the posture proven. What
@@ -145,56 +145,105 @@ func TestAdoptPostureAcceptsThePluginGroupTheOperatorSaves(t *testing.T) {
 	}
 }
 
-func TestAdoptPostureRefusesWhatTheManagerNeverStaged(t *testing.T) {
-	for name, body := range map[string]string{
-		"legacy root":              strings.Replace(adoptDestinationConfig, `"routing":`, `"remote-management":{},"routing":`, 1),
-		"unsafe unknown root name": strings.Replace(adoptDestinationConfig, `"routing":`, `"unix-listener":{},"routing":`, 1),
-		"unknown root path escape": strings.Replace(adoptDestinationConfig, `"routing":`, `"foreign":{"data-dir":"/tmp/escape"},"routing":`, 1),
-		"extension null value":     strings.Replace(adoptDestinationConfig, `"port":8317`, `"port":8317,"custom-note":null`, 1),
-		"extension backslash path": strings.Replace(adoptDestinationConfig, `"port":8317`, `"port":8317,"custom-note":"\\logs"`, 1),
-		"malformed server-id":      strings.Replace(adoptDestinationConfig, `"port":8317`, `"port":8317,"server-id":"bad"`, 1),
-		"missing management":       strings.Replace(adoptDestinationConfig, `"management":`, `"unused":`, 1),
-		"missing usage":      strings.Replace(adoptDestinationConfig, `"observability":`, `"unused":`, 1),
-		"usage off":          strings.Replace(adoptDestinationConfig, `"usage-statistics-enabled":true`, `"usage-statistics-enabled":false`, 1),
-		"plaintext secret":   strings.Replace(adoptDestinationConfig, `"$2a$10$abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXY12"`, `"plaintext-management-key"`, 1),
-		"remote disabled":    strings.Replace(adoptDestinationConfig, `"allow-remote":true`, `"allow-remote":false`, 1),
-		"loopback host":      strings.Replace(adoptDestinationConfig, `"host":"0.0.0.0"`, `"host":"127.0.0.1"`, 1),
-		"non-canonical loopback 127.0.0.2": strings.NewReplacer(
-			`"host":"0.0.0.0"`, `"host":"127.0.0.2"`,
-			`"allow-remote":true`, `"allow-remote":false`,
-		).Replace(adoptDestinationConfig),
-		"foreign plugin dir":            strings.Replace(adoptDestinationConfig, `"/runtime/supervisor/plugins"`, `"/tmp/plugins"`, 1),
-		"foreign auth dir":              strings.Replace(adoptDestinationConfig, `"/runtime/supervisor/destination/auth"`, `"/tmp/auth"`, 1),
-		"non-boolean switch":            strings.Replace(adoptDestinationConfig, `"enabled":false`, `"enabled":"false"`, 1),
-		"non-boolean logging-to-file":   strings.Replace(adoptDestinationConfig, `"logging-to-file":false`, `"logging-to-file":"true"`, 1),
-		"missing logging-to-file":       strings.Replace(adoptDestinationConfig, `"logging-to-file":false`, `"debug":true`, 1),
-		"unknown observability log key": strings.Replace(adoptDestinationConfig, `"logging-to-file":false`, `"logging-to-file":true,"log-dir":"/tmp/logs"`, 1),
-		"foreign version":               strings.Replace(adoptDestinationConfig, `"config-version":8`, `"config-version":7`, 1),
-		"non-object document":           `[]`,
-		// The plugin root is the Supervisor's: a store source, a per-plugin
-		// config or an auth revision is a plugin configuration this Manager never
-		// wrote, so it is refused even though the switch itself is free.
-		"foreign plugin key": strings.Replace(adoptDestinationConfig, `"enabled":false`, `"enabled":false,"store":{"repository":"https://plugins.example"`, 1),
-		"plugin auth":        strings.Replace(adoptDestinationConfig, `"enabled":false`, `"enabled":false,"auth":true`, 1),
-		// `KeySnapshot` proves by blanking the client list, so an extra access
-		// leaf must be refused rather than hidden by that rewrite.
-		"extra access key":                                   strings.Replace(adoptDestinationConfig, `"api-keys":[]`, `"api-keys":[],"extra":true`, 1),
-		"server tls enabled":                                 strings.Replace(adoptDestinationConfig, `"port":8317`, `"port":8317,"tls":{"enable":true}`, 1),
-		"server discovery enabled":                           strings.Replace(adoptDestinationConfig, `"port":8317`, `"port":8317,"discovery":{"enabled":true}`, 1),
-		"server kv-store custom path":                        strings.Replace(adoptDestinationConfig, `"port":8317`, `"port":8317,"kv-store":{"path":"/tmp/kv.db"}`, 1),
-		"server unknown key":                                 strings.Replace(adoptDestinationConfig, `"port":8317`, `"port":8317,"unknown-server-key":true`, 1),
-		"observability pprof enabled":                        strings.Replace(adoptDestinationConfig, `"usage":{"usage-statistics-enabled":true}`, `"usage":{"usage-statistics-enabled":true},"pprof":{"enable":true}`, 1),
-		"management unknown field":                           strings.Replace(adoptDestinationConfig, `"disable-auto-update-panel":true`, `"disable-auto-update-panel":true,"base-url":"https://evil.example"`, 1),
-		"management non-bool allow-remote":                   strings.Replace(adoptDestinationConfig, `"allow-remote":true`, `"allow-remote":"true"`, 1),
-		"plugin auth revision":                               strings.Replace(adoptDestinationConfig, `"enabled":false`, `"enabled":false,"auth-revision":2`, 1),
-		"plugin dir suffix under temp prefix":                strings.Replace(adoptDestinationConfig, `"dir":"/runtime/supervisor/plugins"`, `"dir":"/tmp/x/supervisor/plugins"`, 1),
-		"oauth auth dir suffix under temp prefix":            strings.Replace(adoptDestinationConfig, `"auth-dir":"/runtime/supervisor/destination/auth"`, `"auth-dir":"/tmp/x/destination/auth"`, 1),
-		"oauth auth dir supervisor suffix under temp prefix": strings.Replace(adoptDestinationConfig, `"auth-dir":"/runtime/supervisor/destination/auth"`, `"auth-dir":"/tmp/x/supervisor/destination/auth"`, 1),
-		"gateway destination auth under /runtime":            strings.Replace(adoptDestinationConfig, `"auth-dir":"/runtime/supervisor/destination/auth"`, `"auth-dir":"/runtime/gateway/destination/auth"`, 1),
-		"gateway destination auth under /data/runtime":       strings.Replace(adoptDestinationConfig, `"auth-dir":"/runtime/supervisor/destination/auth"`, `"auth-dir":"/data/runtime/gateway/destination/auth"`, 1),
+func TestAdoptPostureRefusesCoreInvariantViolations(t *testing.T) {
+	for name, tc := range map[string]struct {
+		body      string
+		wantField string
+	}{
+		"missing management": {
+			body:      strings.Replace(adoptDestinationConfig, `"management":`, `"unused":`, 1),
+			wantField: "management",
+		},
+		"plaintext secret": {
+			body:      strings.Replace(adoptDestinationConfig, `"$2a$10$abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXY12"`, `"plaintext-management-key"`, 1),
+			wantField: "management.secret-key",
+		},
+		"control panel enabled": {
+			body:      strings.Replace(adoptDestinationConfig, `"disable-control-panel":true`, `"disable-control-panel":false`, 1),
+			wantField: "management.disable-control-panel",
+		},
+		"auto update panel enabled": {
+			body:      strings.Replace(adoptDestinationConfig, `"disable-auto-update-panel":true`, `"disable-auto-update-panel":false`, 1),
+			wantField: "management.disable-auto-update-panel",
+		},
+		"remote disabled on wildcard host": {
+			body:      strings.Replace(adoptDestinationConfig, `"allow-remote":true`, `"allow-remote":false`, 1),
+			wantField: "management.allow-remote",
+		},
+		"loopback host with allow-remote true": {
+			body:      strings.Replace(adoptDestinationConfig, `"host":"0.0.0.0"`, `"host":"127.0.0.1"`, 1),
+			wantField: "management.allow-remote",
+		},
+		"non-canonical loopback 127.0.0.2": {
+			body: strings.NewReplacer(
+				`"host":"0.0.0.0"`, `"host":"127.0.0.2"`,
+				`"allow-remote":true`, `"allow-remote":false`,
+			).Replace(adoptDestinationConfig),
+			wantField: "server.host",
+		},
+		"server port moved": {
+			body:      strings.Replace(adoptDestinationConfig, `"port":8317`, `"port":8318`, 1),
+			wantField: "server.port",
+		},
+		"foreign plugin dir": {
+			body:      strings.Replace(adoptDestinationConfig, `"/runtime/supervisor/plugins"`, `"/tmp/plugins"`, 1),
+			wantField: "plugins.dir",
+		},
+		"foreign auth dir": {
+			body:      strings.Replace(adoptDestinationConfig, `"/runtime/supervisor/destination/auth"`, `"/tmp/auth"`, 1),
+			wantField: "oauth.auth-dir",
+		},
+		"foreign version": {
+			body:      strings.Replace(adoptDestinationConfig, `"config-version":8`, `"config-version":7`, 1),
+			wantField: "config-version",
+		},
+		"non-object document": {
+			body:      `[]`,
+			wantField: "config-version",
+		},
+		"server tls enabled": {
+			body:      strings.Replace(adoptDestinationConfig, `"port":8317`, `"port":8317,"tls":{"enable":true}`, 1),
+			wantField: "server.tls.enable",
+		},
+		"server kv-store custom path": {
+			body:      strings.Replace(adoptDestinationConfig, `"port":8317`, `"port":8317,"kv-store":{"path":"/tmp/kv.db"}`, 1),
+			wantField: "server.kv-store.path",
+		},
+		"management non-bool allow-remote": {
+			body:      strings.Replace(adoptDestinationConfig, `"allow-remote":true`, `"allow-remote":"true"`, 1),
+			wantField: "management.allow-remote",
+		},
+		"missing access.api-keys": {
+			body:      strings.Replace(adoptDestinationConfig, `"access":{"api-keys":[]}`, `"access":{}`, 1),
+			wantField: "access.api-keys",
+		},
+		"plugin dir suffix under temp prefix": {
+			body:      strings.Replace(adoptDestinationConfig, `"dir":"/runtime/supervisor/plugins"`, `"dir":"/tmp/x/supervisor/plugins"`, 1),
+			wantField: "plugins.dir",
+		},
+		"oauth auth dir suffix under temp prefix": {
+			body:      strings.Replace(adoptDestinationConfig, `"auth-dir":"/runtime/supervisor/destination/auth"`, `"auth-dir":"/tmp/x/destination/auth"`, 1),
+			wantField: "oauth.auth-dir",
+		},
+		"oauth auth dir supervisor suffix under temp prefix": {
+			body:      strings.Replace(adoptDestinationConfig, `"auth-dir":"/runtime/supervisor/destination/auth"`, `"auth-dir":"/tmp/x/supervisor/destination/auth"`, 1),
+			wantField: "oauth.auth-dir",
+		},
+		"gateway destination auth under /runtime": {
+			body:      strings.Replace(adoptDestinationConfig, `"auth-dir":"/runtime/supervisor/destination/auth"`, `"auth-dir":"/runtime/gateway/destination/auth"`, 1),
+			wantField: "oauth.auth-dir",
+		},
+		"gateway destination auth under /data/runtime": {
+			body:      strings.Replace(adoptDestinationConfig, `"auth-dir":"/runtime/supervisor/destination/auth"`, `"auth-dir":"/data/runtime/gateway/destination/auth"`, 1),
+			wantField: "oauth.auth-dir",
+		},
 	} {
-		if adoptProofPosture().matches([]byte(body)) {
+		ok, field, reason := adoptProofPosture().diagnose([]byte(tc.body))
+		if ok {
 			t.Fatalf("%s permitted", name)
+		}
+		if field != tc.wantField || reason == "" {
+			t.Fatalf("%s diagnose = (%v, %q, %q), want field %q", name, ok, field, reason, tc.wantField)
 		}
 	}
 }
@@ -276,8 +325,7 @@ func TestProveAdoptedDestinationRunsTheProductionRules(t *testing.T) {
 	}
 	served.Store(root)
 	for name, document := range map[string]string{
-		// Every one of these passes the record-independent subset the harness used
-		// to apply; each is a destination the product refuses.
+		// Core invariant violations refused by the production proof.
 		"loopback host":                   strings.Replace(root, `"host":"0.0.0.0"`, `"host":"127.0.0.1"`, 1),
 		"panel enabled":                   strings.Replace(root, `"disable-control-panel":true`, `"disable-control-panel":false`, 1),
 		"foreign auth":                    strings.Replace(root, `"/runtime/supervisor/destination/auth"`, `"/runtime/gateway/auth"`, 1),
@@ -286,10 +334,8 @@ func TestProveAdoptedDestinationRunsTheProductionRules(t *testing.T) {
 		"foreign plugins":                 strings.Replace(root, `"/runtime/supervisor/plugins"`, `"/tmp/plugins"`, 1),
 		"same suffix temp plugin":         strings.Replace(root, `"/runtime/supervisor/plugins"`, `"/tmp/x/supervisor/plugins"`, 1),
 		"same suffix temp gateway plugin": strings.Replace(root, `"/runtime/supervisor/plugins"`, `"/tmp/x/gateway/plugins"`, 1),
-		"non-boolean logging-to-file":     strings.Replace(root, `"logging-to-file":false`, `"logging-to-file":"true"`, 1),
-		"unknown log key":                 strings.Replace(root, `"logging-to-file":false`, `"logging-to-file":true,"log-dir":"/tmp/logs"`, 1),
-		"port moved":                  strings.Replace(root, `"port":8317`, `"port":8318`, 1),
-		"plugin store":                strings.Replace(root, `"enabled":false`, `"enabled":false,"store":{}`, 1),
+		"port moved":                      strings.Replace(root, `"port":8317`, `"port":8318`, 1),
+		"kv-store custom path":            strings.Replace(root, `"port":8317`, `"port":8317,"kv-store":{"path":"/tmp/kv.db"}`, 1),
 	} {
 		served.Store(document)
 		if _, err := ProveAdoptedDestination(t.Context(), server.URL, testManagement()); err == nil {
@@ -393,18 +439,16 @@ func TestKeySnapshotProvesTheAdoptedDestination(t *testing.T) {
 	}
 }
 
-func TestPostureAcceptsPluginStoreAuthAndRejectsMalformedStoreAuth(t *testing.T) {
-	withStoreAuth := strings.Replace(
-		adoptDestinationConfig,
+func TestAdoptPostureAllowsNonCorePluginsObservabilityAndExtraAccessKeys(t *testing.T) {
+	doc := strings.NewReplacer(
 		`"enabled":false,"dir":"/runtime/supervisor/plugins"`,
-		`"enabled":true,"dir":"/runtime/supervisor/plugins","store-sources":["http://registry.internal/registry.json"],"store-auth":[{"match":"http://registry.internal/","allow-insecure":true}],"configs":{"sample-provider":{"enabled":true}}`,
-		1,
-	)
-	if !adoptProofPosture().matches([]byte(withStoreAuth)) {
-		t.Fatal("adopt posture rejected valid plugins.store-auth")
-	}
-	badStoreAuth := strings.Replace(withStoreAuth, `[{"match":"http://registry.internal/","allow-insecure":true}]`, `["not-an-object"]`, 1)
-	if adoptProofPosture().matches([]byte(badStoreAuth)) {
-		t.Fatal("adopt posture accepted non-object plugins.store-auth element")
+		`"enabled":true,"dir":"/runtime/supervisor/plugins","store-sources":["http://registry.internal/registry.json"],"store-auth":[{"match":"http://registry.internal/","allow-insecure":true}],"configs":{"sample-provider":{"enabled":true}},"future-field":null`,
+		`"api-keys":[]`,
+		`"api-keys":[],"extra-access-option":true`,
+		`"port":8317`,
+		`"port":8317,"kv-store":{"sync-mode":"batch","sync-interval":"5s","ttl-refresh-threshold":0.5,"path":""}`,
+	).Replace(adoptDestinationConfig)
+	if ok, field, reason := adoptProofPosture().diagnose([]byte(doc)); !ok {
+		t.Fatalf("adopt posture rejected benign non-core fields: field=%q reason=%q", field, reason)
 	}
 }

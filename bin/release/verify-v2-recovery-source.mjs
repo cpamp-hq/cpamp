@@ -49,6 +49,8 @@ export const RELEASE_WORKFLOW_JOB_NAMES = Object.freeze({
   publish: Object.freeze(['Publish GitHub Release']),
   publishIndex: UPDATE_INDEX_REUSABLE_JOB_NAMES,
   reconcileAliases: Object.freeze(['Reconcile v2 Beta image aliases']),
+  reconcileStableAliases: Object.freeze(['Reconcile v2 Stable image aliases']),
+  promoteLatest: Object.freeze(['Promote v2 Stable GitHub Latest']),
   notify: Object.freeze(['Notify Telegram']),
 });
 
@@ -57,6 +59,8 @@ export const RECOVERY_WORKFLOW_JOB_NAMES = Object.freeze({
   recoverV2: Object.freeze(['Recover v2 Beta single-image, MWN native, and GitHub Prerelease']),
   publishIndex: UPDATE_INDEX_REUSABLE_JOB_NAMES,
   reconcileAliases: Object.freeze(['Reconcile v2 Beta image aliases']),
+  reconcileStableAliases: Object.freeze(['Reconcile v2 Stable image aliases']),
+  promoteLatest: Object.freeze(['Promote v2 Stable GitHub Latest']),
   notify: Object.freeze(['Optionally recover Telegram notification']),
 });
 
@@ -536,9 +540,9 @@ export function verifyV2ReleaseAssetsLayout(files, releaseTag) {
     fail('release-assets file list must be an array.');
   }
   const policy = v2ReleaseLinePolicy(releaseTag);
-  if ((policy.channel !== 'beta' && policy.channel !== 'rc') || !policy.livePublishEnabled) {
+  if (!['beta', 'rc', 'stable'].includes(policy.channel) || !policy.livePublishEnabled) {
     fail(
-      `v2 release-assets layout verification only supports v2 Beta/RC releases, got ${releaseTag}.`
+      `v2 release-assets layout verification only supports live-enabled v2 releases, got ${releaseTag}.`
     );
   }
   const normalized = files
@@ -1036,9 +1040,9 @@ export async function verifyV2RecoverySource({
     fail(`Invalid repository: ${String(repository)}`);
   }
   const policy = v2ReleaseLinePolicy(releaseTag);
-  if ((policy.channel !== 'beta' && policy.channel !== 'rc') || !policy.livePublishEnabled) {
+  if (!['beta', 'rc', 'stable'].includes(policy.channel) || !policy.livePublishEnabled) {
     fail(
-      `v2 recovery source verification only permits v2 Beta/RC live recovery, got ${releaseTag} (${policy.channel})`
+      `v2 recovery source verification only permits live-enabled v2 recovery, got ${releaseTag} (${policy.channel})`
     );
   }
   if (typeof releaseSha !== 'string' || !SHA40_RE.test(releaseSha)) {
@@ -1168,6 +1172,8 @@ export async function verifyV2RecoverySource({
   const publish = resolveUniqueJobByNames(jobMap, RELEASE_WORKFLOW_JOB_NAMES.publish, 'publish_github_release', jobScope);
   const publishIndex = resolveUniqueJobByNames(jobMap, RELEASE_WORKFLOW_JOB_NAMES.publishIndex, 'publish_update_index', jobScope);
   const reconcileAliases = resolveUniqueJobByNames(jobMap, RELEASE_WORKFLOW_JOB_NAMES.reconcileAliases, 'reconcile_v2_beta_aliases', jobScope);
+  const reconcileStableAliases = resolveUniqueJobByNames(jobMap, RELEASE_WORKFLOW_JOB_NAMES.reconcileStableAliases, 'reconcile_v2_stable_aliases', jobScope);
+  const promoteLatest = resolveUniqueJobByNames(jobMap, RELEASE_WORKFLOW_JOB_NAMES.promoteLatest, 'promote_v2_github_latest', jobScope);
   const notify = resolveUniqueJobByNames(jobMap, RELEASE_WORKFLOW_JOB_NAMES.notify, 'notify_telegram', jobScope);
 
   if (preflight?.status !== 'completed' || preflight?.conclusion !== 'success') {
@@ -1201,7 +1207,13 @@ export async function verifyV2RecoverySource({
       [publish, publishIndex],
       [publishIndex, reconcileAliases],
       [publish, reconcileAliases],
+      [publishIndex, reconcileStableAliases],
+      [publish, reconcileStableAliases],
+      [reconcileStableAliases, promoteLatest],
+      [publishIndex, promoteLatest],
       [reconcileAliases, notify],
+      [reconcileStableAliases, notify],
+      [promoteLatest, notify],
       [publishIndex, notify],
     ],
     provenanceMap,
@@ -1215,6 +1227,8 @@ export async function verifyV2RecoverySource({
     publish,
     publishIndex,
     reconcileAliases,
+    reconcileStableAliases,
+    promoteLatest,
     notify,
   ].filter(Boolean);
   for (const job of eligibleDownstreamJobs) {
@@ -1243,8 +1257,9 @@ export async function verifyV2RecoverySource({
   const publishConclusion = conclusionOf(publish);
   const updateIndexConclusion = conclusionOf(publishIndex);
   const aliasesConclusion = conclusionOf(reconcileAliases);
+  const stableAliasesConclusion = conclusionOf(reconcileStableAliases);
+  const promoteLatestConclusion = conclusionOf(promoteLatest);
   const telegramConclusion = conclusionOf(notify);
-
   const buildAssetsProv = provenanceMap.get(buildAssets.name);
   const dockerProv = docker ? provenanceMap.get(docker.name) : null;
   const packageProv = packageV2 ? provenanceMap.get(packageV2.name) : null;
@@ -1455,9 +1470,11 @@ export async function verifyV2RecoverySource({
       );
     }
     const expectedHeadBranch = policy.channel === 'beta' ? 'v2' : 'main';
+    const channelLabel =
+      policy.channel === 'beta' ? 'Beta' : policy.channel === 'rc' ? 'RC' : 'Stable';
     if (cpRun?.head_branch !== expectedHeadBranch) {
       fail(
-        `Checkpoint run head_branch (${String(cpRun?.head_branch)}) must be ${expectedHeadBranch} for v2 ${policy.channel === 'beta' ? 'Beta' : 'RC'} recovery.`
+        `Checkpoint run head_branch (${String(cpRun?.head_branch)}) must be ${expectedHeadBranch} for v2 ${channelLabel} recovery.`
       );
     }
     if (typeof cpRun?.head_sha !== 'string' || !SHA40_RE.test(cpRun.head_sha)) {
@@ -1514,6 +1531,8 @@ export async function verifyV2RecoverySource({
     const cpRecover = resolveUniqueJobByNames(cpJobMap, RECOVERY_WORKFLOW_JOB_NAMES.recoverV2, 'recover_v2_beta_release', cpScope);
     const cpPublishIndex = resolveUniqueJobByNames(cpJobMap, RECOVERY_WORKFLOW_JOB_NAMES.publishIndex, 'publish_update_index', cpScope);
     const cpAliases = resolveUniqueJobByNames(cpJobMap, RECOVERY_WORKFLOW_JOB_NAMES.reconcileAliases, 'reconcile_v2_beta_aliases', cpScope);
+    const cpStableAliases = resolveUniqueJobByNames(cpJobMap, RECOVERY_WORKFLOW_JOB_NAMES.reconcileStableAliases, 'reconcile_v2_stable_aliases', cpScope);
+    const cpPromoteLatest = resolveUniqueJobByNames(cpJobMap, RECOVERY_WORKFLOW_JOB_NAMES.promoteLatest, 'promote_v2_github_latest', cpScope);
     const cpNotify = resolveUniqueJobByNames(cpJobMap, RECOVERY_WORKFLOW_JOB_NAMES.notify, 'notify_telegram', cpScope);
 
     if (cpPrepare?.status !== 'completed' || cpPrepare?.conclusion !== 'success') {
@@ -1532,14 +1551,26 @@ export async function verifyV2RecoverySource({
         [cpPrepare, cpRecover],
         [cpRecover, cpPublishIndex],
         [cpPublishIndex, cpAliases],
+        [cpPublishIndex, cpStableAliases],
+        [cpStableAliases, cpPromoteLatest],
+        [cpPublishIndex, cpPromoteLatest],
         [cpAliases, cpNotify],
+        [cpStableAliases, cpNotify],
+        [cpPromoteLatest, cpNotify],
         [cpPublishIndex, cpNotify],
       ],
       cpProvenanceMap,
       cpScope
     );
 
-    const cpFailedCandidates = [cpRecover, cpPublishIndex, cpAliases, cpNotify].filter(Boolean);
+    const cpFailedCandidates = [
+      cpRecover,
+      cpPublishIndex,
+      cpAliases,
+      cpStableAliases,
+      cpPromoteLatest,
+      cpNotify,
+    ].filter(Boolean);
     for (const job of cpFailedCandidates) {
       if (job.status !== 'completed') {
         fail(
@@ -1655,6 +1686,8 @@ export async function verifyV2RecoverySource({
       checkpoint_recover_job_conclusion: conclusionOf(cpRecover),
       checkpoint_update_index_job_conclusion: conclusionOf(cpPublishIndex),
       checkpoint_aliases_job_conclusion: conclusionOf(cpAliases),
+      checkpoint_stable_aliases_job_conclusion: conclusionOf(cpStableAliases),
+      checkpoint_promote_latest_job_conclusion: conclusionOf(cpPromoteLatest),
       checkpoint_telegram_job_conclusion: conclusionOf(cpNotify),
       checkpoint_artifact_id: checkpointMeta.id,
       checkpoint_artifact_name: checkpointMeta.name,
@@ -1682,6 +1715,8 @@ export async function verifyV2RecoverySource({
     publish_job_conclusion: publishConclusion,
     update_index_job_conclusion: updateIndexConclusion,
     aliases_job_conclusion: aliasesConclusion,
+    stable_aliases_job_conclusion: stableAliasesConclusion,
+    promote_latest_job_conclusion: promoteLatestConclusion,
     telegram_job_conclusion: telegramConclusion,
     release_assets_artifact_id: releaseAssets.id,
     release_assets_artifact_name: releaseAssets.name,
@@ -1705,6 +1740,8 @@ export async function verifyV2RecoverySource({
     checkpoint_recover_job_conclusion: checkpointInfo?.checkpoint_recover_job_conclusion ?? '',
     checkpoint_update_index_job_conclusion: checkpointInfo?.checkpoint_update_index_job_conclusion ?? '',
     checkpoint_aliases_job_conclusion: checkpointInfo?.checkpoint_aliases_job_conclusion ?? '',
+    checkpoint_stable_aliases_job_conclusion: checkpointInfo?.checkpoint_stable_aliases_job_conclusion ?? '',
+    checkpoint_promote_latest_job_conclusion: checkpointInfo?.checkpoint_promote_latest_job_conclusion ?? '',
     checkpoint_telegram_job_conclusion: checkpointInfo?.checkpoint_telegram_job_conclusion ?? '',
     checkpoint_artifact_id: checkpointInfo?.checkpoint_artifact_id ?? '',
     checkpoint_artifact_name: checkpointInfo?.checkpoint_artifact_name ?? '',

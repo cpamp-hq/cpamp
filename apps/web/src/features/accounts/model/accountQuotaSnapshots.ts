@@ -1,6 +1,9 @@
 import type { CodexQuotaState, GenericQuotaState, QuotaModelScope } from '@/types';
 import type {
+  AccountQuotaSnapshotAccountingCycle,
+  AccountQuotaSnapshotAccountingPreviousPeriod,
   AccountQuotaSnapshotCycle,
+  AccountQuotaSnapshotForecastSegment,
   AccountQuotaSnapshotObservationInput,
   AccountQuotaSnapshotQueryAccount,
   AccountQuotaSnapshotTarget,
@@ -10,10 +13,15 @@ import type {
 } from '@/services/api/usageService';
 import { buildAccountHistoryTargetEntries } from './accountHistoryRows';
 import type { AccountRow } from './accountRows';
-import type {
-  AccountQuotaBoundaryAccuracy,
-  AccountQuotaCycleDefinition,
-  AccountQuotaWindowDefinition,
+import {
+  isForecastTransitionKind,
+  isValidAccountingPreviousPeriod,
+  type AccountQuotaAccountingPreviousPeriodDefinition,
+  type AccountQuotaAccountingCycleDefinition,
+  type AccountQuotaBoundaryAccuracy,
+  type AccountQuotaCycleDefinition,
+  type AccountQuotaForecastSegmentDefinition,
+  type AccountQuotaWindowDefinition,
 } from './accountQuotaWindowDefinitions';
 import type {
   AccountQuotaDisplayWindow,
@@ -39,6 +47,7 @@ import {
   resolveCodexResetCreditsCountEvidenceAtMs,
   resolveCodexResetCreditsDetailEvidenceAtMs,
   resolveGenericQuotaPlanType,
+  sanitizeQuotaDescription,
 } from '@/utils/quota';
 
 const INCOMPLETE_MODEL_SCOPE_KIND = 'feature';
@@ -147,6 +156,15 @@ const resolveDefinitionQuotaEvidenceObservedAtMs = (
     isFiniteQuotaProgress(definition.usedPercent) ||
     isFiniteQuotaProgress(definition.remainingPercent)
   ) {
+    if (definition.display?.quotaObservedAtMs !== undefined) {
+      return isValidQuotaProgressObservedAtMs(definition.display.quotaObservedAtMs)
+        ? definition.display.quotaObservedAtMs
+        : null;
+    }
+    const fieldObservedAtMs = definition.fieldSources?.quota?.observed_at_ms;
+    if (isValidQuotaProgressObservedAtMs(fieldObservedAtMs)) {
+      return fieldObservedAtMs;
+    }
     return isValidQuotaProgressObservedAtMs(definition.observedAtMs)
       ? definition.observedAtMs
       : null;
@@ -183,6 +201,22 @@ const resolveCodexSnapshotCycleRelationship = (
   )
     ? 'different'
     : 'unknown';
+};
+
+const resolveClaudeSnapshotCycleRelationship = (
+  definition: AccountQuotaWindowDefinition,
+  snapshot: AccountQuotaSnapshotWindow
+): CodexSnapshotCycleRelationship => {
+  if (definition.currentCycle && snapshot.current_cycle) {
+    return definition.currentCycle.id === snapshot.current_cycle.id &&
+      definition.currentCycle.activationId === snapshot.current_cycle.activation_id
+      ? 'same'
+      : 'different';
+  }
+  const priorEnd = definition.currentCycle?.scheduledEndMs ?? definition.cycleEndMs;
+  const nextEnd = snapshot.current_cycle?.scheduled_end_ms ?? snapshot.cycle_end_ms;
+  if (typeof priorEnd !== 'number' || typeof nextEnd !== 'number') return 'unknown';
+  return Math.abs(priorEnd - nextEnd) <= 60_000 ? 'same' : 'different';
 };
 
 const compareSnapshotFieldFreshness =
@@ -467,11 +501,16 @@ const toSnapshotWindow = (
 
   const windowLabel =
     definition.provider === 'generic' ? definition.display.label?.trim() || undefined : undefined;
+  const description =
+    definition.provider === 'generic'
+      ? sanitizeQuotaDescription(definition.display.description)
+      : undefined;
 
   return {
     provider_window_id: definition.providerWindowId,
     provider_window_aliases: definition.providerWindowAliases,
     ...(windowLabel ? { window_label: windowLabel } : {}),
+    ...(description ? { description } : {}),
     window_kind: definition.kind,
     window_mode: windowMode,
     model_scope_kind: persistedScopeKind,
@@ -599,21 +638,29 @@ export const buildAccountQuotaSnapshotWriteEntries = (
   const nowMs = options.nowMs ?? Date.now();
   const observationProviderConfigured = typeof options.getObservation === 'function';
   return rows.flatMap((row) => {
-    const definitions = (definitionsByRowKey.get(row.selectionKey) ?? []).filter(
+    const rawDefinitions = (definitionsByRowKey.get(row.selectionKey) ?? []).filter(
       (definition) => definition.provider !== 'summary'
     );
+    const definitions = rawDefinitions.filter(
+      (definition) => definition.display.ambiguousIdentity !== true
+    );
+    const droppedAmbiguousDefinitions = definitions.length < rawDefinitions.length;
     const target = targets.get(row.selectionKey);
     if (!target || !isValidQuotaSnapshotProvider(row.provider)) return [];
     const observation = options.getObservation?.(row);
     if (observationProviderConfigured && !isUsableObservation(observation)) return [];
-    if (definitions.length === 0 && !observation) return [];
-    if (definitions.length === 0 && observation?.inventory_mode === 'partial') return [];
+    const effectiveObservation =
+      observation && droppedAmbiguousDefinitions
+        ? { ...observation, inventory_mode: 'partial' as const }
+        : observation;
+    if (definitions.length === 0 && !effectiveObservation) return [];
+    if (definitions.length === 0 && effectiveObservation?.inventory_mode === 'partial') return [];
     const windows = definitions.map((definition) =>
       toSnapshotWindow(
         definition,
         nowMs,
         options.getCodexQuota?.(row),
-        observation,
+        effectiveObservation,
         options.getGenericQuota?.(row)
       )
     );
@@ -623,7 +670,7 @@ export const buildAccountQuotaSnapshotWriteEntries = (
         row_key: row.selectionKey,
         provider: row.provider,
         account: toSnapshotTarget(row, target),
-        observation,
+        observation: effectiveObservation,
         windows,
       },
     ];
@@ -701,6 +748,26 @@ const snapshotDisplayKey = (snapshot: AccountQuotaSnapshotWindow): string =>
       .map((part) => encodeURIComponent(part || '-')),
   ].join('::');
 
+const snapshotSourcePriority = (source: AccountQuotaSnapshotWindow['source'] | undefined): number => {
+  if (source === 'api_query') return 3;
+  if (source === 'inspection') return 2;
+  if (source === 'response_body') return 1;
+  if (source === 'response_header') return 0;
+  return -1;
+};
+
+const isSnapshotTimestampAtLeast = (
+  snapshotAtMs: number | null,
+  snapshotSource: AccountQuotaSnapshotWindow['source'] | undefined,
+  definitionAtMs: number | null,
+  definitionSource: AccountQuotaSnapshotWindow['source'] | undefined
+): boolean => {
+  if (definitionAtMs === null || !Number.isFinite(definitionAtMs)) return true;
+  if (snapshotAtMs === null || !Number.isFinite(snapshotAtMs)) return false;
+  if (snapshotAtMs !== definitionAtMs) return snapshotAtMs > definitionAtMs;
+  return snapshotSourcePriority(snapshotSource) >= snapshotSourcePriority(definitionSource);
+};
+
 const compareSnapshotFreshness = (
   left: AccountQuotaSnapshotWindow,
   right: AccountQuotaSnapshotWindow
@@ -708,6 +775,9 @@ const compareSnapshotFreshness = (
   if (left.observed_at_ms !== right.observed_at_ms) {
     return left.observed_at_ms - right.observed_at_ms;
   }
+  const priorityDiff =
+    snapshotSourcePriority(left.source) - snapshotSourcePriority(right.source);
+  if (priorityDiff !== 0) return priorityDiff;
   const leftKey = [left.source, left.source_observation_id ?? '', left.provider_window_id].join(
     '\u0000'
   );
@@ -718,12 +788,42 @@ const compareSnapshotFreshness = (
   return leftKey < rightKey ? -1 : 1;
 };
 
+const compareEvidenceSnapshotFreshness = (
+  left: AccountQuotaSnapshotWindow,
+  right: AccountQuotaSnapshotWindow
+): number => {
+  const leftHasProgress =
+    isFiniteQuotaProgress(left.used_percent) || isFiniteQuotaProgress(left.remaining_percent);
+  const rightHasProgress =
+    isFiniteQuotaProgress(right.used_percent) || isFiniteQuotaProgress(right.remaining_percent);
+  if (leftHasProgress !== rightHasProgress) {
+    return leftHasProgress ? 1 : -1;
+  }
+  const leftObservedAtMs = leftHasProgress
+    ? (resolveSnapshotQuotaEvidenceObservedAtMs(left) ?? 0)
+    : left.observed_at_ms;
+  const rightObservedAtMs = rightHasProgress
+    ? (resolveSnapshotQuotaEvidenceObservedAtMs(right) ?? 0)
+    : right.observed_at_ms;
+  if (leftObservedAtMs !== rightObservedAtMs) {
+    return leftObservedAtMs - rightObservedAtMs;
+  }
+  const leftSource =
+    (leftHasProgress ? left.field_sources?.quota?.source : undefined) ?? left.source;
+  const rightSource =
+    (rightHasProgress ? right.field_sources?.quota?.source : undefined) ?? right.source;
+  const priorityDiff = snapshotSourcePriority(leftSource) - snapshotSourcePriority(rightSource);
+  if (priorityDiff !== 0) return priorityDiff;
+  return compareSnapshotFreshness(left, right);
+};
+
 export const mergeAccountQuotaSnapshotWindows = (
   definitions: AccountQuotaWindowDefinition[],
   snapshots: AccountQuotaSnapshotWindow[],
   options: {
     provider?: string;
     locale?: string;
+    snapshotUnavailable?: boolean;
     getLabel?: (snapshot: AccountQuotaSnapshotWindow) => string;
   } = {}
 ): AccountQuotaWindowDefinition[] => {
@@ -804,7 +904,29 @@ export const mergeAccountQuotaSnapshotWindows = (
             window_kind: 'billing',
             window_mode: 'non_window' as const,
           }
-        : normalizedSnapshot;
+        : options.provider === 'claude' &&
+            providerWindowId === 'five-hour' &&
+            normalizedSnapshot.model_scope_kind.trim().toLowerCase() === 'all'
+          ? {
+              ...normalizedSnapshot,
+              window_kind:
+                normalizedSnapshot.window_kind && normalizedSnapshot.window_kind !== 'unknown'
+                  ? normalizedSnapshot.window_kind
+                  : 'five_hour',
+              duration_seconds: normalizedSnapshot.duration_seconds ?? 18_000,
+            }
+          : options.provider === 'claude' &&
+              providerWindowId === 'seven-day' &&
+              normalizedSnapshot.model_scope_kind.trim().toLowerCase() === 'all'
+            ? {
+                ...normalizedSnapshot,
+                window_kind:
+                  normalizedSnapshot.window_kind && normalizedSnapshot.window_kind !== 'unknown'
+                    ? normalizedSnapshot.window_kind
+                    : 'weekly',
+                duration_seconds: normalizedSnapshot.duration_seconds ?? 604_800,
+              }
+            : normalizedSnapshot;
     return providerWindowId === snapshot.provider_window_id &&
       semanticNormalizedSnapshot === snapshot
       ? snapshot
@@ -847,13 +969,29 @@ export const mergeAccountQuotaSnapshotWindows = (
   compatibleSnapshots.forEach((snapshot) => {
     const key = snapshotScopeKey(snapshot);
     const current = snapshotsByKey.get(key);
-    if (!current || compareSnapshotFreshness(current, snapshot) < 0) {
+    if (!current || compareEvidenceSnapshotFreshness(current, snapshot) < 0) {
       snapshotsByKey.set(key, snapshot);
     }
   });
   const matchedSnapshotKeys = new Set<string>();
+  const ambiguousGenericBaseKeys = new Set<string>();
+  compatibleDefinitions.forEach((definition) => {
+    if (definition.provider === 'generic' && definition.display.ambiguousIdentity === true) {
+      ambiguousGenericBaseKeys.add(definition.providerWindowId.replace(/#\d+$/, ''));
+    }
+  });
   const merged = compatibleDefinitions.map((definition) => {
     if (definition.modelScope.kind === 'all' && definition.modelScope.complete === false) {
+      return definition;
+    }
+    if (definition.display.ambiguousIdentity === true) {
+      const ambiguousKey = snapshotScopeKey({
+        provider_window_id: definition.providerWindowId,
+        model_scope_kind: definition.modelScope.kind,
+        model_scope_key: definition.modelScope.key,
+        model_ids: definition.modelScope.models,
+      });
+      matchedSnapshotKeys.add(ambiguousKey);
       return definition;
     }
     const key = snapshotScopeKey({
@@ -865,15 +1003,20 @@ export const mergeAccountQuotaSnapshotWindows = (
     const snapshot = snapshotsByKey.get(key);
     if (!snapshot) return definition;
     matchedSnapshotKeys.add(key);
-    const snapshotMetadataIsNewer =
-      definition.observedAtMs === null ||
-      !Number.isFinite(definition.observedAtMs) ||
-      snapshot.observed_at_ms >= definition.observedAtMs;
+    const snapshotMetadataIsNewer = isSnapshotTimestampAtLeast(
+      snapshot.observed_at_ms,
+      snapshot.source,
+      definition.observedAtMs,
+      definition.observationSource
+    );
     const currentCycle = snapshotCycleDefinition(snapshot.current_cycle);
     const isCodex = definition.provider === 'codex' || options.provider === 'codex';
     const cycleRelationship = isCodex
       ? resolveCodexSnapshotCycleRelationship(definition, snapshot)
-      : 'unknown';
+      : options.provider === 'claude' && definition.modelScope.kind === 'all' &&
+          (definition.providerWindowId === 'five-hour' || definition.providerWindowId === 'seven-day')
+        ? resolveClaudeSnapshotCycleRelationship(definition, snapshot)
+        : 'unknown';
     const definitionUsedPercent = isFiniteQuotaProgress(definition.usedPercent)
       ? definition.usedPercent
       : null;
@@ -893,20 +1036,31 @@ export const mergeAccountQuotaSnapshotWindows = (
     const snapshotQuotaProgressObservedAtMs = resolveSnapshotQuotaProgressObservedAtMs(snapshot);
     const snapshotQuotaEvidenceObservedAtMs = resolveSnapshotQuotaEvidenceObservedAtMs(snapshot);
     const liveQuotaEvidenceObservedAtMs = definitionQuotaProgressObservedAtMs;
+    const snapshotQuotaSource = snapshot.field_sources?.quota?.source ?? snapshot.source;
+    const definitionQuotaSource =
+      definition.fieldSources?.quota?.source ?? definition.observationSource;
     const snapshotQuotaIsAtLeastLive =
       liveQuotaEvidenceObservedAtMs === null ||
-      (snapshotQuotaEvidenceObservedAtMs !== null &&
-        snapshotQuotaEvidenceObservedAtMs >= liveQuotaEvidenceObservedAtMs);
-    const differentCodexCycle = cycleRelationship === 'different';
-    const snapshotCanSupersedeDifferentCycle = differentCodexCycle && snapshotMetadataIsNewer;
+      isSnapshotTimestampAtLeast(
+        snapshotQuotaEvidenceObservedAtMs,
+        snapshotQuotaSource,
+        liveQuotaEvidenceObservedAtMs,
+        definitionQuotaSource
+      );
+    const differentCycle = cycleRelationship === 'different';
+    const snapshotCanSupersedeDifferentCycle = differentCycle && snapshotMetadataIsNewer;
     const quotaEvidenceKind = snapshotQuotaEvidenceKind(snapshot);
 
-    if (differentCodexCycle && !snapshotCanSupersedeDifferentCycle) return definition;
+    if (differentCycle && !snapshotCanSupersedeDifferentCycle) return definition;
 
     let mergedUsedPercent = definitionUsedPercent;
     let mergedRemainingPercent = definitionRemainingPercent;
     let quotaProgressObservedAtMs =
       definitionUsedPercent !== null ? definitionQuotaProgressObservedAtMs : null;
+    let quotaObservedAtMs =
+      definitionUsedPercent !== null || definitionRemainingPercent !== null
+        ? definitionQuotaProgressObservedAtMs
+        : null;
     let quotaChanged = false;
 
     if (snapshotCanSupersedeDifferentCycle) {
@@ -916,14 +1070,17 @@ export const mergeAccountQuotaSnapshotWindows = (
         mergedRemainingPercent =
           snapshotRemainingPercent ?? remainingPercentFromUsed(snapshotUsedPercent);
         quotaProgressObservedAtMs = snapshotQuotaProgressObservedAtMs;
+        quotaObservedAtMs = snapshotQuotaEvidenceObservedAtMs;
       } else if (quotaEvidenceKind === 'remaining-only') {
         mergedUsedPercent = null;
         mergedRemainingPercent = snapshotRemainingPercent;
         quotaProgressObservedAtMs = null;
+        quotaObservedAtMs = snapshotQuotaEvidenceObservedAtMs;
       } else {
         mergedUsedPercent = null;
         mergedRemainingPercent = null;
         quotaProgressObservedAtMs = null;
+        quotaObservedAtMs = null;
       }
     } else if (quotaEvidenceKind === 'used-bearing' && snapshotQuotaIsAtLeastLive) {
       quotaChanged = true;
@@ -931,14 +1088,28 @@ export const mergeAccountQuotaSnapshotWindows = (
       mergedRemainingPercent =
         snapshotRemainingPercent ?? remainingPercentFromUsed(snapshotUsedPercent);
       quotaProgressObservedAtMs = snapshotQuotaProgressObservedAtMs;
+      quotaObservedAtMs = snapshotQuotaEvidenceObservedAtMs;
     } else if (quotaEvidenceKind === 'remaining-only' && snapshotQuotaIsAtLeastLive) {
       quotaChanged = true;
       mergedUsedPercent = null;
       mergedRemainingPercent = snapshotRemainingPercent;
       quotaProgressObservedAtMs = null;
+      quotaObservedAtMs = snapshotQuotaEvidenceObservedAtMs;
     }
 
     const useSnapshotMetadata = snapshotMetadataIsNewer || snapshotCanSupersedeDifferentCycle;
+    const snapshotUnavailable =
+      definition.snapshotUnavailable === true || options.snapshotUnavailable === true;
+    const snapshotHasUnconfirmedCycle = hasUnconfirmedSnapshotCycle(snapshot, currentCycle);
+    const unconfirmedLifecycle =
+      useSnapshotMetadata && !snapshotUnavailable && snapshotHasUnconfirmedCycle;
+    const preserveLiveBoundsOnDegradedIdle =
+      useSnapshotMetadata && snapshotUnavailable && snapshotHasUnconfirmedCycle;
+    const confirmedLifecycle =
+      useSnapshotMetadata &&
+      currentCycle?.state === 'active' &&
+      currentCycle.scheduledEndMs !== null &&
+      (currentCycle.boundaryAccuracy === 'exact' || currentCycle.boundaryAccuracy === 'derived');
     if (!useSnapshotMetadata && !quotaChanged) return definition;
     const mergedModelScope = useSnapshotMetadata
       ? snapshotModelScope(snapshot)
@@ -957,19 +1128,52 @@ export const mergeAccountQuotaSnapshotWindows = (
             observationSource: snapshot.source,
             observedAtMs: snapshot.observed_at_ms,
             boundaryAccuracy: snapshot.boundary_accuracy,
-            cycleStartMs: currentCycle?.actualStartMs ?? snapshot.cycle_start_ms ?? null,
-            cycleEndMs: currentCycle?.scheduledEndMs ?? snapshot.cycle_end_ms ?? null,
+            cycleStartMs: unconfirmedLifecycle
+              ? null
+              : preserveLiveBoundsOnDegradedIdle
+                ? definition.cycleStartMs
+                : currentCycle?.actualStartMs ?? snapshot.cycle_start_ms ?? null,
+            cycleEndMs: unconfirmedLifecycle
+              ? null
+              : preserveLiveBoundsOnDegradedIdle
+                ? definition.cycleEndMs
+                : currentCycle?.scheduledEndMs ?? snapshot.cycle_end_ms ?? null,
             durationSeconds: currentCycle?.durationSeconds ?? snapshot.duration_seconds ?? null,
             modelScope: mergedModelScope,
             stale: snapshot.stale,
+            ...(snapshot.field_sources ? { fieldSources: snapshot.field_sources } : {}),
+            ...(definition.accountingCycle !== undefined && snapshot.accounting_cycle === undefined
+              ? { accountingCycle: undefined }
+              : {}),
+            ...(definition.forecastSegment !== undefined && snapshot.forecast_segment === undefined
+              ? { forecastSegment: undefined }
+              : {}),
+            ...(definition.previousCycle?.historyOnly === true &&
+            snapshot.previous_cycle === undefined
+              ? { previousCycle: undefined }
+              : {}),
             ...snapshotLifecycleDefinition(snapshot),
           }
-        : {}),
+        : quotaChanged && definition.forecastSegment !== undefined
+          ? { forecastSegment: undefined }
+          : {}),
       remainingPercent: mergedRemainingPercent,
       usedPercent: mergedUsedPercent,
       quotaProgressObservedAtMs,
       display: {
         ...definition.display,
+        ...(unconfirmedLifecycle
+          ? {
+              resetAtMs: null,
+              resetLabel: '-',
+              fromMs: null,
+              toMs: null,
+              cycleStartMs: null,
+              cycleEndMs: null,
+            }
+          : confirmedLifecycle
+            ? { resetAtMs: currentCycle.scheduledEndMs, resetLabel: '-' }
+            : {}),
         ...(useSnapshotMetadata
           ? {
               observationSource: snapshot.source,
@@ -984,6 +1188,23 @@ export const mergeAccountQuotaSnapshotWindows = (
                   }
                 : {}),
               ...(snapshot.plan_type?.trim() ? { planType: snapshot.plan_type.trim() } : {}),
+              ...(definition.provider === 'generic'
+                ? (() => {
+                    const snapshotDescription = sanitizeQuotaDescription(snapshot.description);
+                    if (snapshotDescription) {
+                      return { description: snapshotDescription };
+                    }
+                    const snapshotStrictlyNewer =
+                      snapshotCanSupersedeDifferentCycle ||
+                      definition.observedAtMs === null ||
+                      !Number.isFinite(definition.observedAtMs) ||
+                      snapshot.observed_at_ms > definition.observedAtMs ||
+                      (snapshot.observed_at_ms === definition.observedAtMs &&
+                        snapshotSourcePriority(snapshot.source) >
+                          snapshotSourcePriority(definition.observationSource));
+                    return snapshotStrictlyNewer ? { description: undefined } : {};
+                  })()
+                : {}),
               ...(definition.provider === 'generic' &&
               mergedModelScope.kind === 'family' &&
               mergedModelScope.key
@@ -991,6 +1212,7 @@ export const mergeAccountQuotaSnapshotWindows = (
                 : {}),
             }
           : {}),
+        quotaObservedAtMs,
         quotaProgressObservedAtMs,
         remainingPercent: mergedRemainingPercent,
         usedPercent: mergedUsedPercent,
@@ -998,7 +1220,22 @@ export const mergeAccountQuotaSnapshotWindows = (
     };
   });
   const unmatchedSnapshots = Array.from(snapshotsByKey.entries())
-    .filter(([key]) => !matchedSnapshotKeys.has(key))
+    .filter(([key, snapshot]) => {
+      if (matchedSnapshotKeys.has(key)) return false;
+      if (
+        ambiguousGenericBaseKeys.size > 0 &&
+        ambiguousGenericBaseKeys.has(snapshot.provider_window_id.replace(/#\d+$/, ''))
+      ) {
+        return false;
+      }
+      if (
+        options.provider === 'claude' &&
+        (snapshot.availability === 'inactive' || snapshot.availability === 'pending_absent')
+      ) {
+        return false;
+      }
+      return true;
+    })
     .map(([, snapshot]) => snapshot);
   const appendedProviderCounts = new Map<string, number>();
   unmatchedSnapshots.forEach((snapshot) => {
@@ -1067,16 +1304,167 @@ const snapshotCycleDefinition = (
         endReason: cycle.end_reason ?? '',
         parentCycleId: cycle.parent_cycle_id ?? null,
         forecastEligible: cycle.forecast_eligible,
+        ...(cycle.history_only === true ? { historyOnly: true } : {}),
       }
     : null;
 
-const snapshotLifecycleDefinition = (snapshot: AccountQuotaSnapshotWindow) => {
+const isPositiveFiniteSnapshotMs = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0;
+
+const snapshotAccountingPreviousPeriodDefinition = (
+  period: AccountQuotaSnapshotAccountingPreviousPeriod | undefined,
+  accountingStartMs: number
+): AccountQuotaAccountingPreviousPeriodDefinition | null => {
+  if (!period || typeof period !== 'object') return null;
+  const normalized: AccountQuotaAccountingPreviousPeriodDefinition = {
+    startMs: period.start_ms,
+    endMs: period.end_ms,
+    ...(period.scheduled_start_ms !== undefined
+      ? { scheduledStartMs: period.scheduled_start_ms }
+      : {}),
+    ...(period.scheduled_end_ms !== undefined
+      ? { scheduledEndMs: period.scheduled_end_ms }
+      : {}),
+    endReason: period.end_reason,
+    boundaryAccuracy: period.boundary_accuracy,
+    refillCount: period.refill_count,
+  };
+  if (!isValidAccountingPreviousPeriod(normalized, accountingStartMs)) {
+    return null;
+  }
+  return {
+    startMs: normalized.startMs,
+    endMs: normalized.endMs,
+    ...(normalized.scheduledStartMs !== undefined && normalized.scheduledStartMs !== null
+      ? { scheduledStartMs: normalized.scheduledStartMs }
+      : {}),
+    ...(normalized.scheduledEndMs !== undefined && normalized.scheduledEndMs !== null
+      ? { scheduledEndMs: normalized.scheduledEndMs }
+      : {}),
+    endReason: normalized.endReason,
+    boundaryAccuracy: normalized.boundaryAccuracy,
+    refillCount: normalized.refillCount,
+  };
+};
+
+const snapshotAccountingCycleDefinition = (
+  cycle: AccountQuotaSnapshotAccountingCycle | undefined
+): AccountQuotaAccountingCycleDefinition | null => {
+  if (!cycle || typeof cycle !== 'object') return null;
+  if (
+    !isPositiveFiniteSnapshotMs(cycle.start_ms) ||
+    !isPositiveFiniteSnapshotMs(cycle.end_ms) ||
+    cycle.start_ms >= cycle.end_ms ||
+    typeof cycle.refill_count !== 'number' ||
+    !Number.isInteger(cycle.refill_count) ||
+    cycle.refill_count < 0 ||
+    typeof cycle.complete !== 'boolean'
+  ) {
+    return null;
+  }
+  if (cycle.last_refill_at_ms !== undefined && cycle.last_refill_at_ms !== null) {
+    if (!isPositiveFiniteSnapshotMs(cycle.last_refill_at_ms)) return null;
+  }
+  const previousStartMs = isPositiveFiniteSnapshotMs(cycle.previous_start_ms)
+    ? cycle.previous_start_ms
+    : null;
+  const previousEndMs = isPositiveFiniteSnapshotMs(cycle.previous_end_ms)
+    ? cycle.previous_end_ms
+    : null;
+  const hasValidPreviousPair =
+    previousStartMs !== null &&
+    previousEndMs !== null &&
+    previousStartMs < previousEndMs;
+  return {
+    startMs: cycle.start_ms,
+    endMs: cycle.end_ms,
+    refillCount: cycle.refill_count,
+    complete: cycle.complete,
+    lastRefillAtMs: isPositiveFiniteSnapshotMs(cycle.last_refill_at_ms)
+      ? cycle.last_refill_at_ms
+      : null,
+    previousStartMs: hasValidPreviousPair ? previousStartMs : null,
+    previousEndMs: hasValidPreviousPair ? previousEndMs : null,
+    ...(cycle.previous_period !== undefined
+      ? {
+          previousPeriod: snapshotAccountingPreviousPeriodDefinition(
+            cycle.previous_period,
+            cycle.start_ms
+          ),
+        }
+      : {}),
+  };
+};
+
+const snapshotForecastSegmentDefinition = (
+  segment: AccountQuotaSnapshotForecastSegment | undefined
+): AccountQuotaForecastSegmentDefinition | null => {
+  if (!segment || typeof segment !== 'object') return null;
+  if (
+    !isPositiveFiniteSnapshotMs(segment.start_ms) ||
+    !isPositiveFiniteSnapshotMs(segment.baseline_observed_at_ms) ||
+    !isPositiveFiniteSnapshotMs(segment.observed_at_ms) ||
+    typeof segment.baseline_used_percent !== 'number' ||
+    !Number.isFinite(segment.baseline_used_percent) ||
+    segment.baseline_used_percent < 0 ||
+    segment.baseline_used_percent > 100 ||
+    typeof segment.used_percent !== 'number' ||
+    !Number.isFinite(segment.used_percent) ||
+    segment.used_percent < 0 ||
+    segment.used_percent > 100 ||
+    !isForecastTransitionKind(segment.transition_kind) ||
+    typeof segment.eligible !== 'boolean'
+  ) {
+    return null;
+  }
+  return {
+    startMs: segment.start_ms,
+    baselineObservedAtMs: segment.baseline_observed_at_ms,
+    baselineUsedPercent: segment.baseline_used_percent,
+    observedAtMs: segment.observed_at_ms,
+    usedPercent: segment.used_percent,
+    transitionKind: segment.transition_kind,
+    eligible: segment.eligible,
+    reason: typeof segment.reason === 'string' ? segment.reason : '',
+  };
+};
+
+const hasUnconfirmedSnapshotCycle = (
+  snapshot: AccountQuotaSnapshotWindow,
+  currentCycle: AccountQuotaCycleDefinition | null
+): boolean => {
+  const hasReliableSnapshotBoundary =
+    snapshot.boundary_accuracy === 'exact' || snapshot.boundary_accuracy === 'derived';
   const hasLifecycle =
-    snapshot.logical_window_id !== undefined ||
-    snapshot.activation_generation !== undefined ||
-    snapshot.availability !== undefined ||
+    (snapshot.logical_window_id !== undefined && snapshot.logical_window_id > 0) ||
     snapshot.current_cycle !== undefined ||
-    snapshot.previous_cycle !== undefined;
+    snapshot.previous_cycle !== undefined ||
+    snapshot.accounting_cycle !== undefined ||
+    snapshot.forecast_segment !== undefined ||
+    (snapshot.availability !== undefined &&
+      snapshot.availability !== 'unknown' &&
+      !hasReliableSnapshotBoundary);
+  const confirmed =
+    currentCycle?.state === 'active' &&
+    (currentCycle.boundaryAccuracy === 'exact' || currentCycle.boundaryAccuracy === 'derived');
+  return (
+    (snapshot.window_mode === 'fixed' || snapshot.window_mode === 'calendar') &&
+    hasLifecycle &&
+    !confirmed
+  );
+};
+
+const snapshotLifecycleDefinition = (
+  snapshot: AccountQuotaSnapshotWindow
+): Partial<AccountQuotaWindowDefinition> => {
+  const hasLifecycle =
+    (snapshot.logical_window_id !== undefined && snapshot.logical_window_id > 0) ||
+    (snapshot.activation_generation !== undefined && snapshot.activation_generation > 0) ||
+    (snapshot.availability !== undefined && snapshot.availability !== 'unknown') ||
+    snapshot.current_cycle !== undefined ||
+    snapshot.previous_cycle !== undefined ||
+    snapshot.accounting_cycle !== undefined ||
+    snapshot.forecast_segment !== undefined;
   if (!hasLifecycle) return {};
   return {
     logicalWindowId: snapshot.logical_window_id,
@@ -1090,6 +1478,12 @@ const snapshotLifecycleDefinition = (snapshot: AccountQuotaSnapshotWindow) => {
     deactivatedAtMs: snapshot.deactivated_at_ms ?? null,
     currentCycle: snapshotCycleDefinition(snapshot.current_cycle),
     previousCycle: snapshotCycleDefinition(snapshot.previous_cycle),
+    ...(snapshot.accounting_cycle !== undefined
+      ? { accountingCycle: snapshotAccountingCycleDefinition(snapshot.accounting_cycle) }
+      : {}),
+    ...(snapshot.forecast_segment !== undefined
+      ? { forecastSegment: snapshotForecastSegmentDefinition(snapshot.forecast_segment) }
+      : {}),
   };
 };
 
@@ -1158,6 +1552,25 @@ export const resolveGenericQuotaSnapshotLabel = (
   return scopeKey || snapshot.provider_window_id || fallbackLabel;
 };
 
+const resolveAntigravitySnapshotGroupLabel = (
+  snapshot: AccountQuotaSnapshotWindow,
+  modelScope: QuotaModelScope
+): string | undefined => {
+  if (modelScope.kind === 'family') {
+    const normalizedKey = modelScope.key?.trim().toLowerCase() ?? '';
+    if (normalizedKey === 'gemini') return 'Gemini';
+    if (normalizedKey === 'claude_gpt') return 'Claude';
+  }
+  const prefix = snapshot.provider_window_id.split(':')[0]?.trim().toLowerCase() ?? '';
+  if (!prefix) return undefined;
+  if (prefix.includes('argon')) return 'Argon';
+  if (prefix.includes('claude') || prefix.includes('gpt') || prefix.includes('external')) {
+    return 'Claude';
+  }
+  if (prefix.includes('gemini')) return 'Gemini';
+  return undefined;
+};
+
 export const extractPlanTypeFromQuotaSnapshots = (
   snapshots: readonly AccountQuotaSnapshotWindow[] | undefined
 ): string | null => {
@@ -1190,6 +1603,7 @@ const snapshotDefinition = (
   options: {
     provider?: string;
     locale?: string;
+    snapshotUnavailable?: boolean;
     getLabel?: (snapshot: AccountQuotaSnapshotWindow) => string;
   },
   key: string
@@ -1202,10 +1616,16 @@ const snapshotDefinition = (
     : isGenericSnapshot
       ? 'generic'
       : 'summary';
-  const resetAtMs = snapshot.cycle_end_ms ?? null;
   const lifecycle = snapshotLifecycleDefinition(snapshot);
-  const currentStartMs = lifecycle.currentCycle?.actualStartMs ?? snapshot.cycle_start_ms ?? null;
-  const currentEndMs = lifecycle.currentCycle?.scheduledEndMs ?? resetAtMs;
+  const unconfirmedLifecycle =
+    options.snapshotUnavailable !== true &&
+    hasUnconfirmedSnapshotCycle(snapshot, lifecycle.currentCycle ?? null);
+  const currentStartMs = unconfirmedLifecycle
+    ? null
+    : lifecycle.currentCycle?.actualStartMs ?? snapshot.cycle_start_ms ?? null;
+  const currentEndMs = unconfirmedLifecycle
+    ? null
+    : lifecycle.currentCycle?.scheduledEndMs ?? snapshot.cycle_end_ms ?? null;
   const durationSeconds =
     lifecycle.currentCycle?.durationSeconds ?? snapshot.duration_seconds ?? null;
   const modelScope = snapshotModelScope(snapshot);
@@ -1219,17 +1639,27 @@ const snapshotDefinition = (
   const defaultLabel =
     provider === 'generic'
       ? resolveGenericQuotaSnapshotLabel(snapshot)
-      : snapshot.provider_window_id;
+      : provider === 'claude' && snapshot.provider_window_id === 'five-hour'
+        ? '5-hour limit'
+        : provider === 'claude' && snapshot.provider_window_id === 'seven-day'
+          ? '7-day limit'
+          : provider === 'claude' && snapshot.provider_window_id === 'extra-usage'
+            ? 'Extra Usage'
+            : snapshot.provider_window_id;
   const groupLabel =
     provider === 'generic' && modelScope.kind === 'family' && modelScope.key
       ? modelScope.key
-      : undefined;
+      : provider === 'antigravity'
+        ? resolveAntigravitySnapshotGroupLabel(snapshot, modelScope)
+        : undefined;
   const amountLabel = formatSnapshotMetricAmountLabel(
     snapshot.used_value,
     snapshot.limit_value,
     snapshot.quota_unit,
     options.locale
   );
+  const description =
+    provider === 'generic' ? sanitizeQuotaDescription(snapshot.description) : undefined;
   const display: AccountQuotaDisplayWindow = {
     key,
     label: options.getLabel?.(snapshot) ?? defaultLabel,
@@ -1251,10 +1681,15 @@ const snapshotDefinition = (
       : {}),
     ...(snapshot.quota_unit?.trim() ? { quotaUnit: snapshot.quota_unit.trim() } : {}),
     ...(snapshot.plan_type?.trim() ? { planType: snapshot.plan_type.trim() } : {}),
+    ...(description ? { description } : {}),
     ...(groupLabel ? { groupLabel } : {}),
     source: provider,
     observationSource: snapshot.source,
     observedAtMs: snapshot.observed_at_ms,
+    quotaObservedAtMs:
+      usedPercent !== null || remainingPercent !== null
+        ? resolveSnapshotQuotaEvidenceObservedAtMs(snapshot)
+        : null,
     quotaProgressObservedAtMs,
     windowMode: snapshot.window_mode,
     cycleStartMs: currentStartMs,
@@ -1274,6 +1709,7 @@ const snapshotDefinition = (
     observationSource: snapshot.source,
     observedAtMs: snapshot.observed_at_ms,
     quotaProgressObservedAtMs,
+    ...(snapshot.field_sources ? { fieldSources: snapshot.field_sources } : {}),
     boundaryAccuracy: snapshot.boundary_accuracy,
     cycleStartMs: currentStartMs,
     cycleEndMs: currentEndMs,
@@ -1284,4 +1720,83 @@ const snapshotDefinition = (
     ...lifecycle,
     display,
   };
+};
+
+export const toAccountQuotaWindowEvidenceInputFromDefinition = (
+  definition: AccountQuotaWindowDefinition
+) => {
+  const usedPercent = isFiniteQuotaProgress(definition.usedPercent)
+    ? definition.usedPercent
+    : isFiniteQuotaProgress(definition.display.usedPercent)
+      ? definition.display.usedPercent
+      : null;
+  const remainingPercent = isFiniteQuotaProgress(definition.remainingPercent)
+    ? definition.remainingPercent
+    : isFiniteQuotaProgress(definition.display.remainingPercent)
+      ? definition.display.remainingPercent
+      : usedPercent !== null
+        ? remainingPercentFromUsed(usedPercent)
+        : null;
+  const hasProgress = usedPercent !== null || remainingPercent !== null;
+  return {
+    key: definition.display.key || definition.providerWindowId,
+    label: definition.display.label || definition.providerWindowId,
+    kind: definition.display.kind ?? null,
+    ...(definition.display.groupLabel ? { groupLabel: definition.display.groupLabel } : {}),
+    remainingPercent,
+    usedPercent,
+    resetLabel: definition.display.resetLabel,
+    resetAtMs: definition.cycleEndMs ?? definition.display.resetAtMs ?? null,
+    resetAccuracy: definition.display.resetAccuracy ?? 'unknown',
+    modelScope: definition.modelScope,
+    observationSource:
+      (hasProgress ? definition.fieldSources?.quota?.source : undefined) ??
+      definition.observationSource ??
+      definition.display.observationSource,
+    observedAtMs: definition.observedAtMs ?? definition.display.observedAtMs,
+    quotaObservedAtMs:
+      (hasProgress ? definition.fieldSources?.quota?.observed_at_ms : undefined) ??
+      definition.display.quotaObservedAtMs,
+    quotaProgressObservedAtMs:
+      definition.quotaProgressObservedAtMs ?? definition.display.quotaProgressObservedAtMs,
+    stale: definition.stale === true,
+    availability: definition.availability,
+    historyOnly: definition.currentCycle?.historyOnly === true,
+  };
+};
+
+export const getConfirmedApiQueryQuotaSnapshotAtMs = (
+  snapshots: readonly AccountQuotaSnapshotWindow[] | undefined
+): number => {
+  if (!snapshots || snapshots.length === 0) return 0;
+  let latestAtMs = 0;
+  for (const snapshot of snapshots) {
+    if (snapshot.current_cycle?.history_only === true) continue;
+    if (snapshot.availability === 'inactive' || snapshot.availability === 'pending_absent') {
+      continue;
+    }
+    const quotaFieldSource = snapshot.field_sources?.quota;
+    let candidateAtMs = 0;
+    if (quotaFieldSource) {
+      if (
+        quotaFieldSource.source === 'api_query' &&
+        typeof quotaFieldSource.observed_at_ms === 'number' &&
+        Number.isFinite(quotaFieldSource.observed_at_ms) &&
+        quotaFieldSource.observed_at_ms > 0
+      ) {
+        candidateAtMs = quotaFieldSource.observed_at_ms;
+      }
+    } else if (
+      snapshot.source === 'api_query' &&
+      typeof snapshot.observed_at_ms === 'number' &&
+      Number.isFinite(snapshot.observed_at_ms) &&
+      snapshot.observed_at_ms > 0
+    ) {
+      candidateAtMs = snapshot.observed_at_ms;
+    }
+    if (candidateAtMs > latestAtMs) {
+      latestAtMs = candidateAtMs;
+    }
+  }
+  return latestAtMs;
 };

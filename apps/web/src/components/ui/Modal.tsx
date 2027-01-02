@@ -9,7 +9,9 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
+import { useIsRouteActive } from '@/router/routeActivity';
 import { IconX } from './icons';
+import { isImeComposingKeyEvent } from './imeGuard';
 import {
   acquireOverlayScrollLock,
   getOverlayFocusableElements,
@@ -44,14 +46,22 @@ export function Modal({
 }: PropsWithChildren<ModalProps>) {
   const { t } = useTranslation();
   const titleId = useId();
+  const isRouteActive = useIsRouteActive();
+  const effectiveOpen = open && isRouteActive;
   const [phase, setPhase] = useState<ModalPhase>('closed');
+  if (!isRouteActive && phase !== 'closed') {
+    setPhase('closed');
+  }
   const phaseRef = useRef<ModalPhase>(phase);
   phaseRef.current = phase;
+  const isRouteActiveRef = useRef(isRouteActive);
+  isRouteActiveRef.current = isRouteActive;
+  const mountedRef = useRef(true);
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reconcileTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const internalCloseCompletedRef = useRef(false);
-  const openRef = useRef(open);
-  openRef.current = open;
+  const openRef = useRef(effectiveOpen);
+  openRef.current = effectiveOpen;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const closeDisabledRef = useRef(closeDisabled);
@@ -110,7 +120,13 @@ export function Modal({
       reconcileTimerRef.current = null;
     }
 
-    if (open) {
+    if (!isRouteActive) {
+      internalCloseCompletedRef.current = false;
+      if (closeTimerRef.current !== null) {
+        globalThis.clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+    } else if (effectiveOpen) {
       internalCloseCompletedRef.current = false;
       if (closeTimerRef.current !== null) {
         globalThis.clearTimeout(closeTimerRef.current);
@@ -139,11 +155,10 @@ export function Modal({
     return () => {
       cancelled = true;
     };
-  }, [open, startClose]);
+  }, [effectiveOpen, isRouteActive, startClose]);
 
   useEffect(() => {
-    if (!closeDisabled || !open) return;
-    let cancelled = false;
+    if (!closeDisabled || !effectiveOpen) return;
     const wasClosing =
       phaseRef.current === 'closing' ||
       closeTimerRef.current !== null ||
@@ -159,14 +174,11 @@ export function Modal({
     internalCloseCompletedRef.current = false;
     if (wasClosing) {
       queueMicrotask(() => {
-        if (cancelled || !openRef.current) return;
+        if (!mountedRef.current || !openRef.current || closeTimerRef.current !== null) return;
         setPhase('entering');
       });
     }
-    return () => {
-      cancelled = true;
-    };
-  }, [closeDisabled, open]);
+  }, [closeDisabled, effectiveOpen]);
 
   const handleClose = useCallback(() => {
     if (closeDisabled || closeTimerRef.current !== null || internalCloseCompletedRef.current) {
@@ -176,7 +188,9 @@ export function Modal({
   }, [closeDisabled, startClose]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (closeTimerRef.current !== null) {
         globalThis.clearTimeout(closeTimerRef.current);
       }
@@ -186,9 +200,9 @@ export function Modal({
     };
   }, []);
 
-  const isVisible = phase !== 'closed';
-  const isClosing = phase === 'closing';
-  const isActive = open || isVisible;
+  const isVisible = isRouteActive && phase !== 'closed';
+  const isClosing = isRouteActive && phase === 'closing';
+  const isActive = effectiveOpen || isVisible;
 
   useEffect(() => {
     if (!isActive) return;
@@ -202,14 +216,14 @@ export function Modal({
     return () => {
       const target = previouslyFocusedRef.current;
       previouslyFocusedRef.current = null;
-      if (typeof target?.focus === 'function') {
+      if (isRouteActiveRef.current && typeof target?.focus === 'function') {
         target.focus();
       }
     };
   }, [isActive]);
 
   useEffect(() => {
-    if (!open || typeof document === 'undefined') return;
+    if (!effectiveOpen || typeof document === 'undefined') return;
 
     const focusTimer = globalThis.setTimeout(() => {
       const firstFocusable = getFocusableElements()[0];
@@ -222,7 +236,7 @@ export function Modal({
     return () => {
       globalThis.clearTimeout(focusTimer);
     };
-  }, [getFocusableElements, open]);
+  }, [effectiveOpen, getFocusableElements]);
 
   const modalTokenRef = useRef<symbol | null>(null);
 
@@ -241,11 +255,12 @@ export function Modal({
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        if (event.defaultPrevented || isImeComposingKeyEvent(event)) return;
         const token = modalTokenRef.current;
         if (!token || !isTopmostModal(token)) return;
         event.preventDefault();
         event.stopImmediatePropagation?.();
-        if (closeDisabled || isClosing || !open) return;
+        if (closeDisabled || isClosing || !effectiveOpen) return;
         handleClose();
         return;
       }
@@ -253,7 +268,7 @@ export function Modal({
 
       const token = modalTokenRef.current;
       if (!token || !isTopmostModal(token)) return;
-      if (isClosing || !open) {
+      if (isClosing || !effectiveOpen) {
         event.preventDefault();
         return;
       }
@@ -299,7 +314,7 @@ export function Modal({
     return () => {
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [closeDisabled, getFocusableElements, handleClose, isActive, isClosing, open]);
+  }, [closeDisabled, effectiveOpen, getFocusableElements, handleClose, isActive, isClosing]);
 
   if (!isActive) return null;
   const overlayClass = `modal-overlay ${isClosing ? 'modal-overlay-closing' : 'modal-overlay-entering'}`;

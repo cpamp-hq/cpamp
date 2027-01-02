@@ -112,7 +112,7 @@ describe('FreshSystemWorkspace component', () => {
     expect(JSON.stringify(renderer.toJSON())).toContain('cpamp reset-admin-key');
     // The v2 docs live in cpamp-hq/docs: the guide follows the UI language.
     expect(recoveryModal.findByType('a').props.href).toMatch(
-      /^https:\/\/cpamp-docs\.seakee\.dev\/next\/(?:en\/)?operations\/reset-admin-key\.html$/
+      /^https:\/\/cpamp-docs\.seakee\.dev\/(?:en\/)?operations\/reset-admin-key\.html$/
     );
     const closeBtn = renderer.root.findByProps({ 'data-testid': 'close-recovery-btn' });
     await act(async () => closeBtn.props.onClick());
@@ -1280,9 +1280,11 @@ describe('FreshSystemWorkspace component', () => {
     const confirmBtn = renderer.root.findByProps({ 'data-testid': 'external-usage-confirm' });
     await act(async () => confirmBtn.props.onClick());
 
-    expect(
-      renderer.root.findAllByProps({ 'data-testid': 'external-blocker-authority_unavailable' })
-    ).toHaveLength(1);
+    const blockers = renderer.root.findAllByProps({
+      'data-testid': 'external-blocker-authority_unavailable',
+    });
+    expect(blockers).toHaveLength(1);
+    expect(blockers[0].props.className).toContain('key-notice-floating');
     expect(
       renderer.root.findAllByProps({ 'data-testid': 'external-usage-confirm-failed' })
     ).toHaveLength(1);
@@ -1375,5 +1377,170 @@ describe('FreshSystemWorkspace component', () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it('renders height-matched cold skeletons while loading and hydrates synchronously from SWR on warm revisit', async () => {
+    availability.managerServiceAvailable = true;
+    availability.managerServiceBase = 'https://manager.test';
+
+    let resolveConfig!: (value: ManagerConfigResponse) => void;
+    let resolveMaintenance!: (value: {
+      raw_event_count: number;
+      raw_min_timestamp_ms: number;
+      raw_max_timestamp_ms: number;
+      raw_archived_event_count: number;
+      raw_deleted_event_count: number;
+      readiness: {
+        migration_ready: boolean;
+        hourly_aggregate_ready: boolean;
+        archive_delete_enabled: boolean;
+      };
+      compact_requires_stopped_server: boolean;
+    }) => void;
+    const getConfigSpy = vi.spyOn(usageServiceApi, 'getManagerConfig').mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveConfig = resolve;
+      })
+    );
+    const getMaintenanceSpy = vi
+      .spyOn(usageServiceApi, 'getMaintenanceStatus')
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveMaintenance = resolve;
+        })
+      );
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter initialEntries={['/console/system']}>
+          <FreshSystemWorkspace
+            basePath="/console"
+            credential="admin-secret"
+            onUnauthorized={vi.fn()}
+          />
+        </MemoryRouter>
+      );
+    });
+
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'system-collector-skeleton' })
+    ).toHaveLength(1);
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'system-collector-loading-skeleton' })
+    ).toHaveLength(1);
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'system-collector-settings' })
+    ).toHaveLength(0);
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'system-archive-stats-skeleton' })
+    ).toHaveLength(1);
+
+    await act(async () => {
+      resolveConfig(buildManagerConfigResponse({ pollIntervalMs: 750 }));
+      resolveMaintenance({
+        raw_event_count: 120,
+        raw_min_timestamp_ms: 1,
+        raw_max_timestamp_ms: 2,
+        raw_archived_event_count: 30,
+        raw_deleted_event_count: 5,
+        readiness: {
+          migration_ready: true,
+          hourly_aggregate_ready: true,
+          archive_delete_enabled: true,
+        },
+        compact_requires_stopped_server: false,
+      });
+      await Promise.resolve();
+    });
+
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'system-collector-skeleton' })
+    ).toHaveLength(0);
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'system-collector-settings' })
+    ).toHaveLength(1);
+    expect(
+      renderer.root.findByProps({ label: c('collectorPollInterval') }).props.value
+    ).toBe('750');
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'system-archive-stats-skeleton' })
+    ).toHaveLength(0);
+
+    const savedConfig = buildManagerConfigResponse({ pollIntervalMs: 850 });
+    vi.spyOn(usageServiceApi, 'patchSettings').mockResolvedValueOnce(savedConfig);
+    await act(async () => {
+      renderer.root
+        .findByProps({ label: c('collectorPollInterval') })
+        .props.onChange({ target: { value: '850' } });
+    });
+    await act(async () => {
+      await renderer.root
+        .findByProps({ 'data-testid': 'system-collector-save-btn' })
+        .props.onClick();
+    });
+
+    await act(async () => {
+      renderer.unmount();
+    });
+
+    getConfigSpy.mockReturnValueOnce(new Promise(() => {}));
+    getMaintenanceSpy.mockReturnValueOnce(new Promise(() => {}));
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter initialEntries={['/console/system']}>
+          <FreshSystemWorkspace
+            basePath="/console"
+            credential="admin-secret"
+            onUnauthorized={vi.fn()}
+          />
+        </MemoryRouter>
+      );
+    });
+
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'system-collector-skeleton' })
+    ).toHaveLength(0);
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'system-collector-settings' })
+    ).toHaveLength(1);
+    expect(
+      renderer.root.findByProps({ label: c('collectorPollInterval') }).props.value
+    ).toBe('850');
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'system-archive-stats-skeleton' })
+    ).toHaveLength(0);
+    expect(
+      renderer.root
+        .findByProps({ 'data-testid': 'system-archive-cleanup-card' })
+        .findAllByType('strong')[0]
+        .children.join('')
+    ).toBe('120');
+  });
+
+  it('clears cold skeletons if manager config and maintenance reads fail', async () => {
+    availability.managerServiceAvailable = true;
+    availability.managerServiceBase = 'https://manager.test';
+    vi.spyOn(usageServiceApi, 'getManagerConfig').mockRejectedValueOnce(new Error('offline'));
+    vi.spyOn(usageServiceApi, 'getMaintenanceStatus').mockRejectedValueOnce(new Error('offline'));
+
+    await act(async () => {
+      renderer = create(
+        <MemoryRouter initialEntries={['/console/system']}>
+          <FreshSystemWorkspace
+            basePath="/console"
+            credential="admin-secret"
+            onUnauthorized={vi.fn()}
+          />
+        </MemoryRouter>
+      );
+      await Promise.resolve();
+    });
+
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'system-collector-skeleton' })
+    ).toHaveLength(0);
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'system-archive-stats-skeleton' })
+    ).toHaveLength(0);
   });
 });

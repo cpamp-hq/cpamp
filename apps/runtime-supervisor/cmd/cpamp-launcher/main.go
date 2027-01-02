@@ -40,6 +40,15 @@ func main() {
 }
 
 func checkLauncherExecutionPrivilege(mode string, hooks launcherRuntimeHooks) error {
+	if mode == LauncherModeNativeUser {
+		if runtime.GOOS != "linux" && !hooks.allowNonLinux {
+			return errors.New("cpamp-launcher --mode=native-user is only supported on linux")
+		}
+		if os.Geteuid() == RootUID {
+			return errors.New("cpamp-launcher --mode=native-user refuses to run as root (euid 0); run as the owning non-root user")
+		}
+		return nil
+	}
 	if mode == LauncherModeNative && runtime.GOOS == "darwin" {
 		return nil
 	}
@@ -63,6 +72,12 @@ func runLauncherEntrypoint(args []string, environ []string, hooks launcherRuntim
 	if len(cliArgs) > 0 && cliArgs[0] == "storage-check" {
 		return runStorageCheckCommand(cliArgs[1:], hooks, os.Stdout, os.Stderr)
 	}
+	if len(cliArgs) > 0 && cliArgs[0] == "slot-recover" {
+		return runSlotRecovery(cliArgs[1:], environ, hooks)
+	}
+	if len(cliArgs) > 0 && cliArgs[0] == "user-config-check" {
+		return runUserConfigCheckCommand(cliArgs[1:], environ, hooks)
+	}
 
 	opts, err := ParseLauncherCLIArgs(cliArgs, getenv)
 	if err != nil {
@@ -70,12 +85,17 @@ func runLauncherEntrypoint(args []string, environ []string, hooks launcherRuntim
 	}
 	if opts.ShowHelp {
 		printLauncherUsage()
+		fmt.Fprintln(os.Stdout, slotRecoveryUsage)
+		fmt.Fprintln(os.Stdout, dockerRecoveryUsage)
 		return nil
 	}
 	if err := checkLauncherExecutionPrivilege(opts.Mode, hooks); err != nil {
 		return err
 	}
 
+	if opts.Mode == LauncherModeNativeUser {
+		return runNativeUserLauncher(opts, environ, hooks)
+	}
 	if opts.Mode == LauncherModeNative {
 		return runNativeLauncher(opts, args, environ, hooks)
 	}
@@ -112,16 +132,21 @@ func runDockerLauncher(opts LauncherCLIOptions, args []string, environ []string,
 		return err
 	}
 
+	unlock, err := lockSlotInstance(layout.DataDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	store := NewSlotStoreWithOwner(layout.CPAMPRoot, layout.SlotsDir, layout.SlotStatePath, baseInfo.BaseEpoch, expectedUID, checkRootGID)
 	plan, err := ArbitrateColdStart(ColdStartArbitrationInput{
-		Base:        baseInfo,
-		Store:       store,
-		DataDir:     layout.DataDir,
-		ManagerUID:  ManagerUID,
-		ManagerGID:  ManagerGID,
-		Args:        args,
-		Environ:     environ,
-		LogOut:      os.Stderr,
+		Base:       baseInfo,
+		Store:      store,
+		DataDir:    layout.DataDir,
+		ManagerUID: ManagerUID,
+		ManagerGID: ManagerGID,
+		Args:       args,
+		Environ:    environ,
+		LogOut:     os.Stderr,
 	})
 	if err != nil {
 		return err
@@ -142,7 +167,7 @@ func runDockerLauncher(opts LauncherCLIOptions, args []string, environ []string,
 		return rollbackPreSupervisionTrialFailure(
 			plan,
 			dataDir,
-			expectedUID,
+			ManagerUID,
 			ManagerGID,
 			args,
 			environ,
@@ -224,6 +249,7 @@ func runDockerLauncher(opts LauncherCLIOptions, args []string, environ []string,
 
 	if plan.TrialHold {
 		supCfg.Trial = &TrialWatchdogConfig{
+			baseInstallation:    plan.Base,
 			Store:               store,
 			ActiveSlot:          plan.ActiveSlot,
 			LauncherToken:       prepared.LauncherToken,
@@ -241,6 +267,9 @@ func runDockerLauncher(opts LauncherCLIOptions, args []string, environ []string,
 	}
 
 	if err := configureUpgradeWorker(ctx, &supCfg); err != nil {
+		return rollbackPreSupervision(FailureCodeManagerStartupFailed, prepared.DataDir, err, ctrlSrv)
+	}
+	if err := configureBackfillReader(ctx, &supCfg); err != nil {
 		return rollbackPreSupervision(FailureCodeManagerStartupFailed, prepared.DataDir, err, ctrlSrv)
 	}
 
@@ -269,6 +298,14 @@ func rollbackPreSupervisionTrialFailure(
 		plan.ActiveSlot,
 		cause,
 	)
+	// We have no supervised group to drain yet. A startup error (including
+	// an occupied endpoint) is not evidence that earlier writers have exited.
+	if err := checkColdRecovery(ColdStartArbitrationInput{
+		Base: plan.Base, Store: plan.Store, DataDir: dataDir, ManagerUID: managerUID,
+		ManagerGID: managerGID, Environ: environ,
+	}, plan.State); err != nil {
+		return fmt.Errorf("pre-supervision failure (%v); rollback deferred: %w", cause, err)
+	}
 	rbCfg := TrialWatchdogConfig{
 		Store:               plan.Store,
 		ActiveSlot:          plan.ActiveSlot,
@@ -291,4 +328,3 @@ func rollbackPreSupervisionTrialFailure(
 	}
 	return cause
 }
-

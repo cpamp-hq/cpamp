@@ -16,7 +16,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-
 // BaseInstallationInfo describes the immutable base Docker image or Native installation root.
 type BaseInstallationInfo struct {
 	Mode                    string
@@ -164,7 +163,6 @@ func resolvePreferredExecutable(binDir, primaryName, fallbackName string) string
 	return primary
 }
 
-
 func readBaseVersionFromProvenance(provenancePath string, expectedOwnerUID int, getenv func(string) string) (string, error) {
 	parentDir := filepath.Dir(provenancePath)
 	parentFD, _, err := openNoFollowDirFD(parentDir)
@@ -311,6 +309,9 @@ type ColdStartArbitrationInput struct {
 	Environ         []string
 	LogOut          io.Writer
 	SnapshotTimeout time.Duration
+	OfflineRecovery bool
+	ConfirmStopped  bool
+	RecoveryCheck   func(SlotState) error
 }
 
 // ArbitrateColdStart evaluates BaseVersion vs slot-state.json:
@@ -380,6 +381,7 @@ func ArbitrateColdStart(in ColdStartArbitrationInput) (*ArbitratedExecutionPlan,
 			return plan, nil
 		}
 		prevRoot := filepath.Join(in.Store.SlotsDir, rbState.ActiveSlot)
+		rbLauncher, rbManager := resolveRollbackExecutables(rbState)
 		prevLauncher := filepath.Join(prevRoot, "bin", "cpamp-launcher")
 		if envMap["CPAMP_ACTIVE_SLOT"] == rbState.ActiveSlot && sameFileByInode(selfExe, prevLauncher) {
 			return &ArbitratedExecutionPlan{
@@ -397,8 +399,8 @@ func ArbitrateColdStart(in ColdStartArbitrationInput) (*ArbitratedExecutionPlan,
 				SeedConfigPath:          filepath.Join(prevRoot, "share", "cpamp", "runtime", "config.seed.yaml"),
 				SeedLineagePath:         filepath.Join(prevRoot, "share", "cpamp", "runtime", "seed-lineage.json"),
 				CPAArtifactManifestPath: resolveSlotCPAArtifactManifestPath(in.Base, prevRoot),
-				RollbackLauncherExe:     in.Base.LauncherExecutable,
-				RollbackManagerExe:      in.Base.ManagerExecutable,
+				RollbackLauncherExe:     rbLauncher,
+				RollbackManagerExe:      rbManager,
 			}, nil
 		}
 		return &ArbitratedExecutionPlan{
@@ -413,29 +415,36 @@ func ArbitrateColdStart(in ColdStartArbitrationInput) (*ArbitratedExecutionPlan,
 		}, nil
 	}
 
-	if exists && state.State == SlotStateRecoveryRequired {
-		if err := verifyBaseRollbackTargetCompatibility(in.Base.BaseVersion, state); err != nil {
-			_, _ = fmt.Fprintf(logOut, "%s\n", err.Error())
+	if state.State == SlotStateDecided {
+		published, target, err := finishColdSlotDecision(in, state)
+		if err != nil {
 			return nil, err
 		}
+		return planAfterColdStartRollback(published, target)
+	}
 
-		_, _ = fmt.Fprintf(
-			logOut,
-			"[launcher] slot-state is recovery_required for %s (%s); retrying rollback target verification and snapshot restore once\n",
-			state.ActiveSlot,
-			state.LastFailureCode,
-		)
+	recoverTrial := func(failureCode string) (*ArbitratedExecutionPlan, error) {
+		if err := checkColdRecovery(in, state); err != nil {
+			return nil, err
+		}
 		rbLauncher, rbManager := resolveRollbackExecutables(state)
-		recFailCode := firstNonEmptyString(state.LastFailureCode, FailureCodeSnapshotRestoreFailed)
-		rbExec, rbState, rbErr := executeColdStartTrialRollback(in, state, recFailCode, rbLauncher, rbManager, logOut)
-		if rbErr != nil {
-			return nil, fmt.Errorf(
-				"[launcher] recovery_required automatic restore failed (%w); run `%s` before starting manager",
-				rbErr,
-				formatRestorePreMigrateCommand(state.SnapshotDir),
-			)
+		rbExec, rbState, err := executeColdStartTrialRollback(in, state, failureCode, rbLauncher, rbManager, logOut)
+		if err != nil {
+			return nil, err
 		}
 		return planAfterColdStartRollback(rbState, rbExec)
+	}
+	switch state.State {
+	case SlotStateAwaitingGroupExit, SlotStateRecoveryRequired:
+		return recoverTrial(firstNonEmptyString(state.LastFailureCode, FailureCodeSnapshotRestoreFailed))
+	case SlotStateTrial:
+		if in.OfflineRecovery || state.TrialBootCount >= 1 {
+			return recoverTrial(FailureCodeTrialBootLoop)
+		}
+	default:
+		if in.OfflineRecovery {
+			return nil, fmt.Errorf("no unfinished slot transaction to recover (state %q)", state.State)
+		}
 	}
 
 	if !exists || state.ActiveSlot == "" || state.State == SlotStateNone {
@@ -455,15 +464,7 @@ func ArbitrateColdStart(in ColdStartArbitrationInput) (*ArbitratedExecutionPlan,
 				if trimmedID := strings.TrimSpace(state.TrialID); trimmedID != "" {
 					trialLabel = fmt.Sprintf("%s (trial_id=%s)", state.ActiveSlot, trimmedID)
 				}
-				var guidance string
-				if strings.TrimSpace(state.SnapshotDir) != "" {
-					guidance = fmt.Sprintf(
-						"complete or roll back the unfinished trial, or run `%s` before clearing slot-state.json",
-						formatRestorePreMigrateCommand(state.SnapshotDir),
-					)
-				} else {
-					guidance = "inspect slot-state.json and data directory integrity (no snapshot_dir recorded; if a pre-migration snapshot exists, run `cpamp restore-pre-migrate --latest --confirm`) before clearing slot-state.json"
-				}
+				guidance := "preserve slot-state.json and the original data; for Native stop the service and run `" + slotRecoveryUsage + "` against the original installation"
 				_, _ = fmt.Fprintf(
 					logOut,
 					"[launcher] refusing base adoption while slot trial %s is unfinished (base version %s >= slot %s); preserving slot-state.json, slots, and snapshot\n",
@@ -487,7 +488,7 @@ func ArbitrateColdStart(in ColdStartArbitrationInput) (*ArbitratedExecutionPlan,
 				)
 				resetState := DefaultSlotState()
 				resetState.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-				if err := in.Store.WriteSlotState(resetState); err != nil {
+				if err := in.Store.replaceSlotState(state, resetState, nil); err != nil {
 					return nil, fmt.Errorf("failed to reset superseded slot-state.json: %w", err)
 				}
 				_ = in.Store.PruneSlotsWhere(func(ver string) bool {
@@ -530,31 +531,28 @@ func ArbitrateColdStart(in ColdStartArbitrationInput) (*ArbitratedExecutionPlan,
 	_, verifyErr := in.Store.VerifyInstalledSlot(state.ActiveSlot)
 	if verifyErr != nil {
 		if state.State == SlotStateTrial {
-			if err := verifyBaseRollbackTargetCompatibility(in.Base.BaseVersion, state); err != nil {
-				_, _ = fmt.Fprintf(logOut, "%s\n", err.Error())
-				return nil, err
-			}
-			failCode := mapVerifyErrToFailureCode(verifyErr)
-			rbExec, rbState, rbErr := executeColdStartTrialRollback(in, state, failCode, rollbackLauncherExe, rollbackManagerExe, logOut)
-			if rbErr != nil {
-				return nil, rbErr
-			}
-			return planAfterColdStartRollback(rbState, rbExec)
+			return recoverTrial(mapVerifyErrToFailureCode(verifyErr))
 		}
 		return nil, fmt.Errorf("[launcher] active slot %s (%s) failed integrity/ABI verification: %w", state.ActiveSlot, state.State, verifyErr)
 	}
 
 	alreadyInTargetSlot := envMap["CPAMP_ACTIVE_SLOT"] == state.ActiveSlot && sameFileByInode(selfExe, slotLauncher)
-	if state.State == SlotStateTrial && state.TrialBootCount >= 1 {
-		if err := verifyBaseRollbackTargetCompatibility(in.Base.BaseVersion, state); err != nil {
-			_, _ = fmt.Fprintf(logOut, "%s\n", err.Error())
-			return nil, err
+	if state.State == SlotStateTrial {
+		if err := syncTrialSnapshot(TrialWatchdogConfig{Store: in.Store, DataDir: in.DataDir, ManagerUID: in.ManagerUID}, state.SnapshotDir, false); err != nil {
+			return nil, fmt.Errorf("sync snapshot before trial startup: %w", err)
 		}
-		rbExec, rbState, rbErr := executeColdStartTrialRollback(in, state, FailureCodeTrialBootLoop, rollbackLauncherExe, rollbackManagerExe, logOut)
-		if rbErr != nil {
-			return nil, rbErr
+		if state.SchemaVersion != 2 || alreadyInTargetSlot {
+			next := state
+			next.SchemaVersion = 2
+			if alreadyInTargetSlot {
+				next.TrialBootCount = 1
+			}
+			next.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+			if err := in.Store.replaceSlotState(state, next, nil); err != nil {
+				return nil, fmt.Errorf("persist protected state before trial startup: %w", err)
+			}
+			state = next
 		}
-		return planAfterColdStartRollback(rbState, rbExec)
 	}
 
 	if !alreadyInTargetSlot {
@@ -572,14 +570,6 @@ func ArbitrateColdStart(in ColdStartArbitrationInput) (*ArbitratedExecutionPlan,
 				Env:  buildLauncherExecEnv(in.Environ, in.Base.InstallRoot, in.Base.BaseVersion, state.ActiveSlot),
 			},
 		}, nil
-	}
-
-	if state.State == SlotStateTrial {
-		state.TrialBootCount = 1
-		state.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-		if err := in.Store.WriteSlotState(state); err != nil {
-			return nil, fmt.Errorf("failed to persist trial_boot_count in slot-state.json: %w", err)
-		}
 	}
 
 	return &ArbitratedExecutionPlan{
@@ -636,10 +626,10 @@ func verifyBaseRollbackTargetCompatibility(baseVersion string, state SlotState) 
 	if strings.TrimSpace(state.PreviousSlot) != "" {
 		return nil
 	}
-	restoreCmd := formatRestorePreMigrateCommand(state.SnapshotDir)
+	restoreCmd := slotRecoveryUsage
 	refuse := func(summary string) error {
 		detail := fmt.Sprintf(
-			"slot-state is %s for slot %q (last failure %q): base version %q vs base_version_at_switch %q; preserving slot-state.json, slots/, and snapshot untouched. Restore the original base installation/data or run `%s` before manual recovery",
+			"slot-state is %s for slot %q (last failure %q): base version %q vs base_version_at_switch %q; preserving slot-state.json, slots/, and snapshot untouched. Restore the original base installation/data; for Native stop the service before running `%s`",
 			state.State,
 			state.ActiveSlot,
 			state.LastFailureCode,
@@ -731,7 +721,6 @@ func cloneArgsOrDefault(args []string, fallbackArg0 string) []string {
 	copy(out, args)
 	return out
 }
-
 
 func buildLauncherExecEnv(baseEnviron []string, baseInstallRoot, baseVersion, activeSlot string) []string {
 	m := environSliceToMap(baseEnviron)

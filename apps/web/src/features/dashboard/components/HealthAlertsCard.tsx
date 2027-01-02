@@ -2,14 +2,16 @@ import { useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import type { DashboardChannelHealth, DashboardRecentFailure } from '@/services/api/usageService';
+import { ChartCardSkeleton } from '@/components/ui/Skeleton';
 import type { CredentialInfo } from '@/types/sourceInfo';
-import type { MonitoringAuthMeta, MonitoringChannelMeta } from '@/features/monitoring/model/types';
-import type { ApiKeyDisplayInfo } from '@/features/monitoring/model/apiKeys';
 import {
   buildMonitoringSourceDisplay,
   isRedundantMonitoringLabel,
+  type ApiKeyDisplayInfo,
+  type MonitoringAuthMeta,
+  type MonitoringChannelMeta,
   type MonitoringSourceDisplay,
-} from '@/features/monitoring/model/sourceDisplay';
+} from '@/entities/monitoring';
 import { buildSourceInfoMap } from '@/utils/sourceResolver';
 import { maskSensitiveText, truncateText } from '@/utils/format';
 import { formatDurationMs } from '@/utils/usage';
@@ -41,6 +43,7 @@ export function HealthAlertsCard({
 }: HealthAlertsCardProps) {
   const { t, i18n } = useTranslation();
 
+  const isInitialLoading = loading && recentFailures.length === 0 && channelHealth.length === 0;
   const formatPercent = useMemo(
     () =>
       new Intl.NumberFormat(i18n.language, {
@@ -221,9 +224,19 @@ export function HealthAlertsCard({
             );
           })}
           {channelHealth.length === 0 ? (
-            <div className={styles.empty}>
-              {loading ? '...' : t('dashboard.no_channel_health_data')}
-            </div>
+            isInitialLoading ? (
+              <ChartCardSkeleton
+                variant="list"
+                lines={4}
+                bare
+                height={160}
+                testId="dashboard-alerts-skeleton"
+              />
+            ) : (
+              <div className={styles.empty}>
+                {loading ? '...' : t('dashboard.no_channel_health_data')}
+              </div>
+            )
           ) : null}
         </div>
       </section>
@@ -272,9 +285,19 @@ export function HealthAlertsCard({
             );
           })}
           {recentFailures.length === 0 ? (
-            <div className={styles.empty}>
-              {loading ? '...' : t('dashboard.no_recent_failures')}
-            </div>
+            isInitialLoading ? (
+              <ChartCardSkeleton
+                variant="list"
+                lines={4}
+                bare
+                height={160}
+                testId="dashboard-failures-skeleton"
+              />
+            ) : (
+              <div className={styles.empty}>
+                {loading ? '...' : t('dashboard.no_recent_failures')}
+              </div>
+            )
           ) : null}
         </div>
       </section>

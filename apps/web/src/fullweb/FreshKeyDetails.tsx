@@ -17,6 +17,7 @@ import { createGovernanceApi, type GovernanceApi } from './governanceApi';
 import type { GovernanceCapabilityState } from './governanceApi';
 import { KeyGovernancePanel } from './governance/KeyGovernancePanel';
 import {
+  formatKeyPreviewDisplay,
   parseKeyUsage,
   usageCompactNumberText,
   usageCompactTimeText,
@@ -105,24 +106,24 @@ function buildKeySummaryKpiCards(
   const successRate = proven && (calls ?? 0) > 0 ? success / (calls ?? 1) : null;
   const lastUsedCompact =
     proven && totals?.lastUsedAtMs
-      ? (usageCompactTimeText(totals.lastUsedAtMs, 'recent') ?? '—')
+      ? (usageCompactTimeText(totals.lastUsedAtMs, 'recent') ?? '--')
       : null;
   const callsMeta = lastUsedCompact
     ? `${k('usageLastUsed')} ${lastUsedCompact}`
     : complete
       ? k('noUsageInWindow')
-      : '—';
+      : '--';
   const successMeta = proven
     ? `${k('usageSuccessShort')} ${usageCountText(success, state)} · ${k('usageFailureShort')} ${usageCountText(failure, state)}`
-    : '—';
+    : '--';
   const avgTokensMeta =
     proven && (calls ?? 0) > 0 && totalTokens !== undefined
       ? `${k('usageAvgPerCall')} ${usageCompactNumberText(Math.round(totalTokens / (calls ?? 1)), 'complete')} / ${k('callsUnit')}`
-      : '—';
+      : '--';
   const avgCostMeta =
     proven && estimatedCostUsd !== undefined && (calls ?? 0) > 0
       ? `${k('usageAvgPerCall')} ${usageCompactUsdText(estimatedCostUsd / (calls ?? 1), 'complete')} / ${k('callsUnit')}`
-      : '—';
+      : '--';
   const avgCostMetaTitle =
     proven && estimatedCostUsd !== undefined && (calls ?? 0) > 0
       ? `${k('usageAvgPerCall')} ${usageExactUsdText(estimatedCostUsd / (calls ?? 1), 'complete')} / ${k('callsUnit')}`
@@ -144,7 +145,7 @@ function buildKeySummaryKpiCards(
           ? successRate >= 0.9995
             ? '100%'
             : `${(successRate * 100).toFixed(1)}%`
-          : '—',
+          : '--',
       tone:
         successRate !== null
           ? successRate >= 0.95
@@ -170,7 +171,7 @@ function buildKeySummaryKpiCards(
       value:
         proven && estimatedCostUsd !== undefined
           ? usageCompactUsdText(estimatedCostUsd, state)
-          : '—',
+          : '--',
       valueTitle:
         proven && estimatedCostUsd !== undefined
           ? usageExactUsdText(estimatedCostUsd, state)
@@ -417,7 +418,7 @@ function isTransientStartupUsageReason(reason: string | undefined): boolean {
 
 function detailTime(value: number) {
   const date = new Date(value);
-  if (!Number.isFinite(date.getTime())) return { iso: undefined, label: '—' };
+  if (!Number.isFinite(date.getTime())) return { iso: undefined, label: '--' };
   return {
     iso: date.toISOString(),
     label: date.toLocaleString(fullWebLanguage(), {
@@ -877,7 +878,7 @@ export function FreshKeyRenameModal({
             <div className="key-operation-resource-body">
               <span className="key-operation-resource-label">{k('operationTargetLabel')}</span>
               <strong>{currentDisplayName}</strong>
-              <code>{currentRecord.maskedPreview}</code>
+              <code>{formatKeyPreviewDisplay(currentRecord.maskedPreview)}</code>
             </div>
           </div>
           <div className="key-field-group">
@@ -1026,6 +1027,7 @@ export function FreshKeyDetails({
   const [usageStartupTick, setUsageStartupTick] = useState(0);
   const [usageReadsInFlight, setUsageReadsInFlight] = useState(0);
   const [governanceRefreshTick, setGovernanceRefreshTick] = useState(0);
+  const [dismissedCoverageSignature, setDismissedCoverageSignature] = useState<string | null>(null);
   const prevInitialWindowRef = useRef(initialWindow);
   const detailDrawerBodyRef = useRef<HTMLDivElement | null>(null);
   const auth = { kind: 'admin' as const, value: credential };
@@ -1076,6 +1078,9 @@ export function FreshKeyDetails({
     state: 'unknown' as UsageState,
     reason: 'usage_read_failed',
   };
+  const usageCoverageSignature = `${id ?? ''}:${activeUsageWindow}:${usageCoverage.state}:${usageCoverage.reason}`;
+  const showUsageCoverageNotice =
+    usageCoverage.state !== 'complete' && dismissedCoverageSignature !== usageCoverageSignature;
   const activeUsageWindowRef = useRef<UsageWindow>(activeUsageWindow);
   activeUsageWindowRef.current = activeUsageWindow;
 
@@ -2293,10 +2298,10 @@ export function FreshKeyDetails({
                       disabled={busy || copying || applyPending || applyUnknown}
                       testId="copy-saved-client-secret"
                     >
-                      <code>{record.maskedPreview}</code>
+                      <code>{formatKeyPreviewDisplay(record.maskedPreview)}</code>
                     </DrawerCopyableMeta>
                   ) : (
-                    <code>{record.maskedPreview}</code>
+                    <code>{formatKeyPreviewDisplay(record.maskedPreview)}</code>
                   )}
                   {copyFeedback && (
                     <span
@@ -2659,7 +2664,7 @@ export function FreshKeyDetails({
                         ) : overviewComplete ? (
                           k('noUsageInWindow')
                         ) : (
-                          '—'
+                          '--'
                         )}
                       </DrawerDlRow>
                       {overviewTopModels.length > 0 && (
@@ -2720,7 +2725,7 @@ export function FreshKeyDetails({
                       compact
                       clientOnly
                       drawerEmbed
-                      maskedKeyPreview={record.maskedPreview}
+                      maskedKeyPreview={formatKeyPreviewDisplay(record.maskedPreview)}
                       onCopyAuthHeader={copySavedAuthHeader}
                       authHeaderCopyDisabled={busy || copying || applyPending || applyUnknown}
                       defaultProtocolsCollapsed={false}
@@ -2799,12 +2804,14 @@ export function FreshKeyDetails({
                       </p>
                     ) : (
                       <>
-                        {usageCoverage.state !== 'complete' && (
+                        {showUsageCoverageNotice && (
                           <DrawerNotice
                             tone={usageCoverage.state === 'unavailable' ? 'danger' : 'warning'}
                             icon={<FullWebIcon name="alert" size={16} />}
                             role="status"
                             testId="key-usage-state"
+                            onDismiss={() => setDismissedCoverageSignature(usageCoverageSignature)}
+                            dismissLabel={t('keysDismiss')}
                             title={
                               <span className="key-usage-coverage-title">
                                 <span>{k('usageCoverageLabel')}</span>
@@ -2837,7 +2844,7 @@ export function FreshKeyDetails({
                                   className="key-usage-empty-state"
                                   data-testid="key-usage-empty"
                                 >
-                                  {usage.coverage.state === 'complete' ? k('usageNoCalls') : '—'}
+                                  {usage.coverage.state === 'complete' ? k('usageNoCalls') : '--'}
                                 </p>
                               )}
                           </>

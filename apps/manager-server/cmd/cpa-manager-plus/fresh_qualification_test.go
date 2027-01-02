@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -24,9 +25,9 @@ import (
 
 func currentProductionCPAArtifactID(t *testing.T) string {
 	t.Helper()
-	_, _, binarySHA256, ok := cpa.CurrentAcceptedLegacyManagedProfile()
+	binarySHA256, ok := cpa.AcceptedBundledCPABinarySHA256(runtime.GOOS + "/" + runtime.GOARCH)
 	if !ok {
-		t.Fatal("unsupported test architecture for production CPA artifact")
+		t.Fatalf("unsupported test architecture %s/%s for production CPA artifact", runtime.GOOS, runtime.GOARCH)
 	}
 	return "sha256:" + binarySHA256
 }
@@ -116,6 +117,9 @@ func TestFreshProductionQualificationCannotBeExtendedByHTTPOrRestart(t *testing.
 					// because no destination Runtime capability exists. A legacy
 					// or unspecified class stays refused before any source read.
 					wantCode, wantBlocker := http.StatusConflict, "adoption_destination_staging_required"
+					if runtime.GOOS != "linux" {
+						wantBlocker = "adoption_source_qualification_required"
+					}
 					if item.class != bootstrap.AdoptNetworkExisting {
 						wantBlocker = "adoption_source_class_refused"
 					}

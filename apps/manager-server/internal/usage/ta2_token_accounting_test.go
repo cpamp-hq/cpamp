@@ -380,3 +380,35 @@ func TestCanonicalBreakdownRootPrecedenceOverUnrelatedDetailObject(t *testing.T)
 		t.Fatalf("outer vs inner = (mode=%q, I=%d), want (included_in_input, 100)", evOuter.CacheInputMode, evOuter.NormalizedTotalInputTokens)
 	}
 }
+
+func TestRawCacheAccountingHintsExplicitPositiveTotalAliasParity(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want int64
+	}{
+		{
+			name: "tokens nested alias after zero total_tokens",
+			raw:  `{"model":"claude-sonnet-4-5","tokens":{"input_tokens":80,"output_tokens":40,"reasoning_tokens":10,"cache_read_tokens":20,"total_tokens":0,"totalTokens":150}}`,
+			want: 150,
+		},
+		{
+			name: "usage nested alias after null total_tokens",
+			raw:  `{"model":"claude-sonnet-4-5","usage":{"input_tokens":80,"output_tokens":40,"reasoning_tokens":10,"cache_read_tokens":20,"total_tokens":null,"total":130}}`,
+			want: 130,
+		},
+		{
+			name: "top-level alias after zero total_tokens",
+			raw:  `{"model":"claude-sonnet-4-5","total_tokens":0,"totalTokens":145}`,
+			want: 145,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hints := RawCacheAccountingHintsFromJSON(tc.raw)
+			if !hints.ValidPayload || !hints.HasExplicitTotal || hints.ExplicitTotal != tc.want {
+				t.Fatalf("hints = %+v, want ValidPayload=true HasExplicitTotal=true ExplicitTotal=%d", hints, tc.want)
+			}
+		})
+	}
+}

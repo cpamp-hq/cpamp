@@ -2142,3 +2142,80 @@ func TestImportPersistsDerivedCacheModeWithoutExplicitProvenance(t *testing.T) {
 		})
 	}
 }
+
+func TestArchiveImportEmptyFailCodePreservesRawJSONFailCode(t *testing.T) {
+	t.Run("empty top-level fail_code falls back to raw_json fail.code", func(t *testing.T) {
+		record := map[string]any{
+			"event_hash":       strings.Repeat("b", 64),
+			"timestamp_ms":     int64(1760227200000),
+			"timestamp":        "2025-10-12T00:00:00Z",
+			"model":            "gpt-4o",
+			"failed":           1,
+			"fail_status_code": 429,
+			"fail_code":        "",
+			"raw_json":         `{"fail":{"code":"upstream_provider_rate_limit_exceeded"}}`,
+		}
+		payload, err := json.Marshal(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed, err := ParseImportPayload(payload)
+		if err != nil {
+			t.Fatalf("ParseImportPayload: %v", err)
+		}
+		if len(parsed.Events) != 1 {
+			t.Fatalf("events=%d, want 1", len(parsed.Events))
+		}
+		if got := parsed.Events[0].FailCode; got != "upstream_provider_rate_limit_exceeded" {
+			t.Fatalf("FailCode = %q, want upstream_provider_rate_limit_exceeded", got)
+		}
+	})
+
+	t.Run("empty top-level fail_code preserves nested fail.code", func(t *testing.T) {
+		record := map[string]any{
+			"event_hash":       strings.Repeat("c", 64),
+			"timestamp_ms":     int64(1760227201000),
+			"timestamp":        "2025-10-12T00:00:01Z",
+			"model":            "gpt-4o",
+			"failed":           1,
+			"fail_status_code": 429,
+			"fail_code":        "",
+			"fail":             map[string]any{"code": "rate_limit_exceeded"},
+		}
+		payload, err := json.Marshal(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed, err := ParseImportPayload(payload)
+		if err != nil {
+			t.Fatalf("ParseImportPayload: %v", err)
+		}
+		if got := parsed.Events[0].FailCode; got != "rate_limit_exceeded" {
+			t.Fatalf("FailCode = %q, want rate_limit_exceeded", got)
+		}
+	})
+
+	t.Run("non-empty top-level fail_code overrides raw_json", func(t *testing.T) {
+		record := map[string]any{
+			"event_hash":       strings.Repeat("d", 64),
+			"timestamp_ms":     int64(1760227202000),
+			"timestamp":        "2025-10-12T00:00:02Z",
+			"model":            "gpt-4o",
+			"failed":           1,
+			"fail_status_code": 429,
+			"fail_code":        "insufficient_quota_exceeded_tier",
+			"raw_json":         `{"fail":{"code":"rate_limit_exceeded"}}`,
+		}
+		payload, err := json.Marshal(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed, err := ParseImportPayload(payload)
+		if err != nil {
+			t.Fatalf("ParseImportPayload: %v", err)
+		}
+		if got := parsed.Events[0].FailCode; got != "insufficient_quota_exceeded_tier" {
+			t.Fatalf("FailCode = %q, want insufficient_quota_exceeded_tier", got)
+		}
+	})
+}

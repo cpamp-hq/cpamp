@@ -1196,34 +1196,55 @@ func readTrustedSeedLineage(seedLineagePath string, sys System) ([]byte, bool, e
 	return data, true, nil
 }
 
-// acceptsHistoricalBootstrap reads the append-only list shipped with the launcher,
-// failing closed when the lineage file is untrusted or malformed.
+// acceptsHistoricalBootstrap reports whether identity appears in the append-only
+// lineage list shipped with the launcher, failing closed when untrusted/malformed.
 func acceptsHistoricalBootstrap(identity, seedLineagePath string, sys System) (bool, error) {
+	accepted, _, err := lookupHistoricalBootstrap(identity, seedLineagePath, sys)
+	return accepted, err
+}
+
+// lookupHistoricalBootstrap reads the append-only list shipped with the launcher,
+// failing closed when the lineage file is untrusted or malformed. It also returns
+// the optional canonical YAML-v3 identity for that historical seed when present.
+func lookupHistoricalBootstrap(identity, seedLineagePath string, sys System) (bool, string, error) {
 	if strings.TrimSpace(seedLineagePath) == "" {
 		seedLineagePath = DefaultSeedLineagePath
 	}
 	data, exists, err := readTrustedSeedLineage(seedLineagePath, sys)
 	if err != nil || !exists {
-		return false, err
+		return false, "", err
 	}
 	var lineage struct {
-		SchemaVersion               int      `json:"schemaVersion"`
-		AcceptedBootstrapIdentities []string `json:"acceptedBootstrapIdentities"`
+		SchemaVersion                int               `json:"schemaVersion"`
+		AcceptedBootstrapIdentities  []string          `json:"acceptedBootstrapIdentities"`
+		CanonicalBootstrapIdentities map[string]string `json:"canonicalBootstrapIdentities,omitempty"`
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&lineage) != nil || lineage.SchemaVersion != 1 ||
 		lineage.AcceptedBootstrapIdentities == nil ||
 		!errors.Is(decoder.Decode(new(any)), io.EOF) {
-		return false, v8Refuse("invalid or untrusted seed lineage")
+		return false, "", v8Refuse("invalid or untrusted seed lineage")
 	}
 	for _, entry := range lineage.AcceptedBootstrapIdentities {
 		digest, ok := strings.CutPrefix(entry, BootstrapIdentityPrefix)
 		if !ok || !artifact.ID("sha256:"+digest).IsValid() {
-			return false, v8Refuse("invalid or untrusted seed lineage")
+			return false, "", v8Refuse("invalid or untrusted seed lineage")
 		}
 	}
-	return slices.Contains(lineage.AcceptedBootstrapIdentities, identity), nil
+	for rawID, canonID := range lineage.CanonicalBootstrapIdentities {
+		rawDigest, rawOK := strings.CutPrefix(rawID, BootstrapIdentityPrefix)
+		canonDigest, canonOK := strings.CutPrefix(canonID, BootstrapIdentityPrefix)
+		if !rawOK || !artifact.ID("sha256:"+rawDigest).IsValid() ||
+			!canonOK || !artifact.ID("sha256:"+canonDigest).IsValid() ||
+			!slices.Contains(lineage.AcceptedBootstrapIdentities, rawID) {
+			return false, "", v8Refuse("invalid or untrusted seed lineage")
+		}
+	}
+	if !slices.Contains(lineage.AcceptedBootstrapIdentities, identity) {
+		return false, "", nil
+	}
+	return true, lineage.CanonicalBootstrapIdentities[identity], nil
 }
 
 // checkV8Bootstrap performs every v8 refusal check without mutating the volume,
@@ -1262,16 +1283,17 @@ func checkV8Bootstrap(layout RuntimeLayout, seedBytes []byte, identity, seedLine
 			return v8BootstrapReady, v8Refuse("invalid bootstrap identity")
 		}
 		markerContent := strings.TrimRight(string(markerBytes), "\n")
+		var historicalCanonicalIdentity string
 		if markerContent != identity {
-			accepted, lineageErr := acceptsHistoricalBootstrap(markerContent, seedLineagePath, sys)
+			accepted, canonID, lineageErr := lookupHistoricalBootstrap(markerContent, seedLineagePath, sys)
 			if lineageErr != nil {
 				return v8BootstrapReady, lineageErr
 			}
 			if !accepted {
 				return v8BootstrapReady, v8Refuse("different bootstrap identity")
 			}
+			historicalCanonicalIdentity = canonID
 		}
-
 		gwStat, gwErr := sys.Lstat(layout.GatewayDir)
 		if gwErr != nil || gwStat.Mode&fs.ModeSymlink != 0 || gwStat.Mode.Type() != fs.ModeDir || !gwStat.Mode.IsDir() {
 			return v8BootstrapReady, v8Refuse("invalid Gateway directory")
@@ -1296,9 +1318,16 @@ func checkV8Bootstrap(layout RuntimeLayout, seedBytes []byte, identity, seedLine
 		if err != nil {
 			return v8BootstrapReady, v8Refuse("modified or incompatible bootstrap config")
 		}
-		if computeBootstrapIdentity(cfgBytes) != markerContent &&
-			!(markerContent == identity && matchesBootstrapSeedWithPersistedServerID(seedBytes, cfgBytes)) {
-			return v8BootstrapReady, v8Refuse("modified or incompatible bootstrap config")
+		if computeBootstrapIdentity(cfgBytes) != markerContent {
+			validPersisted := false
+			if markerContent == identity {
+				validPersisted = matchesBootstrapSeedWithPersistedServerID(seedBytes, cfgBytes)
+			} else {
+				validPersisted = matchesBootstrapIdentityWithPersistedServerID(markerContent, historicalCanonicalIdentity, cfgBytes)
+			}
+			if !validPersisted {
+				return v8BootstrapReady, v8Refuse("modified or incompatible bootstrap config")
+			}
 		}
 		return v8BootstrapReady, nil
 	}
@@ -1361,6 +1390,92 @@ func matchesBootstrapSeedWithPersistedServerID(seedBytes, cfgBytes []byte) bool 
 		return false
 	}
 	if err := enc.Close(); err != nil {
+		return false
+	}
+	return bytes.Equal(cfgBytes, expected.Bytes())
+}
+
+// matchesBootstrapIdentityWithPersistedServerID verifies a historical bootstrap
+// config (whose marker identity was accepted via seed-lineage.json) after CPA
+// v8.1+ has persisted a canonical nonzero lowercase UUID at server.server-id.
+// It strips only that server.server-id entry, verifies re-inserting it reproduces
+// cfgBytes byte-for-byte, and verifies the stripped YAML matches markerContent
+// (or its pinned canonical YAML-v3 identity from seed-lineage.json).
+func matchesBootstrapIdentityWithPersistedServerID(markerContent, canonicalIdentity string, cfgBytes []byte) bool {
+	cfgDoc, ok := decodeSingleYAMLDocument(cfgBytes)
+	if !ok {
+		return false
+	}
+	cfgServer, ok := lookupUniqueMappingChild(cfgDoc.Content[0], "server")
+	if !ok || cfgServer.Kind != yaml.MappingNode || len(cfgServer.Content)%2 != 0 {
+		return false
+	}
+	serverIDIdx := -1
+	for i := 0; i < len(cfgServer.Content); i += 2 {
+		k := cfgServer.Content[i]
+		if k.Kind == yaml.ScalarNode && k.Tag == "!!str" && k.Anchor == "" && k.Value == "server-id" {
+			if serverIDIdx >= 0 {
+				return false
+			}
+			serverIDIdx = i
+		}
+	}
+	if serverIDIdx < 0 {
+		return false
+	}
+	serverIDNode := cfgServer.Content[serverIDIdx+1]
+	if serverIDNode.Kind != yaml.ScalarNode || serverIDNode.Tag != "!!str" || serverIDNode.Anchor != "" {
+		return false
+	}
+	serverID := serverIDNode.Value
+	if !isCanonicalNonzeroLowercaseUUID(serverID) {
+		return false
+	}
+
+	// Strip only the server.server-id entry and encode cleanly with indent 2.
+	strippedContent := make([]*yaml.Node, 0, len(cfgServer.Content)-2)
+	strippedContent = append(strippedContent, cfgServer.Content[:serverIDIdx]...)
+	strippedContent = append(strippedContent, cfgServer.Content[serverIDIdx+2:]...)
+	cfgServer.Content = strippedContent
+
+	var stripped bytes.Buffer
+	enc := yaml.NewEncoder(&stripped)
+	enc.SetIndent(2)
+	if err := enc.Encode(cfgDoc); err != nil {
+		_ = enc.Close()
+		return false
+	}
+	if err := enc.Close(); err != nil {
+		return false
+	}
+	strippedBytes := stripped.Bytes()
+	strippedIdentity := computeBootstrapIdentity(strippedBytes)
+	if strippedIdentity != markerContent && (canonicalIdentity == "" || strippedIdentity != canonicalIdentity) {
+		return false
+	}
+
+	// Re-insert server-id at the end of server and verify exact byte reproduction.
+	rebuiltDoc, ok := decodeSingleYAMLDocument(strippedBytes)
+	if !ok {
+		return false
+	}
+	rebuiltServer, ok := lookupUniqueMappingChild(rebuiltDoc.Content[0], "server")
+	if !ok || rebuiltServer.Kind != yaml.MappingNode || hasMappingKey(rebuiltServer, "server-id") {
+		return false
+	}
+	rebuiltServer.Content = append(
+		rebuiltServer.Content,
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "server-id"},
+		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: serverID},
+	)
+	var expected bytes.Buffer
+	reEnc := yaml.NewEncoder(&expected)
+	reEnc.SetIndent(2)
+	if err := reEnc.Encode(rebuiltDoc); err != nil {
+		_ = reEnc.Close()
+		return false
+	}
+	if err := reEnc.Close(); err != nil {
 		return false
 	}
 	return bytes.Equal(cfgBytes, expected.Bytes())

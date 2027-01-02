@@ -51,9 +51,24 @@ type Status struct {
 	TotalInserted        int64  `json:"totalInserted"`
 	TotalSkipped         int64  `json:"totalSkipped"`
 	DeadLetters          int64  `json:"deadLetters"`
-	LastError            string `json:"lastError,omitempty"`
-	PersistBusyRetries   int64  `json:"persistBusyRetries"`
-	LastPersistError     string `json:"lastPersistError,omitempty"`
+	LastError            string       `json:"lastError,omitempty"`
+	PersistBusyRetries   int64        `json:"persistBusyRetries"`
+	LastPersistError     string       `json:"lastPersistError,omitempty"`
+	Diagnostics          *Diagnostics `json:"diagnostics,omitempty"`
+}
+
+// Diagnostics exposes lock-free in-memory collector stage telemetry without
+// adding any SQLite write overhead.
+type Diagnostics struct {
+	SubscribeBatches      int64 `json:"subscribeBatches"`
+	SubscribeEvents       int64 `json:"subscribeEvents"`
+	LastBatchItems        int   `json:"lastBatchItems"`
+	LastBatchInsertMS     int64 `json:"lastBatchInsertMs"`
+	MaxBatchInsertMS      int64 `json:"maxBatchInsertMs"`
+	RawInsertBusyRetries  int64 `json:"rawInsertBusyRetries"`
+	QuotaWriteBusyRetries int64 `json:"quotaWriteBusyRetries"`
+	SubscribeDisconnects  int64 `json:"subscribeDisconnects"`
+	PromoteAborts         int64 `json:"promoteAborts"`
 }
 
 // DeadLetterReconciliation reports the outcome of an explicit non-destructive
@@ -109,14 +124,32 @@ type Manager struct {
 	// One transport run owns receipt admission at a time, including across Start.
 	runGateOnce                sync.Once
 	runGate                    chan struct{}
-	pendingMu                  sync.Mutex
+	pendingSemOnce             sync.Once
+	pendingSem                 chan struct{}
 	pending                    *pendingUsageBatch
+	pendingQueue               []*pendingUsageBatch
 	hasPending                 atomic.Bool
-	reconcileChOnce            sync.Once
-	reconcileCh                chan deadLetterReconcileRequest
-	deadLetterProbeTick        time.Duration
-	waitingDeadLetterReconcile atomic.Bool
-	deadLetterBlocked          atomic.Bool
+	reconcileChOnce               sync.Once
+	reconcileCh                   chan deadLetterReconcileRequest
+	deadLetterProbeTick           time.Duration
+	deadLetterAutoReplayProbes    int
+	subscribeBatchMaxItemsVal     int
+	subscribeBatchMaxWindowVal    time.Duration
+	subscribeBatchMaxBytesVal     int
+	subscribeBuffered             atomic.Int32
+	activeWriteInFlight           atomic.Int32
+	lastWriteBusyAtMS             atomic.Int64
+	diagSubscribeBatches          atomic.Int64
+	diagSubscribeEvents           atomic.Int64
+	diagLastBatchItems            atomic.Int64
+	diagLastBatchInsertMS         atomic.Int64
+	diagMaxBatchInsertMS          atomic.Int64
+	diagRawInsertBusyRetries      atomic.Int64
+	diagQuotaWriteBusyRetries     atomic.Int64
+	diagSubscribeDisconnects      atomic.Int64
+	diagPromoteAborts             atomic.Int64
+	waitingDeadLetterReconcile    atomic.Bool
+	deadLetterBlocked             atomic.Bool
 	base                       config.Config
 	store                      *store.Store
 	snapshotResolver           *authSnapshotResolver
@@ -126,6 +159,9 @@ type Manager struct {
 	cancel                     context.CancelFunc
 	status                     Status
 	runtimeCfg                 RuntimeConfig
+	maintenanceLowWaterAt      time.Time
+	maintenanceDrainChanged    chan struct{}
+	maintenancePromotionRunID  uint64
 	// authRejected reports that the CPA refused the management credential this
 	// Collector is running with. The Collector stops itself first: resending a
 	// refused credential is what turns a rotation into an IP ban.
@@ -443,7 +479,7 @@ func (m *Manager) QuiesceForTrialHold(ctx context.Context) error {
 		}
 		cond.Wait()
 	}
-	if m.hasPendingUsage() || m.Status().PendingItems > 0 {
+	if m.hasPendingUsage() || m.subscribeBuffered.Load() > 0 || m.Status().PendingItems > 0 {
 		return errors.New("collector has an unresolved usage receipt")
 	}
 	return ctx.Err()
@@ -454,6 +490,151 @@ func (m *Manager) hasPendingUsage() bool {
 		return false
 	}
 	return m.hasPending.Load()
+}
+
+func (m *Manager) pendingLockChan() chan struct{} {
+	m.pendingSemOnce.Do(func() {
+		m.pendingSem = make(chan struct{}, 1)
+	})
+	return m.pendingSem
+}
+
+func (m *Manager) lockPending() {
+	m.pendingLockChan() <- struct{}{}
+}
+
+func (m *Manager) lockPendingCtx(ctx context.Context) error {
+	if ctx == nil {
+		m.lockPending()
+		return nil
+	}
+	select {
+	case m.pendingLockChan() <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (m *Manager) tryLockPending() bool {
+	select {
+	case m.pendingLockChan() <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *Manager) unlockPending() {
+	<-m.pendingLockChan()
+}
+
+func (m *Manager) pendingTotalsLocked() (items int, bytes int64) {
+	if m.pending != nil {
+		items += m.pending.rawItemsCount
+		bytes += m.pending.rawItemsBytes
+	}
+	for _, queued := range m.pendingQueue {
+		if queued != nil {
+			items += queued.rawItemsCount
+			bytes += queued.rawItemsBytes
+		}
+	}
+	return items, bytes
+}
+
+const (
+	defaultSubscribeBatchMaxItems     = 64
+	defaultSubscribeBatchMaxWindow    = 200 * time.Millisecond
+	defaultSubscribeBatchMaxBytes     = 4 * 1024 * 1024
+	defaultDeadLetterAutoReplayProbes = 3
+	defaultWritePressureCooldownMS    = 2000
+)
+
+func (m *Manager) subscribeBatchMaxItems() int {
+	if m != nil && m.subscribeBatchMaxItemsVal > 0 {
+		return m.subscribeBatchMaxItemsVal
+	}
+	return defaultSubscribeBatchMaxItems
+}
+
+func (m *Manager) subscribeBatchMaxWindow() time.Duration {
+	if m != nil && m.subscribeBatchMaxWindowVal > 0 {
+		return m.subscribeBatchMaxWindowVal
+	}
+	return defaultSubscribeBatchMaxWindow
+}
+
+func (m *Manager) subscribeBatchMaxBytes() int {
+	if m != nil && m.subscribeBatchMaxBytesVal > 0 {
+		return m.subscribeBatchMaxBytesVal
+	}
+	return defaultSubscribeBatchMaxBytes
+}
+
+func (m *Manager) deadLetterAutoReplayThreshold() int {
+	if m != nil && m.deadLetterAutoReplayProbes > 0 {
+		return m.deadLetterAutoReplayProbes
+	}
+	return defaultDeadLetterAutoReplayProbes
+}
+
+// WritePressureActive reports whether the collector is actively persisting
+// usage events or recently encountered SQLite write contention.
+func (m *Manager) WritePressureActive() bool {
+	if m == nil {
+		return false
+	}
+	if m.activeWriteInFlight.Load() > 0 || m.hasPending.Load() {
+		return true
+	}
+	lastBusy := m.lastWriteBusyAtMS.Load()
+	if lastBusy <= 0 {
+		return false
+	}
+	nowMS := m.nowMS()
+	return nowMS >= lastBusy && nowMS-lastBusy < defaultWritePressureCooldownMS
+}
+
+func (m *Manager) recordBatchInsertTiming(items int, durationMS int64) {
+	if m == nil {
+		return
+	}
+	if durationMS < 0 {
+		durationMS = 0
+	}
+	m.diagLastBatchItems.Store(int64(items))
+	m.diagLastBatchInsertMS.Store(durationMS)
+	for {
+		prev := m.diagMaxBatchInsertMS.Load()
+		if durationMS <= prev {
+			break
+		}
+		if m.diagMaxBatchInsertMS.CompareAndSwap(prev, durationMS) {
+			break
+		}
+	}
+}
+
+func (m *Manager) diagnosticsSnapshot() *Diagnostics {
+	if m == nil {
+		return nil
+	}
+	d := &Diagnostics{
+		SubscribeBatches:      m.diagSubscribeBatches.Load(),
+		SubscribeEvents:       m.diagSubscribeEvents.Load(),
+		LastBatchItems:        int(m.diagLastBatchItems.Load()),
+		LastBatchInsertMS:     m.diagLastBatchInsertMS.Load(),
+		MaxBatchInsertMS:      m.diagMaxBatchInsertMS.Load(),
+		RawInsertBusyRetries:  m.diagRawInsertBusyRetries.Load(),
+		QuotaWriteBusyRetries: m.diagQuotaWriteBusyRetries.Load(),
+		SubscribeDisconnects:  m.diagSubscribeDisconnects.Load(),
+		PromoteAborts:         m.diagPromoteAborts.Load(),
+	}
+	if *d == (Diagnostics{}) {
+		return nil
+	}
+	return d
 }
 
 func (m *Manager) reconcileDeadLetterChan() chan deadLetterReconcileRequest {
@@ -506,6 +687,7 @@ func (m *Manager) Start(ctx context.Context, cfg RuntimeConfig) {
 	m.runningAckZero = false
 	m.runningAttemptRunID = 0
 	m.runningLastAttempt = time.Time{}
+	m.maintenanceLowWaterAt = time.Time{}
 	handler := m.usageEventHandler
 	m.status.Collector = "starting"
 	m.status.Upstream = cfg.CPAUpstreamURL
@@ -662,6 +844,26 @@ func (m *Manager) flushStoppedPendingUsage(ctx context.Context) error {
 	return nil
 }
 
+// FlushPendingIfStopped flushes any retained pending receipts only when no
+// collector run is currently active. Unlike StopAndWait, it never cancels a
+// replacement run that started concurrently.
+func (m *Manager) FlushPendingIfStopped(ctx context.Context) error {
+	if m == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m.mu.Lock()
+	active := m.cancel != nil || len(m.inFlight) > 0
+	pending := m.hasPendingUsage() || m.status.PendingItems > 0
+	m.mu.Unlock()
+	if active || !pending {
+		return nil
+	}
+	return m.flushStoppedPendingUsage(ctx)
+}
+
 // CancelRuntime cancels the active Collector run without waiting on goroutines
 // and returns a wait closure that blocks until all currently in-flight runs
 // (including auth-rejection callbacks) exit or ctx expires.
@@ -737,8 +939,110 @@ func (m *Manager) StartCount() uint64 {
 
 func (m *Manager) Status() Status {
 	m.mu.Lock()
+	status := m.status
+	m.mu.Unlock()
+	status.Diagnostics = m.diagnosticsSnapshot()
+	return status
+}
+
+type MaintenanceSafetyInfo struct {
+	Mode              string
+	Running           bool
+	RetentionVerified bool
+	RetentionBudgetMS int64
+	PendingReceipts   int
+	LowWaterAt        time.Time
+}
+
+// MaintenanceSafetyInfo reads the current run, including auto promotion, without changing it.
+func (m *Manager) MaintenanceSafetyInfo() MaintenanceSafetyInfo {
+	if m == nil {
+		return MaintenanceSafetyInfo{Mode: "none"}
+	}
+	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.status
+	return m.maintenanceSafetyInfoLocked()
+}
+
+func (m *Manager) maintenanceSafetyInfoLocked() MaintenanceSafetyInfo {
+	mode := m.status.Mode
+	if mode == "auto" && m.maintenancePromotionRunID != 0 && m.maintenancePromotionRunID == m.starts {
+		mode = "subscribe"
+	} else if mode == "auto" && m.status.Transport != "" {
+		mode = m.status.Transport
+	}
+	retention := m.runRetention[m.starts]
+	return MaintenanceSafetyInfo{
+		Mode: mode, Running: m.cancel != nil && m.status.Collector != "stopped" && mode != "none",
+		RetentionVerified: retention.verified, RetentionBudgetMS: retention.budgetMS,
+		PendingReceipts: m.maintenancePendingReceiptsLocked(),
+		LowWaterAt:      m.maintenanceLowWaterAt,
+	}
+}
+
+func (m *Manager) maintenancePendingReceiptsLocked() int {
+	if m.hasPendingUsage() || m.status.PendingItems > 0 {
+		return 1 // At most one retained receipt chain.
+	}
+	return 0
+}
+
+func (m *Manager) markMaintenanceLowWater(runID uint64, pollStarted time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.starts == runID && m.cancel != nil && m.maintenancePendingReceiptsLocked() == 0 {
+		m.maintenanceLowWaterAt = pollStarted
+		if m.maintenanceDrainChanged != nil {
+			close(m.maintenanceDrainChanged)
+			m.maintenanceDrainChanged = nil
+		}
+	}
+}
+
+// WaitPostHoldDrain waits for a persisted short batch (or completed subscribe
+// reconnect drain) from this run that began after the maintenance hold ended.
+func (m *Manager) WaitPostHoldDrain(ctx context.Context) error {
+	if m == nil {
+		return nil
+	}
+	releasedAt := middleware.DatabaseMaintenanceReleasedAt()
+	if releasedAt.IsZero() {
+		releasedAt = time.Now()
+	}
+	return m.waitLowWaterAfter(ctx, releasedAt)
+}
+
+// WaitFreshLowWater waits for a persisted short batch whose poll started after now.
+func (m *Manager) WaitFreshLowWater(ctx context.Context) error {
+	if m == nil {
+		return nil
+	}
+	return m.waitLowWaterAfter(ctx, time.Now())
+}
+
+func (m *Manager) waitLowWaterAfter(ctx context.Context, anchor time.Time) error {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		m.mu.Lock()
+		info := m.maintenanceSafetyInfoLocked()
+		drained := m.maintenanceLowWaterAt.After(anchor) && info.PendingReceipts == 0
+		if !info.Running || drained {
+			m.mu.Unlock()
+			return nil
+		}
+		if m.maintenanceDrainChanged == nil {
+			m.maintenanceDrainChanged = make(chan struct{})
+		}
+		changed := m.maintenanceDrainChanged
+		m.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-changed:
+		case <-ticker.C: // Also observe a Collector stop without requiring another poll.
+		}
+	}
 }
 
 // ActiveRuntimeConfig reports the configuration of the currently active
@@ -2026,6 +2330,7 @@ func (m *Manager) runSubscribe(
 				}
 				continue
 			}
+			drainStarted := time.Now()
 			if err := m.ensureReceiptCapacity(ctx); err != nil {
 				failClosedSubscribedUnread(true, true)
 				endObsPoll()
@@ -2173,6 +2478,9 @@ func (m *Manager) runSubscribe(
 				obs.hasIncarnation = hasIncarnation
 				obs.resetDrain()
 				m.recordSubscribeRunState(subSourceID, targetID, incarnation, false)
+				if !drainTruncated && !persistenceRetried {
+					m.markMaintenanceLowWater(runID, drainStarted)
+				}
 			} else if !m.needsRunningProof(runID) {
 				obs.unreplayedLoss = true
 				obs.continuityRiskLatched = true
@@ -2225,6 +2533,7 @@ func (m *Manager) runSubscribe(
 
 		// Unexpected disconnect: mark continuity risk and notify unreplayed gap,
 		// then reconnect (or fall back in auto mode after bounded retries).
+		m.diagSubscribeDisconnects.Add(1)
 		cleanTrialHoldDisconnect = false
 		obs.unreplayedLoss = true
 		obs.continuityRiskLatched = true
@@ -2311,6 +2620,15 @@ func (m *Manager) recordSubscribedHeartbeat(
 	}
 }
 
+type subscribeReadEvent struct {
+	payload      string
+	isPong       bool
+	idleTick     bool
+	pingActive   bool
+	receivedAtMS int64
+	err          error
+}
+
 func (m *Manager) consumeSubscribe(
 	ctx context.Context,
 	cfg RuntimeConfig,
@@ -2322,6 +2640,28 @@ func (m *Manager) consumeSubscribe(
 	promote *autoPromoteState,
 	subConnectedAtMS int64,
 ) (trialHold bool, cleanCancel bool, err error) {
+	if ctx.Err() != nil {
+		return false, client.AtIdleBoundary(), ctx.Err()
+	}
+	if middleware.IsProcessTrialHoldActive() {
+		if client.AtIdleBoundary() {
+			return true, true, nil
+		}
+		return false, false, errors.New("subscribe interrupted with buffered frame")
+	}
+	endPoll, ok := m.beginPoll()
+	if !ok {
+		if client.AtIdleBoundary() {
+			return true, true, nil
+		}
+		return false, false, errors.New("subscribe interrupted with buffered frame")
+	}
+	defer endPoll()
+
+	if err := m.ensureReceiptCapacity(ctx); err != nil {
+		return false, false, err
+	}
+
 	stopDeadline := context.AfterFunc(ctx, func() {
 		_ = client.SetReadDeadline(time.Now())
 		_ = client.Close()
@@ -2329,6 +2669,8 @@ func (m *Manager) consumeSubscribe(
 	defer stopDeadline()
 
 	var holdTriggered atomic.Bool
+	holdNotify := make(chan struct{})
+	var holdNotifyOnce sync.Once
 	consumeDone := make(chan struct{})
 	defer close(consumeDone)
 	if holdCh := middleware.TrialHoldActivatedChan(); holdCh != nil {
@@ -2336,6 +2678,7 @@ func (m *Manager) consumeSubscribe(
 			select {
 			case <-holdCh:
 				holdTriggered.Store(true)
+				holdNotifyOnce.Do(func() { close(holdNotify) })
 				_ = client.SetReadDeadline(time.Now())
 				_ = client.Close()
 			case <-consumeDone:
@@ -2365,152 +2708,362 @@ func (m *Manager) consumeSubscribe(
 		return readErr == nil || errors.Is(readErr, net.ErrClosed) || errors.Is(readErr, io.ErrClosedPipe) || isNetTimeout(readErr)
 	}
 
-	lastPing := time.Now()
-	for {
-		if ctx.Err() != nil {
-			return false, client.AtIdleBoundary(), ctx.Err()
-		}
-		if holdTriggered.Load() || middleware.IsProcessTrialHoldActive() {
-			if client.AtIdleBoundary() {
-				return true, true, nil
+	maxItems := m.subscribeBatchMaxItems()
+	maxWindow := m.subscribeBatchMaxWindow()
+	maxBytes := m.subscribeBatchMaxBytes()
+
+	frameCh := make(chan subscribeReadEvent, maxItems)
+	readerStop := make(chan struct{})
+	readerDone := make(chan struct{})
+
+	// Dedicated single reader keeps draining RESP frames while SQLite commits a
+	// previous micro-batch and never uses the batch window as a socket read
+	// deadline (preventing mid-frame stream poisoning).
+	go func() {
+		defer close(readerDone)
+		defer close(frameCh)
+		send := func(ev subscribeReadEvent) bool {
+			select {
+			case frameCh <- ev:
+				return true
+			case <-readerStop:
+				return false
 			}
-			return false, false, errors.New("subscribe interrupted with buffered frame")
 		}
+
+		lastPing := time.Now()
+		for {
+			if ctx.Err() != nil || holdTriggered.Load() || middleware.IsProcessTrialHoldActive() {
+				return
+			}
+			budgetMS, verified := m.retentionBudget(runID, cfg)
+			pingInterval, window := subscribePingCadence(budgetMS, verified)
+			if verified && budgetMS > 0 {
+				if untilPing := time.Until(lastPing.Add(pingInterval)); untilPing < window {
+					if untilPing < 20*time.Millisecond {
+						untilPing = 20 * time.Millisecond
+					}
+					window = untilPing
+				}
+			}
+			if pingIntervalOverride > 0 {
+				pingInterval = pingIntervalOverride
+				if untilPing := time.Until(lastPing.Add(pingInterval)); untilPing < window {
+					if untilPing < time.Millisecond {
+						untilPing = time.Millisecond
+					}
+					window = untilPing
+				}
+				if pingInterval < window {
+					window = pingInterval
+				}
+			}
+			if m.needsRunningProof(runID) {
+				if poll := m.pollInterval(cfg); poll < window {
+					window = poll
+				}
+			}
+			if err := client.SetReadDeadline(time.Now().Add(window)); err != nil {
+				send(subscribeReadEvent{err: err})
+				return
+			}
+			_, payload, isPong, err := client.ReadMessageOrPong()
+			if err != nil {
+				if ctx.Err() != nil || isAuthRefusal(err) || holdTriggered.Load() || middleware.IsProcessTrialHoldActive() {
+					send(subscribeReadEvent{err: err})
+					return
+				}
+				if !client.Poisoned() && !resp.IsStreamPoisoned(err) && isNetTimeout(err) {
+					const timerSlack = 5 * time.Millisecond
+					if time.Since(lastPing)+timerSlack >= pingInterval {
+						// Once PING is sent, any interruption during PING send or PONG
+						// wait is treated as uncertain / unclean (never a clean hold).
+						if perr := client.SendSubscribePing(); perr != nil {
+							send(subscribeReadEvent{err: perr, pingActive: true})
+							return
+						}
+						lastPing = time.Now()
+						ackTimeout := 5 * time.Second
+						if verified && budgetMS > 0 {
+							if half := time.Duration(budgetMS/2) * time.Millisecond; half < ackTimeout {
+								if half < 500*time.Millisecond {
+									half = 500 * time.Millisecond
+								}
+								ackTimeout = half
+							}
+						}
+						if pongTimeoutOverride > 0 {
+							ackTimeout = pongTimeoutOverride
+						}
+						ackDeadline := time.Now().Add(ackTimeout)
+						for {
+							if err := client.SetReadDeadline(ackDeadline); err != nil {
+								send(subscribeReadEvent{err: err, pingActive: true})
+								return
+							}
+							_, ackPayload, gotPong, ackErr := client.ReadMessageOrPong()
+							if ackErr != nil {
+								send(subscribeReadEvent{err: ackErr, pingActive: true})
+								return
+							}
+							if gotPong {
+								if !send(subscribeReadEvent{isPong: true, receivedAtMS: m.nowMS()}) {
+									return
+								}
+								break
+							}
+							if strings.TrimSpace(ackPayload) != "" {
+								m.subscribeBuffered.Add(1)
+								if !send(subscribeReadEvent{payload: ackPayload, receivedAtMS: m.nowMS()}) {
+									m.subscribeBuffered.Add(-1)
+									return
+								}
+							}
+						}
+					}
+					if m.needsRunningProof(runID) {
+						if !send(subscribeReadEvent{idleTick: true}) {
+							return
+						}
+					}
+					continue
+				}
+				send(subscribeReadEvent{err: err})
+				return
+			}
+			if isPong {
+				if !send(subscribeReadEvent{isPong: true, receivedAtMS: m.nowMS()}) {
+					return
+				}
+				continue
+			}
+			if payload == "" {
+				if m.needsRunningProof(runID) {
+					if !send(subscribeReadEvent{idleTick: true}) {
+						return
+					}
+				}
+				continue
+			}
+			m.subscribeBuffered.Add(1)
+			if !send(subscribeReadEvent{payload: payload, receivedAtMS: m.nowMS()}) {
+				m.subscribeBuffered.Add(-1)
+				return
+			}
+		}
+	}()
+
+	batch := make([]string, 0, maxItems)
+	batchBytes := 0
+	var batchLatestReceivedAtMS int64
+	var batchTimer *time.Timer
+	var batchTimerC <-chan time.Time
+	stopBatchTimer := func() {
+		if batchTimer == nil {
+			return
+		}
+		if !batchTimer.Stop() {
+			select {
+			case <-batchTimer.C:
+			default:
+			}
+		}
+		batchTimer = nil
+		batchTimerC = nil
+	}
+
+	readerDrained := false
+	// drainReaderToPending closes the RESP connection to stop new TCP reads,
+	// drains every already-decoded frame from batch and frameCh (unblocking a
+	// reader goroutine holding a final decoded frame without dropping it), and
+	// hands them to the pending queue before releasing subscribeBuffered.
+	drainReaderToPending := func() {
+		if readerDrained {
+			return
+		}
+		readerDrained = true
+		stopBatchTimer()
+		_ = client.SetReadDeadline(time.Now())
+		_ = client.Close()
+
+		remaining := make([]string, 0, len(batch)+len(frameCh))
+		if len(batch) > 0 {
+			remaining = append(remaining, batch...)
+			batch = nil
+			batchBytes = 0
+			batchLatestReceivedAtMS = 0
+		}
+		for ev := range frameCh {
+			if ev.payload != "" {
+				remaining = append(remaining, ev.payload)
+			}
+		}
+		<-readerDone
+		if len(remaining) > 0 {
+			m.retainPendingSubscribeItems(cfg, remaining, subSourceID)
+			m.subscribeBuffered.Add(-int32(len(remaining)))
+		}
+	}
+
+	defer func() {
+		stopBatchTimer()
+		if !readerDrained {
+			drainReaderToPending()
+		}
+		close(readerStop)
+	}()
+
+	flushBatch := func(publishHeartbeat bool) error {
+		stopBatchTimer()
+		if len(batch) == 0 {
+			return nil
+		}
+		items := batch
+		batchHeartbeatMS := batchLatestReceivedAtMS
+		batch = make([]string, 0, maxItems)
+		batchBytes = 0
+		batchLatestReceivedAtMS = 0
+		if err := m.ensureReceiptCapacity(ctx); err != nil {
+			m.retainPendingSubscribeItems(cfg, items, subSourceID)
+			m.subscribeBuffered.Add(-int32(len(items)))
+			return err
+		}
+		batchStart := time.Now()
+		onBusy := func() {
+			obs.continuityRiskLatched = true
+			m.setRunStatus(ctx, runID, func(status *Status) {
+				status.SourceContinuityRisk = true
+			})
+		}
+		err := m.processItemsForRun(ctx, cfg, items, subSourceID, "subscribe", onBusy)
+		m.subscribeBuffered.Add(-int32(len(items)))
+		if err != nil {
+			return err
+		}
+		m.diagSubscribeBatches.Add(1)
+		m.diagSubscribeEvents.Add(int64(len(items)))
+		if publishHeartbeat {
+			if batchHeartbeatMS <= 0 {
+				batchHeartbeatMS = m.nowMS()
+			}
+			m.recordSubscribedHeartbeat(ctx, runID, cfg, subSourceID, targetID, obs, batchHeartbeatMS)
+		}
+		if len(frameCh) == 0 && len(batch) == 0 && !m.hasPendingUsage() {
+			m.markMaintenanceLowWater(runID, batchStart)
+		}
+		return nil
+	}
+
+	handlePayload := func(payload string, receivedAtMS int64) error {
+		if m.needsRunningProof(runID) {
+			m.markRunningPoll(ctx, runID, cfg, "subscribe", false)
+			if !m.needsRunningProof(runID) && !obs.observed {
+				m.recordSubscribeDelayedProof(ctx, runID, cfg, subSourceID, targetID, obs)
+			}
+		}
+		// Refresh control frames act as strict snapshot barriers: flush prior
+		// events with pre-refresh snapshots, then apply refresh before newer events.
+		if classifyUsageControlPayload(strings.TrimSpace(payload)) == usageControlRefresh {
+			if err := flushBatch(true); err != nil {
+				m.retainPendingSubscribeItems(cfg, []string{payload}, subSourceID)
+				m.subscribeBuffered.Add(-1)
+				return err
+			}
+			batch = append(batch, payload)
+			batchBytes += len(payload)
+			if receivedAtMS > batchLatestReceivedAtMS {
+				batchLatestReceivedAtMS = receivedAtMS
+			}
+			return flushBatch(true)
+		}
+		batch = append(batch, payload)
+		batchBytes += len(payload)
+		if receivedAtMS > batchLatestReceivedAtMS {
+			batchLatestReceivedAtMS = receivedAtMS
+		}
+		if len(batch) >= maxItems || batchBytes >= maxBytes || maxWindow <= 0 {
+			return flushBatch(true)
+		}
+		if len(batch) == 1 {
+			batchTimer = time.NewTimer(maxWindow)
+			batchTimerC = batchTimer.C
+		}
+		return nil
+	}
+
+	activeHoldNotify := (<-chan struct{})(holdNotify)
+	for {
 		if promote != nil && subConnectedAtMS > 0 && m.nowMS()-subConnectedAtMS >= promote.stableReset.Milliseconds() {
 			promote.reset()
 		}
-
-		budgetMS, verified := m.retentionBudget(runID, cfg)
-		pingInterval, window := subscribePingCadence(budgetMS, verified)
-		if verified && budgetMS > 0 {
-			if untilPing := time.Until(lastPing.Add(pingInterval)); untilPing < window {
-				if untilPing < 20*time.Millisecond {
-					untilPing = 20 * time.Millisecond
-				}
-				window = untilPing
-			}
-		}
-		if pingIntervalOverride > 0 {
-			pingInterval = pingIntervalOverride
-			if untilPing := time.Until(lastPing.Add(pingInterval)); untilPing < window {
-				if untilPing < time.Millisecond {
-					untilPing = time.Millisecond
-				}
-				window = untilPing
-			}
-			if pingInterval < window {
-				window = pingInterval
-			}
-		}
-		if m.needsRunningProof(runID) {
-			if poll := m.pollInterval(cfg); poll < window {
-				window = poll
-			}
-		}
-		if err := client.SetReadDeadline(time.Now().Add(window)); err != nil {
-			if ctx.Err() != nil {
-				return false, client.AtIdleBoundary(), ctx.Err()
-			}
-			if isAuthRefusal(err) {
+		select {
+		case <-batchTimerC:
+			batchTimer = nil
+			batchTimerC = nil
+			if err := flushBatch(true); err != nil {
 				return false, false, err
 			}
-			if isCleanHold(err) {
-				return true, true, nil
-			}
-			return false, false, err
-		}
-		endPoll, ok := m.beginPoll()
-		if !ok {
-			if client.AtIdleBoundary() {
-				return true, true, nil
-			}
-			return false, false, errors.New("subscribe interrupted with buffered frame")
-		}
-		if err := m.ensureReceiptCapacity(ctx); err != nil {
-			endPoll()
-			return false, false, err
-		}
-		_, payload, isPong, err := client.ReadMessageOrPong()
-		if err != nil {
-			endPoll()
-			if ctx.Err() != nil {
-				return false, !client.Poisoned() && !resp.IsStreamPoisoned(err) && client.AtIdleBoundary(), ctx.Err()
-			}
-			if isAuthRefusal(err) {
+		case <-activeHoldNotify:
+			// Abort batch waiting immediately under TrialHold and flush any
+			// frames already collected while draining the closed reader channel.
+			activeHoldNotify = nil
+			if err := flushBatch(true); err != nil {
 				return false, false, err
 			}
-			if isCleanHold(err) {
-				return true, true, nil
+		case ev, ok := <-frameCh:
+			if !ok {
+				if err := flushBatch(true); err != nil {
+					return false, false, err
+				}
+				if ctx.Err() != nil {
+					return false, !client.Poisoned() && client.AtIdleBoundary(), ctx.Err()
+				}
+				if holdTriggered.Load() || middleware.IsProcessTrialHoldActive() {
+					if isCleanHold(nil) {
+						return true, true, nil
+					}
+					return false, false, errors.New("subscribe interrupted with buffered frame")
+				}
+				return false, false, io.EOF
 			}
-			if !client.Poisoned() && !resp.IsStreamPoisoned(err) && isNetTimeout(err) {
-				const timerSlack = 5 * time.Millisecond
-				if time.Since(lastPing)+timerSlack >= pingInterval {
-					ackEndPoll, ackOK := m.beginPoll()
-					if !ackOK {
-						if client.AtIdleBoundary() {
-							return true, true, nil
-						}
-						return false, false, errors.New("subscribe interrupted with buffered frame")
+			if ev.err != nil {
+				if err := flushBatch(true); err != nil {
+					return false, false, err
+				}
+				if ev.pingActive {
+					if ctx.Err() != nil {
+						return false, false, ctx.Err()
 					}
-					// Once PING is sent, any interruption during PING send or PONG
-					// wait is treated as uncertain / unclean (never a clean hold).
-					if perr := client.SendSubscribePing(); perr != nil {
-						ackEndPoll()
-						if ctx.Err() != nil {
-							return false, false, ctx.Err()
-						}
-						return false, false, perr
-					}
-					lastPing = time.Now()
-					ackTimeout := 5 * time.Second
-					if verified && budgetMS > 0 {
-						if half := time.Duration(budgetMS/2) * time.Millisecond; half < ackTimeout {
-							if half < 500*time.Millisecond {
-								half = 500 * time.Millisecond
-							}
-							ackTimeout = half
-						}
-					}
-					if pongTimeoutOverride > 0 {
-						ackTimeout = pongTimeoutOverride
-					}
-					ackDeadline := time.Now().Add(ackTimeout)
-					for {
-						if err := client.SetReadDeadline(ackDeadline); err != nil {
-							ackEndPoll()
-							if ctx.Err() != nil {
-								return false, false, ctx.Err()
-							}
-							return false, false, err
-						}
-						_, ackPayload, gotPong, ackErr := client.ReadMessageOrPong()
-						if ackErr != nil {
-							ackEndPoll()
-							if ctx.Err() != nil {
-								return false, false, ctx.Err()
-							}
-							return false, false, ackErr
-						}
-						nowMS := m.nowMS()
-						if gotPong {
-							m.recordSubscribedHeartbeat(ctx, runID, cfg, subSourceID, targetID, obs, nowMS)
-							ackEndPoll()
-							break
-						}
-						if strings.TrimSpace(ackPayload) != "" {
-							onBusy := func() {
-								obs.continuityRiskLatched = true
-								m.setRunStatus(ctx, runID, func(status *Status) {
-									status.SourceContinuityRisk = true
-								})
-							}
-							if procErr := m.processItemsForRun(ctx, cfg, []string{ackPayload}, subSourceID, "subscribe", onBusy); procErr != nil {
-								ackEndPoll()
-								return false, false, procErr
-							}
-							m.recordSubscribedHeartbeat(ctx, runID, cfg, subSourceID, targetID, obs, nowMS)
-						}
-					}
+					return false, false, ev.err
+				}
+				if ctx.Err() != nil {
+					return false, !client.Poisoned() && !resp.IsStreamPoisoned(ev.err) && client.AtIdleBoundary(), ctx.Err()
+				}
+				if isAuthRefusal(ev.err) {
+					return false, false, ev.err
+				}
+				if isCleanHold(ev.err) {
+					return true, true, nil
+				}
+				return false, false, ev.err
+			}
+			if ev.isPong {
+				// Flush any preceding frames without publishing a post-write wall
+				// clock heartbeat, then publish the PONG's network receive time so
+				// continuity never overtakes unpersisted data or post-dates the wire.
+				if err := flushBatch(false); err != nil {
+					return false, false, err
+				}
+				pongAtMS := ev.receivedAtMS
+				if pongAtMS <= 0 {
+					pongAtMS = m.nowMS()
+				}
+				m.recordSubscribedHeartbeat(ctx, runID, cfg, subSourceID, targetID, obs, pongAtMS)
+				continue
+			}
+			if ev.idleTick {
+				if err := flushBatch(true); err != nil {
+					return false, false, err
 				}
 				if m.needsRunningProof(runID) {
 					m.markRunningPoll(ctx, runID, cfg, "subscribe", true)
@@ -2520,36 +3073,11 @@ func (m *Manager) consumeSubscribe(
 				}
 				continue
 			}
-			return false, false, err
-		}
-		if isPong {
-			m.recordSubscribedHeartbeat(ctx, runID, cfg, subSourceID, targetID, obs, m.nowMS())
-			endPoll()
-			continue
-		}
-		if m.needsRunningProof(runID) {
-			m.markRunningPoll(ctx, runID, cfg, "subscribe", false)
-			if !m.needsRunningProof(runID) && !obs.observed {
-				m.recordSubscribeDelayedProof(ctx, runID, cfg, subSourceID, targetID, obs)
+			if ev.payload != "" {
+				if err := handlePayload(ev.payload, ev.receivedAtMS); err != nil {
+					return false, false, err
+				}
 			}
-		}
-		if strings.TrimSpace(payload) == "" {
-			endPoll()
-			continue
-		}
-		onBusy := func() {
-			obs.continuityRiskLatched = true
-			m.setRunStatus(ctx, runID, func(status *Status) {
-				status.SourceContinuityRisk = true
-			})
-		}
-		err = m.processItemsForRun(ctx, cfg, []string{payload}, subSourceID, "subscribe", onBusy)
-		if err == nil {
-			m.recordSubscribedHeartbeat(ctx, runID, cfg, subSourceID, targetID, obs, m.nowMS())
-		}
-		endPoll()
-		if err != nil {
-			return false, false, err
 		}
 	}
 }
@@ -2804,9 +3332,16 @@ func (m *Manager) tryPromoteToSubscribe(
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	if promote == nil || m.nowMS() < promote.nextProbeAtMS || m.hasPendingUsage() || middleware.IsProcessTrialHoldActive() {
+	if promote == nil || m.nowMS() < promote.nextProbeAtMS || m.hasPendingUsage() || m.WritePressureActive() || middleware.IsProcessTrialHoldActive() || middleware.DatabaseMaintenanceOwnsWriteAuthority() {
 		return nil, nil
 	}
+	defer func() {
+		m.mu.Lock()
+		if m.maintenancePromotionRunID == runID {
+			m.maintenancePromotionRunID = 0
+		}
+		m.mu.Unlock()
+	}()
 	// Pre-Subscribe gate under a short-lived poll slot so TrialHold quiesce
 	// never blocks on Dial/Auth/Subscribe and pre-observe/capacity errors abort
 	// before SUBSCRIBE routes events exclusively to probeClient.
@@ -2856,6 +3391,7 @@ func (m *Manager) tryPromoteToSubscribe(
 		if !subscribed {
 			return
 		}
+		m.diagPromoteAborts.Add(1)
 		noCancelCtx := context.Background()
 		if ctx != nil {
 			noCancelCtx = context.WithoutCancel(ctx)
@@ -2917,6 +3453,15 @@ func (m *Manager) tryPromoteToSubscribe(
 			return nil, nil
 		}
 		promote.onProbeFailure(m.nowMS(), isStructuralSubscribeUnsupported(err))
+		return nil, nil
+	}
+	m.mu.Lock()
+	if m.starts == runID {
+		m.maintenancePromotionRunID = runID
+	}
+	m.mu.Unlock()
+	if middleware.DatabaseMaintenanceOwnsWriteAuthority() || probeCtx.Err() != nil {
+		stopProbeClose()
 		return nil, nil
 	}
 	if err := probeClient.Subscribe(channel); err != nil {
@@ -3168,6 +3713,7 @@ func (m *Manager) consumeHTTPWithPromote(
 			cadenceElapsed = true
 			continue
 		}
+		pollStarted := time.Now()
 		if err := m.ensureReceiptCapacity(ctx); err != nil {
 			endPoll()
 			return nil, err
@@ -3249,6 +3795,9 @@ func (m *Manager) consumeHTTPWithPromote(
 			m.recordSuccessfulPollAt(ctx, runID, popStartedAtMS)
 		}
 		m.markRunningPoll(ctx, runID, cfg, "http", cadenceElapsed)
+		if len(items) < batchSize {
+			m.markMaintenanceLowWater(runID, pollStarted)
+		}
 		endPoll()
 		if len(items) < batchSize {
 			if mode == "auto" && promote != nil && !obs.drainingInitial && !obs.unreplayedLoss && !obs.hadPollError &&
@@ -3301,6 +3850,7 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 			cadenceElapsed = true
 			continue
 		}
+		pollStarted := time.Now()
 		if err := m.ensureReceiptCapacity(ctx); err != nil {
 			endPoll()
 			return err
@@ -3381,6 +3931,9 @@ func (m *Manager) consumeRESP(ctx context.Context, cfg RuntimeConfig, client *re
 			m.recordSuccessfulPollAt(ctx, runID, popStartedAtMS)
 		}
 		m.markRunningPoll(ctx, runID, cfg, "resp", cadenceElapsed)
+		if len(items) < batchSize {
+			m.markMaintenanceLowWater(runID, pollStarted)
+		}
 		endPoll()
 		if len(items) < batchSize {
 			if !cadenceElapsed {
@@ -3454,6 +4007,11 @@ type pendingUsageBatch struct {
 	cfg                     RuntimeConfig
 	events                  []usage.Event
 	deadLetters             []pendingDeadLetter
+	rawItemsCount           int
+	rawItemsBytes           int64
+	needsEnrich             bool
+	refreshBefore           bool
+	refreshAfter            bool
 	deadLetterNext          int
 	deadLetterUncertain     bool
 	deadLetterAttemptedAtMS int64
@@ -3497,16 +4055,23 @@ func (m *Manager) processItemsForRunWithOutcome(ctx context.Context, cfg Runtime
 	if len(items) == 0 {
 		return nil
 	}
-	m.pendingMu.Lock()
-	defer m.pendingMu.Unlock()
+	m.lockPending()
+	defer m.unlockPending()
 	// Production runs hold runGate across POP and processing; reaching this
 	// branch would violate admission ownership. Never overwrite an old receipt.
 	if m.pending != nil {
 		return errors.New("collector receipt already pending")
 	}
+	var bytes int64
+	for _, item := range items {
+		bytes += int64(len(item))
+	}
 	batch := &pendingUsageBatch{
-		cfg:    cfg,
-		events: make([]usage.Event, 0, len(items)),
+		cfg:           cfg,
+		events:        make([]usage.Event, 0, len(items)),
+		rawItemsCount: len(items),
+		rawItemsBytes: bytes,
+		needsEnrich:   true,
 		recovery: receiptRecovery{
 			sourceID:     sourceID,
 			targetID:     ComputeTargetID(cfg),
@@ -3517,16 +4082,15 @@ func (m *Manager) processItemsForRunWithOutcome(ctx context.Context, cfg Runtime
 	}
 	m.pending = batch
 	m.hasPending.Store(true)
-	var bytes int64
-	for _, item := range items {
-		bytes += int64(len(item))
-	}
+	totalItems, totalBytes := m.pendingTotalsLocked()
 	m.setStatus(func(status *Status) {
 		now := time.Now().UnixMilli()
 		status.LastConsumedAt = now
-		status.PendingItems = len(items)
-		status.PendingBytes = bytes
-		status.PendingSince = now
+		status.PendingItems = totalItems
+		status.PendingBytes = totalBytes
+		if status.PendingSince == 0 {
+			status.PendingSince = now
+		}
 	})
 	for _, item := range items {
 		payload := strings.TrimSpace(item)
@@ -3547,9 +4111,14 @@ func (m *Manager) processItemsForRunWithOutcome(ctx context.Context, cfg Runtime
 		batch.events = append(batch.events, event)
 	}
 	// Enrich once, with the receipt's own configuration, never with a
-	// replacement source during replay. If cancelled, preserve raw identity.
+	// replacement source during replay. If cancelled before enrichment
+	// completes, keep needsEnrich=true so resumePendingUsage can enrich with
+	// the receipt's original cfg before committing.
 	if ctx.Err() == nil {
 		m.enrichAccountSnapshots(ctx, cfg, batch.events)
+		if ctx.Err() == nil {
+			batch.needsEnrich = false
+		}
 	}
 	return m.persistPendingUsage(ctx, onBusy)
 }
@@ -3572,21 +4141,129 @@ func (m *Manager) recordRecoveredReceipt(recovery receiptRecovery) {
 	m.mu.Unlock()
 }
 
+// retainPendingSubscribeItems preserves already-decoded subscribe payloads
+// across cancellation or handoff boundaries, splitting on refresh control
+// frames so pre- and post-refresh events stay ordered in the pending queue.
+func (m *Manager) retainPendingSubscribeItems(cfg RuntimeConfig, items []string, sourceID string) {
+	if m == nil || len(items) == 0 {
+		return
+	}
+	m.lockPending()
+	defer m.unlockPending()
+
+	nowMS := m.nowMS()
+	targetID := ComputeTargetID(cfg)
+	var current *pendingUsageBatch
+	pendingRefresh := false
+
+	enqueueCurrent := func() {
+		if current == nil || (len(current.events) == 0 && len(current.deadLetters) == 0 && !current.refreshBefore) {
+			current = nil
+			return
+		}
+		if m.pending == nil {
+			m.pending = current
+		} else {
+			m.pendingQueue = append(m.pendingQueue, current)
+		}
+		current = nil
+	}
+
+	for _, item := range items {
+		payload := strings.TrimSpace(item)
+		if payload == "" {
+			continue
+		}
+		if control := classifyUsageControlPayload(payload); control != usageControlNone {
+			if control == usageControlRefresh {
+				enqueueCurrent()
+				pendingRefresh = true
+			}
+			continue
+		}
+		if current == nil {
+			current = &pendingUsageBatch{
+				cfg:           cfg,
+				needsEnrich:   true,
+				refreshBefore: pendingRefresh,
+				handoff:       true,
+				recovery: receiptRecovery{
+					sourceID:     sourceID,
+					targetID:     targetID,
+					transport:    "subscribe",
+					receivedAtMS: nowMS,
+				},
+			}
+			pendingRefresh = false
+		}
+		current.rawItemsCount++
+		current.rawItemsBytes += int64(len(item))
+		event, err := usage.NormalizeRaw([]byte(payload))
+		if err != nil {
+			current.deadLetters = append(current.deadLetters, pendingDeadLetter{payload: item, err: err})
+			continue
+		}
+		current.events = append(current.events, event)
+	}
+	enqueueCurrent()
+	if pendingRefresh {
+		// Keep trailing refresh strictly ordered after all queued pre-refresh
+		// batches rather than clearing the snapshot cache prematurely.
+		if len(m.pendingQueue) > 0 {
+			m.pendingQueue[len(m.pendingQueue)-1].refreshAfter = true
+		} else if m.pending != nil {
+			m.pending.refreshAfter = true
+		} else if m.snapshotResolver != nil {
+			m.snapshotResolver.clear()
+		}
+	}
+
+	if m.pending != nil {
+		m.hasPending.Store(true)
+		totalItems, totalBytes := m.pendingTotalsLocked()
+		m.setStatus(func(status *Status) {
+			now := time.Now().UnixMilli()
+			status.LastConsumedAt = now
+			status.PendingItems = totalItems
+			status.PendingBytes = totalBytes
+			if status.PendingSince == 0 {
+				status.PendingSince = now
+			}
+		})
+	}
+}
+
 func (m *Manager) resumePendingUsage(ctx context.Context) error {
-	m.pendingMu.Lock()
-	defer m.pendingMu.Unlock()
-	if m.pending == nil {
-		return nil
-	}
-	m.pending.handoff = true
-	recovery := m.pending.recovery
-	if recovery.targetID == "" && (m.pending.cfg.CPAUpstreamURL != "" || m.pending.cfg.ManagementKey != "") {
-		recovery.targetID = ComputeTargetID(m.pending.cfg)
-	}
-	if err := m.persistPendingUsage(ctx, nil); err != nil {
+	if err := m.lockPendingCtx(ctx); err != nil {
 		return err
 	}
-	m.recordRecoveredReceipt(recovery)
+	defer m.unlockPending()
+	for m.pending != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if m.pending.refreshBefore {
+			if m.snapshotResolver != nil {
+				m.snapshotResolver.clear()
+			}
+			m.pending.refreshBefore = false
+		}
+		if m.pending.needsEnrich && !m.pending.usageCommitted && len(m.pending.events) > 0 {
+			m.enrichAccountSnapshots(ctx, m.pending.cfg, m.pending.events)
+			if ctx == nil || ctx.Err() == nil {
+				m.pending.needsEnrich = false
+			}
+		}
+		m.pending.handoff = true
+		recovery := m.pending.recovery
+		if recovery.targetID == "" && (m.pending.cfg.CPAUpstreamURL != "" || m.pending.cfg.ManagementKey != "") {
+			recovery.targetID = ComputeTargetID(m.pending.cfg)
+		}
+		if err := m.persistPendingUsage(ctx, nil); err != nil {
+			return err
+		}
+		m.recordRecoveredReceipt(recovery)
+	}
 	return nil
 }
 
@@ -3621,13 +4298,21 @@ func (m *Manager) persistPendingUsageLocked(ctx context.Context, onBusy func(), 
 	}()
 	if !batch.usageCommitted {
 		writeUsage := func() error {
+			m.activeWriteInFlight.Add(1)
+			startedAt := time.Now()
 			result, err := m.store.InsertEvents(ctx, batch.events)
+			elapsedMS := time.Since(startedAt).Milliseconds()
+			m.activeWriteInFlight.Add(-1)
 			if err != nil {
-				if !sqliteutil.IsBusyError(err) {
+				if sqliteutil.IsBusyError(err) {
+					m.diagRawInsertBusyRetries.Add(1)
+					m.lastWriteBusyAtMS.Store(m.nowMS())
+				} else {
 					batch.usageUncertain = true
 				}
 				return err
 			}
+			m.recordBatchInsertTiming(len(batch.events), elapsedMS)
 			batch.usageCommitted = true
 			batch.inserted = insertedEvents(batch.events, result.InsertedEventHashes)
 			m.setStatus(func(status *Status) {
@@ -3734,7 +4419,9 @@ func (m *Manager) persistPendingUsageLocked(ctx context.Context, onBusy func(), 
 		// never reinsert usage_events merely to recover quota evidence.
 		if !batch.quotaComplete {
 			writeQuota := func() error {
+				m.activeWriteInFlight.Add(1)
 				err := m.quotaSnapshots.WriteUsageEvents(ctx, batch.inserted)
+				m.activeWriteInFlight.Add(-1)
 				if err == nil {
 					batch.quotaComplete = true
 					return nil
@@ -3743,6 +4430,8 @@ func (m *Manager) persistPendingUsageLocked(ctx context.Context, onBusy func(), 
 					return ctx.Err()
 				}
 				if sqliteutil.IsBusyError(err) {
+					m.diagQuotaWriteBusyRetries.Add(1)
+					m.lastWriteBusyAtMS.Store(m.nowMS())
 					return err
 				}
 				// Non-contention evidence errors require reconciliation. Do
@@ -3781,6 +4470,25 @@ func (m *Manager) persistPendingUsageLocked(ctx context.Context, onBusy func(), 
 				status.PostCommitUncertain += int64(len(batch.inserted))
 			})
 		}
+	}
+	if batch.refreshAfter && m.snapshotResolver != nil {
+		m.snapshotResolver.clear()
+	}
+	if len(m.pendingQueue) > 0 {
+		m.pending = m.pendingQueue[0]
+		m.pendingQueue = m.pendingQueue[1:]
+		m.hasPending.Store(true)
+		m.deadLetterBlocked.Store(m.pending.deadLetterUncertain)
+		totalItems, totalBytes := m.pendingTotalsLocked()
+		m.setStatus(func(status *Status) {
+			status.PendingItems = totalItems
+			status.PendingBytes = totalBytes
+			status.PersistenceBlocked = m.pending.deadLetterUncertain
+			if !m.pending.deadLetterUncertain {
+				status.LastPersistError = ""
+			}
+		})
+		return nil
 	}
 	m.pending = nil
 	m.hasPending.Store(false)
@@ -3840,15 +4548,32 @@ func (m *Manager) waitForDeadLetterReconciliation(ctx context.Context, batch *pe
 	probeTicker := time.NewTicker(m.deadLetterProbeInterval())
 	defer probeTicker.Stop()
 	reconcileCh := m.reconcileDeadLetterChan()
+	absentProbes := 0
+	autoReplayAfter := m.deadLetterAutoReplayThreshold()
 	for {
 		select {
 		case <-ctx.Done():
 			return false, ctx.Err()
 		case <-probeTicker.C:
 			exists, err := m.probeDeadLetterCommitted(ctx, batch, item)
-			if err == nil && exists {
+			if err != nil {
+				absentProbes = 0
+				continue
+			}
+			if exists {
 				m.advanceReconciledDeadLetter(batch)
 				return true, nil
+			}
+			absentProbes++
+			if autoReplayAfter > 0 && absentProbes >= autoReplayAfter {
+				log.Printf("collector: dead letter absent after %d reconciliation probes; unblocking non-destructive retry", absentProbes)
+				batch.deadLetterUncertain = false
+				m.deadLetterBlocked.Store(false)
+				m.setStatus(func(status *Status) {
+					status.PersistenceBlocked = false
+					status.LastPersistError = ""
+				})
+				return false, nil
 			}
 		case req := <-reconcileCh:
 			probeCtx := req.ctx
@@ -3918,9 +4643,9 @@ func (m *Manager) ReconcileBlockedDeadLetter(ctx context.Context, allowReplay bo
 			default:
 			}
 		}
-		if m.pendingMu.TryLock() {
+		if m.tryLockPending() {
 			outcome, err := m.reconcileBlockedDeadLetterLocked(ctx, allowReplay)
-			m.pendingMu.Unlock()
+			m.unlockPending()
 			return outcome, err
 		}
 		if !m.waitingDeadLetterReconcile.Load() && !m.deadLetterBlocked.Load() {
@@ -4444,17 +5169,54 @@ func (m *Manager) enrichAccountSnapshots(ctx context.Context, cfg RuntimeConfig,
 	if len(authIndices) == 0 {
 		return
 	}
-	snapshots := m.snapshotResolver.lookup(ctx, cfg, authIndices)
-	if len(snapshots) == 0 {
-		return
-	}
+	snapshots, ambiguous := m.snapshotResolver.lookup(ctx, cfg, authIndices)
 	for i := range events {
 		if events[i].AuthIndex == "" || !needsAccountSnapshotEnrichment(events[i]) {
 			continue
 		}
+		if _, conflict := ambiguous[events[i].AuthIndex]; conflict && strings.EqualFold(strings.TrimSpace(events[i].Provider), "claude") {
+			events[i].ClaudeCredentialMismatch = true
+			continue
+		}
 		snapshot, ok := snapshots[events[i].AuthIndex]
 		if !ok {
+			if strings.EqualFold(strings.TrimSpace(events[i].Provider), "claude") {
+				events[i].ClaudeCredentialMismatch = true
+			}
 			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(events[i].Provider), "claude") {
+			// Separate native Claude OAuth quota-attribution proof from ordinary
+			// usage-event snapshot enrichment. CPA's raw source is captured before
+			// NormalizeRaw masks emails; masked values ("***") never prove identity.
+			eventAccount := firstNonEmpty(events[i].AccountSnapshot, events[i].ClaudeSourceAccount)
+			if eventAccount == "" && !strings.Contains(events[i].Source, "***") {
+				eventAccount = events[i].Source
+			}
+			if strings.Contains(eventAccount, "***") {
+				eventAccount = ""
+			}
+			normalized, valid := usageidentity.NormalizeClaudeAccountSnapshot(eventAccount)
+			if snapshot.Provider != "claude" || snapshot.ClaudeCredentialMismatch ||
+				!valid || snapshot.ClaudeAccount == "" || normalized != snapshot.ClaudeAccount ||
+				(snapshot.CredentialChangedAtMS > 0 && snapshot.CredentialChangedAtMS > events[i].TimestampMS) ||
+				(events[i].AuthFileSnapshot != "" && snapshot.FileName != "" && events[i].AuthFileSnapshot != snapshot.FileName) {
+				events[i].ClaudeCredentialMismatch = true
+			}
+			// Skip generic usage-event enrichment only on an actual cross-credential
+			// identity conflict so API-key, custom-base_url, and token-refreshed
+			// Claude credentials keep their standard usage attribution.
+			explicitAccountConflict := false
+			if events[i].AccountSnapshot != "" && snapshot.ClaudeAccount != "" {
+				if existingNorm, ok := usageidentity.NormalizeClaudeAccountSnapshot(events[i].AccountSnapshot); ok && existingNorm != snapshot.ClaudeAccount {
+					explicitAccountConflict = true
+				}
+			}
+			if snapshot.Provider != "claude" ||
+				(events[i].AuthFileSnapshot != "" && snapshot.FileName != "" && events[i].AuthFileSnapshot != snapshot.FileName) ||
+				explicitAccountConflict {
+				continue
+			}
 		}
 		if (isCodexEvent(events[i]) || isCodexSnapshot(snapshot)) && !codexSnapshotCanEnrichEvent(events[i], snapshot) {
 			// An auth-index lookup is only a credential locator. If the raw event
@@ -4469,9 +5231,15 @@ func (m *Manager) enrichAccountSnapshots(ctx context.Context, cfg RuntimeConfig,
 			_, strongMember := usageidentity.NormalizeCodexMemberSnapshot(events[i].AccountSnapshot)
 			accountSnapshotMissing = !strongMember
 		}
-		if accountSnapshotMissing && snapshot.Account != "" {
-			events[i].AccountSnapshot = snapshot.Account
-			updated = true
+		if accountSnapshotMissing {
+			enrichedAccount := snapshot.Account
+			if strings.EqualFold(strings.TrimSpace(events[i].Provider), "claude") && !events[i].ClaudeCredentialMismatch && snapshot.ClaudeAccount != "" {
+				enrichedAccount = snapshot.ClaudeAccount
+			}
+			if enrichedAccount != "" {
+				events[i].AccountSnapshot = enrichedAccount
+				updated = true
+			}
 		}
 		if events[i].AuthLabelSnapshot == "" && snapshot.Label != "" {
 			events[i].AuthLabelSnapshot = snapshot.Label
@@ -4501,6 +5269,7 @@ func (m *Manager) enrichAccountSnapshots(ctx context.Context, cfg RuntimeConfig,
 
 func needsAccountSnapshotEnrichment(event usage.Event) bool {
 	return accountSnapshotNeedsEnrichment(event) ||
+		(strings.EqualFold(strings.TrimSpace(event.Provider), "claude") && event.ResponseMetadata != nil && event.ResponseMetadata.ClaudeQuota != nil) ||
 		(isCodexEvent(event) && event.AuthAccountIDSnapshot == "") ||
 		event.AuthProjectIDSnapshot == ""
 }

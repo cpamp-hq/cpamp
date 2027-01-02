@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 
 	"github.com/seakee/cpa-manager-plus/apps/runtime-supervisor/internal/artifact"
@@ -133,6 +134,14 @@ type destination struct {
 	gatewayAuth    string
 	listenLoopback bool
 	listenHost     string
+	goos           string
+}
+
+func (d *destination) targetGOOS() string {
+	if d != nil && d.goos != "" {
+		return d.goos
+	}
+	return runtime.GOOS
 }
 
 // LoopbackListenHost validates that address has an exact CPA loopback host
@@ -186,7 +195,7 @@ func (e *Executor) EnableDestinationWithLoopback(root, gatewayAuth, address stri
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.destination = &destination{root: abs, port: port, child: child, gatewayAuth: auth, listenLoopback: listenLoopback, listenHost: listenHost}
+	e.destination = &destination{root: abs, port: port, child: child, gatewayAuth: auth, listenLoopback: listenLoopback, listenHost: listenHost, goos: runtime.GOOS}
 	if err := e.restoreOriginStageRequestLocked(); err != nil {
 		return err
 	}
@@ -258,6 +267,9 @@ func (e *Executor) StageDestination(ctx context.Context, r DestinationRequest) (
 	if e.closed.Load() || e.destination == nil {
 		return journal.Operation{}, ErrPersistenceUnavailable
 	}
+	if e.destination.targetGOOS() != "linux" && r.SourceClass != SourceClassNewManaged {
+		return journal.Operation{}, unsupportedAcquisitionPlatformError(e.destination.targetGOOS(), runtime.GOARCH)
+	}
 	op, found, err := e.journal.Resolve(ctx, e.authority, destinationIntent(e.authority, r))
 	if err != nil {
 		return journal.Operation{}, submissionError(err)
@@ -297,7 +309,7 @@ func (e *Executor) StageDestination(ctx context.Context, r DestinationRequest) (
 	if e.artifact == nil {
 		return journal.Operation{}, ErrActiveArtifactUnavailable
 	}
-	if err := refreshExpectedActiveArtifact(e.artifact, e.currentDescriptorLocked(), r.ExpectedActiveArtifactID); err != nil {
+	if err := e.refreshExpectedActiveArtifactLocked(r.ExpectedActiveArtifactID); err != nil {
 		return journal.Operation{}, err
 	}
 	op, created, err := e.journal.Begin(ctx, e.authority, destinationIntent(e.authority, r))
@@ -545,15 +557,13 @@ func writeDestinationFile(name string, data []byte, mode os.FileMode) error {
 	return errors.Join(err, f.Close())
 }
 
-func syncDestinationDirectory(name string) error {
-	f, err := os.Open(name)
-	if err != nil {
-		return err
-	}
-	return errors.Join(f.Sync(), f.Close())
-}
-
 func (e *Executor) startProcess(ctx context.Context, executable string) (cpaprocess.Observation, error) {
+	if e.isBoundNonLinuxBundledLocked() {
+		if err := verifyBundledArtifactFiles(e.active); err != nil {
+			invalidateArtifactObserver(e.artifact, err)
+			return cpaprocess.Observation{}, err
+		}
+	}
 	spec := cpaprocess.StartSpec{Executable: executable}
 	if e.destination != nil {
 		staged, err := e.destination.load()
@@ -561,6 +571,9 @@ func (e *Executor) startProcess(ctx context.Context, executable string) (cpaproc
 			return cpaprocess.Observation{}, err
 		}
 		if staged != nil {
+			if e.isBoundNonLinuxBundledLocked() && e.active.ArtifactID != staged.ExpectedActiveArtifactID {
+				return cpaprocess.Observation{}, ErrActiveArtifactMismatch
+			}
 			// Every Start, Restart and recovery spawn preserves this destination
 			// and exact artifact, including after Supervisor reconstruction.
 			f, err := os.Open(executable)

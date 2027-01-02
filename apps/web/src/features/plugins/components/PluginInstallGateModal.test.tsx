@@ -25,6 +25,7 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import i18n from '@/i18n';
 import type { PluginStoreEntry } from '@/types';
+import { Button } from '@/components/ui/Button';
 import { PluginInstallGateModal } from './PluginInstallGateModal';
 
 const mocks = vi.hoisted(() => ({
@@ -194,6 +195,25 @@ describe('PluginInstallGateModal', () => {
     );
   });
 
+  it('prefers the resolved logoUrl prop over entry.logo', async () => {
+    await act(async () => {
+      renderer = create(
+        <PluginInstallGateModal
+          open
+          entry={baseEntry}
+          isUpdate={false}
+          installing={false}
+          logoUrl="data:image/svg+xml;base64,PHN2Zy8+"
+          onClose={vi.fn()}
+          onConfirm={vi.fn()}
+        />
+      );
+      await flushPromises();
+    });
+
+    expect(JSON.stringify(renderer!.toJSON())).toContain('data:image/svg+xml;base64,PHN2Zy8+');
+  });
+
   it('handles rejected onConfirm cleanly without unhandled rejections', async () => {
     const onConfirm = vi.fn(async () => {
       throw new Error('install rejected');
@@ -242,5 +262,88 @@ describe('PluginInstallGateModal', () => {
       await flushPromises();
     });
     expect(onConfirm).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves direct subproject path in confirm token and resets confirmation when target changes', async () => {
+    const onConfirm = vi.fn();
+    const directSubprojectEntry: PluginStoreEntry = {
+      ...baseEntry,
+      storeId: 'community/subproject',
+      sourceId: 'community',
+      sourceName: 'Community',
+      sourceUrl: 'https://community.example/registry.json',
+      id: 'subproject',
+      name: 'Subproject Plugin',
+      repository:
+        'https://github.com/xinghaix/CLIProxyAPI-Plugins-Store/tree/main/plugins/cpa-manager-plus',
+      installType: 'direct',
+    };
+
+    act(() => {
+      renderer = create(
+        <PluginInstallGateModal
+          open
+          entry={directSubprojectEntry}
+          isUpdate={false}
+          mode="reinstall"
+          targetVersion="v1.0.0"
+          installing={false}
+          onClose={vi.fn()}
+          onConfirm={onConfirm}
+        />
+      );
+    });
+
+    const step1Text = JSON.stringify(renderer!.toJSON());
+    expect(step1Text).toContain(
+      'xinghaix/CLIProxyAPI-Plugins-Store/tree/main/plugins/cpa-manager-plus'
+    );
+
+    // Advance to step 2 (origin grid shows repository subpath, source, and pinned target version).
+    act(() => {
+      renderer!.root.findByType(Button).props.onClick();
+    });
+    const step2Text = JSON.stringify(renderer!.toJSON());
+    expect(step2Text).toContain('v1.0.0');
+    expect(step2Text).toContain(
+      'xinghaix/CLIProxyAPI-Plugins-Store/tree/main/plugins/cpa-manager-plus'
+    );
+
+    // Advance to step 3.
+    act(() => {
+      renderer!.root.findByType(Button).props.onClick();
+    });
+
+    const input = renderer!.root.findByType('input');
+    // Root owner/repo alone must NOT unlock confirmation for a direct subproject!
+    act(() => {
+      input.props.onChange({ target: { value: 'xinghaix/CLIProxyAPI-Plugins-Store' } });
+    });
+    expect(renderer!.root.findByType(Button).props.disabled).toBe(true);
+
+    // Full subproject path unlocks confirmation.
+    act(() => {
+      input.props.onChange({
+        target: { value: 'xinghaix/CLIProxyAPI-Plugins-Store/tree/main/plugins/cpa-manager-plus' },
+      });
+    });
+    expect(renderer!.root.findByType(Button).props.disabled).toBe(false);
+
+    // Changing target version invalidates previous typed confirmation and resets to step 1.
+    act(() => {
+      renderer!.update(
+        <PluginInstallGateModal
+          open
+          entry={directSubprojectEntry}
+          isUpdate={false}
+          mode="reinstall"
+          targetVersion="v1.1.0"
+          installing={false}
+          onClose={vi.fn()}
+          onConfirm={onConfirm}
+        />
+      );
+    });
+    expect(renderer!.root.findAllByType('input')).toHaveLength(0);
   });
 });

@@ -2,10 +2,7 @@ import { Fragment, type ReactNode } from 'react';
 import type { TFunction } from 'i18next';
 import { IconChevronDown, IconChevronUp, IconCopy, IconInfo, IconKey } from '@/components/ui/icons';
 import type { MonitoringApiKeyRow } from '@/features/monitoring/hooks/useMonitoringData';
-import {
-  resolveRevokedBadgeText,
-  resolveRotatedBadgeText,
-} from '@/features/monitoring/model/apiKeys';
+import { resolveRevokedBadgeText, resolveRotatedBadgeText } from '@/entities/monitoring';
 import { useNotificationStore } from '@/stores';
 import { copyToClipboard } from '@/utils/clipboard';
 import { formatCompactNumber, formatUsd, UNAVAILABLE_COST_DISPLAY } from '@/utils/usage';

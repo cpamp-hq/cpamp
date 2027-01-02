@@ -51,6 +51,16 @@ func TestLoadConfig(t *testing.T) {
 	}
 }
 
+func TestRuntimeListenerMarkerMustBeExactlyThree(t *testing.T) {
+	for _, value := range []string{"", "03", " 3", "3 ", "4"} {
+		t.Setenv(runtimeListenFDEnv, value)
+		listener, err := runtimeListenerFromEnvironment()
+		if listener != nil || err == nil || !strings.Contains(err.Error(), "must be unset or 3") {
+			t.Fatalf("marker %q: listener = %v, error = %v", value, listener, err)
+		}
+	}
+}
+
 func TestLoadConfigRejectsInvalidRequiredValues(t *testing.T) {
 	valid := map[string]string{
 		"CPAMP_RUNTIME_IDENTITY": "runtime-01",

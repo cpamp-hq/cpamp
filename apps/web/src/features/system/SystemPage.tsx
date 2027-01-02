@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import type { LocalizedText } from '@/i18n/localizedText';
 import { configurationText } from '@/i18n/configurationWorkspace';
 import { Link } from 'react-router-dom';
+import { useDatabaseMaintenance } from '@/components/common/useDatabaseMaintenance';
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import {
@@ -27,6 +28,14 @@ import {
   usageServiceApi,
   type UsageServiceStatus,
 } from '@/services/api/usageService';
+import {
+  buildSwrScopeKey,
+  captureSwrWriteToken,
+  invalidateSwr,
+  readSwrSnapshot,
+  trackSwrActivity,
+  writeSwrSnapshot,
+} from '@/services/cache/swrCache';
 import { isGatewayPendingError, modelsApi } from '@/services/api/models';
 import { classifyModels } from '@/utils/models';
 import { STORAGE_KEY_AUTH, STORAGE_KEY_QUOTA_CACHE } from '@/utils/constants';
@@ -60,6 +69,7 @@ const MODEL_CATEGORY_ICONS: Record<string, string | { light: string; dark: strin
 };
 
 const DATABASE_STATUS_REFRESH_INTERVAL_MS = 60_000;
+const DATABASE_STATUS_SWR_QUERY_KEY = ['runtime-usage-status'] as const;
 
 interface SystemPageProps {
   logoutDisabled?: boolean;
@@ -83,6 +93,7 @@ function SystemPageContent({
   hasUnsavedChanges = false,
   workspace,
 }: SystemPageProps) {
+  const { refresh: refreshMaintenance } = useDatabaseMaintenance();
   const { t } = useTranslation();
   const { showNotification, showConfirmation } = useNotificationStore();
   const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
@@ -104,9 +115,31 @@ function SystemPageContent({
 
   const [modelStatus, setModelStatus] = useState<ModelStatus>();
   const [modelsSyncing, setModelsSyncing] = useState(false);
-  const [databaseStatus, setDatabaseStatus] = useState<UsageServiceStatus | null>(null);
+  const canReadDatabaseStatus = Boolean(
+    !workspace &&
+      featureAvailability.managerServiceAvailable &&
+      featureAvailability.managerServiceBase &&
+      auth.managementKey
+  );
+  const databaseScopeKey = useMemo(
+    () =>
+      buildSwrScopeKey([
+        auth.apiBase,
+        auth.managementKey,
+        featureAvailability.managerServiceBase,
+      ]),
+    [auth.apiBase, auth.managementKey, featureAvailability.managerServiceBase]
+  );
+  const initialDatabaseStatusSnapshot = canReadDatabaseStatus
+    ? readSwrSnapshot<UsageServiceStatus>(databaseScopeKey, DATABASE_STATUS_SWR_QUERY_KEY)
+    : null;
+  const [databaseStatus, setDatabaseStatus] = useState<UsageServiceStatus | null>(
+    () => initialDatabaseStatusSnapshot?.data ?? null
+  );
   const [databaseLoading, setDatabaseLoading] = useState(false);
   const [databaseError, setDatabaseError] = useState('');
+  const databaseStatusRef = useRef(databaseStatus);
+  databaseStatusRef.current = databaseStatus;
   const databaseRequestId = useRef(0);
   const modelRequestId = useRef(0);
   useEffect(
@@ -301,14 +334,21 @@ function SystemPageContent({
       return;
     }
 
-    setDatabaseLoading(true);
+    const cached = readSwrSnapshot<UsageServiceStatus>(
+      databaseScopeKey,
+      DATABASE_STATUS_SWR_QUERY_KEY
+    );
+    if (!cached && !databaseStatusRef.current) {
+      setDatabaseLoading(true);
+    }
     setDatabaseError('');
+    const swrWriteToken = captureSwrWriteToken(databaseScopeKey, DATABASE_STATUS_SWR_QUERY_KEY);
     try {
-      const status = await usageServiceApi.getStatus(
-        featureAvailability.managerServiceBase,
-        auth.managementKey
+      const status = await trackSwrActivity(
+        usageServiceApi.getStatus(featureAvailability.managerServiceBase, auth.managementKey)
       );
       if (databaseRequestId.current !== requestId) return;
+      writeSwrSnapshot(databaseScopeKey, DATABASE_STATUS_SWR_QUERY_KEY, status, swrWriteToken);
       setDatabaseStatus(status);
     } catch (err: unknown) {
       if (databaseRequestId.current !== requestId) return;
@@ -320,9 +360,16 @@ function SystemPageContent({
     }
   }, [
     auth.managementKey,
+    databaseScopeKey,
     featureAvailability.managerServiceAvailable,
     featureAvailability.managerServiceBase,
   ]);
+
+  const handleHeaderRefreshDatabaseStatus = useCallback(async () => {
+    invalidateSwr('runtime-usage-status', databaseScopeKey);
+    const [, scopedStatus] = await Promise.all([refreshDatabaseStatus(), refreshMaintenance()]);
+    if (scopedStatus === null) throw new Error(t('usage_service_errors.request_failed'));
+  }, [databaseScopeKey, refreshDatabaseStatus, refreshMaintenance, t]);
 
   const handleClearLoginStorage = () => {
     if (logoutDisabled) return;
@@ -376,7 +423,10 @@ function SystemPageContent({
     return () => window.clearInterval(timer);
   }, [featureAvailability.managerServiceAvailable, refreshDatabaseStatus, workspace]);
 
-  useHeaderRefresh(refreshDatabaseStatus, !workspace && featureAvailability.managerServiceAvailable);
+  useHeaderRefresh(
+    handleHeaderRefreshDatabaseStatus,
+    !workspace && featureAvailability.managerServiceAvailable
+  );
   if (workspace) {
     return <div className={styles.container}>{workspace}</div>;
   }
@@ -435,7 +485,7 @@ function SystemPageContent({
               </a>
 
               <a
-                href="https://cpamp-docs.seakee.dev/next/"
+                href="https://cpamp-docs.seakee.dev/"
                 target="_blank"
                 rel="noopener noreferrer"
                 className={styles.linkCard}

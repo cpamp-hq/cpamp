@@ -20,7 +20,7 @@ func TestSourceModeStripsSecretsAndControlPlane(t *testing.T) {
 		"management": {"secret-key": "super-secret-mgmt"},
 		"access": {"api-keys": [{"key": "sk-client-secret"}]},
 		"api-keys": {"openai": [{"api-key": "sk-upstream-secret"}]},
-		"plugins": {"enabled": true},
+		"plugins": {"enabled": true, "dir": "/runtime/gateway/plugins", "store-auth": [{"host": "plugins.example", "token": "tok"}], "configs": {"sample": {"mode": "fast"}}},
 		"usage-statistics-enabled": true,
 		"logging": {"level": "debug"},
 		"server": {"host": "0.0.0.0", "port": 8317, "max-request-body-bytes": 1048576},
@@ -47,10 +47,12 @@ func TestSourceModeStripsSecretsAndControlPlane(t *testing.T) {
 		"management:",
 		"access:",
 		"api-keys:",
-		"plugins:",
 		"logging:",
 		"port:",
 		"auth-dir:",
+		"/runtime/gateway/plugins",
+		"store-auth",
+		"enabled: true",
 	} {
 		if strings.Contains(view.YAML, forbidden) {
 			t.Fatalf("ReadSource leaked protected content %q:\n%s", forbidden, view.YAML)
@@ -59,6 +61,8 @@ func TestSourceModeStripsSecretsAndControlPlane(t *testing.T) {
 	for _, expected := range []string{
 		"max-request-body-bytes: 1048576",
 		"auth-auto-refresh-workers: 4",
+		"plugins:",
+		"mode: fast",
 		"strategy: round-robin",
 		"experimental-v9:",
 		"new-flag: true",
@@ -183,6 +187,12 @@ func TestSourceModeGuardsProtectedAndExternalAndPrivate(t *testing.T) {
 	extWire := &fakeWire{document: map[string]any{
 		"routing":  map[string]any{"strategy": "round-robin"},
 		"requests": map[string]any{"payload": map[string]any{"default": []any{}}},
+		"plugins": map[string]any{
+			"enabled":       true,
+			"dir":           "/external/plugins",
+			"store-sources": []any{"https://ext.example/registry.json"},
+			"configs":       map[string]any{"ext-plugin": map[string]any{"flag": true}},
+		},
 	}}
 	extSvc := New(extStore, nil, externalTargets())
 	extSvc.EnableExternal(func(context.Context, uint64) (string, string, error) {
@@ -199,6 +209,24 @@ func TestSourceModeGuardsProtectedAndExternalAndPrivate(t *testing.T) {
 	}
 	if !extView.SourceWritable {
 		t.Fatalf("expected External sourceWritable=true, got reason=%q", extView.Reason)
+	}
+	for _, forbidden := range []string{"plugins:", "ext-plugin", "store-sources", "/external/plugins"} {
+		if strings.Contains(extView.YAML, forbidden) {
+			t.Fatalf("External ReadSource must strip plugins root (%q):\n%s", forbidden, extView.YAML)
+		}
+	}
+	for i, pluginYAML := range []string{
+		"plugins:\n  configs:\n    ext-plugin:\n      flag: false\nrouting:\n  strategy: round-robin\n",
+		"Plugins:\n  store-sources:\n    - https://ext.example/other.json\nrouting:\n  strategy: round-robin\n",
+	} {
+		_, err = extSvc.SaveSource(ctx, SourceRequest{
+			RequestID: strings.Repeat("3a", 15) + string([]byte{'0' + byte(i%10), 'a'}),
+			Expected:  Expected{Generation: extView.Generation, Baseline: extView.Baseline},
+			YAML:      pluginYAML,
+		})
+		if !errors.Is(err, ErrPluginAuthority) {
+			t.Fatalf("External SaveSource with plugins case %d: expected ErrPluginAuthority, got %v", i, err)
+		}
 	}
 	_, err = extSvc.SaveSource(ctx, SourceRequest{
 		RequestID: strings.Repeat("3c", 16),
@@ -219,7 +247,9 @@ func TestSourceModeGuardsProtectedAndExternalAndPrivate(t *testing.T) {
 	if extWire.document["routing"].(map[string]any)["new-ext-flag"] == nil {
 		t.Fatalf("expected External unadapted field to persist")
 	}
-
+	if extPlugins, _ := extWire.document["plugins"].(map[string]any); extPlugins["configs"] == nil || extPlugins["enabled"] != true {
+		t.Fatalf("External non-plugin save must leave plugins untouched: %#v", extWire.document["plugins"])
+	}
 	// 3. Private mode is strictly read-only for source editor.
 	privRec := managedRecord()
 	privRec.Operation.Strategy.TargetIdentity = cpa.PrivateKeyRuntime
@@ -253,10 +283,16 @@ func TestSourceModeEnforcesCPAV8ProtectedRootsAndServerSubtrees(t *testing.T) {
 			"management":     map[string]any{"secret-key": "mgmt-secret"},
 			"access":         map[string]any{"api-keys": []any{"client-key"}},
 			"api-keys":       map[string]any{"codex": []any{map[string]any{"api-key": "sk-1"}}},
-			"plugins":        map[string]any{"enabled": true, "dir": "/var/lib/cpa/plugins"},
+			"plugins": map[string]any{
+				"enabled":       true,
+				"dir":           "/var/lib/cpa/plugins",
+				"store-auth":    []any{map[string]any{"match": "https://plugins.example/", "token": "tok"}},
+				"store-sources": []any{"https://plugins.example/registry.json"},
+				"configs":       map[string]any{"sample-plugin": map[string]any{"mode": "strict"}},
+			},
 			"observability": map[string]any{
 				"usage": map[string]any{"usage-statistics-enabled": true},
-				"logs":  map[string]any{"logging-to-file": true},
+				"logs":  map[string]any{"logging-to-file": true, "logs-max-total-size-mb": json.Number("256")},
 				"pprof": map[string]any{"enable": false},
 			},
 			"models": map[string]any{
@@ -273,7 +309,7 @@ func TestSourceModeEnforcesCPAV8ProtectedRootsAndServerSubtrees(t *testing.T) {
 				"tls":                    map[string]any{"enable": true},
 				"unix-socket":            "/run/cpa.sock",
 				"github-token":           "ghp-secret-token",
-				"kv-store":               map[string]any{"path": "/var/lib/cpa/kv.db"},
+				"kv-store":               map[string]any{"path": "/var/lib/cpa/kv.db", "sync-mode": "batch", "ttl-refresh-threshold": json.Number("0.5")},
 				"max-request-body-bytes": json.Number("2097152"),
 			},
 			"routing": map[string]any{"strategy": "round-robin"},
@@ -286,11 +322,9 @@ func TestSourceModeEnforcesCPAV8ProtectedRootsAndServerSubtrees(t *testing.T) {
 		t.Fatalf("ReadSource: %v", err)
 	}
 	for _, forbidden := range []string{
-		"observability", "usage-statistics-enabled", "pprof",
-		"models", "internal.example",
-		"credentials", "lifecycle-config-revision",
 		"github-token", "ghp-secret-token",
-		"kv-store", "/var/lib/cpa/kv.db",
+		"/var/lib/cpa/kv.db",
+		"/var/lib/cpa/plugins", "store-auth", "\n  enabled: true",
 		"unix-socket", "discovery", "tls", "127.0.0.1", "8317",
 		"server-id", "65788ebc-f409-4e5c-be25-e02a43497741",
 	} {
@@ -298,17 +332,28 @@ func TestSourceModeEnforcesCPAV8ProtectedRootsAndServerSubtrees(t *testing.T) {
 			t.Fatalf("ReadSource leaked protected CPA v8 token %q in YAML:\n%s", forbidden, view.YAML)
 		}
 	}
-	if !strings.Contains(view.YAML, "max-request-body-bytes: 2097152") {
-		t.Fatalf("expected non-protected server leaf preserved, got:\n%s", view.YAML)
+	for _, expected := range []string{
+		"observability:", "logs-max-total-size-mb: 256",
+		"models:", "internal.example",
+		"credentials:", "lifecycle-config-revision: rev-1",
+		"plugins:", "store-sources:", "mode: strict",
+		"kv-store:", "sync-mode: batch", "ttl-refresh-threshold: 0.5",
+		"max-request-body-bytes: 2097152",
+	} {
+		if !strings.Contains(view.YAML, expected) {
+			t.Fatalf("expected opened CPA v8 field %q in ReadSource YAML, got:\n%s", expected, view.YAML)
+		}
 	}
 
 	blockedSubmissions := []string{
-		"observability:\n  usage:\n    usage-statistics-enabled: false\n",
-		"models:\n  catalog:\n    url: file:///etc/hosts\n",
-		"credentials:\n  concurrency:\n    global-max-in-flight: 4\n",
+		"plugins:\n  enabled: false\n",
+		"Plugins:\n  ENABLED: true\n",
+		"plugins:\n  dir: /tmp/plugins\n",
+		"plugins:\n  store-auth:\n    - match: https://plugins.example/\n",
+		"Plugins:\n  DIR: /tmp/plugins\n",
 		"server:\n  github-token: ghp_new\n",
 		"server:\n  kv-store:\n    path: /tmp/other.db\n",
-		"server:\n  host: 0.0.0.0\n",
+		"Server:\n  KV-Store:\n    PATH: /tmp/other.db\n",
 		"server:\n  port: 9000\n",
 		"server:\n  discovery:\n    enabled: true\n",
 		"server:\n  tls:\n    enable: true\n",
@@ -325,6 +370,113 @@ func TestSourceModeEnforcesCPAV8ProtectedRootsAndServerSubtrees(t *testing.T) {
 		var rej Rejection
 		if !errors.As(err, &rej) || rej.Code != CodeSourceProtectedPath {
 			t.Fatalf("case %d (%q): expected %q, got %v", i, rawYAML, CodeSourceProtectedPath, err)
+		}
+	}
+
+	// Editing opened sections (observability, models, credentials, plugins, server.kv-store)
+	// succeeds without altering protected siblings (server.kv-store.path, plugins.dir, plugins.store-auth).
+	edited := `credentials:
+  concurrency:
+    global-max-in-flight: 4
+    lifecycle-config-revision: rev-1
+models:
+  catalog:
+    url: https://internal.example/models.json
+observability:
+  logs:
+    logging-to-file: true
+    logs-max-total-size-mb: 512
+  pprof:
+    enable: false
+  usage:
+    usage-statistics-enabled: true
+plugins:
+  configs:
+    sample-plugin:
+      mode: relaxed
+  store-sources:
+    - https://plugins.example/registry-v2.json
+routing:
+  strategy: round-robin
+server:
+  kv-store:
+    disabled: false
+    sync-interval: 5s
+    sync-mode: periodic
+    ttl-refresh-threshold: 0.25
+  max-request-body-bytes: 2097152
+`
+	op, err := service.SaveSource(ctx, SourceRequest{
+		RequestID: strings.Repeat("aa", 16),
+		Expected:  Expected{Generation: view.Generation, Baseline: view.Baseline},
+		YAML:      edited,
+	})
+	if err != nil || op.State != "persisted" {
+		t.Fatalf("SaveSource opened sections = (%+v, %v)", op, err)
+	}
+	serverMap := wire.document["server"].(map[string]any)
+	kvMap := serverMap["kv-store"].(map[string]any)
+	if kvMap["path"] != "/var/lib/cpa/kv.db" {
+		t.Fatalf("server.kv-store.path mutated: %#v", kvMap)
+	}
+	if kvMap["sync-mode"] != "periodic" || kvMap["sync-interval"] != "5s" {
+		t.Fatalf("server.kv-store edits not persisted: %#v", kvMap)
+	}
+	pluginsMap := wire.document["plugins"].(map[string]any)
+	if pluginsMap["dir"] != "/var/lib/cpa/plugins" || pluginsMap["store-auth"] == nil || pluginsMap["enabled"] != true {
+		t.Fatalf("plugins protected siblings mutated: %#v", pluginsMap)
+	}
+	if cfgMap, _ := pluginsMap["configs"].(map[string]any); cfgMap == nil || cfgMap["sample-plugin"].(map[string]any)["mode"] != "relaxed" {
+		t.Fatalf("plugins.configs edit not persisted: %#v", pluginsMap)
+	}
+
+	// Removing server.kv-store and plugins from YAML deletes only non-protected
+	// leaves and preserves server.kv-store.path, plugins.enabled, plugins.dir, and plugins.store-auth.
+	view2, err := service.ReadSource(ctx)
+	if err != nil {
+		t.Fatalf("ReadSource after edit: %v", err)
+	}
+	op2, err := service.SaveSource(ctx, SourceRequest{
+		RequestID: strings.Repeat("bb", 16),
+		Expected:  Expected{Generation: view2.Generation, Baseline: view2.Baseline},
+		YAML:      "routing:\n  strategy: round-robin\n",
+	})
+	if err != nil || op2.State != "persisted" {
+		t.Fatalf("SaveSource removing opened subtrees = (%+v, %v)", op2, err)
+	}
+	kvAfter := wire.document["server"].(map[string]any)["kv-store"].(map[string]any)
+	if kvAfter["path"] != "/var/lib/cpa/kv.db" {
+		t.Fatalf("server.kv-store.path lost when kv-store deleted from YAML: %#v", kvAfter)
+	}
+	if _, stillHas := kvAfter["sync-mode"]; stillHas {
+		t.Fatalf("expected server.kv-store.sync-mode deleted, got %#v", kvAfter)
+	}
+	pluginsAfter := wire.document["plugins"].(map[string]any)
+	if pluginsAfter["dir"] != "/var/lib/cpa/plugins" || pluginsAfter["store-auth"] == nil || pluginsAfter["enabled"] != true {
+		t.Fatalf("plugins protected siblings lost when plugins deleted from YAML: %#v", pluginsAfter)
+	}
+	if _, stillHas := pluginsAfter["configs"]; stillHas {
+		t.Fatalf("expected plugins.configs deleted, got %#v", pluginsAfter)
+	}
+	// Nulling or overwriting with empty map when protected siblings exist is rejected.
+	view3, err := service.ReadSource(ctx)
+	if err != nil {
+		t.Fatalf("ReadSource after delete: %v", err)
+	}
+	for i, badYAML := range []string{
+		"routing:\n  strategy: round-robin\nplugins: null\n",
+		"routing:\n  strategy: round-robin\nplugins: {}\n",
+		"routing:\n  strategy: round-robin\nserver:\n  kv-store: null\n",
+		"routing:\n  strategy: round-robin\nserver:\n  kv-store: {}\n",
+	} {
+		_, err := service.SaveSource(ctx, SourceRequest{
+			RequestID: strings.Repeat("cc", 15) + string([]byte{'0' + byte(i%10), 'c'}),
+			Expected:  Expected{Generation: view3.Generation, Baseline: view3.Baseline},
+			YAML:      badYAML,
+		})
+		var rej Rejection
+		if !errors.As(err, &rej) || rej.Code != CodeSourceProtectedPath {
+			t.Fatalf("protected null/empty guard %d (%q): expected %q, got %v", i, badYAML, CodeSourceProtectedPath, err)
 		}
 	}
 }
@@ -359,9 +511,9 @@ func TestSourceModeKVMapRoundTripsSensitiveKeyNamesDotsAndAtomicDiff(t *testing.
 	if err != nil {
 		t.Fatalf("ReadSource: %v", err)
 	}
-	roundTripDoc, err := parseStrictSourceYAML(view.YAML)
+	roundTripDoc, err := ParseStrictSourceYAML(view.YAML)
 	if err != nil {
-		t.Fatalf("parseStrictSourceYAML(ReadSource YAML): %v\nYAML:\n%s", err, view.YAML)
+		t.Fatalf("ParseStrictSourceYAML(ReadSource YAML): %v\nYAML:\n%s", err, view.YAML)
 	}
 	rtAntigravity, rtAGPresence := cpa.LookupConfigValue(roundTripDoc, "oauth.providers.antigravity.sensitive-words-replace")
 	rtAGMap, ok := rtAntigravity.(map[string]any)
@@ -981,9 +1133,9 @@ func TestSourceModePreservesOriginallyEmptyMapsAndScalarToNonEmptyMapSet(t *test
 		if err != nil {
 			t.Fatalf("ReadSource: %v", err)
 		}
-		doc, err := parseStrictSourceYAML(view.YAML)
+		doc, err := ParseStrictSourceYAML(view.YAML)
 		if err != nil {
-			t.Fatalf("parseStrictSourceYAML: %v\n%s", err, view.YAML)
+			t.Fatalf("ParseStrictSourceYAML: %v\n%s", err, view.YAML)
 		}
 		if m, ok := doc["empty-root"].(map[string]any); !ok || len(m) != 0 {
 			t.Fatalf("expected empty-root: {} preserved, got %#v\n%s", doc["empty-root"], view.YAML)
@@ -1319,4 +1471,267 @@ func TestSourceModeRejectsCaseMismatchedKeysAgainstRawDocumentBeforeJournalOrCPA
 	if _, exists := kvMap["foo"]; exists {
 		t.Fatalf("expected atomic KVMap replacement to remove omitted lowercase foo, got %#v", kvMap)
 	}
+}
+
+func TestSourceModeHandlesDottedPluginConfigIDsAndNestedKeys(t *testing.T) {
+	ctx := context.Background()
+
+	assertNoCorruptedPluginPath := func(t *testing.T, wire *fakeWire) {
+		t.Helper()
+		for _, p := range wire.patches {
+			if strings.HasPrefix(p.path, "plugins.configs.A1") || strings.Contains(p.path, "nested.opt") {
+				t.Fatalf("unexpected dot-split PATCH path: %q", p.path)
+			}
+		}
+		for _, p := range wire.puts {
+			if strings.HasPrefix(p.path, "plugins.configs.A1") || strings.Contains(p.path, "nested.opt") {
+				t.Fatalf("unexpected dot-split PUT path: %q", p.path)
+			}
+		}
+		for _, d := range wire.deletes {
+			if strings.HasPrefix(d, "plugins.configs.A1") || strings.Contains(d, "nested.opt") {
+				t.Fatalf("unexpected dot-split DELETE path: %q", d)
+			}
+		}
+	}
+
+	t.Run("roundtrip_add_update_and_delete_without_stripped_secrets", func(t *testing.T) {
+		doc := map[string]any{}
+		if err := json.Unmarshal([]byte(`{
+			"config-version": 8,
+			"routing": {"strategy": "round-robin"},
+			"plugins": {
+				"enabled": true,
+				"dir": "/runtime/gateway/plugins",
+				"configs": {
+					"A1.b_2-c": {"mode": "fast", "nested.opt": 1, "keep": "yes"},
+					"plain": {"level": "info"}
+				}
+			}
+		}`), &doc); err != nil {
+			t.Fatal(err)
+		}
+		wire := &fakeWire{document: doc}
+		svc, _ := managedService(t, wire)
+
+		view, err := svc.ReadSource(ctx)
+		if err != nil {
+			t.Fatalf("ReadSource: %v", err)
+		}
+		if !strings.Contains(view.YAML, "A1.b_2-c") || !strings.Contains(view.YAML, "nested.opt") {
+			t.Fatalf("expected dotted plugin ID and nested dotted key in YAML:\n%s", view.YAML)
+		}
+
+		// 1. Unrelated edit must round-trip dotted plugins.configs with zero plugin writes.
+		op, err := svc.SaveSource(ctx, SourceRequest{
+			RequestID: strings.Repeat("d1", 16),
+			Expected:  Expected{Generation: view.Generation, Baseline: view.Baseline},
+			YAML:      strings.Replace(view.YAML, "strategy: round-robin", "strategy: fill-first", 1),
+		})
+		if err != nil || op.State != "persisted" || op.Code != "" {
+			t.Fatalf("unrelated save = (%+v, %v), want persisted/empty code", op, err)
+		}
+		assertNoCorruptedPluginPath(t, wire)
+		if len(wire.puts) != 0 || len(wire.deletes) != 0 || len(wire.patches) != 1 || wire.patches[0].path != "routing" {
+			t.Fatalf("expected only routing PATCH, got patches=%+v puts=%+v deletes=%+v", wire.patches, wire.puts, wire.deletes)
+		}
+
+		// 2. Update dotted plugin entry (including nested dotted key value + deleting nested key "keep")
+		// and add a second dotted plugin ID via atomic PUT plugins.configs.
+		wire.patches, wire.puts, wire.deletes = nil, nil, nil
+		view, err = svc.ReadSource(ctx)
+		if err != nil {
+			t.Fatalf("ReadSource #2: %v", err)
+		}
+		updatedYAML := `plugins:
+  configs:
+    A1.b_2-c:
+      mode: turbo
+      nested.opt: 2
+    B2.extra:
+      flag.on: true
+    plain:
+      level: info
+routing:
+  strategy: fill-first
+`
+		op, err = svc.SaveSource(ctx, SourceRequest{
+			RequestID: strings.Repeat("d2", 16),
+			Expected:  Expected{Generation: view.Generation, Baseline: view.Baseline},
+			YAML:      updatedYAML,
+		})
+		if err != nil || op.State != "persisted" || op.Code != "" {
+			t.Fatalf("dotted update save = (%+v, %v), want persisted/empty code", op, err)
+		}
+		assertNoCorruptedPluginPath(t, wire)
+		if len(wire.puts) != 1 || wire.puts[0].path != "plugins.configs" {
+			t.Fatalf("expected single PUT plugins.configs, got patches=%+v puts=%+v deletes=%+v", wire.patches, wire.puts, wire.deletes)
+		}
+		configs := wire.document["plugins"].(map[string]any)["configs"].(map[string]any)
+		entryA := configs["A1.b_2-c"].(map[string]any)
+		if entryA["mode"] != "turbo" || entryA["nested.opt"] != float64(2) {
+			t.Fatalf("updated dotted entry mismatch: %#v", entryA)
+		}
+		if _, stillHasKeep := entryA["keep"]; stillHasKeep {
+			t.Fatalf("expected deleted nested key keep to be removed, got %#v", entryA)
+		}
+		if configs["B2.extra"].(map[string]any)["flag.on"] != true {
+			t.Fatalf("expected added dotted plugin B2.extra, got %#v", configs)
+		}
+		// Protected plugins fields must remain untouched.
+		if wire.document["plugins"].(map[string]any)["dir"] != "/runtime/gateway/plugins" {
+			t.Fatalf("plugins.dir clobbered: %#v", wire.document["plugins"])
+		}
+
+		// 3. Delete dotted plugin ID while preserving sibling "plain".
+		wire.patches, wire.puts, wire.deletes = nil, nil, nil
+		view, err = svc.ReadSource(ctx)
+		if err != nil {
+			t.Fatalf("ReadSource #3: %v", err)
+		}
+		afterDeleteYAML := `plugins:
+  configs:
+    plain:
+      level: info
+routing:
+  strategy: fill-first
+`
+		op, err = svc.SaveSource(ctx, SourceRequest{
+			RequestID: strings.Repeat("d3", 16),
+			Expected:  Expected{Generation: view.Generation, Baseline: view.Baseline},
+			YAML:      afterDeleteYAML,
+		})
+		if err != nil || op.State != "persisted" || op.Code != "" {
+			t.Fatalf("dotted delete save = (%+v, %v), want persisted/empty code", op, err)
+		}
+		assertNoCorruptedPluginPath(t, wire)
+		if len(wire.puts) != 1 || wire.puts[0].path != "plugins.configs" || len(wire.deletes) != 0 {
+			t.Fatalf("expected atomic PUT plugins.configs on dotted delete, got patches=%+v puts=%+v deletes=%+v", wire.patches, wire.puts, wire.deletes)
+		}
+		configs = wire.document["plugins"].(map[string]any)["configs"].(map[string]any)
+		if _, exists := configs["A1.b_2-c"]; exists {
+			t.Fatalf("A1.b_2-c still present after delete: %#v", configs)
+		}
+		if configs["plain"].(map[string]any)["level"] != "info" {
+			t.Fatalf("sibling plain lost after dotted delete: %#v", configs)
+		}
+	})
+
+	t.Run("stripped_sensitive_sibling_uses_patch_and_blocks_unsafe_deletions", func(t *testing.T) {
+		doc := map[string]any{}
+		if err := json.Unmarshal([]byte(`{
+			"config-version": 8,
+			"routing": {"strategy": "round-robin"},
+			"plugins": {
+				"enabled": true,
+				"dir": "/runtime/gateway/plugins",
+				"configs": {
+					"A1.b_2-c": {"mode": "fast", "nested.opt": 1},
+					"other": {"api-key": "top-secret-token", "mode": "safe"},
+					"D3.secret-holder": {"password": "hidden", "mode": "locked"}
+				}
+			}
+		}`), &doc); err != nil {
+			t.Fatal(err)
+		}
+		wire := &fakeWire{document: doc}
+		svc, _ := managedService(t, wire)
+
+		view, err := svc.ReadSource(ctx)
+		if err != nil {
+			t.Fatalf("ReadSource: %v", err)
+		}
+		if strings.Contains(view.YAML, "top-secret-token") || strings.Contains(view.YAML, "hidden") {
+			t.Fatalf("sensitive plugin config keys leaked into YAML:\n%s", view.YAML)
+		}
+
+		// 1. Additive/in-place update of A1.b_2-c uses PATCH plugins.configs and preserves sibling api-key.
+		op, err := svc.SaveSource(ctx, SourceRequest{
+			RequestID: strings.Repeat("e1", 16),
+			Expected:  Expected{Generation: view.Generation, Baseline: view.Baseline},
+			YAML: `plugins:
+  configs:
+    A1.b_2-c:
+      mode: turbo
+      nested.opt: 2
+    D3.secret-holder:
+      mode: locked
+    other:
+      mode: safe
+routing:
+  strategy: round-robin
+`,
+		})
+		if err != nil || op.State != "persisted" || op.Code != "" {
+			t.Fatalf("PATCH dotted plugin save = (%+v, %v), want persisted/empty code", op, err)
+		}
+		assertNoCorruptedPluginPath(t, wire)
+		if len(wire.puts) != 0 || len(wire.deletes) != 0 || len(wire.patches) != 1 || wire.patches[0].path != "plugins.configs" {
+			t.Fatalf("expected single PATCH plugins.configs, got patches=%+v puts=%+v deletes=%+v", wire.patches, wire.puts, wire.deletes)
+		}
+		configs := wire.document["plugins"].(map[string]any)["configs"].(map[string]any)
+		if configs["other"].(map[string]any)["api-key"] != "top-secret-token" {
+			t.Fatalf("sibling api-key clobbered: %#v", configs["other"])
+		}
+		if configs["D3.secret-holder"].(map[string]any)["password"] != "hidden" {
+			t.Fatalf("sibling password clobbered: %#v", configs["D3.secret-holder"])
+		}
+		if configs["A1.b_2-c"].(map[string]any)["mode"] != "turbo" {
+			t.Fatalf("A1.b_2-c not updated: %#v", configs["A1.b_2-c"])
+		}
+
+		// 2. Rejections when stripped sensitive keys prevent safe deletion/overwrite.
+		view, err = svc.ReadSource(ctx)
+		if err != nil {
+			t.Fatalf("ReadSource #2: %v", err)
+		}
+		wire.patches, wire.puts, wire.deletes = nil, nil, nil
+		rejectCases := []struct {
+			name     string
+			yaml     string
+			wantCode string
+		}{
+			{
+				name:     "delete dotted plugin entry while sibling holds secret",
+				wantCode: CodeSourceProtectedPath,
+				yaml:     "plugins:\n  configs:\n    D3.secret-holder:\n      mode: locked\n    other:\n      mode: safe\nrouting:\n  strategy: round-robin\n",
+			},
+			{
+				name:     "delete nested key inside dotted plugin while sibling holds secret",
+				wantCode: CodeSourceProtectedPath,
+				yaml:     "plugins:\n  configs:\n    A1.b_2-c:\n      mode: turbo\n    D3.secret-holder:\n      mode: locked\n    other:\n      mode: safe\nrouting:\n  strategy: round-robin\n",
+			},
+			{
+				name:     "mutate dotted plugin entry that itself holds stripped password",
+				wantCode: CodeSourceProtectedPath,
+				yaml:     "plugins:\n  configs:\n    A1.b_2-c:\n      mode: turbo\n      nested.opt: 2\n    D3.secret-holder:\n      mode: unlocked\n    other:\n      mode: safe\nrouting:\n  strategy: round-robin\n",
+			},
+			{
+				name:     "write sensitive api-key inside dotted plugin",
+				wantCode: CodeSourceProtectedPath,
+				yaml:     "plugins:\n  configs:\n    A1.b_2-c:\n      api-key: leaked\n      mode: turbo\n      nested.opt: 2\n    D3.secret-holder:\n      mode: locked\n    other:\n      mode: safe\nrouting:\n  strategy: round-robin\n",
+			},
+			{
+				name:     "non-mapping plugins.configs rejected",
+				wantCode: CodeSourceInvalidYAML,
+				yaml:     "plugins:\n  configs: not-a-map\nrouting:\n  strategy: round-robin\n",
+			},
+		}
+		for i, tc := range rejectCases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := svc.SaveSource(ctx, SourceRequest{
+					RequestID: strings.Repeat("e9", 15) + string([]byte{'0' + byte(i)}) + "a",
+					Expected:  Expected{Generation: view.Generation, Baseline: view.Baseline},
+					YAML:      tc.yaml,
+				})
+				var rej Rejection
+				if !errors.As(err, &rej) || rej.Code != tc.wantCode {
+					t.Fatalf("SaveSource(%s) = %v, want Rejection{%s}", tc.name, err, tc.wantCode)
+				}
+				if len(wire.patches) != 0 || len(wire.puts) != 0 || len(wire.deletes) != 0 {
+					t.Fatalf("rejected save issued CPA writes: patches=%+v puts=%+v deletes=%+v", wire.patches, wire.puts, wire.deletes)
+				}
+			})
+		}
+	})
 }

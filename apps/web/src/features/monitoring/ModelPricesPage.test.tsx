@@ -7,6 +7,12 @@ import { Input } from '@/components/ui/Input';
 import { SegmentedTabs } from '@/components/ui/SegmentedTabs';
 import { triggerHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import type { UsageServiceApiError } from '@/services/api/usageService';
+import { RouteActivityContext } from '@/router/routeActivity';
+import {
+  buildSwrScopeKey,
+  invalidateSwr,
+  writeSwrSnapshot,
+} from '@/services/cache/swrCache';
 import { calculateCost, type ModelPrice } from '@/utils/usage';
 import { ModelPricesPage } from './ModelPricesPage';
 
@@ -17,6 +23,7 @@ const mocks = vi.hoisted(() => {
   return {
     prices: {} as Record<string, ModelPrice>,
     save: vi.fn(async (_prices: Record<string, ModelPrice>) => undefined),
+    updateAssociation: vi.fn(async (_model: string, _price: ModelPrice, _expected: ModelPrice) => undefined),
     notify: vi.fn(),
     availability: { modelPricesAvailable: false } as {
       modelPricesAvailable: boolean;
@@ -24,6 +31,7 @@ const mocks = vi.hoisted(() => {
       managerServiceBase?: string;
     },
     usageSummary: vi.fn(),
+    lookupCandidates: vi.fn(),
     sync: vi.fn(),
     reload: vi.fn(),
     usage: {
@@ -73,6 +81,7 @@ vi.mock('@/services/api/usageService', async (importOriginal) => {
     usageServiceApi: {
       ...actual.usageServiceApi,
       getModelPriceUsageSummary: mocks.usageSummary,
+      lookupModelPriceCandidates: mocks.lookupCandidates,
     },
   };
 });
@@ -83,6 +92,7 @@ vi.mock('@/services/api', async (importOriginal) => {
     usageServiceApi: {
       ...actual.usageServiceApi,
       getModelPriceUsageSummary: mocks.usageSummary,
+      lookupModelPriceCandidates: mocks.lookupCandidates,
     },
   };
 });
@@ -93,19 +103,24 @@ vi.mock('@/features/model-price-attention', async (importOriginal) => {
     useModelPriceAttention: () => mocks.attention,
   };
 });
-vi.mock('@/features/monitoring/hooks/useUsageData', () => ({
-  useUsageData: () => ({
-    loading: mocks.usage.loading,
-    modelPrices: mocks.prices,
-    modelPricesLoaded: mocks.usage.modelPricesLoaded,
-    modelPricesLoading: mocks.usage.modelPricesLoading,
-    modelPricesScopeKey: mocks.usage.modelPricesScopeKey,
-    reloadModelPrices: mocks.reload,
-    setModelPrices: mocks.save,
-    syncModelPrices: mocks.sync,
-    usageServiceAvailable: true,
-  }),
-}));
+vi.mock('@/entities/monitoring', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/entities/monitoring')>();
+  return {
+    ...actual,
+    useUsageData: () => ({
+      loading: mocks.usage.loading,
+      modelPrices: mocks.prices,
+      modelPricesLoaded: mocks.usage.modelPricesLoaded,
+      modelPricesLoading: mocks.usage.modelPricesLoading,
+      modelPricesScopeKey: mocks.usage.modelPricesScopeKey,
+      reloadModelPrices: mocks.reload,
+      setModelPrices: mocks.save,
+      updateModelPriceAssociation: mocks.updateAssociation,
+      syncModelPrices: mocks.sync,
+      usageServiceAvailable: true,
+    }),
+  };
+});
 
 // Synthetic published-price shape; this exercises the real edit/save consumer,
 // not historical database migration or upgrade qualification.
@@ -341,12 +356,19 @@ describe('ModelPricesPage base price and special rule edits', () => {
   });
 });
 
+const seedStaleSummarySnapshot = (managerServiceBase = 'http://manager.local') => {
+  const scopeKey = buildSwrScopeKey([JSON.stringify([undefined, '', managerServiceBase])]);
+  writeSwrSnapshot(scopeKey, ['model-price-usage-summary'], { summary: {} });
+  invalidateSwr('model-price-usage-summary', scopeKey);
+};
+
 describe('ModelPricesPage usage summary revalidation', () => {
-  it('keeps the existing model price table mounted while the usage summary loads', async () => {
+  it('keeps the existing model price table mounted while the usage summary revalidates', async () => {
     mocks.availability = {
       modelPricesAvailable: true,
       managerServiceBase: 'http://manager.local',
     };
+    seedStaleSummarySnapshot();
     mocks.usageSummary.mockReturnValue(new Promise(() => {}));
     await act(async () => {
       renderer = create(<ModelPricesPage />);
@@ -354,10 +376,223 @@ describe('ModelPricesPage usage summary revalidation', () => {
 
     expect(renderer.root.findAllByType('table')).toHaveLength(1);
     expect(
+      renderer.root.findAllByProps({ 'data-testid': 'model-prices-loading-skeleton' })
+    ).toHaveLength(0);
+    expect(
       renderer.root
         .findAllByType('div')
         .some((node) => node.children.includes('common.loading'))
     ).toBe(false);
+  });
+
+  it('gates cold table render on initial usage summary until resolve, reject, or fallback timeout, and renders immediately on warm revisit', async () => {
+    mocks.availability = {
+      modelPricesAvailable: true,
+      managerServiceBase: 'http://manager.local',
+    };
+    mocks.prices = {
+      'model-alpha': { prompt: 1, completion: 2, cache: 0, source: 'manual' },
+      'model-beta': { prompt: 1, completion: 2, cache: 0, source: 'manual' },
+    };
+
+    const pending = deferred<{
+      sampled_events: number;
+      total_events: number;
+      truncated: boolean;
+      models: Array<{
+        model: string;
+        calls: number;
+        requested_calls: number;
+        resolved_calls: number;
+      }>;
+    }>();
+    mocks.usageSummary.mockReturnValueOnce(pending.promise);
+
+    await act(async () => {
+      renderer = create(<ModelPricesPage />);
+    });
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'model-prices-loading-skeleton' })
+    ).toHaveLength(1);
+    expect(renderer.root.findAllByType('table')).toHaveLength(0);
+
+    await act(async () => {
+      pending.resolve({
+        sampled_events: 42,
+        total_events: 42,
+        truncated: false,
+        models: [{ model: 'model-beta', calls: 42, requested_calls: 42, resolved_calls: 42 }],
+      });
+      await Promise.resolve();
+    });
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'model-prices-loading-skeleton' })
+    ).toHaveLength(0);
+    expect(renderer.root.findAllByType('table')).toHaveLength(1);
+    const rows = renderer.root.findByType('tbody').findAllByType('tr');
+    expect(rows[0].findAllByType('strong').map((node) => node.children.join(''))).toContain(
+      'model-beta'
+    );
+
+    // Warm revisit with cached SWR snapshot renders table synchronously without skeleton.
+    await act(async () => {
+      renderer.unmount();
+    });
+    mocks.usageSummary.mockReturnValue(new Promise(() => {}));
+    await act(async () => {
+      renderer = create(<ModelPricesPage />);
+    });
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'model-prices-loading-skeleton' })
+    ).toHaveLength(0);
+    expect(renderer.root.findAllByType('table')).toHaveLength(1);
+  });
+
+  it('releases the cold usage summary gate on rejection or 1200ms fallback timeout and never stalls when prices failed', async () => {
+    mocks.availability = {
+      modelPricesAvailable: true,
+      managerServiceBase: 'http://manager.local',
+    };
+
+    // Rejection releases immediately.
+    mocks.usageSummary.mockRejectedValueOnce(new Error('usage summary offline'));
+    await act(async () => {
+      renderer = create(<ModelPricesPage />);
+      await Promise.resolve();
+    });
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'model-prices-loading-skeleton' })
+    ).toHaveLength(0);
+    expect(renderer.root.findAllByType('table')).toHaveLength(1);
+    await act(async () => {
+      renderer.unmount();
+    });
+
+    // Unreachable summary service hits 1200ms fallback timeout and renders the table.
+    vi.useFakeTimers();
+    try {
+      mocks.usageSummary.mockReturnValueOnce(new Promise(() => {}));
+      await act(async () => {
+        renderer = create(<ModelPricesPage />);
+      });
+      expect(
+        renderer.root.findAllByProps({ 'data-testid': 'model-prices-loading-skeleton' })
+      ).toHaveLength(1);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1200);
+      });
+      expect(
+        renderer.root.findAllByProps({ 'data-testid': 'model-prices-loading-skeleton' })
+      ).toHaveLength(0);
+      expect(renderer.root.findAllByType('table')).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+    await act(async () => {
+      renderer.unmount();
+    });
+
+    // Failed price baseline renders error state immediately even while usage summary is pending.
+    mocks.usage = {
+      loading: false,
+      modelPricesLoaded: false,
+      modelPricesLoading: false,
+      modelPricesScopeKey: 'scope-b',
+    };
+    mocks.usageSummary.mockReturnValueOnce(new Promise(() => {}));
+    await act(async () => {
+      renderer = create(<ModelPricesPage />);
+    });
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'model-prices-loading-skeleton' })
+    ).toHaveLength(0);
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'model-prices-load-failed' })
+    ).toHaveLength(1);
+  });
+
+  it('revalidates model prices and usage summary silently when reactivated', async () => {
+    mocks.availability = {
+      modelPricesAvailable: true,
+      managerServiceBase: 'http://manager.local',
+    };
+    mocks.prices = {
+      'model-alpha': { prompt: 1, completion: 2, cache: 0, source: 'manual' },
+    };
+    mocks.usage = {
+      loading: false,
+      modelPricesLoaded: true,
+      modelPricesLoading: false,
+      modelPricesScopeKey: 'scope-a',
+    };
+    mocks.usageSummary.mockResolvedValue({
+      sampled_events: 1,
+      total_events: 1,
+      truncated: false,
+      models: [{ model: 'model-alpha', calls: 1, requested_calls: 1, resolved_calls: 1 }],
+    });
+
+    await act(async () => {
+      renderer = create(
+        <RouteActivityContext.Provider value={true}>
+          <ModelPricesPage />
+        </RouteActivityContext.Provider>
+      );
+      await Promise.resolve();
+    });
+    expect(renderer.root.findAllByType('table')).toHaveLength(1);
+
+    mocks.reload.mockClear();
+    mocks.usageSummary.mockClear();
+    const pendingSummary = deferred<{
+      sampled_events: number;
+      total_events: number;
+      truncated: boolean;
+      models: Array<{
+        model: string;
+        calls: number;
+        requested_calls: number;
+        resolved_calls: number;
+      }>;
+    }>();
+    mocks.usageSummary.mockReturnValueOnce(pendingSummary.promise);
+
+    await act(async () => {
+      renderer.update(
+        <RouteActivityContext.Provider value={false}>
+          <ModelPricesPage />
+        </RouteActivityContext.Provider>
+      );
+    });
+    expect(mocks.reload).not.toHaveBeenCalled();
+    expect(mocks.usageSummary).not.toHaveBeenCalled();
+
+    await act(async () => {
+      renderer.update(
+        <RouteActivityContext.Provider value={true}>
+          <ModelPricesPage />
+        </RouteActivityContext.Provider>
+      );
+      await Promise.resolve();
+    });
+
+    expect(mocks.reload).toHaveBeenCalledWith({ silent: true });
+    expect(mocks.usageSummary).toHaveBeenCalledTimes(1);
+    expect(renderer.root.findAllByType('table')).toHaveLength(1);
+    expect(
+      renderer.root.findAllByProps({ 'data-testid': 'model-prices-loading-skeleton' })
+    ).toHaveLength(0);
+
+    await act(async () => {
+      pendingSummary.resolve({
+        sampled_events: 2,
+        total_events: 2,
+        truncated: false,
+        models: [{ model: 'model-alpha', calls: 2, requested_calls: 2, resolved_calls: 2 }],
+      });
+      await Promise.resolve();
+    });
+    expect(renderer.root.findAllByType('table')).toHaveLength(1);
   });
 });
 
@@ -414,6 +649,7 @@ describe('ModelPricesPage snapshot gating', () => {
       modelPricesAvailable: true,
       managerServiceBase: 'http://manager.local',
     };
+    seedStaleSummarySnapshot();
     mocks.prices = {};
     mocks.usageSummary.mockReturnValue(new Promise(() => {}));
     await act(async () => {
@@ -429,9 +665,14 @@ describe('ModelPricesPage snapshot gating', () => {
       modelPricesAvailable: true,
       managerServiceBase: 'http://manager.local',
     };
-    mocks.usageSummary.mockReturnValue(new Promise(() => {}));
     await act(async () => {
       renderer = create(<ModelPricesPage />);
+      await Promise.resolve();
+    });
+
+    mocks.usageSummary.mockReturnValue(new Promise(() => {}));
+    await act(async () => {
+      void triggerHeaderRefresh();
     });
 
     const searchInput = renderer.root
@@ -1636,5 +1877,165 @@ describe('ModelPricesPage UI state persistence and deep-link protection', () => 
       allTabButton?.props.onClick({ preventDefault: vi.fn() });
     });
     expect(JSON.parse(store.get('modelPricesPage.uiState') ?? '{}').filter).toBe('all');
+  });
+
+  it('re-associates a priced model via row-scoped CAS, previews configured zero vs unconfigured, and handles conflicts', async () => {
+    mocks.availability = {
+      modelPricesAvailable: true,
+      managerServiceBase: 'http://manager.local:18317',
+    };
+    mocks.usageSummary.mockResolvedValue({
+      sampled_events: 1,
+      total_events: 1,
+      truncated: false,
+      models: [{ model: 'gpt-4', calls: 1, requested_calls: 1, resolved_calls: 1 }],
+    });
+    const initialRow: ModelPrice = {
+      prompt: 1,
+      completion: 2,
+      cache: 0,
+      source: 'models.dev',
+      sourceModelId: 'a/gpt-4',
+      associationMode: 'pinned',
+      updatedAtMs: 12345,
+    };
+    mocks.prices = { 'gpt-4': initialRow };
+    mocks.updateAssociation.mockReset();
+    mocks.updateAssociation.mockResolvedValue(undefined);
+    mocks.lookupCandidates
+      .mockResolvedValueOnce({ model: 'gpt-4', candidates: [] })
+      .mockResolvedValue({
+        model: 'gpt-4',
+        candidates: [
+          {
+            sourceModelId: 'b/gpt-4',
+            score: 0,
+            reason: '',
+            price: {
+              prompt: 0,
+              completion: 0,
+              cache: 0,
+              promptConfigured: true,
+              completionConfigured: false,
+              source: 'models.dev',
+              sourceModelId: 'b/gpt-4',
+            },
+          },
+        ],
+      });
+
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(<ModelPricesPage />);
+    });
+    const reassociateBtn = renderer.root.findByProps({ 'aria-label': 'model_prices.reassociate' });
+    await act(async () => {
+      reassociateBtn.props.onClick();
+    });
+    const modal = renderer.root.findByType('form');
+    const searchInput = modal.findByType(Input);
+    await act(async () => {
+      searchInput.props.onChange({ target: { value: 'b/gpt' } });
+    });
+    await act(async () => {
+      modal.props.onSubmit({ preventDefault: vi.fn() });
+    });
+    expect(mocks.lookupCandidates).toHaveBeenLastCalledWith(
+      'http://manager.local:18317',
+      'gpt-4',
+      'b/gpt',
+      '',
+      expect.any(AbortSignal)
+    );
+    const select = renderer.root.findByProps({ id: 'model-price-association-candidate' });
+    await act(async () => {
+      select.props.onChange({ target: { value: 'b/gpt-4' } });
+    });
+    const previewText = renderer.root
+      .findAllByType('p')
+      .map((node) => node.children.join(''))
+      .find((text) => text.includes('usage_stats.model_price_prompt'));
+    expect(previewText).toContain('$0.0000/1M');
+    expect(previewText).toContain('--');
+    expect(previewText).not.toContain('USD / 1M');
+
+    const findButton = (label: string) =>
+      renderer.root.findAllByType('button').find((button) => button.findAllByType('span').some((span) => span.children.includes(label)));
+    const saveBtn = findButton('common.save');
+    expect(saveBtn).toBeDefined();
+    await act(async () => {
+      saveBtn!.props.onClick();
+    });
+    expect(mocks.save).not.toHaveBeenCalled();
+    expect(mocks.updateAssociation).toHaveBeenCalledWith(
+      'gpt-4',
+      expect.objectContaining({
+        source: 'models.dev',
+        sourceModelId: 'b/gpt-4',
+        prompt: 0,
+        associationMode: 'pinned',
+      }),
+      initialRow
+    );
+
+    await act(async () => {
+      reassociateBtn.props.onClick();
+    });
+    const autoBtn = findButton('model_prices.association_auto');
+    expect(autoBtn).toBeDefined();
+    await act(async () => {
+      autoBtn!.props.onClick();
+    });
+    expect(mocks.updateAssociation).toHaveBeenLastCalledWith(
+      'gpt-4',
+      expect.objectContaining({ associationMode: 'auto' }),
+      initialRow
+    );
+
+    // Server conflict closes the stale modal, reloads fresh prices, and notifies.
+    mocks.reload.mockClear();
+    mocks.notify.mockClear();
+    mocks.updateAssociation.mockRejectedValueOnce(
+      Object.assign(new Error('conflict'), {
+        name: 'UsageServiceApiError',
+        status: 409,
+        code: 'model_price_association_conflict',
+      }) as UsageServiceApiError
+    );
+    await act(async () => {
+      reassociateBtn.props.onClick();
+    });
+    const autoBtn2 = findButton('model_prices.association_auto');
+    await act(async () => {
+      autoBtn2!.props.onClick();
+      await Promise.resolve();
+    });
+    expect(mocks.reload).toHaveBeenCalledWith({ silent: true });
+    expect(mocks.notify).toHaveBeenCalledWith('model_prices.association_conflict', 'error');
+
+    // Stale catalog candidate keeps modal open, triggers a fresh lookup, and notifies.
+    mocks.notify.mockClear();
+    const lookupsBeforeStale = mocks.lookupCandidates.mock.calls.length;
+    mocks.updateAssociation.mockRejectedValueOnce(
+      Object.assign(new Error('candidate stale'), {
+        name: 'UsageServiceApiError',
+        status: 409,
+        code: 'model_price_candidate_stale',
+      }) as UsageServiceApiError
+    );
+    await act(async () => {
+      reassociateBtn.props.onClick();
+    });
+    const staleSelect = renderer.root.findByProps({ id: 'model-price-association-candidate' });
+    await act(async () => {
+      staleSelect.props.onChange({ target: { value: 'b/gpt-4' } });
+    });
+    const saveBtnStale = findButton('common.save');
+    await act(async () => {
+      saveBtnStale!.props.onClick();
+      await Promise.resolve();
+    });
+    expect(mocks.notify).toHaveBeenCalledWith('model_prices.association_candidate_stale', 'error');
+    expect(mocks.lookupCandidates.mock.calls.length).toBeGreaterThan(lookupsBeforeStale + 1);
   });
 });

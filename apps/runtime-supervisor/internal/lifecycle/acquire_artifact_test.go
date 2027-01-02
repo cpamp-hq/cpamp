@@ -2119,3 +2119,199 @@ func TestAcquireArtifactPlatformSupportAndFailClosed(t *testing.T) {
 		}
 	})
 }
+
+func TestArtifactStatusNonLinuxBundledAndFailClosed(t *testing.T) {
+	setup := func(t *testing.T, goos, goarch string, writeBundled, mismatchHash bool, manifestVersion string) *Executor {
+		t.Helper()
+		root := t.TempDir()
+		bundledPath := filepath.Join(root, "cli-proxy-api")
+		manifestPath := filepath.Join(root, "cpa-artifact.json")
+		binary := []byte("#!/bin/sh\necho bundled-non-linux\n")
+		sum := sha256.Sum256(binary)
+		pinnedID := artifact.ID("sha256:" + hex.EncodeToString(sum[:]))
+		manifestJSON := fmt.Sprintf(
+			"{\"schemaVersion\":1,\"engine\":\"cpa\",\"version\":%q,\"artifactId\":%q}\n",
+			manifestVersion, pinnedID,
+		)
+		if err := os.WriteFile(manifestPath, []byte(manifestJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if writeBundled {
+			diskBytes := binary
+			if mismatchHash {
+				diskBytes = []byte("#!/bin/sh\necho tampered-non-linux\n")
+			}
+			if err := os.WriteFile(bundledPath, diskBytes, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		store, err := journal.Open(t.Context(), filepath.Join(root, "operations.sqlite"), journal.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		executor, err := NewExecutor(
+			journal.Authority{RuntimeIdentity: "runtime-01", RuntimeGeneration: 41},
+			store,
+			&recordingAcquireProcess{},
+			bundledPath,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = executor.Close() })
+		if writeBundled {
+			observer := artifact.NewObserver(bundledPath, manifestPath)
+			initialRefreshErr := observer.RefreshFrom(bundledPath, manifestPath)
+			if obs := observer.Observation(); obs != nil && obs.ArtifactID.IsValid() {
+				bound := selection.Bundled(bundledPath, manifestPath)
+				bound.ArtifactID = obs.ArtifactID
+				bindErr := executor.BindBundledArtifact(bound, observer)
+				if initialRefreshErr == nil && bindErr != nil {
+					t.Fatalf("BindBundledArtifact() error = %v", bindErr)
+				}
+				if initialRefreshErr != nil && bindErr == nil {
+					t.Fatalf("BindBundledArtifact() unexpectedly succeeded with refresh error %v", initialRefreshErr)
+				}
+			}
+		}
+		if err := executor.EnableArtifactAcquisition(
+			manifestPath,
+			WithBundledArtifactExecutable(bundledPath),
+			WithAcquisitionPlatform(goos, goarch),
+			WithOfficialAcquisitionSource(&stubAcquireSource{}),
+		); err != nil {
+			t.Fatalf("EnableArtifactAcquisition() error = %v", err)
+		}
+		return executor
+	}
+
+	t.Run("verified_bundled_status_200_and_mutations_unsupported", func(t *testing.T) {
+		for _, tc := range []struct{ goos, goarch string }{
+			{"darwin", "amd64"},
+			{"darwin", "arm64"},
+			{"windows", "amd64"},
+		} {
+			t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
+				exec := setup(t, tc.goos, tc.goarch, true, false, "8.0.55")
+				if exec.isActivateUpdateConfigured() || exec.selections != nil {
+					t.Fatal("non-Linux bundled executor unexpectedly enabled update state")
+				}
+				status, err := exec.ArtifactStatus()
+				if err != nil {
+					t.Fatalf("ArtifactStatus() error = %v", err)
+				}
+				if status.Required || !status.BundledAvailable || status.Active == nil ||
+					status.Active.Origin != ArtifactOriginBundled || status.Active.ArtifactID != status.Pinned.ArtifactID ||
+					status.Pinned.Version != "8.0.55" || status.Operation != nil {
+					t.Fatalf("ArtifactStatus() = %+v", status)
+				}
+				if _, err := exec.ProbeArtifactSource(t.Context()); ArtifactErrorCode(err) != ArtifactCodeUnsupportedPlatform {
+					t.Fatalf("ProbeArtifactSource() = %v, want unsupported_platform", err)
+				}
+				if _, _, err := exec.AcquireArtifact(t.Context(), ArtifactAcquireRequest{Source: ArtifactSourceGitHub}); ArtifactErrorCode(err) != ArtifactCodeUnsupportedPlatform {
+					t.Fatalf("AcquireArtifact(github) = %v, want unsupported_platform", err)
+				}
+				if _, err := exec.UploadArtifact(t.Context(), bytes.NewReader([]byte("x")), 1); ArtifactErrorCode(err) != ArtifactCodeUnsupportedPlatform {
+					t.Fatalf("UploadArtifact() = %v, want unsupported_platform", err)
+				}
+				if _, err := exec.AdoptBaseline(t.Context(), status.Pinned.ArtifactID); ArtifactErrorCode(err) != ArtifactCodeUnsupportedPlatform {
+					t.Fatalf("AdoptBaseline() = %v, want unsupported_platform", err)
+				}
+			})
+		}
+	})
+
+	t.Run("missing_or_mismatched_bundled_fails_closed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			writeBundled bool
+			mismatchHash bool
+			version      string
+		}{
+			{name: "missing_binary", writeBundled: false, version: "8.0.55"},
+			{name: "hash_mismatch", writeBundled: true, mismatchHash: true, version: "8.0.55"},
+			{name: "invalid_manifest_version", writeBundled: true, mismatchHash: false, version: "v8.0.55"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				exec := setup(t, "darwin", "amd64", tc.writeBundled, tc.mismatchHash, tc.version)
+				if _, err := exec.ArtifactStatus(); ArtifactErrorCode(err) != ArtifactCodeUnsupportedPlatform || !errors.Is(err, runtimeupdate.ErrUnsupportedPlatform) {
+					t.Fatalf("ArtifactStatus() = %v, want unsupported_platform", err)
+				}
+			})
+		}
+	})
+
+	t.Run("post_startup_tamper_fails_closed", func(t *testing.T) {
+		root := t.TempDir()
+		bundledPath := filepath.Join(root, "cli-proxy-api")
+		manifestPath := filepath.Join(root, "cpa-artifact.json")
+		binary := []byte("#!/bin/sh\necho bundled-non-linux\n")
+		sum := sha256.Sum256(binary)
+		pinnedID := artifact.ID("sha256:" + hex.EncodeToString(sum[:]))
+		manifestJSON := fmt.Sprintf(
+			"{\"schemaVersion\":1,\"engine\":\"cpa\",\"version\":%q,\"artifactId\":%q}\n",
+			"8.0.55", pinnedID,
+		)
+		if err := os.WriteFile(manifestPath, []byte(manifestJSON), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(bundledPath, binary, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		store, err := journal.Open(t.Context(), filepath.Join(root, "operations.sqlite"), journal.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		executor, err := NewExecutor(journal.Authority{RuntimeIdentity: "runtime-01", RuntimeGeneration: 41}, store, &recordingAcquireProcess{}, bundledPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = executor.Close() })
+		observer := artifact.NewObserver(bundledPath, manifestPath)
+		if err := observer.RefreshFrom(bundledPath, manifestPath); err != nil {
+			t.Fatalf("RefreshFrom() error = %v", err)
+		}
+		bound := selection.Bundled(bundledPath, manifestPath)
+		bound.ArtifactID = pinnedID
+		if err := executor.BindBundledArtifact(bound, observer); err != nil {
+			t.Fatalf("BindBundledArtifact() error = %v", err)
+		}
+		if err := executor.EnableArtifactAcquisition(manifestPath, WithBundledArtifactExecutable(bundledPath), WithAcquisitionPlatform("darwin", "arm64")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := executor.ArtifactStatus(); err != nil {
+			t.Fatalf("initial ArtifactStatus() error = %v", err)
+		}
+		if err := os.WriteFile(bundledPath, []byte("#!/bin/sh\necho tampered-after-start\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := executor.ArtifactStatus(); ArtifactErrorCode(err) != ArtifactCodeUnsupportedPlatform {
+			t.Fatalf("post-tamper ArtifactStatus() = %v, want unsupported_platform", err)
+		}
+		if obs := observer.Observation(); obs == nil || obs.ArtifactID == pinnedID || obs.Version != "" {
+			t.Fatalf("expected observer to reflect tampered binary with empty version, got %+v", obs)
+		}
+		if runtime.GOOS != "windows" {
+			// Restore valid binary, then swap manifest to a symlink; ArtifactStatus must fail closed.
+			if err := os.WriteFile(bundledPath, binary, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := executor.ArtifactStatus(); err != nil {
+				t.Fatalf("restored ArtifactStatus() error = %v", err)
+			}
+			realManifest := filepath.Join(root, "real-manifest.json")
+			if err := os.WriteFile(realManifest, []byte(manifestJSON), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(manifestPath); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(realManifest, manifestPath); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := executor.ArtifactStatus(); ArtifactErrorCode(err) != ArtifactCodeUnsupportedPlatform {
+				t.Fatalf("symlinked manifest ArtifactStatus() = %v, want unsupported_platform", err)
+			}
+		}
+	})
+}

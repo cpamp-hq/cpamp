@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -467,6 +468,11 @@ func observeMemberScopesTx(ctx context.Context, tx *sql.Tx, memberScopes []Membe
 		}
 	}
 
+	gapCache := legacyGapCacheFromContext(ctx)
+	if gapCache == nil {
+		gapCache = &legacyGapVerifyCache{}
+	}
+
 	// 1. Unbounded member scopes (fast chunked path).
 	for offset := 0; offset < len(norm.unboundedKeys); offset += keyChunkSize {
 		end := min(offset+keyChunkSize, len(norm.unboundedKeys))
@@ -492,6 +498,15 @@ func observeMemberScopesTx(ctx context.Context, tx *sql.Tx, memberScopes []Membe
 		}
 		if missingSource {
 			sourceIncomplete = true
+		}
+		if !sourceIncomplete {
+			if err := verifyArchiveAndLegacyGapForKeysTx(ctx, tx, gapCache, chunk, highWater, true, start, true, cappedEnd); err != nil {
+				if errors.Is(err, ErrSourceIncomplete) {
+					sourceIncomplete = true
+				} else {
+					return ports.Observation{}, err
+				}
+			}
 		}
 
 		queryArgs := make([]any, 0, len(chunk)+3)
@@ -539,6 +554,15 @@ func observeMemberScopesTx(ctx context.Context, tx *sql.Tx, memberScopes []Membe
 		}
 		if missingSource {
 			sourceIncomplete = true
+		}
+		if !sourceIncomplete {
+			if err := verifyArchiveAndLegacyGapForKeysTx(ctx, tx, gapCache, []identity.APIKeyID{b.apiKeyID}, highWater, true, b.bounds.startMS, true, b.bounds.endMS); err != nil {
+				if errors.Is(err, ErrSourceIncomplete) {
+					sourceIncomplete = true
+				} else {
+					return ports.Observation{}, err
+				}
+			}
 		}
 
 		rows, err := tx.QueryContext(ctx, `select u.id, u.total_tokens, u.failed, coalesce(u.requested_model, '')
@@ -1004,6 +1028,11 @@ func earliestUsageTimestampForScopesTx(ctx context.Context, tx *sql.Tx, memberSc
 		}
 	}
 
+	gapCache := legacyGapCacheFromContext(ctx)
+	if gapCache == nil {
+		gapCache = &legacyGapVerifyCache{}
+	}
+
 	// 1. Unbounded keys (chunked).
 	for offset := 0; offset < len(norm.unboundedKeys); offset += keyChunkSize {
 		end := min(offset+keyChunkSize, len(norm.unboundedKeys))
@@ -1032,6 +1061,13 @@ func earliestUsageTimestampForScopesTx(ctx context.Context, tx *sql.Tx, memberSc
 		}
 		if orphanCount > 0 {
 			recordOrphan(orphanMinTS)
+		}
+		if err := verifyArchiveAndLegacyGapForKeysTx(ctx, tx, gapCache, chunk, highWater, hasBounds, start, hasBounds, cappedEnd); err != nil {
+			if errors.Is(err, ErrSourceIncomplete) {
+				recordOrphan(0)
+			} else {
+				return EarliestUsageResult{}, err
+			}
 		}
 
 		args := make([]any, 0, len(chunk)+3)
@@ -1121,6 +1157,13 @@ func earliestUsageTimestampForScopesTx(ctx context.Context, tx *sql.Tx, memberSc
 		}
 		if orphanCount > 0 {
 			recordOrphan(orphanMinTS)
+		}
+		if err := verifyArchiveAndLegacyGapForKeysTx(ctx, tx, gapCache, []identity.APIKeyID{b.apiKeyID}, highWater, b.bounds.hasStart, b.bounds.startMS, b.bounds.hasEnd, b.bounds.endMS); err != nil {
+			if errors.Is(err, ErrSourceIncomplete) {
+				recordOrphan(0)
+			} else {
+				return EarliestUsageResult{}, err
+			}
 		}
 
 		filters := " and u.id <= ?"

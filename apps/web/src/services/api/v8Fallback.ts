@@ -198,6 +198,16 @@ const parseCpaMajorVersion = (error: unknown): number | undefined => {
   return Number.isFinite(major) ? major : undefined;
 };
 
+// Only an explicit CPA version identifies a server that removed built-in v0 routes.
+// A proxy's own version or an absent header is not sufficient.
+export const hasRetiredV0Management = (error: unknown): boolean => {
+  const version = readHeaderFromContainer(readErrorHeaders(error), ['x-cpa-version']);
+  const match = version?.match(/^v?(\d+)\.(\d+)(?:\.|$)/i);
+  if (!match) return false;
+  const major = Number(match[1]);
+  return major > 8 || (major === 8 && Number(match[2]) >= 2);
+};
+
 export const hasExplicitLegacyCpaVersionHeader = (error: unknown): boolean => {
   const major = parseCpaMajorVersion(error);
   return major !== undefined && major < 8;
@@ -293,6 +303,7 @@ export const isSafeV8FallbackError = (
   options?: V8FallbackClassificationOptions
 ): boolean => {
   const status = readHttpStatus(error);
+  if (hasRetiredV0Management(error)) return false;
   if (status === 405) return true;
   if (status !== 404) return false;
   if (options?.isConfigLeaf && isOmittedV8ConfigLeafError(error)) {
@@ -348,19 +359,28 @@ export async function runV8WithFallback<T>(options: {
   isConfigLeaf?: boolean;
   onOmittedConfigLeaf?: (error: unknown) => T | Promise<T>;
 }): Promise<T> {
+  const startEpoch = apiClient.getConnectionEpoch?.();
+  const assertCurrentConnection = () => {
+    if (startEpoch !== undefined && apiClient.getConnectionEpoch() !== startEpoch) {
+      throw new Error('Connection changed during v8 fallback operation');
+    }
+  };
+
+  // Check before starting a new step, not after a write has been confirmed.
   try {
     return await options.v8();
   } catch (error) {
     await normalizeV8FallbackErrorPayload(error);
-    if (options.isConfigLeaf && isOmittedV8ConfigLeafError(error)) {
-      if (options.onOmittedConfigLeaf) {
-        return options.onOmittedConfigLeaf(error);
-      }
-      throw error;
+    if (options.isConfigLeaf && options.onOmittedConfigLeaf && isOmittedV8ConfigLeafError(error)) {
+      assertCurrentConnection();
+      return options.onOmittedConfigLeaf(error);
     }
     if (isSafeV8FallbackError(error, { isConfigLeaf: options.isConfigLeaf })) {
+      // Invoke v0 synchronously after the check so the client captures this same epoch.
+      assertCurrentConnection();
       return options.v0();
     }
+    // Preserve terminal HTTP errors, including 401 after the client's own logout event.
     throw error;
   }
 }

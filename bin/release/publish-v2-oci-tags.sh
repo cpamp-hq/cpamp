@@ -2,15 +2,20 @@
 set -euo pipefail
 
 # Manage immutable exact-version tags, rerun reuse, digest-preserving recovery,
-# absent-tag probing, and post-publication floating beta/beta-full aliases for
-# v2 Beta Embedded OCI images across ghcr.io/cpamp-hq/cpamp,
-# docker.io/seakee/cpamp, and transitional docker.io/seakee/cpa-manager-plus
-# (never touching 1.x :latest/:1/:1.x).
+# absent-tag probing, and post-publication floating aliases (beta/beta-full for
+# v2 Beta; latest/slim/2/2.x/full on cpamp repos only for v2 Stable) for v2
+# Embedded OCI images across ghcr.io/cpamp-hq/cpamp, docker.io/seakee/cpamp,
+# and transitional docker.io/seakee/cpa-manager-plus (never touching 1.x
+# cpa-manager-plus :latest/:1/:1.x).
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --reconcile-beta-aliases)
       REGISTRY_OPERATION=aliases
+      shift
+      ;;
+    --reconcile-stable-aliases)
+      REGISTRY_OPERATION=stable-aliases
       shift
       ;;
     *)
@@ -29,10 +34,15 @@ done
 : "${REGISTRY_OPERATION:?REGISTRY_OPERATION is required}"
 : "${GHCR_TOKEN:?GHCR_TOKEN is required}"
 
-if ! [[ "${VERSION_TAG}" =~ ^2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(beta|rc)\.(0|[1-9][0-9]*)$ ]] ||
+if ! [[ "${VERSION_TAG}" =~ ^2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(beta|rc)\.(0|[1-9][0-9]*))?$ ]] ||
    [ "v${VERSION_TAG}" != "${RELEASE_TAG}" ]; then
-  echo "STOP: invalid v2 Beta/RC version: ${VERSION_TAG}" >&2
+  echo "STOP: invalid v2 version: ${VERSION_TAG}" >&2
   exit 1
+fi
+
+is_stable_version=false
+if [[ "${VERSION_TAG}" =~ ^2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+  is_stable_version=true
 fi
 
 api_get() {
@@ -63,6 +73,26 @@ if [ "${REGISTRY_OPERATION}" = aliases ]; then
   fi
 fi
 
+if [ "${REGISTRY_OPERATION}" = stable-aliases ]; then
+  # Fail closed before any API read: Stable-only alias reconciliation refuses
+  # Beta/RC/non-canonical version targets regardless of what the live index says.
+  if [ "${is_stable_version}" != true ]; then
+    echo "STOP: Stable-only OCI alias reconciliation refuses non-Stable version: ${VERSION_TAG}" >&2
+    exit 1
+  fi
+  # Read the same protected ref the publisher and v2 updater use.
+  active_stable="$(api_get application/vnd.github.raw+json 'contents/update-index-v2.json?ref=update-channel' |
+    jq -er '.channels.stable.version | strings')"
+  if ! [[ "${active_stable}" =~ ^v2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+    echo "STOP: update-index-v2.json channels.stable.version (${active_stable}) is not a canonical v2 Stable tag; Stable-only OCI alias reconciliation refuses non-Stable targets." >&2
+    exit 1
+  fi
+  if [ "${active_stable}" != "${RELEASE_TAG}" ]; then
+    echo "Active stable is ${active_stable}, not ${RELEASE_TAG}; leaving v2 stable aliases unchanged."
+    exit 0
+  fi
+fi
+
 candidate_dir="${RUNNER_TEMP}/v2-embedded-candidate"
 pairing_file="${candidate_dir}/embedded-release-pairing.json"
 case "${REGISTRY_OPERATION}" in
@@ -73,12 +103,16 @@ case "${REGISTRY_OPERATION}" in
     fi
     ;;
   probe-absent) ;;
-  reuse|aliases)
+  reuse|aliases|stable-aliases)
     mkdir -p "${candidate_dir}"
     release_json="${RUNNER_TEMP}/v2-published-release.json"
     api_get application/vnd.github+json "releases/tags/${RELEASE_TAG}" > "${release_json}"
-    jq -e --arg tag "${RELEASE_TAG}" '
-      .tag_name == $tag and .draft == false and .prerelease == true and
+    expected_prerelease=true
+    if [ "${is_stable_version}" = true ]; then
+      expected_prerelease=false
+    fi
+    jq -e --arg tag "${RELEASE_TAG}" --argjson expected_prerelease "${expected_prerelease}" '
+      .tag_name == $tag and .draft == false and .prerelease == $expected_prerelease and
       (.published_at | type == "string" and length > 0)
     ' "${release_json}" > /dev/null
     download_asset() {
@@ -273,6 +307,25 @@ if [ "${REGISTRY_OPERATION}" = aliases ]; then
       fi
     done
   done
+elif [ "${REGISTRY_OPERATION}" = stable-aliases ]; then
+  # Stable aliases target only the canonical v2 repositories (never 1.x cpa-manager-plus).
+  # Verify exact published slim/full tags on both canonical registries before writing any alias.
+  stable_alias_repos=(ghcr.io/cpamp-hq/cpamp docker.io/seakee/cpamp)
+  for repo in "${stable_alias_repos[@]}"; do
+    for exact_spec in "slim:${VERSION_TAG}:${slim_digest}" "full:${VERSION_TAG}-full:${full_digest}"; do
+      role="${exact_spec%%:*}"
+      rest="${exact_spec#*:}"
+      exact_tag="${rest%%:*}"
+      expected_digest="${rest#*:}"
+      exact_ref="${repo}:${exact_tag}"
+      rc=0
+      actual="$(remote_digest "${exact_ref}")" || rc=$?
+      if [ "${rc}" -ne 0 ] || [ "${actual}" != "${expected_digest}" ]; then
+        echo "STOP: exact ${role} tag ${exact_ref} failed preflight before stable alias reconciliation (exit ${rc}, actual=${actual:-missing}, expected=${expected_digest})" >&2
+        exit 1
+      fi
+    done
+  done
 fi
 
 slim_tag="${VERSION_TAG}"
@@ -284,19 +337,40 @@ if [ "${REGISTRY_OPERATION}" = aliases ]; then
   full_tag=beta-full
   slim_source="docker://ghcr.io/cpamp-hq/cpamp@${slim_digest}"
   full_source="docker://ghcr.io/cpamp-hq/cpamp@${full_digest}"
+elif [ "${REGISTRY_OPERATION}" = stable-aliases ]; then
+  slim_source="docker://ghcr.io/cpamp-hq/cpamp@${slim_digest}"
+  full_source="docker://ghcr.io/cpamp-hq/cpamp@${full_digest}"
 elif [ "${REGISTRY_OPERATION}" = publish ]; then
   test -s "${slim_source#oci-archive:}"
   test -s "${full_source#oci-archive:}"
 fi
 
 targets=() digests=() sources=() roles=() target_repos=() writes=()
-for repo in "${repos[@]}"; do
-  targets+=("${repo}:${slim_tag}" "${repo}:${full_tag}")
-  digests+=("${slim_digest}" "${full_digest}")
-  sources+=("${slim_source}" "${full_source}")
-  roles+=(slim full)
-  target_repos+=("${repo}" "${repo}")
-done
+if [ "${REGISTRY_OPERATION}" = stable-aliases ]; then
+  major_minor="${VERSION_TAG%.*}"
+  for repo in "${stable_alias_repos[@]}"; do
+    for alias_tag in latest slim 2 "${major_minor}"; do
+      targets+=("${repo}:${alias_tag}")
+      digests+=("${slim_digest}")
+      sources+=("${slim_source}")
+      roles+=(slim)
+      target_repos+=("${repo}")
+    done
+    targets+=("${repo}:full")
+    digests+=("${full_digest}")
+    sources+=("${full_source}")
+    roles+=(full)
+    target_repos+=("${repo}")
+  done
+else
+  for repo in "${repos[@]}"; do
+    targets+=("${repo}:${slim_tag}" "${repo}:${full_tag}")
+    digests+=("${slim_digest}" "${full_digest}")
+    sources+=("${slim_source}" "${full_source}")
+    roles+=(slim full)
+    target_repos+=("${repo}" "${repo}")
+  done
+fi
 
 found_count=0
 slim_verified_source=""
@@ -316,7 +390,23 @@ fi
 # Preflight every immutable destination before issuing even one copy.
 for i in "${!targets[@]}"; do
   dest="${targets[i]}"
-  case "${dest##*:}" in
+  dest_repo="${dest%:*}"
+  dest_tag="${dest##*:}"
+  if [ "${REGISTRY_OPERATION}" = stable-aliases ]; then
+    if [ "${dest_repo}" = "docker.io/seakee/cpa-manager-plus" ]; then
+      echo "STOP: forbidden v2 Stable alias repository: ${dest}" >&2
+      exit 1
+    fi
+    case "${dest_tag}" in
+      1|1.*|preview|beta|beta-full)
+        echo "STOP: forbidden v2 Stable alias destination: ${dest}" >&2
+        exit 1
+        ;;
+    esac
+    writes+=("${i}")
+    continue
+  fi
+  case "${dest_tag}" in
     latest|1|1.*|preview)
       echo "STOP: forbidden v2 Beta destination: ${dest}" >&2
       exit 1
@@ -438,4 +528,4 @@ if [ "${REGISTRY_OPERATION}" = recover ] && [ -n "${OCI_RECOVERY_STATUS_FILE:-}"
     printf 'recovered_by_digest\n' > "${OCI_RECOVERY_STATUS_FILE}"
   fi
 fi
-echo "Verified all six v2 Beta targets (${REGISTRY_OPERATION}); ${legacy_latest_ref} stayed at ${post_latest_digest}."
+echo "Verified all ${#targets[@]} v2 targets (${REGISTRY_OPERATION}); ${legacy_latest_ref} stayed at ${post_latest_digest}."

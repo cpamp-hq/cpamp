@@ -156,6 +156,8 @@ export interface PluginCPAMPAdaptation {
   notes?: string;
 }
 
+export type PluginInstallSourceStatus = 'matched' | 'different' | 'unknown' | 'assumed';
+
 export interface PluginStoreEntry {
   storeId: string;
   sourceId: string;
@@ -172,6 +174,7 @@ export interface PluginStoreEntry {
   authConfigured: boolean;
   platforms: PluginStorePlatform[];
   logo: string;
+  logoToken?: string;
   homepage: string;
   license: string;
   tags: string[];
@@ -181,6 +184,8 @@ export interface PluginStoreEntry {
   cpampAdaptation?: PluginCPAMPAdaptation;
   installed: boolean;
   installedVersion: string;
+  installedSourceId?: string;
+  installSourceStatus?: PluginInstallSourceStatus | string;
   path: string;
   configured: boolean;
   registered: boolean;

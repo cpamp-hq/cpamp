@@ -6,9 +6,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"slices"
 	"sync"
+	"time"
 )
 
 type KeySnapshot struct {
@@ -36,24 +38,34 @@ func (t *Transport) KeySnapshot(ctx context.Context, management string) (KeySnap
 	if err != nil || code != 200 {
 		return result, ErrProofUnavailable
 	}
-	var root map[string]json.RawMessage
-	if json.Unmarshal(body, &root) != nil {
-		return result, ErrSourceConflict
-	}
 	posture := t.postureOf()
+	var root map[string]json.RawMessage
+	if json.Unmarshal(body, &root) != nil || root == nil {
+		if posture.managed {
+			return result, recordPostureMismatch("config-version", "configuration payload is not a JSON object")
+		}
+		return result, ErrSourceConflict
+	}
 	var access map[string]json.RawMessage
-	if json.Unmarshal(root["access"], &access) != nil || len(access) != 1 || json.Unmarshal(access["api-keys"], &result.Keys) != nil {
-		return result, ErrSourceConflict
+	var hasValidAccessSlice bool
+	if json.Unmarshal(root["access"], &access) == nil && access != nil {
+		if rawKeys, exists := access["api-keys"]; exists && json.Unmarshal(rawKeys, &result.Keys) == nil && result.Keys != nil {
+			hasValidAccessSlice = true
+		}
 	}
-	// The list belongs to the destination's own strategy: a Manager-owned New
-	// Managed destination starts with the install-generated key, so both canonical
-	// shapes are legitimate projections; an adopted destination carries the
-	// source's opaque list up to the adoption bound.
-	if !posture.validKeys(result.Keys) {
-		return result, ErrSourceConflict
+	// Replace only access.api-keys so benign extra access.* keys remain intact
+	// for managed/adopt postures while privateProofPosture still enforces
+	// len(access) == 1.
+	empty := body
+	if hasValidAccessSlice {
+		access["api-keys"] = json.RawMessage(`[]`)
+		blankedAccess, err := json.Marshal(access)
+		if err != nil {
+			return result, ErrSourceConflict
+		}
+		root["access"] = blankedAccess
+		empty, _ = json.Marshal(root)
 	}
-	root["access"] = json.RawMessage(`{"api-keys":[]}`)
-	empty, _ := json.Marshal(root)
 	if t.h1 != nil {
 		var e error
 		empty, e = t.postInstallProjection(ctx, empty)
@@ -61,12 +73,28 @@ func (t *Transport) KeySnapshot(ctx context.Context, management string) (KeySnap
 			return result, e
 		}
 	}
-	valid := posture.matches(empty)
 	if t.providerSeed != nil {
 		seed, e := t.providerSeed()
-		valid = e == nil && privateProviderConfig(empty, seed, "")
+		if e != nil || !privateProviderConfig(empty, seed, "") {
+			return result, ErrSourceConflict
+		}
+	} else if ok, field, reason := posture.diagnose(empty); !ok {
+		if posture.managed {
+			return result, recordPostureMismatch(field, reason)
+		}
+		return result, ErrSourceConflict
 	}
-	if !valid {
+	if !hasValidAccessSlice {
+		return result, ErrSourceConflict
+	}
+	// The list belongs to the destination's own strategy: a Manager-owned New
+	// Managed destination starts with the install-generated key, so both canonical
+	// shapes are legitimate projections; an adopted destination carries the
+	// source's opaque list up to the adoption bound.
+	if !posture.validKeys(result.Keys) {
+		if posture.managed {
+			return result, recordPostureMismatch("access.api-keys", "access.api-keys is empty or contains invalid client keys")
+		}
 		return result, ErrSourceConflict
 	}
 	code, body, err = t.request(ctx, http.MethodGet, "/v8/management/config/access/api-keys", management, nil)
@@ -239,4 +267,42 @@ func (t *Transport) sampleClientModels(ctx context.Context, accepted, rejected [
 		return false, firstErr
 	}
 	return !mismatch, nil
+}
+
+const postureMismatchWarnInterval = 60 * time.Second
+
+var postureMismatchLogState struct {
+	mu   sync.Mutex
+	last map[string]time.Time
+}
+
+func recordPostureMismatch(field, reason string) error {
+	warnPostureMismatch(field, reason)
+	return &PostureMismatchError{Field: field, Reason: reason}
+}
+
+func warnPostureMismatch(field, reason string) {
+	now := time.Now()
+	key := field + "\x00" + reason
+	postureMismatchLogState.mu.Lock()
+	if postureMismatchLogState.last == nil {
+		postureMismatchLogState.last = make(map[string]time.Time)
+	}
+	if prev, ok := postureMismatchLogState.last[key]; ok && now.Sub(prev) < postureMismatchWarnInterval {
+		postureMismatchLogState.mu.Unlock()
+		return
+	}
+	if len(postureMismatchLogState.last) >= 64 {
+		for k, ts := range postureMismatchLogState.last {
+			if now.Sub(ts) >= postureMismatchWarnInterval {
+				delete(postureMismatchLogState.last, k)
+			}
+		}
+		if len(postureMismatchLogState.last) >= 64 {
+			clear(postureMismatchLogState.last)
+		}
+	}
+	postureMismatchLogState.last[key] = now
+	postureMismatchLogState.mu.Unlock()
+	slog.Warn("cpa managed posture mismatch", "field", field, "reason", reason)
 }

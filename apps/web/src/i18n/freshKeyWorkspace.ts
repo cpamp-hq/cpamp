@@ -62,6 +62,9 @@ const en = {
   unavailable: 'Gateway access is pending configuration',
   unavailableHelp:
     'Saving a key does not open model traffic. Deployment authorization and observed gateway state still apply.',
+  postureMismatchTitle: 'Managed CPA core configuration mismatch',
+  postureMismatchHelp:
+    'The managed CPA configuration no longer matches required core invariants. Fix the reported field and retry.',
   manage: 'Revocation and replacement',
   diagnostics: 'Record identifiers',
   basic: 'Basic information',
@@ -539,6 +542,8 @@ const zh: typeof en = {
     '可立即复制下方完整密钥，之后也可在密钥列表或详情页按需复制。列表默认隐藏明文，请妥善保管。',
   unavailable: '网关接入等待配置',
   unavailableHelp: '保存密钥不会开放模型流量，仍以部署授权和网关实际观测结果为准。',
+  postureMismatchTitle: '托管 CPA 核心配置不一致',
+  postureMismatchHelp: '当前托管 CPA 配置未满足必需的核心不变量，请修复下方字段后重试。',
   manage: '撤销与替换',
   diagnostics: '记录标识',
   basic: '基本信息',
@@ -990,6 +995,8 @@ const tw: typeof en = {
     '可立即複製下方完整金鑰，之後也可在金鑰清單或詳情頁依需求複製。清單預設隱藏明文，請妥善保管。',
   unavailable: '閘道存取等待設定',
   unavailableHelp: '儲存金鑰不會開放模型流量，仍以部署授權和閘道實際觀測結果為準。',
+  postureMismatchTitle: '託管 CPA 核心設定不一致',
+  postureMismatchHelp: '目前託管 CPA 設定未符合必需的核心不變量，請修復下方欄位後重試。',
   manage: '撤銷與替換',
   diagnostics: '記錄識別碼',
   basic: '基本資訊',
@@ -1443,6 +1450,9 @@ const ru: typeof en = {
   unavailable: 'Доступ через шлюз ожидает настройки',
   unavailableHelp:
     'Сохранение ключа не открывает трафик моделей. Действуют ограничения развёртывания и наблюдаемое состояние шлюза.',
+  postureMismatchTitle: 'Несоответствие базовой конфигурации управляемого CPA',
+  postureMismatchHelp:
+    'Текущая конфигурация управляемого CPA не соответствует обязательным базовым инвариантам. Исправьте указанное поле и повторите проверку.',
   manage: 'Отзыв и замена',
   diagnostics: 'Идентификаторы записи',
   basic: 'Основная информация',

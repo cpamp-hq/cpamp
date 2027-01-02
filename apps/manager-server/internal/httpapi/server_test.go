@@ -22,6 +22,7 @@ import (
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/collector"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/config"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/controller/managerconfig"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/middleware"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/http/requestbody"
 	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
@@ -1345,13 +1346,13 @@ func TestManagerConfigAndCPAUpdateHandlerHardening(t *testing.T) {
 		}
 		assertPromptTCPCloseWithoutSecondResponse(t, putConn, putStarted, http.StatusUnauthorized, "invalid admin key")
 
-		// 2. Authenticated oversized PATCH (> 4096 bytes) over raw HTTP/1.1 TCP with unread tail held open.
+		// 2. Authenticated oversized PATCH (> MaxPatchBodyBytes) over raw HTTP/1.1 TCP with unread tail held open.
 		patchConn, err := net.Dial("tcp", addr)
 		if err != nil {
 			t.Fatalf("dial TCP for oversized PATCH: %v", err)
 		}
 		t.Cleanup(func() { _ = patchConn.Close() })
-		oversizedPatchHead := `{"collector":{"queue":"` + strings.Repeat("q", 5000) + fmt.Sprintf("\r\nGET /health HTTP/1.1\r\nHost: %s\r\n\r\n", addr)
+		oversizedPatchHead := `{"collector":{"queue":"` + strings.Repeat("q", int(managerconfig.MaxPatchBodyBytes)+64) + fmt.Sprintf("\r\nGET /health HTTP/1.1\r\nHost: %s\r\n\r\n", addr)
 		rawPatch := fmt.Sprintf(
 			"PATCH /usage-service/config HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
 			addr,
@@ -1363,7 +1364,7 @@ func TestManagerConfigAndCPAUpdateHandlerHardening(t *testing.T) {
 		if _, err := patchConn.Write([]byte(rawPatch)); err != nil {
 			t.Fatalf("write raw oversized PATCH: %v", err)
 		}
-		assertPromptTCPCloseWithoutSecondResponse(t, patchConn, patchStarted, http.StatusBadRequest, "exactly one of enabled, collector, or retention is required")
+		assertPromptTCPCloseWithoutSecondResponse(t, patchConn, patchStarted, http.StatusBadRequest, "exactly one of enabled, collector, retention, or codexInspection is required")
 	})
 }
 

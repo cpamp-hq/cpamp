@@ -151,4 +151,28 @@ describe('External blocker states', () => {
       )
     ).toHaveLength(0);
   });
+
+  it('applies the floating class only when requested without changing alert semantics', async () => {
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(<FreshExternalBlocker state={{ kind: 'authority_unavailable' }} />);
+    });
+    const inline = renderer.root.findByProps({
+      'data-testid': 'external-blocker-authority_unavailable',
+    });
+    expect(inline.props.role).toBe('alert');
+    expect(inline.props.className).not.toContain('key-notice-floating');
+
+    await act(async () => {
+      renderer.update(
+        <FreshExternalBlocker floating state={{ kind: 'authority_unavailable' }} />
+      );
+    });
+    const floatingNode = renderer.root.findByProps({
+      'data-testid': 'external-blocker-authority_unavailable',
+    });
+    expect(floatingNode.props.role).toBe('alert');
+    expect(floatingNode.props.className).toContain('key-notice-floating');
+    expect(floatingNode.props.className).toContain('fresh-external-blocker');
+  });
 });

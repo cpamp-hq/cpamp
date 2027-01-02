@@ -33,7 +33,7 @@ import { FreshKeyDetails, FreshKeyRenameModal } from './FreshKeyDetails';
 import { FreshKeyRevocation } from './FreshKeyRevocation';
 import { FreshKeyRegenerate } from './FreshKeyRegenerate';
 import { AccessInfoSummary, type AccessInfo } from './FreshAccessInfo';
-import { parseUsageSummary, type UsageSummary } from './freshKeyUsage';
+import { formatKeyPreviewDisplay, parseUsageSummary, type UsageSummary } from './freshKeyUsage';
 import {
   customSecretValidationTextKey,
   effectBlockerTextKey,
@@ -50,6 +50,7 @@ import {
   type KeyOperationResult,
 } from './freshKeyMetadata';
 import { blockerOf, type ExternalBlocker } from './externalState';
+import { invalidateApiKeyCaches } from '../services/cache/swrInvalidation';
 import { copyToClipboard } from '../utils/clipboard';
 import { FreshExternalBlocker } from './FreshExternalBlocker';
 import {
@@ -76,6 +77,19 @@ function extractErrorOperation(err: PublicApiError): KeyOperation | null {
   const res = err.operationResult as KeyOperationResult | undefined;
   if (!res || !validKeyOperationResult(res)) return null;
   return res.operation;
+}
+
+interface PostureMismatch {
+  field: string;
+  reason: string;
+}
+
+function validPostureMismatch(raw: unknown): PostureMismatch | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const v = raw as Record<string, unknown>;
+  if (typeof v.field !== 'string' || typeof v.reason !== 'string') return null;
+  if (!v.field.trim() || !v.reason.trim()) return null;
+  return { field: v.field, reason: v.reason };
 }
 
 // ExternalUnmanagedSummary is the read-only count of unmanaged keys the user's
@@ -345,6 +359,7 @@ export function FreshApiKeys({
   const keysRef = useRef<Key[] | null>(keys);
   keysRef.current = keys;
   const [gatewayPending, setGatewayPending] = useState(true);
+  const [postureMismatch, setPostureMismatch] = useState<PostureMismatch | null>(null);
   const [presenceUnverified, setPresenceUnverified] = useState(false);
   const [externalUnmanaged, setExternalUnmanaged] = useState<ExternalUnmanagedSummary | null>(null);
   const [adoptOpen, setAdoptOpen] = useState(false);
@@ -793,6 +808,7 @@ export function FreshApiKeys({
     setAdoptOpen(false);
     setAdoptError('');
     setExternalUnmanaged(null);
+    setPostureMismatch(null);
     reportPending();
   }
 
@@ -885,6 +901,7 @@ export function FreshApiKeys({
       adoptOpenRef.current = false;
       setAdoptOpen(false);
       updateBlocker(null);
+      invalidateApiKeyCaches();
       if (parsed.adoptedCount > 0) {
         setAdoptNotice(k('adoptSuccess').replace('{count}', String(parsed.adoptedCount)));
       } else if (parsed.alreadyManagedCount > 0) {
@@ -976,6 +993,7 @@ export function FreshApiKeys({
         revocationAvailable: boolean;
         presenceUnverified?: boolean;
         externalUnmanaged?: unknown;
+        postureMismatch?: unknown;
       }>('api-keys', auth);
       if (!alive.current || readEpoch.current !== epoch || ownerEpoch.current !== ownerAtStart)
         return;
@@ -996,6 +1014,9 @@ export function FreshApiKeys({
       }
       setKeys(result.keys);
       setGatewayPending(result.gatewayPending);
+      setPostureMismatch(
+        result.gatewayPending ? validPostureMismatch(result.postureMismatch) : null
+      );
       setRevocationAvailable(result.revocationAvailable);
       setPresenceUnverified(!!result.presenceUnverified);
       const nextUnmanaged =
@@ -1194,6 +1215,8 @@ export function FreshApiKeys({
       }
       setKeys(null);
       setUsage(null);
+      setGatewayPending(true);
+      setPostureMismatch(null);
       setPresenceUnverified(false);
       setExternalUnmanaged(null);
       // Retire any in-flight adopt and clear its refs BEFORE reportPending so
@@ -1248,6 +1271,7 @@ export function FreshApiKeys({
     setAdoptError('');
     setAdoptNotice('');
     setExternalUnmanaged(null);
+    setPostureMismatch(null);
     if (adoptOwnsMutationRef.current) {
       // The retired adopt no longer owns the mutation lock; release it so the
       // new rebind target is not left locked.
@@ -1722,6 +1746,7 @@ export function FreshApiKeys({
       gatewayPending && !revocationAvailable && settled.runtimeState === 'not_applied';
     const isReady = settled.runtimeState === 'effective_observed' || isPreStrategy;
     mutationRev.current += 1;
+    invalidateApiKeyCaches();
     setKeys((previous) => [...(previous || []).filter((key) => key.id !== settled.id), settled]);
     setCreatedKeyId(settled.id);
     setPending('');
@@ -2800,6 +2825,9 @@ export function FreshApiKeys({
     createSecretMode === 'custom' &&
     createCustomSecret.length > 0 &&
     !createSecretValidation.valid;
+  const showFloatingError = Boolean(error && !createOpen && !pending && !recoveryKey);
+  const showFloatingAdoptError = Boolean(adoptError && !adoptOpen);
+  const showFloatingPresenceUnverified = Boolean(presenceUnverified && !operationPending);
   return (
     <section className="key-workspace" aria-labelledby="client-key-title" aria-busy={busy}>
       {inRouter && (
@@ -2832,7 +2860,7 @@ export function FreshApiKeys({
                 label: (
                   <span className="key-tab-label">
                     <span>{k('workspaceTabKeys')}</span>
-                    <span className="key-tab-badge">{keys === null ? '—' : savedCount}</span>
+                    <span className="key-tab-badge">{keys === null ? '--' : savedCount}</span>
                   </span>
                 ),
               },
@@ -2918,7 +2946,7 @@ export function FreshApiKeys({
                   items={(['saved', 'all', 'replaced'] as const).map((value) => {
                     const count =
                       keys === null
-                        ? '—'
+                        ? '--'
                         : value === 'all'
                           ? keys.length
                           : value === 'saved'
@@ -3039,22 +3067,42 @@ export function FreshApiKeys({
           onDismiss={() => updateBlocker(null)}
         />
       )}
-      {error && !createOpen && !pending && !recoveryKey && (
-        <p role="alert" className="key-notice key-notice-warning">
-          <FullWebIcon name="alert" />
-          <span>{error}</span>
-        </p>
+      {(showFloatingError || showFloatingAdoptError || showFloatingPresenceUnverified) && (
+        <div className="key-notice-floating-stack">
+          {showFloatingError && (
+            <p role="alert" className="key-notice key-notice-warning key-notice-floating">
+              <FullWebIcon name="alert" />
+              <span>{error}</span>
+            </p>
+          )}
+          {showFloatingAdoptError && (
+            <p
+              role="alert"
+              className="key-notice key-notice-warning key-notice-floating"
+              data-testid="adopt-page-error"
+            >
+              <FullWebIcon name="alert" />
+              <span>{adoptError}</span>
+            </p>
+          )}
+          {showFloatingPresenceUnverified && (
+            <p
+              role="status"
+              className="key-notice key-notice-warning key-notice-floating"
+              data-testid="keys-presence-unverified"
+            >
+              <FullWebIcon name="alert" />
+              <span>
+                <strong>{k('presenceUnverifiedTitle')}</strong> — {k('presenceUnverifiedHelp')}
+              </span>
+            </p>
+          )}
+        </div>
       )}
       {adoptNotice && !adoptOpen && (
         <p role="status" className="key-notice key-notice-success" data-testid="adopt-success-notice">
           <FullWebIcon name="check" />
           <span>{adoptNotice}</span>
-        </p>
-      )}
-      {adoptError && !adoptOpen && (
-        <p role="alert" className="key-notice key-notice-warning" data-testid="adopt-page-error">
-          <FullWebIcon name="alert" />
-          <span>{adoptError}</span>
         </p>
       )}
       {(() => {
@@ -3168,22 +3216,10 @@ export function FreshApiKeys({
           ? (keys || []).find((item) => item.id === pendingOp.targetId) || null
           : null;
         const affectedLabel = affectedKey
-          ? `${keyDisplayName(affectedKey, k('installerOrigin'), k('adoptedOrigin'), t('keysUnnamed'))} (${affectedKey.maskedPreview})`
+          ? `${keyDisplayName(affectedKey, k('installerOrigin'), k('adoptedOrigin'), t('keysUnnamed'))} (${formatKeyPreviewDisplay(affectedKey.maskedPreview)})`
           : pendingOp?.targetId || '';
         return (
           <>
-            {presenceUnverified && !operationPending && (
-              <p
-                role="status"
-                className="key-notice key-notice-warning"
-                data-testid="keys-presence-unverified"
-              >
-                <FullWebIcon name="alert" />
-                <span>
-                  <strong>{k('presenceUnverifiedTitle')}</strong> — {k('presenceUnverifiedHelp')}
-                </span>
-              </p>
-            )}
             {showPendingOperationBanner && (
               <div
                 className="key-notice key-notice-warning key-pending-banner"
@@ -3586,7 +3622,7 @@ export function FreshApiKeys({
                   </details>
                 )}
               <p>
-                <code>{recoveryKey.key.maskedPreview}</code>
+                <code>{formatKeyPreviewDisplay(recoveryKey.key.maskedPreview)}</code>
               </p>
               {canDismissRecovery && !recoveryRetired && (
                 <p className="key-field-help">{k('recoveryManageLaterHelp')}</p>
@@ -4108,15 +4144,34 @@ export function FreshApiKeys({
             policyColumnVisible={governanceCapability.kind !== 'external_unsupported'}
           />
         </WorkspaceListPanel>
-        {keys !== null && gatewayPending && (
-          <aside className="key-gateway-note">
-            <FullWebIcon name="shield" />
-            <div>
-              <strong>{k('unavailable')}</strong>
-              <p>{k('unavailableHelp')}</p>
-            </div>
-          </aside>
-        )}
+        {keys !== null &&
+          gatewayPending &&
+          (postureMismatch ? (
+            <aside
+              role="alert"
+              className="key-gateway-note key-notice-warning"
+              data-testid="key-posture-mismatch"
+            >
+              <FullWebIcon name="alert" />
+              <div>
+                <strong>{k('postureMismatchTitle')}</strong>
+                <p>{k('postureMismatchHelp')}</p>
+                <p>
+                  <code>{postureMismatch.field}</code>
+                  {' — '}
+                  <span>{postureMismatch.reason}</span>
+                </p>
+              </div>
+            </aside>
+          ) : (
+            <aside className="key-gateway-note">
+              <FullWebIcon name="shield" />
+              <div>
+                <strong>{k('unavailable')}</strong>
+                <p>{k('unavailableHelp')}</p>
+              </div>
+            </aside>
+          ))}
       </div>
       <div
         id="key-workspace-panel-access"
@@ -4164,6 +4219,7 @@ export function FreshApiKeys({
           }}
           onSaved={(key) => {
             mutationRev.current += 1;
+            invalidateApiKeyCaches();
             setKeys((previous) => (previous || []).map((item) => (item.id === key.id ? key : item)));
           }}
           onClose={() => {
@@ -4220,6 +4276,7 @@ export function FreshApiKeys({
         }}
         onSaved={(updated) => {
           mutationRev.current += 1;
+          invalidateApiKeyCaches();
           setKeys((previous) =>
             (previous || []).map((item) => (item.id === updated.id ? updated : item))
           );
@@ -4275,7 +4332,10 @@ export function FreshApiKeys({
             setOperationPending(value || regeneratePendingRef.current);
             reportPending();
           }}
-          onChanged={() => void refresh(true)}
+          onChanged={() => {
+            invalidateApiKeyCaches();
+            void refresh(true);
+          }}
         />
       )}
       {revocationAvailable && keys && (
@@ -4316,6 +4376,7 @@ export function FreshApiKeys({
           }}
           onChanged={() => {
             regenerateChangedRef.current = true;
+            invalidateApiKeyCaches();
             void refresh(true);
           }}
           onClose={() => {

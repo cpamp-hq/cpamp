@@ -266,9 +266,193 @@ describe('buildUsageDetailsFromAnalyticsEvents', () => {
     expect(Math.round(unresolvedRow.totalCost * 1_000_000)).toBe(225);
     expect(unresolvedRow.totalTokens).toBe(120);
   });
+
+  it('matches #162 Gemini 242-micros and Claude normalized-input parity through analytics events', () => {
+    const fixturePrice = {
+      prompt: 1,
+      cache: 0.1,
+      cacheRead: 0.1,
+      cacheReadConfigured: true,
+      cacheCreation: 1.25,
+      cacheCreationConfigured: true,
+      completion: 4,
+    };
+    const events: MonitoringAnalyticsEventRow[] = [
+      {
+        event_hash: 'event-ta2-gemini-242',
+        timestamp_ms: Date.UTC(2026, 11, 20, 1, 0, 0),
+        model: 'gemini-2.5-pro',
+        requested_model: 'gemini-2.5-pro',
+        resolved_model: 'gemini-2.5-pro',
+        endpoint: 'POST /v1beta/models:generateContent',
+        method: 'POST',
+        path: '/v1beta/models:generateContent',
+        auth_index: 'auth-g',
+        source: 'gemini.json',
+        source_hash: 'hash-g',
+        api_key_hash: 'key-g',
+        account_snapshot: '',
+        auth_label_snapshot: '',
+        auth_provider_snapshot: 'gemini',
+        auth_type: 'gemini',
+        input_tokens: 100,
+        output_tokens: 30,
+        cached_tokens: 0,
+        cache_read_tokens: 20,
+        cache_creation_tokens: 0,
+        reasoning_tokens: 10,
+        total_tokens: 0,
+        latency_ms: null,
+        failed: false,
+      },
+      {
+        event_hash: 'event-ta2-claude-242',
+        timestamp_ms: Date.UTC(2026, 11, 20, 1, 0, 1),
+        model: 'claude-sonnet-4-5',
+        requested_model: 'claude-sonnet-4-5',
+        resolved_model: 'claude-sonnet-4-5',
+        endpoint: 'POST /v1/messages',
+        method: 'POST',
+        path: '/v1/messages',
+        auth_index: 'auth-c',
+        source: 'claude.json',
+        source_hash: 'hash-c',
+        api_key_hash: 'key-c',
+        account_snapshot: '',
+        auth_label_snapshot: '',
+        auth_provider_snapshot: 'anthropic',
+        auth_type: 'claude',
+        // Backend event page already projects normalized_total_input_tokens = 100 (80 uncached + 20 cache_read).
+        input_tokens: 100,
+        output_tokens: 40,
+        cached_tokens: 0,
+        cache_read_tokens: 20,
+        cache_creation_tokens: 0,
+        reasoning_tokens: 10,
+        total_tokens: 0,
+        latency_ms: null,
+        failed: false,
+      },
+    ];
+
+    const rows = buildEventRows(
+      buildUsageDetailsFromAnalyticsEvents(events),
+      new Map(),
+      new Map(),
+      buildSourceInfoMap({}),
+      new Map(),
+      {
+        'gemini-2.5-pro': fixturePrice,
+        'claude-sonnet-4-5': fixturePrice,
+      },
+      new Map()
+    );
+    const byModel = new Map(rows.map((r) => [r.model, r]));
+    const geminiRow = byModel.get('gemini-2.5-pro')!;
+    const claudeRow = byModel.get('claude-sonnet-4-5')!;
+
+    // Gemini thoughts: U=80*1 + R=20*0.1 + (V=30 + Q=10)*4 = 242 micros (not 202); T = 100 + 30 + 10 = 140.
+    expect(geminiRow.totalTokens).toBe(140);
+    expect(Math.round(geminiRow.totalCost * 1_000_000)).toBe(242);
+    // Claude included reasoning: U=80*1 + R=20*0.1 + O=40*4 = 242 micros; T = 100 + 40 = 140.
+    expect(claudeRow.totalTokens).toBe(140);
+    expect(Math.round(claudeRow.totalCost * 1_000_000)).toBe(242);
+  });
+
+  it('forwards client_category and fail_code into usage details and normalized event rows', () => {
+    const events: MonitoringAnalyticsEventRow[] = [
+      {
+        event_hash: 'event-client-fail-1',
+        request_id: 'req-client-fail-1',
+        timestamp_ms: 1_797_901_200_000,
+        model: 'gpt-5.4',
+        auth_index: 'auth-1',
+        api_key_hash: 'hash-1',
+        source: 'auth-1',
+        source_hash: 'source-hash-1',
+        account_snapshot: '',
+        auth_label_snapshot: '',
+        auth_provider_snapshot: '',
+        endpoint: 'POST /v1/responses',
+        method: 'POST',
+        path: '/v1/responses',
+        input_tokens: 100,
+        output_tokens: 20,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        total_tokens: 120,
+        latency_ms: null,
+        failed: true,
+        fail_status_code: 500,
+        fail_code: 'stream_truncated',
+        client_category: 'claude-code',
+      },
+    ];
+    const details = buildUsageDetailsFromAnalyticsEvents(events);
+
+    expect(details[0].client_category).toBe('claude-code');
+    expect(details[0].fail_code).toBe('stream_truncated');
+
+    const [row] = buildEventRows(
+      details,
+      new Map(),
+      new Map(),
+      buildSourceInfoMap({}),
+      new Map(),
+      {},
+      new Map()
+    );
+    expect(row.clientCategory).toBe('claude-code');
+    expect(row.failCode).toBe('stream_truncated');
+    expect(row.searchText).toContain('claude-code');
+    expect(row.searchText).toContain('stream_truncated');
+  });
 });
 
 describe('buildAnalyticsFilters', () => {
+  it.each([
+    ['grok', 'xai'], ['gemini-interactions', 'interactions'],
+    ['vertex-compat', 'vertex'], ['openai', 'openai-compatibility'],
+    ['openai-compatible-custom', 'openai'], [' X_AI ', 'grok'],
+  ])('intersects equivalent account provider %s and provider %s', (accountProvider, provider) => {
+    const account = buildMonitoringAccountFilterValue({ account: 'account', provider: accountProvider });
+    expect(buildAnalyticsFilters({ account, provider }, new Map(), [])).toEqual({
+      accounts: ['account'], providers: [accountProvider.trim().toLowerCase()],
+    });
+  });
+
+  it('maps client_category and fail_code drilldown filters into analytics filters', () => {
+    const filters = buildAnalyticsFilters(
+      {
+        clientCategory: '  claude_code ',
+        failCode: ' rate_limit ',
+      },
+      new Map(),
+      []
+    );
+
+    expect(filters).toEqual({
+      client_category: 'claude_code',
+      fail_code: 'rate_limit',
+    });
+  });
+
+  it('omits inactive client_category and fail_code filters', () => {
+    const filters = buildAnalyticsFilters(
+      {
+        clientCategory: 'all',
+        failCode: '   ',
+      },
+      new Map(),
+      []
+    );
+
+    expect(filters).not.toHaveProperty('client_category');
+    expect(filters).not.toHaveProperty('fail_code');
+  });
+
   it('maps failed-only status and known accounts into backend filters', () => {
     const filters = buildAnalyticsFilters(
       {

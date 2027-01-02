@@ -66,6 +66,19 @@ const MAX_PLUGIN_MANIFEST_JSON_NODES = 2048;
 const MAX_PLUGIN_DRAWER_TABS = 3;
 const MAX_LOCALE_ENTRIES = 32;
 
+const STORE_LOGO_TOKEN_PATTERN = /^[0-9a-f]{32}$/;
+const MAX_STORE_LOGO_BYTES = 256 * 1024;
+const STORE_LOGO_ALLOWED_MIME_TYPES: Readonly<Record<string, true>> = {
+  'image/png': true,
+  'image/jpeg': true,
+  'image/webp': true,
+  'image/gif': true,
+  'image/x-icon': true,
+  'image/vnd.microsoft.icon': true,
+  'image/svg+xml': true,
+};
+const STORE_LOGO_BASE64_CHUNK_SIZE = 0x8000;
+
 const LOCALE_TAG_PATTERN = /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8}){0,2}$/;
 const DRAWER_TAB_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,47}$/;
 const SHA256_HEADER_VALUE_PATTERN = /^[0-9a-fA-F]{64}$/;
@@ -827,6 +840,17 @@ const normalizeStoreEntry = (value: unknown): PluginStoreEntry | null => {
         .filter(Boolean) as PluginStorePlatform[])
     : [];
   const locales = normalizeLocaleEntriesMap(value.locales);
+  const installedSourceId = asString(
+    value.installed_source_id ?? value.installedSourceId
+  ).trim();
+  const installSourceStatus = asString(
+    value.install_source_status ?? value.installSourceStatus
+  )
+    .trim()
+    .toLowerCase();
+  const rawLogoToken = asString(value.logo_token ?? value.logoToken)
+    .trim()
+    .toLowerCase();
 
   return {
     storeId: asString(value.store_id ?? value.storeId).trim(),
@@ -844,6 +868,7 @@ const normalizeStoreEntry = (value: unknown): PluginStoreEntry | null => {
     authConfigured: asBoolean(value.auth_configured ?? value.authConfigured),
     platforms,
     logo: asString(value.logo).trim(),
+    ...(STORE_LOGO_TOKEN_PATTERN.test(rawLogoToken) ? { logoToken: rawLogoToken } : {}),
     homepage: asString(value.homepage).trim(),
     license: asString(value.license).trim(),
     tags,
@@ -857,6 +882,8 @@ const normalizeStoreEntry = (value: unknown): PluginStoreEntry | null => {
     ...(cpampAdaptation ? { cpampAdaptation } : {}),
     installed: asBoolean(value.installed),
     installedVersion: asString(value.installed_version ?? value.installedVersion).trim(),
+    ...(installedSourceId ? { installedSourceId } : {}),
+    ...(installSourceStatus ? { installSourceStatus } : {}),
     path: asString(value.path).trim(),
     configured: asBoolean(value.configured),
     registered: asBoolean(value.registered),
@@ -1284,6 +1311,82 @@ const parseBoundedStoreSourceErrorBody = async (
   }
 };
 
+const bytesToBase64 = (bytes: Uint8Array): string => {
+  let binary = '';
+  for (let offset = 0; offset < bytes.length; offset += STORE_LOGO_BASE64_CHUNK_SIZE) {
+    const chunk = bytes.subarray(offset, offset + STORE_LOGO_BASE64_CHUNK_SIZE);
+    binary += String.fromCharCode.apply(null, Array.from(chunk));
+  }
+  return btoa(binary);
+};
+
+const readBoundedStoreLogoBytes = async (
+  response: Response,
+  maxBytes: number
+): Promise<Uint8Array | null> => {
+  const contentLength = parseValidNonNegativeContentLength(
+    response.headers?.get?.('content-length')
+  );
+  if (contentLength !== null && contentLength > maxBytes) {
+    void response.body?.cancel?.().catch(() => {});
+    return null;
+  }
+  const body = response.body;
+  if (body && typeof body.getReader === 'function') {
+    const reader = body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        const rawChunk: unknown = value;
+        let chunk: Uint8Array;
+        if (rawChunk instanceof Uint8Array) {
+          chunk = rawChunk;
+        } else if (ArrayBuffer.isView(rawChunk)) {
+          chunk = new Uint8Array(rawChunk.buffer, rawChunk.byteOffset, rawChunk.byteLength);
+        } else if (rawChunk instanceof ArrayBuffer) {
+          chunk = new Uint8Array(rawChunk);
+        } else {
+          await reader.cancel().catch(() => {});
+          return null;
+        }
+        totalBytes += chunk.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return null;
+        }
+        chunks.push(chunk);
+      }
+    } finally {
+      try {
+        reader.releaseLock?.();
+      } catch {
+        // Ignore if reader was already released or cancelled.
+      }
+    }
+    if (totalBytes === 0) return null;
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return merged;
+  }
+
+  if (typeof response.arrayBuffer === 'function') {
+    const buffer = await response.arrayBuffer();
+    if (buffer.byteLength === 0 || buffer.byteLength > maxBytes) return null;
+    return new Uint8Array(buffer);
+  }
+
+  void response.body?.cancel?.().catch(() => {});
+  return null;
+};
+
 async function buildCpampSourceError(response: Response): Promise<Error> {
   const body = await parseBoundedStoreSourceErrorBody(response);
   const rawMessage = typeof body?.message === 'string' ? body.message.trim() : '';
@@ -1373,6 +1476,82 @@ export const pluginStoreApi = {
       }
       const payload = (await response.json()) as unknown;
       return normalizePluginStoreSourceStatus(payload);
+    } catch {
+      return null;
+    }
+  },
+
+  /** Canonical Full Web store-logo URL derived strictly from `apiBase` and a
+   * 32-hex token. Only `manager_embedded` sessions may reach the Full Web
+   * endpoint; Panel Lite's direct CPA scope and every other session mode
+   * resolve to an empty string so callers skip the network request. */
+  resolveStoreLogoUrl(
+    token: string,
+    requestScope?: ApiClientRequestScope,
+    sessionMode: string = ''
+  ): string {
+    if (sessionMode !== 'manager_embedded') {
+      return '';
+    }
+    const normalized = typeof token === 'string' ? token.trim() : '';
+    if (!STORE_LOGO_TOKEN_PATTERN.test(normalized)) {
+      return '';
+    }
+    const scope = resolveRequestScope(requestScope);
+    const apiBase = String(scope?.apiBase ?? '')
+      .trim()
+      .replace(/\/+$/, '');
+    if (!apiBase || !/\/api\/v2\/cpamp$/i.test(apiBase)) {
+      return '';
+    }
+    return `${apiBase.replace(/\/cpamp$/i, '')}/plugins/store-logo/${normalized}`;
+  },
+
+  async fetchStoreLogoDataUrl(
+    token: string,
+    requestScope?: ApiClientRequestScope,
+    options?: { sessionMode?: string; signal?: AbortSignal }
+  ): Promise<string | null> {
+    const sessionMode = options?.sessionMode ?? '';
+    const endpoint = pluginStoreApi.resolveStoreLogoUrl(token, requestScope, sessionMode);
+    if (!endpoint) return null;
+    const scope = resolveRequestScope(requestScope);
+    const managementKey = typeof scope?.managementKey === 'string' ? scope.managementKey : '';
+    if (!managementKey || !isValidHeaderCredentialValue(managementKey)) {
+      return null;
+    }
+    const headers: Record<string, string> = {
+      Accept: 'image/*',
+      Authorization: `Bearer ${managementKey}`,
+    };
+    try {
+      const response = await fetch(endpoint, {
+        method: 'GET',
+        headers,
+        credentials: 'same-origin',
+        cache: 'default',
+        redirect: 'error',
+        signal: options?.signal,
+      });
+      if (isRedirectResponse(response)) {
+        void response.body?.cancel?.().catch(() => {});
+        return null;
+      }
+      if (!response.ok) {
+        void response.body?.cancel?.().catch(() => {});
+        return null;
+      }
+      const rawContentType = (response.headers?.get?.('content-type') ?? '').trim().toLowerCase();
+      const mime = rawContentType.split(';')[0]?.trim() ?? '';
+      if (!STORE_LOGO_ALLOWED_MIME_TYPES[mime]) {
+        void response.body?.cancel?.().catch(() => {});
+        return null;
+      }
+      const bytes = await readBoundedStoreLogoBytes(response, MAX_STORE_LOGO_BYTES);
+      if (!bytes || bytes.byteLength === 0) {
+        return null;
+      }
+      return `data:${mime};base64,${bytesToBase64(bytes)}`;
     } catch {
       return null;
     }

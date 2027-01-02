@@ -93,6 +93,24 @@ func (s *Service) SetAdaptedCache(cache *pluginstore.AdaptedCache) {
 	s.adaptedCache.Store(cache)
 }
 
+// LogoCache returns the LogoCache used when projecting plugin store listing
+// responses.
+func (s *Service) LogoCache() *pluginstore.LogoCache {
+	if s == nil {
+		return nil
+	}
+	return s.logoCache.Load()
+}
+
+// SetLogoCache overrides the LogoCache used when projecting plugin store
+// listing responses. Passing nil disables logo token registration.
+func (s *Service) SetLogoCache(cache *pluginstore.LogoCache) {
+	if s == nil {
+		return
+	}
+	s.logoCache.Store(cache)
+}
+
 func isPluginStoreListPath(method, requestPath string) bool {
 	if method != http.MethodGet {
 		return false
@@ -169,7 +187,7 @@ func (s *Service) rewritePluginStoreResponse(resp *http.Response) error {
 		adapted = cache.Get(ctx)
 	}
 
-	projected, ok := pluginstore.ProjectStoreResponseBody(body, adapted)
+	projected, ok := pluginstore.ProjectStoreResponseBodyWithLogos(body, adapted, s.logoCache.Load())
 	if !ok {
 		projected = body
 	}

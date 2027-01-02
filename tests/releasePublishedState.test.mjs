@@ -846,16 +846,142 @@ describe('v2 beta published release verification', () => {
         env,
         stdio: 'pipe',
       })
-    ).toThrow(/v2 Beta\/RC release verification is fail-closed/);
+    ).toThrow(/v2 release verification is fail-closed/);
 
-    // v2 Stable is always fail-closed for live verification; only dry-run rehearsal accepts it.
+    // Live v2 Stable CLI verification requires --allow-v2-beta and supports two-phase make_latest checks.
+    const stableRelease = v2Release({
+      assets: expectedReleaseAssetNames('v2.0.0', { allowV2Beta: true, dryRun: false }).map(
+        (name) => ({
+          name,
+          state: 'uploaded',
+          size: 16,
+          digest: `sha256:${'a'.repeat(64)}`,
+        })
+      ),
+      overrides: { id: 200, tag_name: 'v2.0.0', prerelease: false, body: '# v2 Stable\n' },
+    });
+    const stableReleaseJson = path.join(directory, 'stable-release.json');
+    writeFileSync(stableReleaseJson, JSON.stringify(stableRelease));
+    const stableBodyPath = path.join(directory, 'stable-body.md');
+    writeFileSync(stableBodyPath, '# v2 Stable\n');
+    const v1LatestJson = path.join(directory, 'v1-latest.json');
+    writeFileSync(
+      v1LatestJson,
+      JSON.stringify({ id: 114, tag_name: 'v1.14.10', draft: false, prerelease: false })
+    );
+    const v2LatestJson = path.join(directory, 'v2-latest.json');
+    writeFileSync(
+      v2LatestJson,
+      JSON.stringify({ id: 200, tag_name: 'v2.0.0', draft: false, prerelease: false })
+    );
+    // Unqualified v2 Stable stays fail-closed.
     expect(() =>
       execFileSync(
         process.execPath,
-        [script, '--tag', 'v2.0.0', '--release-json', releaseJson, '--body-path', bodyPath, '--prerelease', 'false', '--mode', 'metadata', '--allow-v2-beta', 'true'],
+        [script, '--tag', 'v2.0.0', '--release-json', stableReleaseJson, '--body-path', stableBodyPath, '--prerelease', 'false', '--mode', 'metadata'],
         { env, stdio: 'pipe' }
       )
-    ).toThrow(/only v2\.x\.y-beta\.N and v2\.x\.y-rc\.N are enabled/);
+    ).toThrow(/--allow-v2-beta is required/);
+    // Phase 1 (--expected-make-latest false): succeeds while Latest is still v1.14.10, fails if Latest already moved.
+    const stablePhase1 = execFileSync(
+      process.execPath,
+      [
+        script,
+        '--tag',
+        'v2.0.0',
+        '--release-json',
+        stableReleaseJson,
+        '--latest-release-json',
+        v1LatestJson,
+        '--body-path',
+        stableBodyPath,
+        '--prerelease',
+        'false',
+        '--expected-make-latest',
+        'false',
+        '--mode',
+        'metadata',
+        '--allow-v2-beta',
+        'true',
+      ],
+      { env, stdio: 'pipe' }
+    ).toString();
+    expect(stablePhase1).toContain('9/9');
+    expect(() =>
+      execFileSync(
+        process.execPath,
+        [
+          script,
+          '--tag',
+          'v2.0.0',
+          '--release-json',
+          stableReleaseJson,
+          '--latest-release-json',
+          v2LatestJson,
+          '--body-path',
+          stableBodyPath,
+          '--prerelease',
+          'false',
+          '--expected-make-latest',
+          'false',
+          '--mode',
+          'metadata',
+          '--allow-v2-beta',
+          'true',
+        ],
+        { env, stdio: 'pipe' }
+      )
+    ).toThrow(/must not be GitHub Latest before Phase 2 promotion/);
+    // Phase 2 (--expected-make-latest true): succeeds when Latest matches v2.0.0, fails when Latest is still v1.14.10.
+    const stablePhase2 = execFileSync(
+      process.execPath,
+      [
+        script,
+        '--tag',
+        'v2.0.0',
+        '--release-json',
+        stableReleaseJson,
+        '--latest-release-json',
+        v2LatestJson,
+        '--body-path',
+        stableBodyPath,
+        '--prerelease',
+        'false',
+        '--expected-make-latest',
+        'true',
+        '--mode',
+        'metadata',
+        '--allow-v2-beta',
+        'true',
+      ],
+      { env, stdio: 'pipe' }
+    ).toString();
+    expect(stablePhase2).toContain('9/9');
+    expect(() =>
+      execFileSync(
+        process.execPath,
+        [
+          script,
+          '--tag',
+          'v2.0.0',
+          '--release-json',
+          stableReleaseJson,
+          '--latest-release-json',
+          v1LatestJson,
+          '--body-path',
+          stableBodyPath,
+          '--prerelease',
+          'false',
+          '--expected-make-latest',
+          'true',
+          '--mode',
+          'metadata',
+          '--allow-v2-beta',
+          'true',
+        ],
+        { env, stdio: 'pipe' }
+      )
+    ).toThrow(/GitHub Latest did not advance to v2 Stable v2\.0\.0/);
 
     // Live RC verification passes with --allow-v2-beta for metadata and draft modes.
     const rcRelease = v2Release({
@@ -1471,28 +1597,31 @@ describe('v2 beta published release verification', () => {
     ).toThrow(/lacks distribution\.slot/);
   });
 
-  it('enforces RC prerelease/non-Latest and Stable non-prerelease contracts in dry-run while keeping live Stable fail-closed', () => {
-    // Live RC asset naming is unlocked through the v2 prerelease opt-in; live Stable stays fail-closed.
-    expect(
-      expectedReleaseAssetNames('v2.0.0-rc.1', {
-        allowV2Beta: true,
-        dryRun: false,
-        nativePlatforms: v2NativePlatforms,
-      })
-    ).toHaveLength(13);
+  it('enforces RC prerelease/non-Latest and Stable non-prerelease + two-phase make_latest contracts across live and dry-run modes', () => {
+    // Live RC and Stable asset naming are unlocked through explicit allowV2Beta;
+    // allowV2ChannelDryRun without dryRun and non-canonical alpha stay fail-closed.
+    for (const tag of ['v2.0.0-rc.1', 'v2.0.0']) {
+      expect(
+        expectedReleaseAssetNames(tag, {
+          allowV2Beta: true,
+          dryRun: false,
+          nativePlatforms: v2NativePlatforms,
+        })
+      ).toHaveLength(13);
+    }
     expect(() =>
-      expectedReleaseAssetNames('v2.0.0', {
+      expectedReleaseAssetNames('v2.0.0-alpha.1', {
         allowV2Beta: true,
         dryRun: false,
       })
-    ).toThrow(/only v2\.x\.y-beta\.N and v2\.x\.y-rc\.N are enabled/);
+    ).toThrow(/only v2\.x\.y-beta\.N, v2\.x\.y-rc\.N, and v2\.x\.y are enabled/);
     expect(() =>
       expectedReleaseAssetNames('v2.0.0', {
         allowV2Beta: true,
         allowV2ChannelDryRun: true,
         dryRun: false,
       })
-    ).toThrow(/live v2 Stable remains fail-closed/);
+    ).toThrow(/allowV2ChannelDryRun requires dryRun === true/);
     for (const tag of ['v2.0.0-rc.1', 'v2.0.0']) {
       const names = expectedReleaseAssetNames(tag, {
         allowV2Beta: true,
@@ -1631,18 +1760,68 @@ describe('v2 beta published release verification', () => {
       })
     ).toMatchObject({ expectedAssets: 13, complete: true });
 
-    // Stable dry-run: must NOT be prerelease; live mode fails closed.
+    // Stable live + dry-run: must NOT be prerelease, enforces two-phase make_latest,
+    // and rejects allowV2ChannelDryRun without dryRun.
     expect(
+      verifyPublishedReleaseMetadata({
+        release: makeMinimalRelease('v2.0.0', false, 'false'),
+        tag: 'v2.0.0',
+        prerelease: false,
+        body: '# v2.0.0\n',
+        expectedMakeLatest: false,
+        latestRelease: { id: 114, tag_name: 'v1.14.10', draft: false, prerelease: false },
+        allowV2Beta: true,
+        dryRun: false,
+      })
+    ).toMatchObject({ expectedAssets: 13, complete: true });
+    expect(() =>
       verifyPublishedReleaseMetadata({
         release: makeMinimalRelease('v2.0.0', false, 'true'),
         tag: 'v2.0.0',
         prerelease: false,
         body: '# v2.0.0\n',
+        expectedMakeLatest: false,
         allowV2Beta: true,
-        allowV2ChannelDryRun: true,
-        dryRun: true,
+        dryRun: false,
+      })
+    ).toThrow(/must not be made Latest during Phase 1/);
+    const promotedRelease = { ...makeMinimalRelease('v2.0.0', false, null), id: 200 };
+    delete promotedRelease.make_latest;
+    expect(
+      verifyPublishedReleaseMetadata({
+        release: promotedRelease,
+        tag: 'v2.0.0',
+        prerelease: false,
+        body: '# v2.0.0\n',
+        expectedMakeLatest: true,
+        latestRelease: { id: 200, tag_name: 'v2.0.0', draft: false, prerelease: false },
+        allowV2Beta: true,
+        dryRun: false,
       })
     ).toMatchObject({ expectedAssets: 13, complete: true });
+    expect(() =>
+      verifyPublishedReleaseMetadata({
+        release: promotedRelease,
+        tag: 'v2.0.0',
+        prerelease: false,
+        body: '# v2.0.0\n',
+        expectedMakeLatest: true,
+        allowV2Beta: true,
+        dryRun: false,
+      })
+    ).toThrow(/requires latestRelease or release\.make_latest=true/);
+    expect(() =>
+      verifyPublishedReleaseMetadata({
+        release: { ...makeMinimalRelease('v2.0.0', false, false), id: 200 },
+        tag: 'v2.0.0',
+        prerelease: false,
+        body: '# v2.0.0\n',
+        expectedMakeLatest: true,
+        latestRelease: { id: 200, tag_name: 'v2.0.0', draft: false, prerelease: false },
+        allowV2Beta: true,
+        dryRun: false,
+      })
+    ).toThrow(/was not promoted to GitHub Latest/);
     expect(() =>
       verifyPublishedReleaseMetadata({
         release: makeMinimalRelease('v2.0.0', true, false),
@@ -1650,13 +1829,56 @@ describe('v2 beta published release verification', () => {
         prerelease: true,
         body: '# v2.0.0\n',
         allowV2Beta: true,
-        allowV2ChannelDryRun: true,
-        dryRun: true,
+        dryRun: false,
       })
     ).toThrow(/must not be published as a GitHub Prerelease/);
+    // Draft v2 Stable must have prerelease: false and never make_latest: true.
+    const stableAssets = expectedReleaseAssetNames('v2.0.0', {
+      allowV2Beta: true,
+      nativePlatforms: v2NativePlatforms,
+    }).map((name) => ({
+      name,
+      state: 'uploaded',
+      size: 16,
+      digest: `sha256:${'a'.repeat(64)}`,
+    }));
+    expect(
+      verifyDraftRelease({
+        release: {
+          ...makeDraftRelease({ assets: stableAssets }),
+          tag_name: 'v2.0.0',
+          prerelease: false,
+          body: '# v2.0.0\n',
+        },
+        tag: 'v2.0.0',
+        prerelease: false,
+        body: '# v2.0.0\n',
+        assets: stableAssets,
+        allowV2Beta: true,
+        dryRun: false,
+      })
+    ).toMatchObject({ expectedAssets: 13, complete: true });
+    expect(() =>
+      verifyDraftRelease({
+        release: {
+          ...makeDraftRelease({ assets: stableAssets }),
+          tag_name: 'v2.0.0',
+          prerelease: false,
+          make_latest: 'true',
+          body: '# v2.0.0\n',
+        },
+        tag: 'v2.0.0',
+        prerelease: false,
+        body: '# v2.0.0\n',
+        assets: stableAssets,
+        allowV2Beta: true,
+        dryRun: false,
+      })
+    ).toThrow(/Draft GitHub Release v2\.0\.0 must not be made Latest/);
+    // allowV2ChannelDryRun without dryRun stays fail-closed.
     expect(() =>
       verifyPublishedReleaseMetadata({
-        release: makeMinimalRelease('v2.0.0', false, 'true'),
+        release: makeMinimalRelease('v2.0.0', false, 'false'),
         tag: 'v2.0.0',
         prerelease: false,
         body: '# v2.0.0\n',
@@ -1664,17 +1886,17 @@ describe('v2 beta published release verification', () => {
         allowV2ChannelDryRun: true,
         dryRun: false,
       })
-    ).toThrow(/live v2 Stable remains fail-closed/);
-    // Live Stable metadata verification fails closed through the M3 gate as well.
+    ).toThrow(/allowV2ChannelDryRun requires dryRun === true/);
+    // Unqualified live v2 Stable stays fail-closed through the M3 gate.
     expect(() =>
       verifyPublishedReleaseMetadata({
-        release: makeMinimalRelease('v2.0.0', false, 'true'),
+        release: makeMinimalRelease('v2.0.0', false, 'false'),
         tag: 'v2.0.0',
         prerelease: false,
         body: '# v2.0.0\n',
-        allowV2Beta: true,
+        allowV2Beta: false,
         dryRun: false,
       })
-    ).toThrow(/only v2\.x\.y-beta\.N and v2\.x\.y-rc\.N are enabled/);
+    ).toThrow(/Gate M3|fail-closed/);
   });
 });

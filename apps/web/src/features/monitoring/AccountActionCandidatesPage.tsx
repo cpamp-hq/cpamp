@@ -26,6 +26,7 @@ import {
   type AccountActionCandidate,
   type AccountActionStatus,
 } from '@/services/api/usageService';
+import { invalidateAuthInventoryCaches } from '@/services/cache/swrInvalidation';
 import { useAuthStore, useNotificationStore } from '@/stores';
 import { copyToClipboard } from '@/utils/clipboard';
 import { formatDateTime, maskSensitiveText } from '@/utils/format';
@@ -304,6 +305,9 @@ function AccountActionCandidatesPageContent() {
               candidate.id
             );
             break;
+        }
+        if (action === 'enable' || action === 'delete') {
+          invalidateAuthInventoryCaches();
         }
         if (!scopeActiveRef.current) return;
         showNotification(t(`account_actions.${action}_success`), 'success');

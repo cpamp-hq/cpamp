@@ -20,7 +20,7 @@ import {
   type Key,
   type KeyOperationResult,
 } from './freshKeyMetadata';
-
+import { formatKeyPreviewDisplay } from './freshKeyUsage';
 interface Props {
   open: boolean;
   visible?: boolean;
@@ -624,7 +624,7 @@ export function FreshKeyRegenerate({
             <div className="key-operation-resource-body">
               <span className="key-operation-resource-label">{k('operationTargetLabel')}</span>
               <strong>{targetDisplayName}</strong>
-              <code>{displayKey.maskedPreview}</code>
+              <code>{formatKeyPreviewDisplay(displayKey.maskedPreview)}</code>
             </div>
           </div>
         )}

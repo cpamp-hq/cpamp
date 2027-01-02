@@ -26,20 +26,18 @@ import {
   type UsageDetailWithEndpoint,
 } from '@/utils/usage';
 import {
+  buildMonitoringSourceDisplay,
   formatApiKeyHashLabel,
   joinUnique,
   maskAuthIndex,
   maskEmailLike,
   readString,
-} from './base';
-import {
   resolveApiKeyDisplayName,
   sanitizeApiKeyDisplayText,
   type ApiKeyDisplayInfo,
-} from './apiKeys';
+} from '@/entities/monitoring';
 import { buildMonitoringAccountRowId, normalizeMonitoringProvider } from './accountIdentity';
 import { buildDayLabel, buildHourLabel, buildLocalDayKey, padNumber } from './range';
-import { buildMonitoringSourceDisplay } from './sourceDisplay';
 import type {
   MonitoringAccountModelSpendRow,
   MonitoringAccountRow,
@@ -105,6 +103,17 @@ const buildSourceKeysFromAnalyticsIdentity = (
 
 const normalizeFilterText = (value: string | null | undefined) =>
   readString(value).trim().toLowerCase();
+
+export const normalizeScopeProvider = (value: string | null | undefined) => {
+  const normalized = normalizeFilterText(value).replace(/_/g, '-');
+  if (normalized === 'x-ai' || normalized === 'grok') return 'xai';
+  if (normalized === 'gemini-interactions') return 'interactions';
+  if (normalized === 'vertex-compat') return 'vertex';
+  if (normalized === 'openai' || normalized === 'openai-compatibility' || normalized.startsWith('openai-compatible-')) {
+    return 'openai-compatibility';
+  }
+  return normalized;
+};
 
 const ACCOUNT_FILTER_PREFIXES = {
   auth: 'auth:',
@@ -322,9 +331,9 @@ const addFilterValueConstraint = (
 const addProviderFilterConstraint = (current: string[] | undefined, value: string): string[] => {
   const trimmed = value.trim();
   if (!trimmed) return current ?? [];
-  const normalized = normalizeFilterText(trimmed);
+  const normalized = normalizeScopeProvider(trimmed);
   if (!current || current.length === 0) return [trimmed];
-  const constrained = current.filter((item) => normalizeFilterText(item) === normalized);
+  const constrained = current.filter((item) => normalizeScopeProvider(item) === normalized);
   return constrained.length > 0 ? constrained : [NO_MATCH_FILTER_VALUE];
 };
 
@@ -361,6 +370,12 @@ export const buildAnalyticsFilters = (
   }
   if (isActiveFilterValue(scopeFilters.requestType)) {
     filters.request_types = [scopeFilters.requestType!.trim()];
+  }
+  if (isActiveFilterValue(scopeFilters.clientCategory)) {
+    filters.client_category = scopeFilters.clientCategory!.trim();
+  }
+  if (isActiveFilterValue(scopeFilters.failCode)) {
+    filters.fail_code = scopeFilters.failCode!.trim();
   }
   if (scopeFilters.status === 'success') {
     filters.include_failed = false;
@@ -1119,6 +1134,8 @@ export const buildUsageDetailsFromAnalyticsEvents = (
       failed: item.failed === true,
       fail_status_code: item.fail_status_code ?? null,
       fail_summary: readString(item.fail_summary),
+      fail_code: readString(item.fail_code),
+      client_category: readString(item.client_category),
       response_metadata: item.response_metadata,
       header_quota_recover_at_ms: item.header_quota_recover_at_ms ?? null,
       header_quota_used_percent: item.header_quota_used_percent ?? null,

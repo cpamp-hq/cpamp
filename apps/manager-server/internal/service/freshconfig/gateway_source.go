@@ -51,10 +51,6 @@ var protectedSourceRoots = map[string]bool{
 	"remote-management":        true,
 	"access":                   true,
 	"api-keys":                 true,
-	"plugins":                  true,
-	"observability":            true,
-	"models":                   true,
-	"credentials":              true,
 	"credential-concurrency":   true,
 	"credential-in-flight":     true,
 	"pprof":                    true,
@@ -81,10 +77,17 @@ var protectedSourceSubtrees = map[string]map[string]bool{
 		"tls":          true,
 		"unix-socket":  true,
 		"github-token": true,
-		"kv-store":     true,
+	},
+	"server.kv-store": {
+		"path": true,
 	},
 	"oauth": {
 		"auth-dir": true,
+	},
+	"plugins": {
+		"enabled":    true,
+		"dir":        true,
+		"store-auth": true,
 	},
 }
 
@@ -154,9 +157,12 @@ func (s *Service) ReadSource(ctx context.Context) (SourceView, error) {
 	}
 
 	if document != nil {
-		sanitized := sanitizeSourceDocument(document)
+		sanitized := SanitizeSourceDocument(document)
+		if auth.mode == ModeExternal {
+			sanitized = StripPluginsRoot(sanitized)
+		}
 		view.Baseline = canonicalDigest(sanitized)
-		encoded, encErr := encodeSourceYAML(sanitized)
+		encoded, encErr := EncodeSourceYAML(sanitized)
 		if encErr != nil {
 			return SourceView{}, encErr
 		}
@@ -194,14 +200,14 @@ func ValidateSourceRequest(q SourceRequest) error {
 	if !freshkeysValidRequestID(q.RequestID) {
 		return ErrInvalid
 	}
-	doc, err := parseStrictSourceYAML(q.YAML)
+	doc, err := ParseStrictSourceYAML(q.YAML)
 	if err != nil {
 		return err
 	}
-	if badPath := findProtectedSourcePath(doc); badPath != "" {
+	if badPath := FindProtectedSourcePath(doc); badPath != "" {
 		return Rejection{Code: CodeSourceProtectedPath, Field: badPath}
 	}
-	return validateSourceSchemaValues(doc)
+	return ValidateSourceSchemaValues(doc)
 }
 
 // SaveSource computes the tree diff between the sanitized CPA baseline and the
@@ -213,7 +219,7 @@ func (s *Service) SaveSource(ctx context.Context, q SourceRequest) (freshstore.C
 	if err := ValidateSourceRequest(q); err != nil {
 		return freshstore.ConfigGroupOperation{}, err
 	}
-	targetDoc, err := parseStrictSourceYAML(q.YAML)
+	targetDoc, err := ParseStrictSourceYAML(q.YAML)
 	if err != nil {
 		return freshstore.ConfigGroupOperation{}, err
 	}
@@ -237,6 +243,9 @@ func (s *Service) SaveSource(ctx context.Context, q SourceRequest) (freshstore.C
 	}
 	if err = checkGeneration(q.Expected, r.Operation.Strategy.TargetGeneration); err != nil {
 		return freshstore.ConfigGroupOperation{}, err
+	}
+	if auth.mode == ModeExternal && HasTopLevelPlugins(targetDoc) {
+		return freshstore.ConfigGroupOperation{}, ErrPluginAuthority
 	}
 	if r.ConfigGroupsInvalid {
 		return freshstore.ConfigGroupOperation{}, cpa.ErrSourceConflict
@@ -266,25 +275,28 @@ func (s *Service) SaveSource(ctx context.Context, q SourceRequest) (freshstore.C
 	if err != nil {
 		return freshstore.ConfigGroupOperation{}, err
 	}
-	baselineDoc := sanitizeSourceDocument(document)
+	baselineDoc := SanitizeSourceDocument(document)
+	if auth.mode == ModeExternal {
+		baselineDoc = StripPluginsRoot(baselineDoc)
+	}
 	if canonicalDigest(baselineDoc) != q.Expected.Baseline {
 		return freshstore.ConfigGroupOperation{}, cpa.ErrSourceConflict
 	}
-	if err := validateTargetKeyCaseAgainstRaw(document, targetDoc); err != nil {
+	if err := ValidateTargetKeyCaseAgainstRaw(document, targetDoc); err != nil {
 		return freshstore.ConfigGroupOperation{}, err
 	}
-	if !auth.capable.RulesWritable && targetDeletesOrNullsRequestsWithPayload(document, baselineDoc, targetDoc) {
+	if !auth.capable.RulesWritable && TargetDeletesOrNullsRequestsWithPayload(document, baselineDoc, targetDoc) {
 		return freshstore.ConfigGroupOperation{}, ErrRulesReadOnly
 	}
 
-	edits, ops, err := planSourceChanges(document, baselineDoc, targetDoc)
+	edits, ops, err := PlanSourceChanges(document, baselineDoc, targetDoc)
 	if err != nil {
 		return freshstore.ConfigGroupOperation{}, err
 	}
 	if len(edits) == 0 {
 		return freshstore.ConfigGroupOperation{}, Rejection{Code: CodeSourceNoChanges}
 	}
-	if !auth.capable.RulesWritable && touchesPayloadRules(document, baselineDoc, targetDoc, edits) {
+	if !auth.capable.RulesWritable && TouchesPayloadRules(document, baselineDoc, targetDoc, edits) {
 		return freshstore.ConfigGroupOperation{}, ErrRulesReadOnly
 	}
 	operation := freshstore.ConfigGroupOperation{
@@ -298,13 +310,13 @@ func (s *Service) SaveSource(ctx context.Context, q SourceRequest) (freshstore.C
 
 	applied := false
 	for _, op := range ops {
-		switch op.kind {
-		case sourceOpPatch:
-			err = auth.wire.PatchConfigPath(ctx, auth.secret, op.path, op.payload)
-		case sourceOpPut:
-			err = auth.wire.PutConfigValue(ctx, auth.secret, op.path, op.payload)
-		case sourceOpDelete:
-			err = auth.wire.DeleteConfigPath(ctx, auth.secret, op.path)
+		switch op.Kind {
+		case SourceOpPatch:
+			err = auth.wire.PatchConfigPath(ctx, auth.secret, op.Path, op.Payload)
+		case SourceOpPut:
+			err = auth.wire.PutConfigValue(ctx, auth.secret, op.Path, op.Payload)
+		case SourceOpDelete:
+			err = auth.wire.DeleteConfigPath(ctx, auth.secret, op.Path)
 		}
 		if err != nil {
 			return s.failGroupOperation(ctx, ConfigSourceGroupID, operation, err, applied)
@@ -324,7 +336,9 @@ func sameSourceRequest(operation freshstore.ConfigGroupOperation, targetPrefix, 
 	return operation.Target == "group" && operation.Prefix == targetPrefix &&
 		operation.Baseline == baseline
 }
-func sanitizeSourceDocument(document map[string]any) map[string]any {
+// SanitizeSourceDocument strips protected control-plane roots, subtrees, and
+// sensitive key names from a live CPA configuration document.
+func SanitizeSourceDocument(document map[string]any) map[string]any {
 	out := map[string]any{}
 	for key, val := range document {
 		lower := strings.ToLower(key)
@@ -349,6 +363,31 @@ func sanitizeSourceDocument(document map[string]any) map[string]any {
 		out[key] = cloneJSONValue(val)
 	}
 	return out
+}
+
+// StripPluginsRoot returns a shallow copy of doc with any top-level plugins
+// root removed (case-insensitively), enforcing the External-mode boundary where
+// plugin runtime configuration stays Managed-only.
+func StripPluginsRoot(doc map[string]any) map[string]any {
+	out := make(map[string]any, len(doc))
+	for key, val := range doc {
+		if strings.EqualFold(key, "plugins") {
+			continue
+		}
+		out[key] = val
+	}
+	return out
+}
+
+// HasTopLevelPlugins reports whether doc contains a top-level plugins key
+// (case-insensitively).
+func HasTopLevelPlugins(doc map[string]any) bool {
+	for key := range doc {
+		if strings.EqualFold(key, "plugins") {
+			return true
+		}
+	}
+	return false
 }
 
 func sanitizeSourceSubtree(prefix string, mapping map[string]any) map[string]any {
@@ -418,7 +457,9 @@ func cloneJSONValue(val any) any {
 	}
 }
 
-func findProtectedSourcePath(doc map[string]any) string {
+// FindProtectedSourcePath returns the first protected root, subtree leaf, or
+// sensitive key path present in doc, or "" when clean.
+func FindProtectedSourcePath(doc map[string]any) string {
 	keys := sortedMapKeys(doc)
 	for _, key := range keys {
 		lower := strings.ToLower(key)
@@ -486,7 +527,9 @@ func findProtectedSlicePath(reportPrefix, schemaPrefix string, items []any) stri
 	return ""
 }
 
-func hasProtectedSubtree(path string) bool {
+// HasProtectedSubtree reports whether path or any descendant prefix under path
+// holds protected control-plane keys.
+func HasProtectedSubtree(path string) bool {
 	lower := strings.ToLower(path)
 	if protectedSourceSubtrees[lower] != nil {
 		return true
@@ -514,12 +557,36 @@ func normalizeSourceLeafValue(val any) any {
 	}
 }
 
-func validateSourceSchemaValues(doc map[string]any) error {
+// ValidateSourceSchemaValues validates mapping structure, registered leaf
+// values, and payload rule families in a parsed YAML source document.
+func ValidateSourceSchemaValues(doc map[string]any) error {
 	for _, key := range sortedMapKeys(doc) {
 		lower := strings.ToLower(key)
-		if (lower == "server" || lower == "oauth") && doc[key] != nil {
+		if (lower == "server" || lower == "oauth" || lower == "plugins") && doc[key] != nil {
 			if _, ok := doc[key].(map[string]any); !ok {
 				return Rejection{Code: CodeSourceInvalidYAML, Field: lower, Message: fmt.Sprintf("%s must be a mapping", lower)}
+			}
+		}
+		if lower == "server" && doc[key] != nil {
+			if serverMap, ok := doc[key].(map[string]any); ok {
+				for _, childKey := range sortedMapKeys(serverMap) {
+					if strings.EqualFold(childKey, "kv-store") && serverMap[childKey] != nil {
+						if _, ok := serverMap[childKey].(map[string]any); !ok {
+							return Rejection{Code: CodeSourceInvalidYAML, Field: "server.kv-store", Message: "server.kv-store must be a mapping"}
+						}
+					}
+				}
+			}
+		}
+		if lower == "plugins" && doc[key] != nil {
+			if pluginsMap, ok := doc[key].(map[string]any); ok {
+				for _, childKey := range sortedMapKeys(pluginsMap) {
+					if strings.EqualFold(childKey, "configs") && pluginsMap[childKey] != nil {
+						if _, ok := pluginsMap[childKey].(map[string]any); !ok {
+							return Rejection{Code: CodeSourceInvalidYAML, Field: "plugins.configs", Message: "plugins.configs must be a mapping"}
+						}
+					}
+				}
 			}
 		}
 	}
@@ -603,7 +670,8 @@ func forEachPathFold(current any, parts []string, visit func(any)) {
 	}
 }
 
-func encodeSourceYAML(doc map[string]any) (string, error) {
+// EncodeSourceYAML renders a sanitized source document as deterministic YAML.
+func EncodeSourceYAML(doc map[string]any) (string, error) {
 	if len(doc) == 0 {
 		return "{}\n", nil
 	}
@@ -680,7 +748,9 @@ func toYAMLNode(value any) (*yaml.Node, error) {
 	}
 }
 
-func parseStrictSourceYAML(raw string) (map[string]any, error) {
+// ParseStrictSourceYAML parses a single-document YAML mapping with strict key
+// and scalar checks for the gateway YAML source editor.
+func ParseStrictSourceYAML(raw string) (map[string]any, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return map[string]any{}, nil
@@ -727,6 +797,9 @@ func sourceMappingKeyPolicy(path string, inDataValue bool) (allowDataKeys bool, 
 	lower := strings.ToLower(path)
 	if cpa.IsConfigKVMapLeaf(lower) {
 		return true, false
+	}
+	if lower == "plugins.configs" || strings.HasPrefix(lower, "plugins.configs.") {
+		return true, true
 	}
 	if strings.HasPrefix(lower, "requests.payload.") {
 		rest := strings.TrimPrefix(lower, "requests.payload.")
@@ -853,32 +926,37 @@ func decodeYAMLNode(node *yaml.Node, path string, inDataValue bool, depth int) (
 	}
 }
 
-type sourceOpKind int
+// SourceOpKind identifies the CPA config HTTP mutation for a planned source diff.
+type SourceOpKind int
 
 const (
-	sourceOpPatch sourceOpKind = iota + 1
-	sourceOpPut
-	sourceOpDelete
+	SourceOpPatch SourceOpKind = iota + 1
+	SourceOpPut
+	SourceOpDelete
 )
 
-type sourceWriteOp struct {
-	kind    sourceOpKind
-	path    string
-	payload []byte
+// SourceWriteOp is one ordered CPA v8 config write produced by PlanSourceChanges.
+type SourceWriteOp struct {
+	Kind    SourceOpKind
+	Path    string
+	Payload []byte
 }
 
-func planSourceChanges(rawDoc, baselineDoc, targetDoc map[string]any) ([]freshstore.ConfigGroupEdit, []sourceWriteOp, error) {
-	if err := validateTargetKeyCaseAgainstRaw(rawDoc, targetDoc); err != nil {
+// PlanSourceChanges computes the minimal journal edits and CPA v8 write
+// operations required to move from baselineDoc to targetDoc without overwriting
+// or deleting protected control-plane subtrees present in rawDoc.
+func PlanSourceChanges(rawDoc, baselineDoc, targetDoc map[string]any) ([]freshstore.ConfigGroupEdit, []SourceWriteOp, error) {
+	if err := ValidateTargetKeyCaseAgainstRaw(rawDoc, targetDoc); err != nil {
 		return nil, nil, err
 	}
 	var edits []freshstore.ConfigGroupEdit
 	patchGroups := map[string]map[string]any{}
-	var puts []sourceWriteOp
+	var puts []SourceWriteOp
 	var deletes []string
 
 	recordSet := func(path string, val any) error {
 		if val == nil {
-			if rawPathHasProtectedOrStripped(rawDoc, path) || hasProtectedSubtree(path) {
+			if rawPathHasProtectedOrStripped(rawDoc, path) || HasProtectedSubtree(path) {
 				return Rejection{Code: CodeSourceProtectedPath, Field: path, Message: "cannot remove mapping containing protected keys"}
 			}
 			// Setting a leaf explicitly to null cannot satisfy ConfigGroupEdit
@@ -906,7 +984,7 @@ func planSourceChanges(rawDoc, baselineDoc, targetDoc map[string]any) ([]freshst
 			if err != nil {
 				return err
 			}
-			puts = append(puts, sourceWriteOp{kind: sourceOpPut, path: path, payload: encoded})
+			puts = append(puts, SourceWriteOp{Kind: SourceOpPut, Path: path, Payload: encoded})
 			return nil
 		}
 		// Group non-rule set operations under their parent prefix for PATCH merge.
@@ -920,8 +998,195 @@ func planSourceChanges(rawDoc, baselineDoc, targetDoc map[string]any) ([]freshst
 		bucket[leafKey] = val
 		return nil
 	}
+	recordPut := func(path string, val any) error {
+		encoded, err := json.Marshal(val)
+		if err != nil {
+			return err
+		}
+		edits = append(edits, freshstore.ConfigGroupEdit{Path: path, Action: "set", Value: val})
+		puts = append(puts, SourceWriteOp{Kind: SourceOpPut, Path: path, Payload: encoded})
+		return nil
+	}
+	recordPatchField := func(parent, leafKey, editPath string, val any) {
+		edits = append(edits, freshstore.ConfigGroupEdit{Path: editPath, Action: "set", Value: val})
+		bucket, ok := patchGroups[parent]
+		if !ok {
+			bucket = map[string]any{}
+			patchGroups[parent] = bucket
+		}
+		bucket[leafKey] = val
+	}
 
 	var walk func(prefix string, baseMap, nextMap map[string]any) error
+	planPluginsConfigs := func(baseExists bool, baseVal any, nextExists bool, nextVal any) error {
+		const configsPath = "plugins.configs"
+		hasStrippedInConfigs := rawPathHasProtectedOrStripped(rawDoc, configsPath)
+		rawConfigs := lookupRawPluginsConfigs(rawDoc)
+
+		if !nextExists {
+			if !hasStrippedInConfigs {
+				edits = append(edits, freshstore.ConfigGroupEdit{Path: configsPath, Action: "default"})
+				deletes = append(deletes, configsPath)
+				return nil
+			}
+			baseChild, ok := baseVal.(map[string]any)
+			if !ok {
+				return Rejection{Code: CodeSourceProtectedPath, Field: configsPath, Message: "cannot remove plugins.configs containing protected keys"}
+			}
+			for _, id := range sortedMapKeys(baseChild) {
+				if !isSafeDotSegment(id) {
+					return Rejection{Code: CodeSourceProtectedPath, Field: configsPath, Message: "cannot remove dotted plugins.configs entry while protected keys exist"}
+				}
+				entryPath := configsPath + "." + id
+				if rawNodeHasProtectedOrStripped(entryPath, rawConfigs[id]) {
+					baseEntryMap, ok := baseChild[id].(map[string]any)
+					if !ok {
+						return Rejection{Code: CodeSourceProtectedPath, Field: entryPath, Message: "cannot remove value containing protected keys"}
+					}
+					if diffHasUnsafeDotKey(baseEntryMap, map[string]any{}) {
+						return Rejection{Code: CodeSourceProtectedPath, Field: entryPath, Message: "cannot remove dotted plugins.configs key while protected keys exist"}
+					}
+					if err := walk(entryPath, baseEntryMap, map[string]any{}); err != nil {
+						return err
+					}
+					continue
+				}
+				edits = append(edits, freshstore.ConfigGroupEdit{Path: entryPath, Action: "default"})
+				deletes = append(deletes, entryPath)
+			}
+			return nil
+		}
+
+		if nextVal == nil {
+			if !baseExists {
+				return Rejection{Code: CodeSourceInvalidYAML, Field: configsPath, Message: "null values cannot be added as new keys"}
+			}
+			if hasStrippedInConfigs {
+				return Rejection{Code: CodeSourceProtectedPath, Field: configsPath, Message: "cannot overwrite or remove mapping containing protected keys"}
+			}
+			edits = append(edits, freshstore.ConfigGroupEdit{Path: configsPath, Action: "default"})
+			deletes = append(deletes, configsPath)
+			return nil
+		}
+
+		nextChild, ok := nextVal.(map[string]any)
+		if !ok {
+			return Rejection{Code: CodeSourceInvalidYAML, Field: configsPath, Message: "plugins.configs must be a mapping"}
+		}
+		baseChild, baseIsMap := baseVal.(map[string]any)
+		if baseExists && baseIsMap && canonicalDigest(baseChild) == canonicalDigest(nextChild) {
+			return nil
+		}
+
+		effectiveBase := map[string]any{}
+		if baseExists && baseIsMap {
+			effectiveBase = baseChild
+		}
+		if !baseExists || !baseIsMap {
+			if !hasStrippedInConfigs {
+				if len(nextChild) == 0 || mapTreeHasUnsafeDotKey(nextChild) {
+					return recordPut(configsPath, nextChild)
+				}
+				return walk(configsPath, map[string]any{}, nextChild)
+			}
+			if len(nextChild) == 0 {
+				return Rejection{Code: CodeSourceProtectedPath, Field: configsPath, Message: "cannot overwrite mapping containing protected keys"}
+			}
+		}
+
+		if !diffHasUnsafeDotKey(effectiveBase, nextChild) {
+			return walk(configsPath, effectiveBase, nextChild)
+		}
+
+		if !hasStrippedInConfigs {
+			return recordPut(configsPath, nextChild)
+		}
+
+		// Stripped sensitive keys exist in plugins.configs, so avoid whole-map PUT.
+		// Handle each changed/added/deleted plugin ID individually without ever
+		// emitting a dot-joined path containing an unsafe segment.
+		for _, id := range sortedMapKeys(effectiveBase) {
+			if _, exists := nextChild[id]; exists {
+				continue
+			}
+			if !isSafeDotSegment(id) {
+				return Rejection{Code: CodeSourceProtectedPath, Field: configsPath, Message: "cannot remove dotted plugins.configs entry while protected keys exist"}
+			}
+			entryPath := configsPath + "." + id
+			if rawNodeHasProtectedOrStripped(entryPath, rawConfigs[id]) {
+				baseEntryMap, ok := effectiveBase[id].(map[string]any)
+				if !ok {
+					return Rejection{Code: CodeSourceProtectedPath, Field: entryPath, Message: "cannot remove value containing protected keys"}
+				}
+				if diffHasUnsafeDotKey(baseEntryMap, map[string]any{}) {
+					return Rejection{Code: CodeSourceProtectedPath, Field: entryPath, Message: "cannot remove dotted plugins.configs key while protected keys exist"}
+				}
+				if err := walk(entryPath, baseEntryMap, map[string]any{}); err != nil {
+					return err
+				}
+				continue
+			}
+			edits = append(edits, freshstore.ConfigGroupEdit{Path: entryPath, Action: "default"})
+			deletes = append(deletes, entryPath)
+		}
+
+		for _, id := range sortedMapKeys(nextChild) {
+			baseEntry, existed := effectiveBase[id]
+			nextEntry := nextChild[id]
+			if existed && canonicalDigest(baseEntry) == canonicalDigest(nextEntry) {
+				continue
+			}
+			entryPath := configsPath + "." + id
+			rawEntry := rawConfigs[id]
+			if isSafeDotSegment(id) {
+				baseEntryMap, baseEntryIsMap := baseEntry.(map[string]any)
+				nextEntryMap, nextEntryIsMap := nextEntry.(map[string]any)
+				entryHasUnsafe := (existed && baseEntryIsMap && nextEntryIsMap && diffHasUnsafeDotKey(baseEntryMap, nextEntryMap)) ||
+					(!existed && mapTreeHasUnsafeDotKey(nextEntry)) ||
+					(existed && !baseEntryIsMap && mapTreeHasUnsafeDotKey(nextEntry))
+				if !entryHasUnsafe {
+					if existed && baseEntryIsMap && nextEntryIsMap {
+						if err := walk(entryPath, baseEntryMap, nextEntryMap); err != nil {
+							return err
+						}
+						continue
+					}
+					if !existed && nextEntryIsMap && len(nextEntryMap) > 0 {
+						if err := walk(entryPath, map[string]any{}, nextEntryMap); err != nil {
+							return err
+						}
+						continue
+					}
+					if rawNodeHasProtectedOrStripped(entryPath, rawEntry) {
+						return Rejection{Code: CodeSourceProtectedPath, Field: entryPath, Message: "cannot overwrite value containing protected keys"}
+					}
+					if err := recordSet(entryPath, nextEntry); err != nil {
+						return err
+					}
+					continue
+				}
+				if rawNodeHasProtectedOrStripped(entryPath, rawEntry) {
+					return Rejection{Code: CodeSourceProtectedPath, Field: entryPath, Message: "cannot overwrite plugins.configs entry containing protected keys"}
+				}
+				if err := recordPut(entryPath, nextEntry); err != nil {
+					return err
+				}
+				continue
+			}
+			if nextEntry == nil {
+				return Rejection{Code: CodeSourceProtectedPath, Field: configsPath, Message: "cannot remove dotted plugins.configs entry while protected keys exist"}
+			}
+			if rawNodeHasProtectedOrStripped(entryPath, rawEntry) {
+				return Rejection{Code: CodeSourceProtectedPath, Field: configsPath, Message: "cannot overwrite dotted plugins.configs entry containing protected keys"}
+			}
+			if existed && hasDeletedKeyInTree(baseEntry, nextEntry) {
+				return Rejection{Code: CodeSourceProtectedPath, Field: configsPath, Message: "cannot remove nested keys inside dotted plugins.configs entry while protected keys exist"}
+			}
+			recordPatchField(configsPath, id, entryPath, nextEntry)
+		}
+		return nil
+	}
+
 	walk = func(prefix string, baseMap, nextMap map[string]any) error {
 		// Deletions (or keys present in baselineDoc absent in targetDoc).
 		for _, key := range sortedMapKeys(baseMap) {
@@ -931,11 +1196,17 @@ func planSourceChanges(rawDoc, baselineDoc, targetDoc map[string]any) ([]freshst
 			}
 			baseVal := baseMap[key]
 			nextVal, exists := nextMap[key]
+			if strings.EqualFold(path, "plugins.configs") {
+				if err := planPluginsConfigs(true, baseVal, exists, nextVal); err != nil {
+					return err
+				}
+				continue
+			}
 			if !exists {
 				if baseChild, ok := baseVal.(map[string]any); ok {
 					// If the deleted node is a map, expand to child deletes when its
 					// subtree can hold protected siblings or had stripped keys in CPA.
-					if hasProtectedSubtree(path) || rawPathHasProtectedOrStripped(rawDoc, path) {
+					if HasProtectedSubtree(path) || rawPathHasProtectedOrStripped(rawDoc, path) {
 						if err := walk(path, baseChild, map[string]any{}); err != nil {
 							return err
 						}
@@ -965,7 +1236,7 @@ func planSourceChanges(rawDoc, baselineDoc, targetDoc map[string]any) ([]freshst
 				continue
 			}
 			if baseIsMap && !nextIsMap {
-				if rawPathHasProtectedOrStripped(rawDoc, path) || hasProtectedSubtree(path) {
+				if rawPathHasProtectedOrStripped(rawDoc, path) || HasProtectedSubtree(path) {
 					return Rejection{Code: CodeSourceProtectedPath, Field: path, Message: "cannot overwrite or remove mapping containing protected keys"}
 				}
 			}
@@ -998,6 +1269,12 @@ func planSourceChanges(rawDoc, baselineDoc, targetDoc map[string]any) ([]freshst
 				path = prefix + "." + key
 			}
 			nextVal := nextMap[key]
+			if strings.EqualFold(path, "plugins.configs") {
+				if err := planPluginsConfigs(false, nil, true, nextVal); err != nil {
+					return err
+				}
+				continue
+			}
 			if cpa.IsConfigKVMapLeaf(path) {
 				if err := recordSet(path, nextVal); err != nil {
 					return err
@@ -1020,7 +1297,7 @@ func planSourceChanges(rawDoc, baselineDoc, targetDoc map[string]any) ([]freshst
 				}
 				continue
 			}
-			if rawPathHasProtectedOrStripped(rawDoc, path) || (nextVal == nil && hasProtectedSubtree(path)) {
+			if rawPathHasProtectedOrStripped(rawDoc, path) || (nextVal == nil && HasProtectedSubtree(path)) {
 				return Rejection{Code: CodeSourceProtectedPath, Field: path, Message: "cannot overwrite mapping containing protected keys"}
 			}
 			if err := recordSet(path, nextVal); err != nil {
@@ -1036,25 +1313,27 @@ func planSourceChanges(rawDoc, baselineDoc, targetDoc map[string]any) ([]freshst
 
 	sort.Slice(edits, func(i, j int) bool { return edits[i].Path < edits[j].Path })
 
-	var ops []sourceWriteOp
+	var ops []SourceWriteOp
 	patchPrefixes := sortedMapKeys(patchGroups)
 	for _, prefix := range patchPrefixes {
 		encoded, err := json.Marshal(patchGroups[prefix])
 		if err != nil {
 			return nil, nil, err
 		}
-		ops = append(ops, sourceWriteOp{kind: sourceOpPatch, path: prefix, payload: encoded})
+		ops = append(ops, SourceWriteOp{Kind: SourceOpPatch, Path: prefix, Payload: encoded})
 	}
-	sort.Slice(puts, func(i, j int) bool { return puts[i].path < puts[j].path })
+	sort.Slice(puts, func(i, j int) bool { return puts[i].Path < puts[j].Path })
 	ops = append(ops, puts...)
 	sort.Strings(deletes)
 	for _, path := range deletes {
-		ops = append(ops, sourceWriteOp{kind: sourceOpDelete, path: path})
+		ops = append(ops, SourceWriteOp{Kind: SourceOpDelete, Path: path})
 	}
 	return edits, ops, nil
 }
 
-func validateTargetKeyCaseAgainstRaw(rawDoc, targetDoc map[string]any) error {
+// ValidateTargetKeyCaseAgainstRaw rejects submitted YAML keys that collide
+// case-insensitively with existing or protected keys in rawDoc.
+func ValidateTargetKeyCaseAgainstRaw(rawDoc, targetDoc map[string]any) error {
 	return checkTargetMapKeyCaseAgainstRaw("", "", false, rawDoc, targetDoc)
 }
 
@@ -1166,7 +1445,7 @@ func isProtectedOrStrippedRawKey(schemaPrefix, rawKey, rawSchemaPath string, raw
 	if sensitiveSourceKeyNames[lowerRawKey] {
 		return true
 	}
-	if hasProtectedSubtree(rawSchemaPath) {
+	if HasProtectedSubtree(rawSchemaPath) {
 		return true
 	}
 	return rawNodeHasProtectedOrStripped(rawSchemaPath, rawVal)
@@ -1275,7 +1554,8 @@ func docHasPayloadSubtree(doc map[string]any) bool {
 	return false
 }
 
-func touchesPayloadRules(rawDoc, baselineDoc, targetDoc map[string]any, edits []freshstore.ConfigGroupEdit) bool {
+// TouchesPayloadRules reports whether the planned edits mutate requests.payload.
+func TouchesPayloadRules(rawDoc, baselineDoc, targetDoc map[string]any, edits []freshstore.ConfigGroupEdit) bool {
 	hasPayload := docHasPayloadSubtree(rawDoc) || docHasPayloadSubtree(baselineDoc) || docHasPayloadSubtree(targetDoc)
 	for _, edit := range edits {
 		lower := strings.ToLower(edit.Path)
@@ -1298,7 +1578,9 @@ func sortedMapKeys[V any](m map[string]V) []string {
 	return keys
 }
 
-func targetDeletesOrNullsRequestsWithPayload(rawDoc, baselineDoc, targetDoc map[string]any) bool {
+// TargetDeletesOrNullsRequestsWithPayload reports whether targetDoc removes or
+// nulls the requests section when requests.payload exists in rawDoc or baselineDoc.
+func TargetDeletesOrNullsRequestsWithPayload(rawDoc, baselineDoc, targetDoc map[string]any) bool {
 	if !docHasPayloadSubtree(rawDoc) && !docHasPayloadSubtree(baselineDoc) {
 		return false
 	}
@@ -1324,6 +1606,105 @@ func validateNoNilSourceMapLeaves(prefix string, m map[string]any) error {
 			if err := validateNoNilSourceMapLeaves(path, child); err != nil {
 				return err
 			}
+		}
+	}
+	return nil
+}
+
+func isSafeDotSegment(key string) bool {
+	return key != "" && strings.TrimSpace(key) == key && !strings.ContainsAny(key, "./?#%\\")
+}
+
+func mapTreeHasUnsafeDotKey(val any) bool {
+	m, ok := val.(map[string]any)
+	if !ok {
+		return false
+	}
+	for k, v := range m {
+		if !isSafeDotSegment(k) || mapTreeHasUnsafeDotKey(v) {
+			return true
+		}
+	}
+	return false
+}
+
+func diffHasUnsafeDotKey(baseMap, nextMap map[string]any) bool {
+	for k, baseVal := range baseMap {
+		nextVal, exists := nextMap[k]
+		if !exists {
+			if !isSafeDotSegment(k) || mapTreeHasUnsafeDotKey(baseVal) {
+				return true
+			}
+			continue
+		}
+		if canonicalDigest(baseVal) == canonicalDigest(nextVal) {
+			continue
+		}
+		if !isSafeDotSegment(k) {
+			return true
+		}
+		baseSub, baseSubOK := baseVal.(map[string]any)
+		nextSub, nextSubOK := nextVal.(map[string]any)
+		if baseSubOK && nextSubOK {
+			if diffHasUnsafeDotKey(baseSub, nextSub) {
+				return true
+			}
+			continue
+		}
+		if nextSubOK && mapTreeHasUnsafeDotKey(nextSub) {
+			return true
+		}
+	}
+	for k, nextVal := range nextMap {
+		if _, exists := baseMap[k]; exists {
+			continue
+		}
+		if !isSafeDotSegment(k) || mapTreeHasUnsafeDotKey(nextVal) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasDeletedKeyInTree(baseVal, nextVal any) bool {
+	baseMap, baseOK := baseVal.(map[string]any)
+	if !baseOK {
+		return false
+	}
+	nextMap, nextOK := nextVal.(map[string]any)
+	if !nextOK {
+		return len(baseMap) > 0
+	}
+	for k, baseSub := range baseMap {
+		nextSub, exists := nextMap[k]
+		if !exists {
+			return true
+		}
+		if hasDeletedKeyInTree(baseSub, nextSub) {
+			return true
+		}
+	}
+	return false
+}
+
+func lookupRawPluginsConfigs(rawDoc map[string]any) map[string]any {
+	for k, v := range rawDoc {
+		if !strings.EqualFold(k, "plugins") {
+			continue
+		}
+		pluginsMap, ok := v.(map[string]any)
+		if !ok {
+			return nil
+		}
+		for ck, cv := range pluginsMap {
+			if !strings.EqualFold(ck, "configs") {
+				continue
+			}
+			configsMap, ok := cv.(map[string]any)
+			if !ok {
+				return nil
+			}
+			return configsMap
 		}
 	}
 	return nil

@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/processlock"
@@ -183,16 +184,20 @@ func create(ctx context.Context, dbPath string, dataKeyPath string, snapshotDir 
 		return fmt.Errorf("inspect snapshot directory %s: %w", absSnapshotDir, err)
 	}
 	parent := filepath.Dir(absSnapshotDir)
-	if err := os.MkdirAll(parent, 0o700); err != nil {
-		return fmt.Errorf("create snapshot parent %s: %w", parent, err)
+	parentDirs, err := prepareTargetDir(parent, 0o700)
+	if err != nil {
+		return err
 	}
 	tempDir, err := os.MkdirTemp(parent, ".cpamp-manager-snapshot-tmp-")
 	if err != nil {
 		return fmt.Errorf("create temporary snapshot directory: %w", err)
 	}
+	cleanupDir := tempDir
 	defer func() {
 		if returnErr != nil {
-			_ = os.RemoveAll(tempDir)
+			if err := os.RemoveAll(cleanupDir); err != nil {
+				returnErr = errors.Join(returnErr, fmt.Errorf("remove incomplete snapshot %s: %w", cleanupDir, err))
+			}
 		}
 	}()
 	if err := os.Chmod(tempDir, 0o700); err != nil {
@@ -216,6 +221,9 @@ func create(ctx context.Context, dbPath string, dataKeyPath string, snapshotDir 
 	if err := writeNewFile(filepath.Join(tempDir, "manifest.json"), manifestData, 0o600); err != nil {
 		return fmt.Errorf("write snapshot manifest: %w", err)
 	}
+	if err := syncSnapshotDirs([]string{tempDir}); err != nil {
+		return err
+	}
 	beforeSnapshotPublishFn()
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("snapshot canceled before publish: %w", err)
@@ -223,7 +231,8 @@ func create(ctx context.Context, dbPath string, dataKeyPath string, snapshotDir 
 	if err := os.Rename(tempDir, absSnapshotDir); err != nil {
 		return fmt.Errorf("publish snapshot directory %s: %w", absSnapshotDir, err)
 	}
-	return nil
+	cleanupDir = absSnapshotDir
+	return syncSnapshotDirs(parentDirs)
 }
 
 func snapshotOne(ctx context.Context, source string, target string) (manifestEntry, error) {
@@ -265,6 +274,9 @@ var removeFn = os.Remove
 var beforeSnapshotPublishFn = func() {}
 var beforeRestoreCommitFn = func() {}
 
+// Used for deterministic faults at the snapshot and restore durability barriers.
+var syncDirectoryFn = syncDirectory
+
 type restoreOutcome struct {
 	cleanupWarnings []string
 }
@@ -300,6 +312,7 @@ func restoreWithWarnings(ctx context.Context, dbPath string, dataKeyPath string,
 	}
 	items := make([]restoreItem, 0, len(snapshotFiles))
 	staged := make(map[string]string)
+	var targetDirs []string
 	defer func() {
 		for _, path := range staged {
 			_ = os.Remove(path)
@@ -315,6 +328,11 @@ func restoreWithWarnings(ctx context.Context, dbPath string, dataKeyPath string,
 			items = append(items, restoreItem{name: item.Name, target: target})
 			continue
 		}
+		dirs, err := prepareTargetDir(filepath.Dir(target), 0o755)
+		if err != nil {
+			return outcome, err
+		}
+		targetDirs = append(targetDirs, dirs...)
 		source := filepath.Join(absSnapshotDir, item.Name)
 		stagedPath, err := stageRestoreFile(ctx, source, target, entry)
 		if err != nil {
@@ -336,22 +354,26 @@ func restoreWithWarnings(ctx context.Context, dbPath string, dataKeyPath string,
 		slot   string
 	}
 	slots := make([]rollbackSlot, 0, len(items))
-	rollbackRestore := func(restored []string) error {
-		var problems []string
+	restored := make([]string, 0, len(items))
+	failRestore := func(cause error) (restoreOutcome, error) {
+		if len(slots) == 0 && len(restored) == 0 {
+			return outcome, cause
+		}
+		var rollbackErr error
 		for index := len(restored) - 1; index >= 0; index-- {
 			if err := os.Remove(restored[index]); err != nil && !os.IsNotExist(err) {
-				problems = append(problems, fmt.Sprintf("remove restored %s: %v", restored[index], err))
+				rollbackErr = errors.Join(rollbackErr, fmt.Errorf("remove restored %s: %w", restored[index], err))
 			}
 		}
 		for index := len(slots) - 1; index >= 0; index-- {
 			if err := os.Rename(slots[index].slot, slots[index].target); err != nil {
-				problems = append(problems, fmt.Sprintf("recover live file from %s: %v", slots[index].slot, err))
+				rollbackErr = errors.Join(rollbackErr, fmt.Errorf("recover live file from %s: %w", slots[index].slot, err))
 			}
 		}
-		if len(problems) > 0 {
-			return errors.New(strings.Join(problems, "; "))
+		if err := errors.Join(rollbackErr, syncSnapshotDirs(targetDirs)); err != nil {
+			return outcome, fmt.Errorf("%w; rollback incomplete or not durably synced, original live files may remain in rollback slots: %w", cause, err)
 		}
-		return nil
+		return outcome, fmt.Errorf("%w (live files were restored to their pre-restore state)", cause)
 	}
 	for _, item := range items {
 		info, err := os.Lstat(item.target)
@@ -359,27 +381,27 @@ func restoreWithWarnings(ctx context.Context, dbPath string, dataKeyPath string,
 			continue
 		}
 		if err != nil {
-			_ = rollbackRestore(nil)
-			return outcome, fmt.Errorf("inspect live file %s: %w", item.target, err)
+			return failRestore(fmt.Errorf("inspect live file %s: %w", item.target, err))
 		}
 		if !info.Mode().IsRegular() {
-			_ = rollbackRestore(nil)
-			return outcome, fmt.Errorf("live file %s is not a regular file", item.target)
+			return failRestore(fmt.Errorf("live file %s is not a regular file", item.target))
 		}
 		slot, err := reserveRollbackSlot(item.target)
 		if err != nil {
-			_ = rollbackRestore(nil)
-			return outcome, err
+			return failRestore(err)
 		}
 		if err := renameFn(item.target, slot); err != nil {
 			_ = os.Remove(slot)
-			_ = rollbackRestore(nil)
-			return outcome, fmt.Errorf("move live file %s aside: %w", item.target, err)
+			return failRestore(fmt.Errorf("move live file %s aside: %w", item.target, err))
 		}
 		slots = append(slots, rollbackSlot{target: item.target, slot: slot})
+		if !item.existed {
+			// Even though there is no staged replacement, removing a live
+			// file must be made durable in its parent directory.
+			targetDirs = append(targetDirs, filepath.Dir(item.target))
+		}
 	}
 
-	restored := make([]string, 0, len(items))
 	for _, item := range items {
 		if !item.existed {
 			// Files created after the snapshot: phase 1 already moved them into
@@ -388,23 +410,18 @@ func restoreWithWarnings(ctx context.Context, dbPath string, dataKeyPath string,
 			continue
 		}
 		if err := renameFn(item.staged, item.target); err != nil {
-			if rollbackErr := rollbackRestore(restored); rollbackErr != nil {
-				return outcome, fmt.Errorf("restore %s: %v; rollback incomplete, original live files may remain in rollback slots: %v", item.target, err, rollbackErr)
-			}
-			return outcome, fmt.Errorf("restore %s: %w (live files were restored to their pre-restore state)", item.target, err)
+			return failRestore(fmt.Errorf("restore %s: %w", item.target, err))
 		}
 		restored = append(restored, item.target)
 		delete(staged, item.target)
 	}
 
-	targets := make([]string, 0, len(items))
-	for _, item := range items {
-		targets = append(targets, item.target)
-	}
 	// The file-set is committed once every target has switched and its parent
 	// directory has been synced. Rollback slots are now cleanup artifacts; a
 	// failure to remove one must not make callers undo an already-valid restore.
-	syncTargetDirs(targets)
+	if err := syncSnapshotDirs(targetDirs); err != nil {
+		return failRestore(err)
+	}
 	for _, slot := range slots {
 		if err := removeFn(slot.slot); err != nil && !os.IsNotExist(err) {
 			outcome.cleanupWarnings = append(outcome.cleanupWarnings,
@@ -432,9 +449,6 @@ func ensureRestorableTarget(target string) error {
 }
 
 func stageRestoreFile(ctx context.Context, source string, target string, entry manifestEntry) (string, error) {
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return "", fmt.Errorf("create restore directory for %s: %w", target, err)
-	}
 	temp, err := os.CreateTemp(filepath.Dir(target), ".cpamp-restore-*")
 	if err != nil {
 		return "", fmt.Errorf("create restore file for %s: %w", target, err)
@@ -452,6 +466,7 @@ func stageRestoreFile(ctx context.Context, source string, target string, entry m
 		return "", fmt.Errorf("stage restore for %s: %w", target, err)
 	}
 	if size != entry.Size || digest != entry.SHA256 {
+		_ = os.Remove(tempPath)
 		return "", fmt.Errorf("snapshot file %s failed integrity validation", filepath.Base(source))
 	}
 	return tempPath, nil
@@ -473,23 +488,56 @@ func reserveRollbackSlot(target string) (string, error) {
 	return slot, nil
 }
 
-// syncTargetDirs best-effort fsyncs the parent directories of the restored
-// set so the commit survives a crash shortly after restore returns.
-func syncTargetDirs(targets []string) {
-	seen := make(map[string]bool)
-	for _, target := range targets {
-		dir := filepath.Dir(target)
+// prepareTargetDir also records where MkdirAll adds directory entries. Syncing
+// just the leaf would not persist its name in a newly created parent chain.
+func prepareTargetDir(dir string, mode os.FileMode) ([]string, error) {
+	dirs := []string{dir}
+	for current := dir; ; {
+		if _, err := os.Stat(current); err == nil {
+			break
+		} else if !os.IsNotExist(err) {
+			return nil, fmt.Errorf("inspect directory %s: %w", current, err)
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			break
+		}
+		dirs = append(dirs, parent)
+		current = parent
+	}
+	if err := os.MkdirAll(dir, mode); err != nil {
+		return nil, fmt.Errorf("create directory %s: %w", dir, err)
+	}
+	return dirs, nil
+}
+
+func syncSnapshotDirs(dirs []string) error {
+	seen := make(map[string]bool, len(dirs))
+	var syncErr error
+	for _, dir := range dirs {
 		if seen[dir] {
 			continue
 		}
 		seen[dir] = true
-		file, err := os.Open(dir)
-		if err != nil {
-			continue
+		if err := syncDirectoryFn(dir); err != nil {
+			syncErr = errors.Join(syncErr, fmt.Errorf("sync directory %s: %w", dir, err))
 		}
-		_ = file.Sync()
-		_ = file.Close()
 	}
+	return syncErr
+}
+
+func syncDirectory(dir string) error {
+	// Windows has no equivalent directory sync through os.File.Sync. Regular
+	// snapshot, manifest and staged restore files are still synced on Windows.
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	file, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := file.Sync()
+	return errors.Join(syncErr, file.Close())
 }
 
 func loadManifest(snapshotDir string) (string, manifest, error) {

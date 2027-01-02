@@ -13,14 +13,100 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/domain/resourcepolicy"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/identityprojection"
 	ports "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/ports/quotaobservation"
+	sqliterepo "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
 )
 
 var ErrSourceNotFound = errors.New("source usage event not found")
 var ErrSourceIncomplete = ports.ErrSourceIncomplete
 var ErrModelEvidenceIncomplete = ports.ErrModelEvidenceIncomplete
 
+var verifyLegacyIdentityArchiveGapTx = sqliterepo.VerifyLegacyIdentityArchiveGapTx
+
+type legacyGapCacheContextKey struct{}
+
+// legacyGapVerifyCache memoizes read-only snapshot-wide legacy archive gap
+// checks within a single SQLite read transaction so multi-member pool and
+// multi-rule policy snapshot evaluations verify an immutable seal at most once.
+type legacyGapVerifyCache struct {
+	missingSealChecked bool
+	missingSeal        bool
+	missingSealErr     error
+
+	sealVerified bool
+	sealErr      error
+}
+
+// WithLegacyGapCache returns a derived context carrying a fresh transaction-
+// scoped cache for legacy archive gap verification. Callers must create a new
+// cache per SQLite transaction rather than reusing one across transactions.
+func WithLegacyGapCache(ctx context.Context) context.Context {
+	return context.WithValue(ctx, legacyGapCacheContextKey{}, &legacyGapVerifyCache{})
+}
+
+func legacyGapCacheFromContext(ctx context.Context) *legacyGapVerifyCache {
+	if ctx == nil {
+		return nil
+	}
+	cache, _ := ctx.Value(legacyGapCacheContextKey{}).(*legacyGapVerifyCache)
+	return cache
+}
+
+func (c *legacyGapVerifyCache) checkMissingSeal(ctx context.Context, tx *sql.Tx) error {
+	if c != nil && c.missingSealChecked {
+		if c.missingSealErr != nil {
+			return c.missingSealErr
+		}
+		if c.missingSeal {
+			return ErrSourceIncomplete
+		}
+		return nil
+	}
+	var missingSealedGap bool
+	err := tx.QueryRowContext(ctx, `select exists (
+		select 1
+		from upgrade_operations u
+		where u.id = 1
+			and u.legacy_archive_gap_state = ?
+			and not exists (select 1 from gateway_usage_identity_legacy_archive_gap g where g.id = 1)
+	)`, sqliterepo.LegacyArchiveGapStateSealed).Scan(&missingSealedGap)
+	if c != nil {
+		c.missingSealChecked = true
+		c.missingSeal = missingSealedGap
+		c.missingSealErr = err
+	}
+	if err != nil {
+		return err
+	}
+	if missingSealedGap {
+		return ErrSourceIncomplete
+	}
+	return nil
+}
+
+func (c *legacyGapVerifyCache) verifySeal(ctx context.Context, tx *sql.Tx) error {
+	if c != nil && c.sealVerified {
+		return c.sealErr
+	}
+	_, err := verifyLegacyIdentityArchiveGapTx(ctx, tx)
+	if err != nil {
+		if errors.Is(err, sqliterepo.ErrLegacyArchiveGapInvalid) ||
+			errors.Is(err, sqliterepo.ErrLegacyArchiveGapProvenance) ||
+			errors.Is(err, sqliterepo.ErrLegacyArchiveGapMismatch) {
+			err = ErrSourceIncomplete
+		}
+	}
+	if c != nil {
+		c.sealVerified = true
+		c.sealErr = err
+	}
+	return err
+}
+
 type repository struct{ db *sql.DB }
-type view struct{ tx *sql.Tx }
+type view struct {
+	tx       *sql.Tx
+	gapCache *legacyGapVerifyCache
+}
 
 func New(db *sql.DB) ports.Repository { return &repository{db: db} }
 
@@ -30,7 +116,7 @@ func (r *repository) WithSnapshot(ctx context.Context, evaluate func(ports.View)
 		return err
 	}
 	defer tx.Rollback()
-	if err := evaluate(view{tx}); err != nil {
+	if err := evaluate(view{tx: tx, gapCache: &legacyGapVerifyCache{}}); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -163,11 +249,19 @@ const observationQuery = `select u.total_tokens, u.failed
 	where p.api_key_state = 'mapped' and p.api_key_id = ?
 	and u.id <= ? and u.timestamp_ms >= ? and u.timestamp_ms < ?`
 
+func (v view) withViewGapCache(ctx context.Context) context.Context {
+	if v.gapCache == nil || legacyGapCacheFromContext(ctx) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, legacyGapCacheContextKey{}, v.gapCache)
+}
+
 func (v view) Observe(ctx context.Context, id identity.APIKeyID, metric resourcepolicy.Metric, highWater, start, cappedEnd int64) (ports.Observation, error) {
-	return ObserveTx(ctx, v.tx, id, metric, highWater, start, cappedEnd)
+	return ObserveTx(v.withViewGapCache(ctx), v.tx, id, metric, highWater, start, cappedEnd)
 }
 
 func (v view) ObserveModel(ctx context.Context, id identity.APIKeyID, metric resourcepolicy.Metric, modelSelector string, highWater, start, cappedEnd int64) (ports.Observation, error) {
+	ctx = v.withViewGapCache(ctx)
 	if modelSelector == "" {
 		return ObserveTx(ctx, v.tx, id, metric, highWater, start, cappedEnd)
 	}
@@ -175,6 +269,7 @@ func (v view) ObserveModel(ctx context.Context, id identity.APIKeyID, metric res
 }
 
 func (v view) ResolveFirstUseAnchor(ctx context.Context, id identity.APIKeyID, modelSelector string, highWater int64) (int64, bool, error) {
+	ctx = v.withViewGapCache(ctx)
 	basis := policystore.FirstUseBasis(modelSelector)
 	if anchor, ok, err := policystore.LoadFirstUseAnchorTx(ctx, v.tx, "key", string(id), basis); err != nil {
 		return 0, false, err
@@ -215,6 +310,9 @@ func ObserveTx(ctx context.Context, tx *sql.Tx, id identity.APIKeyID, metric res
 	if missingSource {
 		return ports.Observation{}, ErrSourceIncomplete
 	}
+	if err := verifyArchiveAndLegacyGapForKeysTx(ctx, tx, legacyGapCacheFromContext(ctx), []identity.APIKeyID{id}, highWater, true, start, true, cappedEnd); err != nil {
+		return ports.Observation{}, err
+	}
 	rows, err := tx.QueryContext(ctx, observationQuery, id, highWater, start, cappedEnd)
 	if err != nil {
 		return ports.Observation{}, err
@@ -252,6 +350,143 @@ func ObserveTx(ctx context.Context, tx *sql.Tx, id identity.APIKeyID, metric res
 		result.TokenSum = &sum
 	}
 	return result, nil
+}
+
+// verifyArchiveAndLegacyGapTx fails closed with ErrSourceIncomplete whenever
+// any deleted archive ref overlapping id's binding interval and the evaluated
+// window lacks a valid schema-v1 canonical projection, or the durable legacy
+// archive gap seal is missing/invalid/overlapping. Shared across ObserveTx,
+// scoped/model-filtered observations, shared-pool soft quotas, and first-use
+// anchor resolution.
+func verifyArchiveAndLegacyGapForKeysTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	cache *legacyGapVerifyCache,
+	keys []identity.APIKeyID,
+	highWater int64,
+	hasStart bool,
+	start int64,
+	hasEnd bool,
+	cappedEnd int64,
+) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	inClause := placeholders(len(keys))
+
+	// 1. Fail closed whenever any deleted archive ref overlapping any key's
+	// binding interval and the evaluated window lacks a valid schema-v1
+	// canonical projection, without trusting legacy gap bounds as a pre-filter.
+	refFilters := ""
+	refArgs := make([]any, 0, len(keys)+3)
+	for _, k := range keys {
+		refArgs = append(refArgs, k)
+	}
+	refArgs = append(refArgs, highWater)
+	if hasStart {
+		refFilters += "\n\t\t\tand a.timestamp_ms >= ?"
+		refArgs = append(refArgs, start)
+	}
+	if hasEnd {
+		refFilters += "\n\t\t\tand a.timestamp_ms < ?"
+		refArgs = append(refArgs, cappedEnd)
+	}
+	var unprojectedDeletedOverlap bool
+	refSQL := fmt.Sprintf(`select exists (
+		select 1
+		from gateway_api_key_source_bindings b
+		join usage_archive_event_refs a on a.raw_deleted_at_ms is not null
+		where b.api_key_id in (%s)
+			and a.raw_event_id <= ?%s
+			and a.timestamp_ms >= b.first_seen_at_ms
+			and (b.retired_at_ms is null or b.retired_at_ms = 0 or a.timestamp_ms < b.retired_at_ms)
+			and not exists (
+				select 1 from gateway_usage_identity_projection_v1 p
+				where p.usage_event_id = a.raw_event_id
+					and p.event_hash = a.event_hash
+					and p.evidence_timestamp_ms = a.timestamp_ms
+					and p.schema_version = 1
+			)
+	)`, inClause, refFilters)
+	if err := tx.QueryRowContext(ctx, refSQL, refArgs...).Scan(&unprojectedDeletedOverlap); err != nil {
+		return err
+	}
+	if unprojectedDeletedOverlap {
+		return ErrSourceIncomplete
+	}
+
+	// 2. If upgrade_operations records that a legacy archive gap was sealed,
+	// but the seal row itself is missing (e.g., partial restore that lost both
+	// the seal row and archive refs), fail closed rather than reporting an
+	// exact raw-only observation. Memoized once per read transaction.
+	if err := cache.checkMissingSeal(ctx, tx); err != nil {
+		return err
+	}
+
+	// If the immutable seal was already proven valid in this read snapshot,
+	// no member overlap can invalidate it.
+	if cache != nil && cache.sealVerified && cache.sealErr == nil {
+		return nil
+	}
+
+	// 3. Also verify the live legacy archive gap seal whenever the durable seal
+	// itself overlaps any key's binding interval and evaluated window (even if
+	// archive refs were lost in a partial restore) OR when a deleted ref
+	// overlaps the window while a seal exists (catching spurious unknown
+	// projections or narrowed seal bounds).
+	gapFilters := ""
+	gapArgs := make([]any, 0, len(keys)+6)
+	for _, k := range keys {
+		gapArgs = append(gapArgs, k)
+	}
+	gapArgs = append(gapArgs, highWater)
+	if hasStart {
+		gapFilters += "\n\t\t\t\t\tand g.max_timestamp_ms >= ?"
+		gapArgs = append(gapArgs, start)
+	}
+	if hasEnd {
+		gapFilters += "\n\t\t\t\t\tand g.min_timestamp_ms < ?"
+		gapArgs = append(gapArgs, cappedEnd)
+	}
+	gapRefFilters := ""
+	gapArgs = append(gapArgs, highWater)
+	if hasStart {
+		gapRefFilters += "\n\t\t\t\t\t\tand a.timestamp_ms >= ?"
+		gapArgs = append(gapArgs, start)
+	}
+	if hasEnd {
+		gapRefFilters += "\n\t\t\t\t\t\tand a.timestamp_ms < ?"
+		gapArgs = append(gapArgs, cappedEnd)
+	}
+	var needsLegacyGapVerify bool
+	gapSQL := fmt.Sprintf(`select exists (
+		select 1
+		from gateway_usage_identity_legacy_archive_gap g
+		join gateway_api_key_source_bindings b on b.api_key_id in (%s)
+		where g.id = 1
+			and (
+				(
+					? >= g.min_event_id%s
+					and g.max_timestamp_ms >= b.first_seen_at_ms
+					and (b.retired_at_ms is null or b.retired_at_ms = 0 or g.min_timestamp_ms < b.retired_at_ms)
+				)
+				or exists (
+					select 1
+					from usage_archive_event_refs a
+					where a.raw_deleted_at_ms is not null
+						and a.raw_event_id <= ?%s
+						and a.timestamp_ms >= b.first_seen_at_ms
+						and (b.retired_at_ms is null or b.retired_at_ms = 0 or a.timestamp_ms < b.retired_at_ms)
+				)
+			)
+	)`, inClause, gapFilters, gapRefFilters)
+	if err := tx.QueryRowContext(ctx, gapSQL, gapArgs...).Scan(&needsLegacyGapVerify); err != nil {
+		return err
+	}
+	if needsLegacyGapVerify {
+		return cache.verifySeal(ctx, tx)
+	}
+	return nil
 }
 
 // EarliestEventTimestampTx returns the earliest usage event timestamp in

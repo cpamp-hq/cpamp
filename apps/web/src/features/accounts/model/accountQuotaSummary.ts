@@ -10,11 +10,13 @@ import type {
   XaiBillingSummary,
   XaiQuotaState,
 } from '@/types';
+import type { AntigravityQuotaValidation } from '@/utils/antigravityErrorLinks';
 import {
   isValidQuotaResetAtMs,
   parseQuotaResetLabelMs,
   resolveAbsoluteQuotaReset,
 } from '@/utils/quota/formatters';
+import type { AccountQuotaSnapshotWindow } from '@/services/api/usageService';
 import type { UsageHeaderSnapshot } from '@/services/api/usageService';
 import { getAuthFileSelectionKey } from '@/features/authFiles/model/credentialStatus';
 import {
@@ -53,6 +55,7 @@ export interface AccountQuotaSummary {
   source: AccountQuotaSource;
   error?: string;
   errorStatus?: number;
+  validation?: AntigravityQuotaValidation;
   observedAtMs?: number;
   observedQuotaAtMs?: number;
   fetchedAtMs?: number;
@@ -85,6 +88,8 @@ export interface AccountQuotaStores {
 export interface AccountQuotaOverrides {
   codexQuotaBySelectionKey?: Map<string, CodexQuotaState>;
   codexHeaderSnapshotBySelectionKey?: Map<string, UsageHeaderSnapshot>;
+  claudeQuotaSnapshotsBySelectionKey?: Map<string, AccountQuotaSnapshotWindow[]>;
+  quotaSnapshotsBySelectionKey?: Map<string, AccountQuotaSnapshotWindow[]>;
 }
 
 export type AccountGroupedQuotaAvailabilityState = 'available' | 'partial' | 'exhausted';
@@ -246,19 +251,53 @@ export const readAuthFileUpdatedAtMs = (file: AuthFileItem): number | null => {
   return timestamps.length > 0 ? Math.max(...timestamps) : null;
 };
 
-export const readAuthFileCredentialRefreshAtMs = (file: AuthFileItem): number | null => {
-  const refreshTimestamps = [
-    file.lastRefresh,
-    file['last_refresh'],
-    file['lastRefreshedAt'],
-    file['last_refreshed_at'],
-  ]
-    .map(readTimestampMs)
-    .filter((value): value is number => value !== null);
-  if (refreshTimestamps.length === 0) return null;
+const HEALTHY_VERIFICATION_STATUS_VALUES: Record<string, true> = {
+  '': true,
+  active: true,
+  ok: true,
+  healthy: true,
+  ready: true,
+  valid: true,
+};
 
-  const refreshAtMs = Math.max(...refreshTimestamps);
-  const nearbyFileWriteTimestamps = [
+const isTruthyAuthFileFlag = (value: unknown): boolean =>
+  value === true || (typeof value === 'string' && value.trim().toLowerCase() === 'true');
+
+const hasAuthFileRefreshError = (value: unknown): boolean => {
+  if (value === null || value === undefined || value === false) return false;
+  if (typeof value === 'string') return value.trim().length > 0;
+  if (typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    return Object.values(record).some((entry) => {
+      if (entry === null || entry === undefined || entry === false) return false;
+      if (typeof entry === 'string') return entry.trim().length > 0;
+      if (typeof entry === 'number') return Number.isFinite(entry) && entry !== 0;
+      return true;
+    });
+  }
+  return true;
+};
+
+const isAuthFileHealthyForVerificationEvidence = (file: AuthFileItem): boolean => {
+  if (isTruthyAuthFileFlag(file.disabled) || isTruthyAuthFileFlag(file.unavailable)) return false;
+  if (isTruthyAuthFileFlag(file.requires_sign_in ?? file.requiresSignIn)) return false;
+  const recoveryStage = readString(file.recovery_stage ?? file.recoveryStage).toLowerCase();
+  if (recoveryStage === 'sign_in_required' || recoveryStage === 'credential_saved') return false;
+  if (
+    hasAuthFileRefreshError(file.refresh_error) ||
+    hasAuthFileRefreshError(file.refreshError)
+  ) {
+    return false;
+  }
+  const status = readString(file.status).toLowerCase();
+  if (HEALTHY_VERIFICATION_STATUS_VALUES[status] !== true) return false;
+  const statusMessage = readString(file.statusMessage ?? file['status_message']).toLowerCase();
+  if (HEALTHY_VERIFICATION_STATUS_VALUES[statusMessage] !== true) return false;
+  return true;
+};
+
+const readAuthFileWriteTimestamps = (file: AuthFileItem): number[] =>
+  [
     file['updatedAtMs'],
     file['updated_at_ms'],
     file['updatedAt'],
@@ -267,16 +306,121 @@ export const readAuthFileCredentialRefreshAtMs = (file: AuthFileItem): number | 
     file['modtime'],
   ]
     .map(readTimestampMs)
-    .filter(
-      (value): value is number =>
-        value !== null &&
-        value > refreshAtMs &&
-        value - refreshAtMs <= CREDENTIAL_REFRESH_FILE_WRITE_SKEW_MS
-    );
+    .filter((value): value is number => value !== null);
 
+export const readAuthFileVerifiedAuthAtMs = (file: AuthFileItem): number | null => {
+  if (!isAuthFileHealthyForVerificationEvidence(file)) return null;
+
+  const candidates: number[] = [];
+  if (isTruthyAuthFileFlag(file.renewal_verified ?? file.renewalVerified)) {
+    const renewalVerifiedAtMs = readTimestampMs(
+      file.last_renewal_verified_at ?? file.lastRenewalVerifiedAt
+    );
+    if (renewalVerifiedAtMs !== null) {
+      candidates.push(renewalVerifiedAtMs);
+    }
+  }
+  if (isTruthyAuthFileFlag(file.inference_verified ?? file.inferenceVerified)) {
+    const inferenceVerifiedAtMs = readTimestampMs(
+      file.last_inference_verified_at ?? file.lastInferenceVerifiedAt
+    );
+    if (inferenceVerifiedAtMs !== null) {
+      candidates.push(inferenceVerifiedAtMs);
+    }
+  }
+
+  return candidates.length > 0 ? Math.max(...candidates) : null;
+};
+
+const readRawAuthFileCredentialRefreshAtMs = (file: AuthFileItem): number | null => {
+  const refreshTimestamps = [
+    file.lastRefresh,
+    file['last_refresh'],
+    file['lastRefreshedAt'],
+    file['last_refreshed_at'],
+  ]
+    .map(readTimestampMs)
+    .filter((value): value is number => value !== null);
+
+  return refreshTimestamps.length > 0 ? Math.max(...refreshTimestamps) : null;
+};
+
+export const readAuthFileAdoptedAtMs = (file: AuthFileItem): number | null =>
+  readTimestampMs(file.adopted_at ?? file.adoptedAt);
+
+/**
+ * Returns true when CPA v8's refresh metadata indicates that the latest `last_refresh`
+ * came from a verified automatic upstream renewal rather than an unverified external
+ * replacement, independent of transient credential states (disabled, unavailable, cooldown).
+ *
+ * CPA writes `last_refresh` (RFC3339Nano) and `last_renewal_verified_at` (RFC3339, truncated
+ * to whole seconds) from the same `now`, so comparing against the truncated second of
+ * `last_refresh` matches same-refresh renewals without admitting a newer second's reauth.
+ */
+export const hasAuthFileVerifiedAutomaticRefreshProvenance = (file: AuthFileItem): boolean => {
+  if (!isTruthyAuthFileFlag(file.renewal_verified ?? file.renewalVerified)) return false;
+  const renewalVerifiedAtMs = readTimestampMs(
+    file.last_renewal_verified_at ?? file.lastRenewalVerifiedAt
+  );
+  if (renewalVerifiedAtMs === null) return false;
+  const rawRefreshAtMs = readRawAuthFileCredentialRefreshAtMs(file);
+  if (rawRefreshAtMs === null) return false;
+  const rawRefreshSecondMs = Math.floor(rawRefreshAtMs / 1_000) * 1_000;
+  return renewalVerifiedAtMs >= rawRefreshSecondMs;
+};
+
+export const isAuthFileVerifiedAutomaticRefresh = (file: AuthFileItem): boolean =>
+  isAuthFileHealthyForVerificationEvidence(file) &&
+  hasAuthFileVerifiedAutomaticRefreshProvenance(file);
+
+export const readAuthFileCredentialRefreshAtMs = (file: AuthFileItem): number | null => {
+  const refreshAtMs = readRawAuthFileCredentialRefreshAtMs(file);
+  if (refreshAtMs === null) return null;
+  const nearbyFileWriteTimestamps = readAuthFileWriteTimestamps(file).filter(
+    (value) =>
+      value > refreshAtMs && value - refreshAtMs <= CREDENTIAL_REFRESH_FILE_WRITE_SKEW_MS
+  );
   return nearbyFileWriteTimestamps.length > 0
     ? Math.max(...nearbyFileWriteTimestamps)
     : refreshAtMs;
+};
+
+const readAuthFileDiskModtimeTimestamps = (file: AuthFileItem): number[] =>
+  [file.modified, file['modtime'], file['modified_at'], file['modifiedAt']]
+    .map(readTimestampMs)
+    .filter((value): value is number => value !== null);
+
+export const readAuthFileUnverifiedAdoptedReplacementAtMs = (file: AuthFileItem): number => {
+  const adoptedAtMs = readAuthFileAdoptedAtMs(file);
+  if (adoptedAtMs === null) return 0;
+  const diskModtimes = readAuthFileDiskModtimeTimestamps(file);
+  if (diskModtimes.length === 0) {
+    return adoptedAtMs;
+  }
+  const latestDiskModtimeAtMs = Math.max(...diskModtimes);
+  // On an unverified external file replacement, the disk write and runtime adoption
+  // occur together (within skew). On a normal CPA restart, unchanged files retain their
+  // older disk modtime while boot-time adoption is much newer; a two-sided proximity check
+  // prevents both old pre-restart modtimes and unrelated later writes from matching.
+  return Math.abs(latestDiskModtimeAtMs - adoptedAtMs) <= CREDENTIAL_REFRESH_FILE_WRITE_SKEW_MS
+    ? adoptedAtMs
+    : 0;
+};
+
+export const readAuthFileAvailabilityRefreshBoundaryAtMs = (file: AuthFileItem): number => {
+  // When CPA v8 confirms that the latest `last_refresh` is an automatic upstream token
+  // renewal, do not advance the positive availability boundary from `last_refresh` or
+  // `adopted_at`. CPA does not persist `AdoptedAt` across restarts and stamps it to `now`
+  // on the first post-restart renewal, then preserves it across the second renewal — making
+  // `adopted_at` indistinguishable from a replacement on subsequent renewals. Explicit
+  // CPAMP reauth/replacement boundaries remain enforced via `credentialAuthenticationBoundaryAtMs`.
+  if (isAuthFileVerifiedAutomaticRefresh(file)) {
+    return 0;
+  }
+  return Math.max(
+    readAuthFileCredentialRefreshAtMs(file) ?? 0,
+    readAuthFileUnverifiedAdoptedReplacementAtMs(file)
+  );
 };
 
 export const normalizeAccountProvider = (file: AuthFileItem): string => {
@@ -893,7 +1037,8 @@ const quotaFromError = (
   error: string | undefined,
   planType: string | null,
   errorStatus?: number,
-  failedAtMs?: number
+  failedAtMs?: number,
+  validation?: AntigravityQuotaValidation
 ): AccountQuotaSummary => ({
   status: 'error',
   remainingPercent: null,
@@ -905,6 +1050,7 @@ const quotaFromError = (
   source: 'cache',
   error,
   errorStatus,
+  ...(validation ? { validation } : {}),
   failedAtMs,
 });
 
@@ -930,6 +1076,145 @@ const loadingQuota = (planType: string | null): AccountQuotaSummary => ({
   source: 'cache',
 });
 
+const CLAUDE_SHARED_SUMMARY_WINDOW_IDS: Record<string, true> = {
+  'five-hour': true,
+  'seven-day': true,
+};
+
+const claudeSnapshotSourcePriority = (source: AccountQuotaSnapshotWindow['source'] | undefined): number => {
+  if (source === 'api_query') return 3;
+  if (source === 'inspection') return 2;
+  if (source === 'response_body') return 1;
+  if (source === 'response_header') return 0;
+  return -1;
+};
+
+const resolveClaudeSummary = (
+  quota: ClaudeQuotaState | undefined,
+  snapshots: readonly AccountQuotaSnapshotWindow[] | undefined,
+  filePlanType: string | null
+): AccountQuotaSummary | null => {
+  const planType = quota?.planType ?? filePlanType;
+  const mergedById = new Map<
+    string,
+    {
+      usedPercent: number | null;
+      resetLabel?: string;
+      resetAtMs?: number | null;
+      resetAccuracy?: QuotaResetAccuracy;
+      observedAtMs: number | null;
+      source: AccountQuotaSnapshotWindow['source'];
+    }
+  >();
+
+  if (quota?.status === 'success' && quota.windows?.length) {
+    const fetchedAtMs =
+      typeof quota.fetchedAtMs === 'number' && Number.isFinite(quota.fetchedAtMs)
+        ? quota.fetchedAtMs
+        : null;
+    for (const window of quota.windows) {
+      const usedPercent =
+        typeof window.usedPercent === 'number' && Number.isFinite(window.usedPercent)
+          ? window.usedPercent
+          : null;
+      if (usedPercent === null) continue;
+      mergedById.set(window.id, {
+        usedPercent,
+        resetLabel: window.resetLabel,
+        resetAtMs: window.resetAtMs,
+        resetAccuracy: window.resetAccuracy,
+        observedAtMs: fetchedAtMs,
+        source: 'api_query',
+      });
+    }
+  }
+
+  if (snapshots?.length) {
+    for (const snapshot of snapshots) {
+      if (snapshot.availability === 'inactive' || snapshot.availability === 'pending_absent') {
+        continue;
+      }
+      if (snapshot.stale) continue;
+      if (CLAUDE_SHARED_SUMMARY_WINDOW_IDS[snapshot.provider_window_id] !== true) continue;
+      const scopeKind = snapshot.model_scope_kind?.trim().toLowerCase() || 'all';
+      if (scopeKind !== 'all') continue;
+      const current = mergedById.get(snapshot.provider_window_id);
+      const resetAtMs = snapshot.current_cycle?.scheduled_end_ms ?? snapshot.cycle_end_ms ?? null;
+      const boundaryObservedAtMs =
+        snapshot.field_sources?.boundary?.observed_at_ms ?? snapshot.observed_at_ms;
+      const differentNewerCycle =
+        typeof current?.resetAtMs === 'number' && typeof resetAtMs === 'number' &&
+        Math.abs(current.resetAtMs - resetAtMs) > 60_000 &&
+        typeof boundaryObservedAtMs === 'number' &&
+        (current.observedAtMs === null || boundaryObservedAtMs > current.observedAtMs);
+      if (differentNewerCycle) mergedById.delete(snapshot.provider_window_id);
+      const usedPercent =
+        typeof snapshot.used_percent === 'number' && Number.isFinite(snapshot.used_percent)
+          ? snapshot.used_percent
+          : typeof snapshot.remaining_percent === 'number' &&
+              Number.isFinite(snapshot.remaining_percent)
+            ? clampPercent(100 - snapshot.remaining_percent)
+            : null;
+      if (usedPercent === null) continue;
+      const observedAtMs =
+        typeof snapshot.field_sources?.quota?.observed_at_ms === 'number' &&
+        Number.isFinite(snapshot.field_sources.quota.observed_at_ms)
+          ? snapshot.field_sources.quota.observed_at_ms
+          : typeof snapshot.observed_at_ms === 'number' && Number.isFinite(snapshot.observed_at_ms)
+            ? snapshot.observed_at_ms
+            : null;
+      const source = snapshot.field_sources?.quota?.source ?? snapshot.source;
+      const shouldReplace =
+        differentNewerCycle || !current ||
+        current.observedAtMs === null ||
+        (observedAtMs !== null && observedAtMs > current.observedAtMs) ||
+        (observedAtMs !== null &&
+          observedAtMs === current.observedAtMs &&
+          claudeSnapshotSourcePriority(source) > claudeSnapshotSourcePriority(current.source));
+      if (!shouldReplace) continue;
+      const resetAccuracy: QuotaResetAccuracy =
+        snapshot.boundary_accuracy === 'exact'
+          ? 'exact'
+          : snapshot.boundary_accuracy === 'derived' ||
+              snapshot.boundary_accuracy === 'estimated'
+            ? 'estimated'
+            : 'unknown';
+      mergedById.set(snapshot.provider_window_id, {
+        usedPercent,
+        resetLabel: '-',
+        resetAtMs,
+        resetAccuracy,
+        observedAtMs,
+        source,
+      });
+    }
+  }
+
+  if (mergedById.size === 0) return null;
+  const entries = Array.from(mergedById.values());
+  const hasHeaderEvidence = entries.some((entry) => entry.source === 'response_header');
+  const allHeaderEvidence = entries.every((entry) => entry.source === 'response_header');
+  const latestObservedAtMs = entries.reduce<number | null>((latest, entry) => {
+    if (entry.observedAtMs === null) return latest;
+    if (latest === null || entry.observedAtMs > latest) return entry.observedAtMs;
+    return latest;
+  }, null);
+  const fetchedAtMs =
+    quota?.status === 'success' &&
+    typeof quota.fetchedAtMs === 'number' &&
+    Number.isFinite(quota.fetchedAtMs)
+      ? quota.fetchedAtMs
+      : undefined;
+  const summary = quotaFromUsedWindows(entries, planType, {
+    source: allHeaderEvidence ? 'observed-header' : 'cache',
+    ...(fetchedAtMs !== undefined ? { fetchedAtMs } : {}),
+    ...((hasHeaderEvidence || fetchedAtMs === undefined) && latestObservedAtMs !== null
+      ? { observedAtMs: latestObservedAtMs, observedQuotaAtMs: latestObservedAtMs }
+      : {}),
+  });
+  return summary;
+};
+
 export const resolveAccountQuota = (
   file: AuthFileItem,
   stores: AccountQuotaStores,
@@ -938,6 +1223,20 @@ export const resolveAccountQuota = (
   const provider = normalizeAccountProvider(file);
   const filePlanType = readPlanType(file);
   if (file.disabled === true) {
+    if (provider === 'claude') {
+      const selectionKey = getAuthFileSelectionKey(file);
+      const quota = getCredentialScopedQuotaState(stores.claudeQuota, file);
+      const snapshots = overrides?.claudeQuotaSnapshotsBySelectionKey?.get(selectionKey);
+      if (quota?.status !== 'loading' && quota?.status !== 'error') {
+        const disabledSummary = resolveClaudeSummary(quota, snapshots, filePlanType);
+        if (disabledSummary) {
+          return {
+            ...disabledSummary,
+            status: 'disabled',
+          };
+        }
+      }
+    }
     return {
       status: 'disabled',
       remainingPercent: null,
@@ -1024,19 +1323,21 @@ export const resolveAccountQuota = (
   }
 
   if (provider === 'claude') {
+    const selectionKey = getAuthFileSelectionKey(file);
     const quota = getCredentialScopedQuotaState(stores.claudeQuota, file);
-    if (!quota) return emptyQuota(filePlanType);
-    if (quota.status === 'loading') return loadingQuota(quota.planType ?? filePlanType);
-    if (quota.status === 'error')
+    const snapshots = overrides?.claudeQuotaSnapshotsBySelectionKey?.get(selectionKey);
+    if (quota?.status === 'loading') return loadingQuota(quota.planType ?? filePlanType);
+    if (quota?.status === 'error') {
       return quotaFromError(
         quota.error,
         quota.planType ?? filePlanType,
         quota.errorStatus,
         quota.failedAtMs
       );
-    return quotaFromUsedWindows(quota.windows, quota.planType ?? filePlanType, {
-      fetchedAtMs: quota.fetchedAtMs,
-    });
+    }
+    return (
+      resolveClaudeSummary(quota, snapshots, filePlanType) ?? emptyQuota(filePlanType)
+    );
   }
 
   if (provider === 'antigravity') {
@@ -1046,7 +1347,13 @@ export const resolveAccountQuota = (
     const planType = antigravityPlanType;
     if (quota.status === 'loading') return loadingQuota(planType);
     if (quota.status === 'error') {
-      return quotaFromError(quota.error, planType, quota.errorStatus, quota.failedAtMs);
+      return quotaFromError(
+        quota.error,
+        planType,
+        quota.errorStatus,
+        quota.failedAtMs,
+        quota.validation
+      );
     }
     const availability = summarizeGroupedQuotaAvailability(
       quota.groups.flatMap((group) =>

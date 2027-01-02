@@ -6,6 +6,9 @@ config-version: 8
 server:
   host: "127.0.0.1"
   port: 8317
+  kv-store:
+    sync-mode: "batch"
+    ttl-refresh-threshold: 0.5
 
 management:
   allow-remote: false

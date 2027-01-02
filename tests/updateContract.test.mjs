@@ -295,21 +295,25 @@ const makeSlotForTag = (targetTag) => ({
   })),
 });
 
-describe('v2 beta release contract', () => {
-  it('requires explicit opt-in and rejects non-Beta v2 releases', () => {
+describe('v2 release contract', () => {
+  it('requires explicit opt-in and rejects non-canonical v2 releases', () => {
     expect(() => assertSupportedVersion(v2Tag)).toThrow(/v2 Embedded/);
     expect(() => assertSupportedVersion(v2Tag)).toThrow(/fail-closed/);
+    expect(() => assertSupportedVersion('v2.0.0')).toThrow(/v2 Embedded/);
+    expect(() => assertSupportedVersion('v2.0.0')).toThrow(/fail-closed/);
     expect(() => generateReleaseInfo(v2Tag, v2SourceCommit, v2Notes())).toThrow(/fail-closed/);
-    // A stable v2 release never opens `releases/latest`, with or without opt-in.
-    expect(() => assertSupportedVersion('v2.0.0', { allowV2Beta: true })).toThrow(/v2 Embedded/);
+    expect(() => generateReleaseInfo('v2.0.0', v2SourceCommit, v2Notes())).toThrow(/fail-closed/);
+    expect(() => assertSupportedVersion('v2.0.0-alpha.1', { allowV2Beta: true })).toThrow(/v2 Embedded/);
     expect(() =>
-      generateReleaseInfo('v2.0.0', v2SourceCommit, v2Notes(), { allowV2Beta: true })
+      generateReleaseInfo('v2.0.0-alpha.1', v2SourceCommit, v2Notes(), { allowV2Beta: true })
     ).toThrow(/v2 Embedded/);
     expect(assertSupportedVersion(v2Tag, { allowV2Beta: true }).stage).toBe('beta');
+    expect(assertSupportedVersion('v2.0.0-rc.1', { allowV2Beta: true }).stage).toBe('rc');
+    expect(assertSupportedVersion('v2.0.0', { allowV2Beta: true }).stage).toBe('stable');
     expect(assertSupportedVersion('v1.14.10').core[0]).toBe('1');
   });
 
-  it('unlocks v2 Beta and RC for both dry-run and real publish with explicit allowV2Beta while keeping Stable and ephemeral keys fail-closed', () => {
+  it('unlocks v2 Beta, RC, and Stable for both dry-run and real publish with explicit allowV2Beta while keeping unqualified calls, alpha, and ephemeral keys fail-closed', () => {
     expect(() => assertV2BetaPublishAllowed(v2Tag, { allowV2Beta: true, dryRun: false })).not.toThrow();
     expect(() => assertV2Rehearsal(v2Tag, { allowV2Beta: true, dryRun: false })).not.toThrow();
     expect(() => assertV2Rehearsal(v2Tag, { allowV2Beta: true, dryRun: true })).not.toThrow();
@@ -319,10 +323,15 @@ describe('v2 beta release contract', () => {
     expect(() =>
       assertV2Rehearsal('v2.0.0-rc.1', { allowV2Beta: true, dryRun: false })
     ).not.toThrow();
+    expect(() =>
+      assertV2BetaPublishAllowed('v2.0.0', { allowV2Beta: true, dryRun: false })
+    ).not.toThrow();
+    expect(() =>
+      assertV2Rehearsal('v2.0.0', { allowV2Beta: true, dryRun: false })
+    ).not.toThrow();
     expect(() => assertSupportedVersion('v2.0.0-rc.1', {})).toThrow(/v2 Embedded/);
-    expect(() => assertV2BetaPublishAllowed('v2.0.0-rc.1', { dryRun: false })).toThrow(
-      /Gate M3/
-    );
+    expect(() => assertV2BetaPublishAllowed('v2.0.0-rc.1', { dryRun: false })).toThrow(/Gate M3/);
+    expect(() => assertV2BetaPublishAllowed('v2.0.0', { dryRun: false })).toThrow(/Gate M3/);
     expect(() =>
       assertV2BetaPublishAllowed(v2Tag, {
         allowV2Beta: true,
@@ -333,29 +342,28 @@ describe('v2 beta release contract', () => {
 
     for (const options of [{}, { dryRun: true }])
       expect(() => generateReleaseInfo(v2Tag, v2SourceCommit, 'not notes', options)).toThrow(
-        /explicit v2 beta\/rc opt-in/
+        /explicit v2 opt-in/
       );
     expect(generateReleaseInfo(v2Tag, v2SourceCommit, v2Notes(), {
       allowV2Beta: true,
       dryRun: false,
       pairing: v2Pairing(),
     })).toEqual(makeV2Info());
-    // v2 Stable never publishes live even with the v2 prerelease opt-in.
-    for (const options of [{ dryRun: false }]) {
-      expect(() =>
-        generateReleaseInfo('v2.0.0', v2SourceCommit, 'not notes', {
-          ...options,
-          allowV2Beta: true,
-        })
-      ).toThrow(/only v2.x.y-beta.N and v2.x.y-rc.N are enabled/);
-      expect(() =>
-        assertV2BetaPublishAllowed('v2.0.0', { ...options, allowV2Beta: true })
-      ).toThrow(/only v2.x.y-beta.N and v2.x.y-rc.N are enabled/);
-    }
-    // Noncanonical stages stay fail-closed even under the v2 prerelease opt-in.
+    const liveStableInfo = generateReleaseInfo('v2.0.0', v2SourceCommit, v2Notes(), {
+      allowV2Beta: true,
+      dryRun: false,
+      pairing: v2Pairing('v2.0.0'),
+      nativePlatforms: v2NativePlatforms,
+      slot: makeSlotForTag('v2.0.0'),
+    });
+    expect(liveStableInfo.release.version).toBe('v2.0.0');
+    expect(liveStableInfo.release.stage).toBe('stable');
+    expect(liveStableInfo.distribution.native.assets).toHaveLength(6);
+    expect(liveStableInfo.distribution.slot.assets).toHaveLength(2);
+    // Noncanonical stages stay fail-closed even under explicit v2 opt-in.
     expect(() =>
       assertSupportedVersion('v2.0.0-alpha.1', { allowV2Beta: true, dryRun: false })
-    ).toThrow(/only v2.x.y-beta.N and v2.x.y-rc.N are enabled/);
+    ).toThrow(/only v2\.x\.y-beta\.N, v2\.x\.y-rc\.N, and v2\.x\.y are enabled/);
     expect(() =>
       generateReleaseInfo(v2Tag, v2SourceCommit, v2Notes(), {
         allowV2Beta: 'true',
@@ -1467,7 +1475,7 @@ describe('v2 beta release contract', () => {
     expect(() => validateV2Index(indexV2)).toThrow(/dry-run opt-in/);
   });
 
-  it('only accepts v2.x.y-beta.N as the beta channel target and v2.x.y-rc.N as the rc channel target in update-index-v2.json', () => {
+  it('validates canonical beta, rc, and stable channel targets and stage promotion rules in update-index-v2.json', () => {
     const validBeta = {
       version: v2Tag,
       schema_version: 2,
@@ -1480,6 +1488,12 @@ describe('v2 beta release contract', () => {
       release_info_path: 'releases/download/v2.0.0-rc.1/release-info.json',
       release_info_sha256: sha256Of('release-info-rc'),
     };
+    const validStable = {
+      version: 'v2.0.0',
+      schema_version: 2,
+      release_info_path: 'releases/download/v2.0.0/release-info.json',
+      release_info_sha256: sha256Of('release-info-stable'),
+    };
     const indexV2 = {
       schema_version: 2,
       revision: 3,
@@ -1487,8 +1501,8 @@ describe('v2 beta release contract', () => {
       channels: { stable: null, rc: null, beta: validBeta },
     };
     expect(validateV2Index(indexV2, { allowV2Beta: true })).toBe(indexV2);
-    // A beta channel target accepts only beta or rc stages; stable/noncanonical versions fail.
-    for (const version of ['v2.0.0', 'v2.0.0-BETA.1', 'v2.0.0-beta.1+build', 'v1.14.11-beta.1']) {
+    // A beta channel target accepts canonical beta, rc, or stable; noncanonical/1.x versions fail.
+    for (const version of ['v2.0.0-alpha.1', 'v2.0.0-BETA.1', 'v2.0.0-beta.1+build', 'v1.14.11-beta.1']) {
       expect(() =>
         validateV2Index(
           {
@@ -1507,34 +1521,30 @@ describe('v2 beta release contract', () => {
         )
       ).toThrow();
     }
-    // Once published, an RC advances channels.beta too (stageAllowed('beta', 'rc') === true).
-    expect(
-      validateV2Index(
-        {
-          ...indexV2,
-          channels: {
-            stable: null,
-            rc: null,
-            beta: {
-              version: 'v2.0.0-rc.1',
-              schema_version: 2,
-              release_info_path: 'releases/download/v2.0.0-rc.1/release-info.json',
-              release_info_sha256: sha256Of('release-info-rc-beta'),
-            },
+    // Once published, an RC or Stable release advances channels.beta too.
+    for (const promoted of [validRc, validStable]) {
+      expect(
+        validateV2Index(
+          {
+            ...indexV2,
+            channels: { stable: null, rc: null, beta: promoted },
           },
-        },
-        { allowV2Beta: true }
-      )
-    ).toBeTruthy();
-    expect(() =>
-      validateV2Index(
-        {
-          ...indexV2,
-          channels: { ...indexV2.channels, stable: validBeta },
-        },
-        { allowV2Beta: true }
-      )
-    ).toThrow(/Invalid v2 update index target|fail-closed until GA-02 live gate unlock/);
+          { allowV2Beta: true }
+        )
+      ).toBeTruthy();
+    }
+    // channels.stable rejects beta and rc targets.
+    for (const nonStable of [validBeta, validRc]) {
+      expect(() =>
+        validateV2Index(
+          {
+            ...indexV2,
+            channels: { ...indexV2.channels, stable: nonStable },
+          },
+          { allowV2Beta: true }
+        )
+      ).toThrow(/Invalid v2 update index target/);
+    }
     expect(() =>
       validateV2Index(
         {
@@ -1548,13 +1558,13 @@ describe('v2 beta release contract', () => {
         { allowV2Beta: true }
       )
     ).toThrow(/release_info_path/);
-    // Live rc channel accepts only a canonical v2.x.y-rc.N target and rejects a beta target.
+    // Live rc channel accepts canonical rc or stable targets and rejects beta/noncanonical targets.
     const rcIndex = {
       ...indexV2,
       channels: { stable: null, rc: validRc, beta: validBeta },
     };
     expect(validateV2Index(rcIndex, { allowV2Beta: true })).toBe(rcIndex);
-    for (const version of ['v2.0.0', v2Tag, 'v2.0.0-rc.01', 'v2.0.0-rc.1+build']) {
+    for (const version of [v2Tag, 'v2.0.0-alpha.1', 'v2.0.0-rc.01', 'v2.0.0-rc.1+build']) {
       expect(() =>
         validateV2Index(
           {
@@ -1579,16 +1589,28 @@ describe('v2 beta release contract', () => {
       channels: { stable: null, rc: validRc, beta: { ...validRc } },
     };
     expect(validateV2Index(promotedBeta, { allowV2Beta: true })).toBe(promotedBeta);
-    // Live stable channel stays fail-closed, including when beta/rc are valid.
+    // Live stable channel accepts canonical v2.x.y and rejects non-stable/1.x entries.
+    const stableIndex = {
+      ...rcIndex,
+      channels: { stable: validStable, rc: validStable, beta: validStable },
+    };
+    expect(
+      validateV2Index(stableIndex, { allowV2Beta: true, requireReleaseInfoSha256: true })
+    ).toBe(stableIndex);
+    expect(() => validateV2Index(stableIndex)).toThrow(/dry-run opt-in/);
+    // 1.x update-index.json continues to reject v2 stable entries.
     expect(() =>
-      validateV2Index(
-        {
-          ...rcIndex,
-          channels: { stable: validBeta, rc: validRc, beta: validBeta },
-        },
-        { allowV2Beta: true }
-      )
-    ).toThrow(/Invalid v2 update index target|fail-closed until GA-02 live gate unlock/);
+      validateIndex({
+        schema_version: 1,
+        revision: 1,
+        generated_at: '2026-12-22T00:00:00.000Z',
+        channels: { stable: { version: 'v2.0.0' }, rc: null, beta: null },
+      })
+    ).toThrow(/update-index\.json only accepts 1\.x versions/);
+    // v2 release asset set continues to forbid stable-version.txt for v2.0.0.
+    expect(() =>
+      assertV2AssetSet([...expectedV2AssetNames('v2.0.0', { nativePlatforms: v2NativePlatforms }), 'stable-version.txt'], 'v2.0.0')
+    ).toThrow(/must not publish stable-version\.txt/);
     expect(() => validateV2Index(indexV2, { allowV2Beta: 'true' })).toThrow(/must be a boolean/);
     expect(() => validateIndex({ schema_version: 1, revision: 1, channels: { stable: null, rc: null, beta: null } }, { allowV2Beta: 'true' })).toThrow(/must be a boolean/);
   });
@@ -1855,35 +1877,36 @@ describe('v2 beta release contract', () => {
     }
   });
 
-  it('supports RC and Stable schema-2 dry-run rehearsal while keeping live Stable and MWN 6-platform assets fail-closed', () => {
+  it('supports RC and Stable schema-2 live and dry-run publication while keeping allowV2ChannelDryRun without dryRun and non-canonical tags fail-closed', () => {
     const rcTag = 'v2.0.0-rc.1';
     const stableTag = 'v2.0.0';
 
-    // Live RC is unlocked via the v2 prerelease opt-in; live Stable stays fail-closed even
-    // when allowV2ChannelDryRun is true.
+    // Live RC and Stable are unlocked via explicit allowV2Beta; allowV2ChannelDryRun without dryRun stays fail-closed.
     expect(
       assertSupportedVersion(rcTag, { allowV2Beta: true, dryRun: false }).stage
     ).toBe('rc');
+    expect(
+      assertSupportedVersion(stableTag, { allowV2Beta: true, dryRun: false }).stage
+    ).toBe('stable');
     expect(() =>
       assertSupportedVersion(rcTag, { allowV2Beta: true, allowV2ChannelDryRun: true, dryRun: false })
-    ).toThrow(/live v2 Stable remains fail-closed/);
+    ).toThrow(/allowV2ChannelDryRun requires dryRun === true/);
     expect(
       assertSupportedVersion(rcTag, { allowV2Beta: true, dryRun: true }).stage
     ).toBe('rc');
     expect(() =>
       assertSupportedVersion(stableTag, { allowV2Beta: true, allowV2ChannelDryRun: true, dryRun: false })
-    ).toThrow(/live v2 Stable remains fail-closed/);
-    expect(() =>
-      assertSupportedVersion(stableTag, { allowV2Beta: true, dryRun: true })
-    ).toThrow(/only v2\.x\.y-beta\.N and v2\.x\.y-rc\.N are enabled/);
+    ).toThrow(/allowV2ChannelDryRun requires dryRun === true/);
+    expect(
+      assertSupportedVersion(stableTag, { allowV2Beta: true, dryRun: true }).stage
+    ).toBe('stable');
     expect(() =>
       assertSupportedVersion('v2.0.0-alpha.1', {
         allowV2Beta: true,
         allowV2ChannelDryRun: true,
         dryRun: true,
       })
-    ).toThrow(/only v2\.x\.y-beta\.N and v2\.x\.y-rc\.N are enabled/);
-
+    ).toThrow(/only v2\.x\.y-beta\.N, v2\.x\.y-rc\.N, and v2\.x\.y are enabled/);
     const makeV2StageInfo = (tag) => {
       const pairing = v2Pairing(tag);
       const slot = {
@@ -1979,10 +2002,10 @@ describe('v2 beta release contract', () => {
         allowV2ChannelDryRun: true,
         dryRun: false,
       })
-    ).toThrow(/live v2 Stable remains fail-closed/);
-    expect(() =>
+    ).toThrow(/allowV2ChannelDryRun requires dryRun === true/);
+    expect(
       validateV2Index(stableIndex, { allowV2Beta: true, requireReleaseInfoSha256: true })
-    ).toThrow(/fail-closed until GA-02 live gate unlock/);
+    ).toEqual(stableIndex);
     expect(
       validateV2Index(stableIndex, {
         allowV2Beta: true,

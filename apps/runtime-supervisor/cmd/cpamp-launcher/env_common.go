@@ -28,24 +28,30 @@ const (
 	SupervisorShortRunWindow              = 10 * time.Second
 	SupervisorMaxConsecutiveShortFailures = 5
 
-	DefaultDrainTimeout             = 90 * time.Second
-	IngressDrainGraceExtra          = 5 * time.Second
-	ManagerShutdownTimeout          = 15 * time.Second
-	SupervisorShutdownTimeout       = 15 * time.Second
-	ProcessGroupKillGrace           = 5 * time.Second
-	SIGKILLReapWait                 = 500 * time.Millisecond
-	ChildIODrainTimeout             = 1 * time.Second
-	DefaultReadinessPollInterval    = 100 * time.Millisecond
-	ReadinessLogInterval            = 15 * time.Second
-	UpgradeWorkerReadyTimeout       = 30 * time.Second
-	UpgradeWorkerMaxInitialFailures = 3
-	CPAQuiescenceTimeout            = 5 * time.Second
-	CPAQuiescencePollInterval       = 10 * time.Millisecond
-	DefaultTrialWatchdogTimeout       = 60 * time.Second
-	DefaultTrialStabilizationWindow   = 5 * time.Second
-	DefaultTrialEmbeddedReadyTimeout  = 30 * time.Second
-	DefaultTrialEmbeddedReadyPoll     = 250 * time.Millisecond
+	DefaultDrainTimeout              = 90 * time.Second
+	IngressDrainGraceExtra           = 5 * time.Second
+	ManagerShutdownTimeout           = 15 * time.Second
+	SupervisorShutdownTimeout        = 15 * time.Second
+	ProcessGroupKillGrace            = 5 * time.Second
+	SIGKILLReapWait                  = 500 * time.Millisecond
+	ChildIODrainTimeout              = 1 * time.Second
+	DefaultReadinessPollInterval     = 100 * time.Millisecond
+	ReadinessLogInterval             = 15 * time.Second
+	UpgradeWorkerReadyTimeout        = 30 * time.Second
+	UpgradeWorkerMaxInitialFailures  = 3
+	BackfillReaderReadyTimeout       = 30 * time.Second
+	CPAQuiescenceTimeout             = 5 * time.Second
+	CPAQuiescencePollInterval        = 10 * time.Millisecond
+	DefaultTrialWatchdogTimeout      = 60 * time.Second
+	DefaultTrialStabilizationWindow  = 5 * time.Second
+	DefaultTrialEmbeddedReadyTimeout = 30 * time.Second
+	DefaultTrialEmbeddedReadyPoll    = 250 * time.Millisecond
+
+	DefaultTrialProbeTimeout                = 1500 * time.Millisecond
+	DefaultTrialPreCommitRecheckBudget      = 5 * time.Second
+	DefaultTrialProbeMaxConsecutiveTimeouts = 2
 )
+
 // TimingConfig holds tunable supervision durations. Zero values fall back to
 // the production package constants.
 type TimingConfig struct {
@@ -64,10 +70,13 @@ type TimingConfig struct {
 	ReadinessPollInterval                 time.Duration
 	UpgradeWorkerReadyTimeout             time.Duration
 	UpgradeWorkerMaxInitialFailures       int
-	TrialWatchdogTimeout           time.Duration
-	TrialStabilizationWindow       time.Duration
-	TrialEmbeddedReadyTimeout      time.Duration
-	TrialEmbeddedReadyPollInterval time.Duration
+	BackfillReaderReadyTimeout            time.Duration
+	TrialWatchdogTimeout                  time.Duration
+	TrialStabilizationWindow              time.Duration
+	TrialEmbeddedReadyTimeout             time.Duration
+	TrialEmbeddedReadyPollInterval        time.Duration
+	TrialProbeTimeout                     time.Duration
+	TrialProbeMaxConsecutiveTimeouts      int
 }
 
 func (t TimingConfig) withDefaults(getenv func(string) string) TimingConfig {
@@ -116,8 +125,17 @@ func (t TimingConfig) withDefaults(getenv func(string) string) TimingConfig {
 	if t.UpgradeWorkerMaxInitialFailures <= 0 {
 		t.UpgradeWorkerMaxInitialFailures = UpgradeWorkerMaxInitialFailures
 	}
+	if t.BackfillReaderReadyTimeout <= 0 {
+		t.BackfillReaderReadyTimeout = BackfillReaderReadyTimeout
+	}
 	if t.TrialWatchdogTimeout <= 0 {
 		t.TrialWatchdogTimeout = DefaultTrialWatchdogTimeout
+	}
+	if t.TrialProbeTimeout <= 0 {
+		t.TrialProbeTimeout = DefaultTrialProbeTimeout
+	}
+	if t.TrialProbeMaxConsecutiveTimeouts <= 0 {
+		t.TrialProbeMaxConsecutiveTimeouts = DefaultTrialProbeMaxConsecutiveTimeouts
 	}
 	if t.TrialStabilizationWindow <= 0 {
 		t.TrialStabilizationWindow = parseTrialStabilizationWindowEnv(getenv)
@@ -578,17 +596,64 @@ func validateIngressStateDirDisjoint(
 	return nil
 }
 
-func stripLauncherOnlyEnvVars(env map[string]string) {
+const runtimeListenFDEnv = "CPAMP_RUNTIME_LISTEN_FD"
+
+var launcherOnlyExactEnvKeys = [...]string{
+	runtimeListenFDEnv,
+	"CPAMP_TRIAL_HOLD",
+	"CPAMP_ACTIVE_SLOT",
+	"CPAMP_BASE_INSTALL_ROOT",
+	"CPAMP_BASE_VERSION",
+	"CPAMP_RUNNING_SLOT",
+	"CPAMP_STORAGE_ID",
+	"CPAMP_INGRESS_PUBLIC_URL",
+}
+
+func deleteEnvCaseInsensitive(env map[string]string, names ...string) {
 	for k := range env {
-		if strings.HasPrefix(k, "CPAMP_LAUNCHER_") {
-			delete(env, k)
+		for _, name := range names {
+			if strings.EqualFold(k, name) {
+				delete(env, k)
+				break
+			}
 		}
 	}
-	delete(env, "CPAMP_TRIAL_HOLD")
-	delete(env, "CPAMP_ACTIVE_SLOT")
-	delete(env, "CPAMP_BASE_INSTALL_ROOT")
-	delete(env, "CPAMP_BASE_VERSION")
-	delete(env, "CPAMP_RUNNING_SLOT")
-	delete(env, "CPAMP_STORAGE_ID")
-	delete(env, "CPAMP_INGRESS_PUBLIC_URL")
+}
+
+func deleteEnvPrefixesCaseInsensitive(env map[string]string, prefixes ...string) {
+	for k := range env {
+		upper := strings.ToUpper(k)
+		for _, prefix := range prefixes {
+			if strings.HasPrefix(upper, prefix) {
+				delete(env, k)
+				break
+			}
+		}
+	}
+}
+
+func lookupEnvCaseInsensitive(env map[string]string, name string) (string, string, bool) {
+	if v, ok := env[name]; ok {
+		return name, v, true
+	}
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		if strings.EqualFold(k, name) {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return "", "", false
+	}
+	sort.Strings(keys)
+	return keys[0], env[keys[0]], true
+}
+
+func stripLauncherOnlyEnvVars(env map[string]string) {
+	deleteEnvPrefixesCaseInsensitive(env, "CPAMP_LAUNCHER_", "CPAMP_BACKFILL_")
+	deleteEnvCaseInsensitive(env, launcherOnlyExactEnvKeys[:]...)
+}
+
+func stripBackfillEnvMap(env map[string]string) {
+	deleteEnvPrefixesCaseInsensitive(env, "CPAMP_BACKFILL_")
 }

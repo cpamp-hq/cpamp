@@ -146,6 +146,13 @@ func initializeEmbeddedRuntimeDesiredState(
 	if !cfg.EmbeddedRuntimeConfigured() {
 		return false, nil
 	}
+	// Only legacy startup may infer ownership from local runtime configuration.
+	// Canonical routing owns validation of upgrade rows (including corrupt
+	// evidence); only its Managed destination path may seed desired state.
+	var hasUpgrade bool
+	if err := st.SQLDB().QueryRowContext(ctx, `select exists(select 1 from upgrade_operations where id = 1)`).Scan(&hasUpgrade); err != nil || hasUpgrade {
+		return false, err
+	}
 	if _, found, err := st.LoadEmbeddedRuntimeDesiredState(ctx); err != nil || found {
 		return false, err
 	}

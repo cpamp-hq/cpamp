@@ -134,7 +134,7 @@ describe('FreshKeyRegenerate (Option B in-place rotation)', () => {
     expect(
       renderer.root.findByProps({ 'data-testid': 'key-regenerate-target-card' }).findByType('code')
         .props.children
-    ).toBe(targetKey.maskedPreview);
+    ).toBe('cpamp_sk_****1111');
 
     await act(async () => {
       await renderer.root

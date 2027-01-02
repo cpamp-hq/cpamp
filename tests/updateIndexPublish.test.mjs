@@ -740,6 +740,8 @@ function v2Scenario({
   };
   return {
     calls,
+    fetchImpl,
+    exec,
     run: () =>
       publishUpdateIndex({
         env: {
@@ -1001,30 +1003,32 @@ describe('v2 beta update index rehearsal', () => {
     ).rejects.toThrow(/must stay a Prerelease and never become Latest/);
   });
 
-  it('rejects a published v2 stable release instead of treating it as a channel update', async () => {
-    const stableV2Release = {
+  it('rejects a published non-canonical v2 alpha release instead of treating it as a channel update', async () => {
+    const alphaPayload = v2StablePayload('v2.0.0-alpha.1');
+    const alphaV2Release = {
       id: 777,
-      tag_name: 'v2.0.0',
+      tag_name: 'v2.0.0-alpha.1',
       draft: false,
       immutable: true,
-      prerelease: false,
+      prerelease: true,
       published_at: '2026-11-06T00:00:00Z',
       assets: [
         {
           name: 'release-info.json',
           state: 'uploaded',
-          size: Buffer.byteLength(v2StablePayload('v2.0.0')),
-          digest: sha256Of(v2StablePayload('v2.0.0')),
+          size: Buffer.byteLength(alphaPayload),
+          digest: sha256Of(alphaPayload),
         },
       ],
     };
     await expect(
-      v2Scenario({ candidate: false, extraRelease: stableV2Release }).run()
-    ).rejects.toThrow(/v2 Embedded/);
+      v2Scenario({ candidate: false, extraRelease: alphaV2Release, extraPayload: alphaPayload }).run()
+    ).rejects.toThrow(/only v2\.x\.y-beta\.N, v2\.x\.y-rc\.N, and v2\.x\.y are enabled/);
   });
 
-  it('rejects a published v2 release tagged as stable in its release-info instead of treating it as a channel update', async () => {
-    const stableV2Release = {
+  it('rejects a published v2 stable release missing required v2 assets or marked prerelease', async () => {
+    const stablePayload = JSON.stringify(makeV2Info('v2.0.0'));
+    const incompleteStableRelease = {
       id: 782,
       tag_name: 'v2.0.0',
       draft: false,
@@ -1035,14 +1039,30 @@ describe('v2 beta update index rehearsal', () => {
         {
           name: 'release-info.json',
           state: 'uploaded',
-          size: Buffer.byteLength(v2StablePayload('v2.0.0')),
-          digest: sha256Of(v2StablePayload('v2.0.0')),
+          size: Buffer.byteLength(stablePayload),
+          digest: sha256Of(stablePayload),
         },
       ],
     };
     await expect(
-      v2Scenario({ candidate: false, extraRelease: stableV2Release }).run()
-    ).rejects.toThrow(/only v2\.x\.y-beta\.N and v2\.x\.y-rc\.N are enabled/);
+      v2Scenario({
+        candidate: false,
+        extraRelease: incompleteStableRelease,
+        extraPayload: stablePayload,
+      }).run()
+    ).rejects.toThrow(/Missing v2 release asset|asset/);
+
+    const validStableEntry = makePublishedV2Entry('v2.0.0', { id: 783, prerelease: false });
+    const badPrereleaseEntry = {
+      ...validStableEntry,
+      release: { ...validStableEntry.release, prerelease: true },
+    };
+    await expect(
+      v2Scenario({
+        candidate: false,
+        extraReleases: [badPrereleaseEntry],
+      }).run()
+    ).rejects.toThrow(/Unverified release candidate/);
   });
 
   it('fails before IO for legacy opt-in without dry-run or a candidate without opt-in', async () => {
@@ -1398,6 +1418,65 @@ describe('v2 beta update index rehearsal', () => {
     ).toBe(true);
     expect(s.calls.some((call) => call.docker?.includes('create'))).toBe(true);
   });
+
+  it('does not advance GitHub Latest during a 1.x maintenance release once v2 GA exists in update-index-v2.json', async () => {
+    const existingV2Index = {
+      schema_version: 2,
+      revision: 12,
+      generated_at: '2026-12-22T00:00:00.000Z',
+      channels: {
+        stable: {
+          version: 'v2.0.0',
+          schema_version: 2,
+          release_info_path: 'releases/download/v2.0.0/release-info.json',
+          release_info_sha256: sha256Of('v2-stable-info'),
+        },
+        rc: {
+          version: 'v2.0.0',
+          schema_version: 2,
+          release_info_path: 'releases/download/v2.0.0/release-info.json',
+          release_info_sha256: sha256Of('v2-stable-info'),
+        },
+        beta: {
+          version: 'v2.0.0',
+          schema_version: 2,
+          release_info_path: 'releases/download/v2.0.0/release-info.json',
+          release_info_sha256: sha256Of('v2-stable-info'),
+        },
+      },
+    };
+    const run = v2Scenario({
+      dryRun: false,
+      allowV2Beta: false,
+      candidate: false,
+      existingV2Index,
+    });
+    const index = await run.run();
+    expect(index.channels.stable).toEqual({ version: 'v1.14.10' });
+    // 1.x maintenance publish STILL updates 1.x update-index.json and stable-version.txt
+    // and preserves update-index-v2.json, but NEVER steals GitHub Latest from v2 GA.
+    const releasePatchCalls = run.calls.filter(
+      (call) => call.method === 'PATCH' && /\/releases\/\d+$/.test(new URL(call.url).pathname)
+    );
+    expect(releasePatchCalls).toEqual([]);
+    expect(
+      run.calls.some((call) => call.url && new URL(call.url).pathname.endsWith('/releases/latest'))
+    ).toBe(false);
+    const tree = run.calls.find(
+      (call) => call.method === 'POST' && new URL(call.url).pathname.endsWith('/git/trees')
+    );
+    expect(tree.body.tree.map((entry) => entry.path).sort()).toEqual([
+      'release-catalog.json',
+      'stable-version.txt',
+      'update-index-v2.json',
+      'update-index.json',
+      'withdrawn.json',
+    ]);
+    const stableTxt = tree.body.tree.find((entry) => entry.path === 'stable-version.txt');
+    expect(stableTxt.content).toBe('v1.14.10\n');
+    const preservedV2 = tree.body.tree.find((entry) => entry.path === 'update-index-v2.json');
+    expect(JSON.parse(preservedV2.content)).toEqual(existingV2Index);
+  });
   it('rejects truthy non-boolean gate values', async () => {
     const env = { GITHUB_REPOSITORY: 'cpamp-hq/cpamp', GITHUB_TOKEN: 'fixture' };
     const fetchImpl = async () => {
@@ -1697,28 +1776,17 @@ describe('v2 beta update index rehearsal', () => {
     expect(crossChannel.calls).toEqual([]);
   });
 
-  it('keeps live v2 Stable fail-closed, requires --allow-v2-beta for live RC, and rehearses RC/Stable dry-run plans and no-safe-successor checks', async () => {
-    // Live non-dry-run Stable MUST fail closed before any IO.
-    {
-      const liveDenied = v2Scenario({
-        dryRun: false,
-        allowV2Beta: true,
-        v2Channel: 'stable',
-        candidate: false,
-      });
-      await expect(liveDenied.run()).rejects.toThrow(/fail-closed until GA-02 live gate unlock/);
-      expect(liveDenied.calls).toEqual([]);
-    }
-    // Live RC without the v2 prerelease opt-in stays fail-closed before any IO.
-    {
+  it('requires --allow-v2-beta for live v2 RC/Stable, keeps allowV2ChannelDryRun without dryRun fail-closed, and verifies RC/Stable dry-run plans and no-safe-successor checks', async () => {
+    // Live non-dry-run RC and Stable without --allow-v2-beta stay fail-closed before any IO.
+    for (const channel of ['rc', 'stable']) {
       const noOptIn = v2Scenario({
         dryRun: false,
         allowV2Beta: false,
-        v2Channel: 'rc',
+        v2Channel: channel,
         candidate: false,
       });
       await expect(noOptIn.run()).rejects.toThrow(
-        /v2 rc live publication\/recovery requires --allow-v2-beta/
+        new RegExp(`v2 ${channel} live publication/recovery requires --allow-v2-beta`)
       );
       expect(noOptIn.calls).toEqual([]);
     }
@@ -1835,19 +1903,22 @@ describe('v2 beta update index rehearsal', () => {
       channel: 'stable',
       sourceRef: 'origin/main',
       dispatchRef: 'refs/heads/main',
-      livePublishEnabled: false,
+      livePublishEnabled: true,
       targetVersion: 'v2.0.0',
       selectedBetaVersion: 'v2.0.0',
       selectedBetaStage: 'stable',
+      selectedStableVersion: 'v2.0.0',
+      selectedStableStage: 'stable',
+      files: ['release-catalog.json', 'update-index-v2.json'],
       touchesUpdateIndexV1: false,
-      advancesStableVersionTxt: true,
-      stableVersionTxt: 'v2.0.0\n',
+      advancesStableVersionTxt: false,
+      stableVersionTxt: null,
       advancesGithubLatest: true,
       githubLatestTag: 'v2.0.0',
       ociExactTags: { slim: '2.0.0', full: '2.0.0-full' },
       ociAliases: { slim: ['latest', 'slim', '2', '2.0'], full: ['full'] },
     });
-
+    expect(stablePlan.files).not.toContain('stable-version.txt');
     // Stable withdrawal with no safe v2 stable successor (only rc.1 + 1.14.10 remain) fails closed.
     const stablePublished = makePublishedV2Entry('v2.0.0', {
       id: 823,
@@ -1941,6 +2012,109 @@ describe('v2 beta update index rehearsal', () => {
         rc: 'v2.0.0-rc.1',
         beta: 'v2.0.0-rc.1',
       });
+    } finally {
+      rmSync(planDir, { recursive: true, force: true });
+    }
+  });
+
+  it('publishes live v2 Stable end-to-end without touching 1.x update-index.json, stable-version.txt, or Phase-1 GitHub Latest, and enforces withdrawal successor safety', async () => {
+    const beta5 = makePublishedV2Entry('v2.0.0-beta.5', { id: 840 });
+    const rc1 = makePublishedV2Entry('v2.0.0-rc.1', { id: 841 });
+    const stable0 = makePublishedV2Entry('v2.0.0', { id: 842, prerelease: false });
+    const stable1 = makePublishedV2Entry('v2.0.1', { id: 843, prerelease: false });
+    const planDir = mkdtempSync(path.join(tmpdir(), 'cpamp-v2-stable-live-plan-'));
+    const planPath = path.join(planDir, 'stable-live-plan.json');
+    try {
+      const liveStable = v2Scenario({
+        dryRun: false,
+        allowV2Beta: true,
+        v2Channel: 'stable',
+        candidate: false,
+        extraReleases: [beta5, rc1, stable0],
+        planOutputPath: planPath,
+      });
+      const index = await liveStable.run();
+      expect(index.schema_version).toBe(2);
+      expect(index.channels.stable.version).toBe('v2.0.0');
+      expect(index.channels.rc.version).toBe('v2.0.0');
+      expect(index.channels.beta.version).toBe('v2.0.0');
+      expect(index.channels.stable.release_info_sha256).toBe(sha256Of(stable0.payload));
+
+      // Only v2 metadata overlay over base_tree is written; 1.x update-index.json,
+      // stable-version.txt, GitHub Latest (Phase 2), and Docker aliases (next job) stay untouched.
+      const writes = liveStable.calls.filter((call) => ['POST', 'PATCH'].includes(call.method));
+      expect(
+        writes.map((call) => [
+          call.method,
+          new URL(call.url).pathname.split('/repos/cpamp-hq/cpamp')[1],
+        ])
+      ).toEqual([
+        ['POST', '/git/trees'],
+        ['POST', '/git/commits'],
+        ['PATCH', '/git/refs/heads/update-channel'],
+      ]);
+      const treeCall = writes[0];
+      expect(treeCall.body.base_tree).toBe('original-tree');
+      expect(treeCall.body.tree.map((entry) => entry.path).sort()).toEqual([
+        'release-catalog.json',
+        'update-index-v2.json',
+      ]);
+      expect(treeCall.body.tree.some((entry) => entry.path === 'stable-version.txt')).toBe(false);
+      expect(treeCall.body.tree.some((entry) => entry.path === 'update-index.json')).toBe(false);
+      expect(liveStable.calls.some((call) => call.docker?.[2] === 'create')).toBe(false);
+      const plan = JSON.parse(readFileSync(planPath, 'utf8'));
+      expect(plan).toMatchObject({
+        channel: 'stable',
+        livePublishEnabled: true,
+        targetVersion: 'v2.0.0',
+        selectedStableVersion: 'v2.0.0',
+        selectedStableStage: 'stable',
+        files: ['release-catalog.json', 'update-index-v2.json'],
+        touchesUpdateIndexV1: false,
+        advancesStableVersionTxt: false,
+        stableVersionTxt: null,
+        advancesGithubLatest: true,
+        githubLatestTag: 'v2.0.0',
+        ociExactTags: { slim: '2.0.0', full: '2.0.0-full' },
+        ociAliases: { slim: ['latest', 'slim', '2', '2.0'], full: ['full'] },
+      });
+
+      // Live withdrawal of the last v2 Stable release fails closed before any write.
+      const liveNoSuccessor = v2Scenario({
+        dryRun: false,
+        allowV2Beta: true,
+        v2Channel: 'stable',
+        candidate: false,
+        extraReleases: [beta5, rc1, stable0],
+        withdraw: 'v2.0.0',
+      });
+      await expect(liveNoSuccessor.run()).rejects.toThrow(
+        /No safe v2 stable successor exists after withdrawing v2\.0\.0/
+      );
+      expect(liveNoSuccessor.calls.filter((call) => ['POST', 'PATCH'].includes(call.method))).toEqual([]);
+
+      // Live withdrawal with a safe v2 Stable successor rolls channels.stable back to v2.0.0 and writes withdrawn.json only (never stable-version.txt).
+      const liveRollback = v2Scenario({
+        dryRun: false,
+        allowV2Beta: true,
+        v2Channel: 'stable',
+        candidate: false,
+        extraReleases: [beta5, rc1, stable0, stable1],
+        withdraw: 'v2.0.1',
+      });
+      const rollbackIndex = await liveRollback.run();
+      expect(rollbackIndex.channels.stable.version).toBe('v2.0.0');
+      expect(rollbackIndex.channels.rc.version).toBe('v2.0.0');
+      expect(rollbackIndex.channels.beta.version).toBe('v2.0.0');
+      const rollbackTree = liveRollback.calls.find(
+        (call) => call.method === 'POST' && new URL(call.url).pathname.endsWith('/git/trees')
+      );
+      expect(rollbackTree.body.tree.map((entry) => entry.path).sort()).toEqual([
+        'release-catalog.json',
+        'update-index-v2.json',
+        'withdrawn.json',
+      ]);
+      expect(rollbackTree.body.tree.some((entry) => entry.path === 'stable-version.txt')).toBe(false);
     } finally {
       rmSync(planDir, { recursive: true, force: true });
     }
@@ -2114,5 +2288,41 @@ describe('v2 beta update index rehearsal', () => {
       planV2ChannelEffects(stableRestoreIndex, { v2Channel: 'stable', restore: 'v2.0.1' })
         .selectedBetaStage
     ).toBe('stable');
+  });
+
+  it('sends Connection: close and retries transient fetch failures on idempotent GET requests after image inspection', async () => {
+    const s = v2Scenario({
+      dryRun: false,
+      allowV2Beta: true,
+      v2Channel: 'rc',
+      candidate: false,
+      extraReleases: [makePublishedV2Entry('v2.0.0-rc.3', { id: 851 })],
+    });
+    const origFetch = s.fetchImpl;
+    let parentCommitAttempts = 0;
+    const seenConnections = [];
+    const flakyFetch = async (url, options = {}) => {
+      seenConnections.push(options.headers?.Connection || null);
+      if (url.endsWith('/git/commits/old-ref')) {
+        parentCommitAttempts += 1;
+        if (parentCommitAttempts === 1) {
+          const err = new TypeError('fetch failed');
+          err.cause = Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' });
+          throw err;
+        }
+      }
+      return origFetch(url, options);
+    };
+    const index = await publishUpdateIndex({
+      env: { GITHUB_REPOSITORY: 'cpamp-hq/cpamp', GITHUB_TOKEN: 'token' },
+      fetchImpl: flakyFetch,
+      exec: s.exec,
+      dryRun: false,
+      allowV2Beta: true,
+      v2Channel: 'rc',
+    });
+    expect(parentCommitAttempts).toBe(2);
+    expect(seenConnections.every((v) => v === 'close')).toBe(true);
+    expect(index.channels.rc.version).toBe('v2.0.0-rc.3');
   });
 });

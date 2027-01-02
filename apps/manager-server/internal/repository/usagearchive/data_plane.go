@@ -122,11 +122,38 @@ on conflict(utc_day) do update set
 	min_timestamp_ms = min(min_timestamp_ms, excluded.min_timestamp_ms),
 	max_timestamp_ms = max(max_timestamp_ms, excluded.max_timestamp_ms)`
 
+const createRunEstimateBytesSQL = `select coalesce(sum(
+	512 + length(coalesce(e.request_id, '')) + length(e.event_hash) + length(e.timestamp) +
+	length(coalesce(e.provider, '')) + length(coalesce(e.executor_type, '')) + length(e.model) +
+	length(coalesce(e.endpoint, '')) + length(coalesce(e.auth_index, '')) +
+	length(coalesce(e.account_snapshot, '')) + length(coalesce(e.response_metadata_json, '')) +
+	length(coalesce(e.fail_body, '')) + length(coalesce(e.raw_json, ''))
+), 0)
+from usage_events e
+where e.timestamp_ms < ?
+	and not exists (
+		select 1 from usage_archive_event_refs archived
+		where archived.event_hash = e.event_hash
+	)`
+
+const createRunScopeSQL = `select
+	coalesce(max(e.id), 0),
+	count(*),
+	coalesce(sum(case when length(e.event_hash) != 64 or lower(e.event_hash) glob '*[^0-9a-f]*' then 1 else 0 end), 0)
+from usage_events e
+where e.timestamp_ms < ?
+	and not exists (
+		select 1 from usage_archive_event_refs archived
+		where archived.event_hash = e.event_hash
+	)`
+
 // ValidateDataPlaneSchema compiles archive read/write and delete persistence SQL.
 // EXPLAIN returns bytecode without reading event payloads or executing writes;
 // this does not qualify coverage, ledger contents, or historical compatibility.
 func (r *Repository) ValidateDataPlaneSchema(ctx context.Context) error {
 	for _, query := range []struct{ name, sql string }{
+		{"create run estimate bytes", createRunEstimateBytesSQL},
+		{"create run scope", createRunScopeSQL},
 		{"records", archiveRecordsSQL},
 		{"identity ledger insert", recordSegmentLedgerInsertSQL},
 		{"identity ledger update", recordSegmentLedgerUpdateSQL},

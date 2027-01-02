@@ -4,6 +4,14 @@ This guide covers the 1.x bridge from legacy `seakee/cpa-manager` (CPA-Manager) 
 
 The commands through **Lost Admin Key Recovery** describe the 1.x bridge and intentionally use the original image, service, key environment variables, and data paths. If you already run CPAMP 1.x, skip those steps and follow the [1.x → v2 migration guide](https://cpamp-docs.seakee.dev/next/en/migration/from-cpa-manager.html) for a qualified source. The v2 destination uses `cpamp` and the `seakee/cpamp` or `ghcr.io/cpamp-hq/cpamp` image.
 
+## CPAMP 1.x → v2 Native on macOS and Windows
+
+Extract the v2 package into a separate directory. From that directory, run `./cpampctl migrate-from-v1 --from-home PATH --dry-run` on macOS (requires a working `python3` on `PATH`), or `.\cpampctl.ps1 migrate-from-v1 --from-dir PATH --dry-run` on Windows. Quote paths containing spaces. After reviewing the preflight, stop the 1.x Manager and rerun with `--confirm` in place of `--dry-run`.
+
+Confirmation copies and reconciles Manager data; it does not start v2. The backup is under `upgrade-backups/upgrade-bundle` in the v2 installation, separate from `upgrade-state/migrate-from-v1-state.json`. If the state is `reconcile-pending`, review the mismatches and acknowledge each affected UTC day before continuing.
+
+Use the printed `upgrade external-connect` and `upgrade verify --control-base-path /console` commands, in that order, before starting v2. The External CPA v8 URL and management key used for verification must match the Manager's stored CPA connection. Import of a legacy Managed CPA is supported only on Linux.
+
 ## What Changed
 
 - Docker image: `seakee/cpa-manager` -> `seakee/cpa-manager-plus`.

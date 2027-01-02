@@ -53,6 +53,26 @@ func newArchiveJobRunner(service *Service) *archiveJobRunner {
 	}
 }
 
+// ArchiveConflictsWithDatabaseMaintenance checks both running work and the
+// durable stage and lock state, including stages left by an earlier process.
+func (s *Service) ArchiveConflictsWithDatabaseMaintenance(ctx context.Context) (bool, error) {
+	if s.archiveJobs != nil {
+		s.archiveJobs.mu.Lock()
+		active := len(s.archiveJobs.inFlight) != 0
+		s.archiveJobs.mu.Unlock()
+		if active {
+			return true, nil
+		}
+	}
+	if s.archive != nil {
+		if !s.archive.mu.TryLock() {
+			return true, nil
+		}
+		s.archive.mu.Unlock()
+	}
+	return s.store.UsageArchives.DatabaseMaintenanceConflict(ctx)
+}
+
 func (s *Service) StartArchiveJobs(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err

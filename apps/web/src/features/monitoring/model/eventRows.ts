@@ -8,13 +8,18 @@ import {
   type ModelPrice,
   type UsageDetailWithEndpoint,
 } from '@/utils/usage';
-import { buildSearchText, formatApiKeyHashLabel, maskAuthIndex, maskEmailLike, readString } from './base';
 import {
+  buildSearchText,
+  formatApiKeyHashLabel,
+  isKeyDisambiguatedLabel,
+  isProviderLikeMonitoringLabel,
+  maskAuthIndex,
+  maskEmailLike,
+  readString,
   resolveApiKeyDisplayName,
   sanitizeApiKeyDisplayText,
   type ApiKeyDisplayInfo,
-} from './apiKeys';
-import { isKeyDisambiguatedLabel, isProviderLikeMonitoringLabel } from './sourceDisplay';
+} from '@/entities/monitoring';
 import { buildHourLabel, buildLocalDayKey } from './range';
 import type { MonitoringAuthMeta, MonitoringChannelMeta, MonitoringEventRow } from './types';
 
@@ -56,6 +61,7 @@ export const buildEventRows = (
       const authIndexIdentity = normalizeAuthIndex(detail.auth_index) ?? '';
       const authIndex = authIndexIdentity || '-';
       const sourceIdentity = readString(detail.source);
+      const authFileIdentity = readString(detail.auth_file_snapshot ?? detail.authFileSnapshot);
       const sourceHashIdentity = readString(detail.source_hash ?? detail.sourceHash);
       const authMeta = authMetaMap.get(authIndex);
       const snapshotProvider = readString(
@@ -161,6 +167,10 @@ export const buildEventRows = (
       const clientIp = readString(detail.client_ip ?? detail.clientIp);
       const xForwardedFor = readString(detail.x_forwarded_for ?? detail.xForwardedFor);
       const userAgent = readString(detail.user_agent ?? detail.userAgent);
+      const clientCategory = readString(
+        detail.client_category ?? detail.clientCategory
+      ).toLowerCase();
+      const failCode = readString(detail.fail_code ?? detail.failCode).toLowerCase();
       const resolvedModel = readString(detail.__resolvedModel);
       const responseModel = readString(
         detail.__responseModel ?? detail.response_model ?? detail.responseModel
@@ -279,6 +289,8 @@ export const buildEventRows = (
         endpoint,
         endpointMethod,
         endpointPath,
+        clientCategory: clientCategory || undefined,
+        failCode: failCode || undefined,
         clientIp,
         xForwardedFor,
         userAgent,
@@ -292,6 +304,7 @@ export const buildEventRows = (
         accountMasked,
         authIndex,
         authIndexIdentity,
+        authFileIdentity,
         authIndexMasked: maskAuthIndex(authIndex),
         authLabel: authMeta?.label || nonOpaqueSnapshotLabel || sourceMasked,
         authLabelIdentity: snapshotLabel,
@@ -353,6 +366,8 @@ export const buildEventRows = (
           channelMeta?.host,
           endpointPath,
           endpointMethod,
+          clientCategory,
+          failCode,
           clientIp,
           xForwardedFor,
           userAgent,

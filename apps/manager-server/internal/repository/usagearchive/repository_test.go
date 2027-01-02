@@ -20,12 +20,15 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/coverageincomplete"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/datamigration"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/upgradebackfill"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageaggregate"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagecube"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usageevent"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagemonitoring"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagepricing"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/usagerollup"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usage"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/usageidentity"
 )
 
 func TestRepositoryArchiveVerifyResumeAndBoundedDelete(t *testing.T) {
@@ -40,6 +43,8 @@ func TestRepositoryArchiveVerifyResumeAndBoundedDelete(t *testing.T) {
 	events[0].AccessTokenSHA256 = "archive-access-token-sha256"
 	events[0].Generate = &generate
 	events[0].Stream = &stream
+	events[0].FailCode = "rate_limit_exceeded"
+	events[0].ClientCategory = "cursor"
 	inserted, err := usageevent.New(db).InsertBatch(ctx, events)
 	if err != nil {
 		t.Fatalf("insert usage events: %v", err)
@@ -101,6 +106,8 @@ func TestRepositoryArchiveVerifyResumeAndBoundedDelete(t *testing.T) {
 		"x_forwarded_for":     events[0].XForwardedFor,
 		"user_agent":          events[0].UserAgent,
 		"response_model":      events[0].ResponseModel,
+		"fail_code":           events[0].FailCode,
+		"client_category":     events[0].ClientCategory,
 		"session_id":          events[0].SessionID,
 		"parent_session_id":   events[0].ParentSessionID,
 		"access_token_sha256": events[0].AccessTokenSHA256,
@@ -127,6 +134,8 @@ func TestRepositoryArchiveVerifyResumeAndBoundedDelete(t *testing.T) {
 		restored[0].XForwardedFor != events[0].XForwardedFor ||
 		restored[0].UserAgent != events[0].UserAgent ||
 		restored[0].ResponseModel != events[0].ResponseModel ||
+		restored[0].FailCode != events[0].FailCode ||
+		restored[0].ClientCategory != events[0].ClientCategory ||
 		restored[0].SessionID != events[0].SessionID ||
 		restored[0].ParentSessionID != events[0].ParentSessionID ||
 		restored[0].AccessTokenSHA256 != events[0].AccessTokenSHA256 ||
@@ -1464,11 +1473,17 @@ func TestRepositoryDeleteResumeRejectsMissingProjectionForDeletedEvent(t *testin
 }
 
 func TestRepositoryDeleteBatchRejectsLostRetainedEvidenceBetweenBatches(t *testing.T) {
-	for name, statement := range map[string]string{
-		"missing":            `delete from usage_monitoring_event_projection_v1 where event_id = 1`,
-		"timestamp mismatch": `update usage_monitoring_event_projection_v1 set timestamp_ms = timestamp_ms + 1 where event_id = 1`,
+	for _, tc := range []struct {
+		name, statement string
+		wantGapMismatch bool
+	}{
+		{name: "missing", statement: `delete from usage_monitoring_event_projection_v1 where event_id = 1`},
+		{name: "timestamp mismatch", statement: `update usage_monitoring_event_projection_v1 set timestamp_ms = timestamp_ms + 1 where event_id = 1`},
+		{name: "gateway missing without seal", statement: `delete from gateway_usage_identity_projection_v1 where usage_event_id = 1`, wantGapMismatch: true},
+		{name: "gateway hash under another ID", statement: `update gateway_usage_identity_projection_v1 set usage_event_id = 999 where usage_event_id = 1`},
+		{name: "gateway hash changed", statement: `update gateway_usage_identity_projection_v1 set event_hash = 'other' where usage_event_id = 1`},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			db, repo, run := prepareVerifiedArchiveRun(t, "batch-retained-loss")
 			ctx := context.Background()
 			if _, err := repo.BeginDelete(ctx, run.ID, 73_000); err != nil {
@@ -1478,12 +1493,16 @@ func TestRepositoryDeleteBatchRejectsLostRetainedEvidenceBetweenBatches(t *testi
 			if err != nil || first.Deleted != 1 {
 				t.Fatalf("first=%+v err=%v", first, err)
 			}
-			if _, err := db.Exec(statement); err != nil {
+			if _, err := db.Exec(tc.statement); err != nil {
 				t.Fatal(err)
 			}
 			// The service loops directly into DeleteBatch without another BeginDelete.
-			if _, err := repo.DeleteBatch(ctx, run.ID, 1, 73_002, archiveTestFileVerifier); !errors.Is(err, ErrCoverageIncomplete) {
+			_, err = repo.DeleteBatch(ctx, run.ID, 1, 73_002, archiveTestFileVerifier)
+			if !errors.Is(err, ErrCoverageIncomplete) {
 				t.Fatalf("second batch error=%v, want coverage incomplete", err)
+			}
+			if errors.Is(err, sqlite.ErrLegacyArchiveGapMismatch) != tc.wantGapMismatch {
+				t.Fatalf("only a missing projection without a hash match should need a legacy seal: %v", err)
 			}
 			var rawCount, deletedCount, deletedRefs, lastDeletedID int64
 			var runStatus string
@@ -1498,6 +1517,53 @@ func TestRepositoryDeleteBatchRejectsLostRetainedEvidenceBetweenBatches(t *testi
 			}
 		})
 	}
+}
+
+func TestRepositoryDeleteBatchResumesAfterGatewayProjectionRepair(t *testing.T) {
+	db, repo, run := prepareVerifiedArchiveRun(t, "batch-projection-repair")
+	ctx := context.Background()
+	if _, err := repo.BeginDelete(ctx, run.ID, 73_000); err != nil {
+		t.Fatal(err)
+	}
+	first, err := repo.DeleteBatch(ctx, run.ID, 1, 73_001, archiveTestFileVerifier)
+	if err != nil || first.Deleted != 1 || first.Run.LastDeletedEventID != 1 {
+		t.Fatalf("first=%+v err=%v", first, err)
+	}
+
+	// The first deletion must not be replayed or counted again on retry.
+	checkCoverage := func(wantDeleted int) {
+		t.Helper()
+		var firstDeletedAt, matchingBindings, dailyCount, dailyMin, dailyMax int
+		if err := db.QueryRow(`select
+			(select raw_deleted_at_ms from usage_archive_event_refs where run_id = ? and raw_event_id = 1),
+			(select count(*) from usage_archive_event_refs a
+			 join usage_event_identity_ledger l on l.event_hash = a.event_hash
+			 where a.run_id = ? and l.raw_event_id is case when a.raw_event_id > ? then a.raw_event_id end),
+			deleted_event_count, min_timestamp_ms, max_timestamp_ms
+			from usage_archive_deleted_coverage_daily where utc_day = 0`, run.ID, run.ID, wantDeleted).
+			Scan(&firstDeletedAt, &matchingBindings, &dailyCount, &dailyMin, &dailyMax); err != nil {
+			t.Fatal(err)
+		}
+		if firstDeletedAt != 73_001 || matchingBindings != 2 || dailyCount != wantDeleted || dailyMin != 1_000 || dailyMax != wantDeleted*1_000 {
+			t.Fatalf("after %d deletions: first=%d matching bindings=%d daily=(%d,%d,%d)", wantDeleted, firstDeletedAt, matchingBindings, dailyCount, dailyMin, dailyMax)
+		}
+	}
+	checkCoverage(1)
+	if _, err := db.Exec(`update gateway_usage_identity_projection_v1 set usage_event_id = 999 where usage_event_id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.DeleteBatch(ctx, run.ID, 1, 73_002, archiveTestFileVerifier); !errors.Is(err, ErrCoverageIncomplete) {
+		t.Fatalf("second batch error=%v, want coverage incomplete", err)
+	}
+	checkCoverage(1)
+	if _, err := db.Exec(`update gateway_usage_identity_projection_v1 set usage_event_id = 1 where usage_event_id = 999`); err != nil {
+		t.Fatal(err)
+	}
+	last, err := repo.DeleteBatch(ctx, run.ID, 1, 73_003, archiveTestFileVerifier)
+	if err != nil || !last.Completed || last.Deleted != 1 || last.Run.DeletedEventCount != 2 || last.Run.LastDeletedEventID != 2 {
+		t.Fatalf("resumed batch=%+v err=%v", last, err)
+	}
+	checkCoverage(2)
 }
 
 func TestRepositoryRetainedHandoffChecksPresenceAndTimestampOnly(t *testing.T) {
@@ -1873,6 +1939,52 @@ func TestRepositoryDeleteRequiresEveryCurrentDerivedCoverageGate(t *testing.T) {
 				return func() {
 					archiveTestExec(t, db, `update usage_pricing_rollup_state set coverage_event_id = ?
 						where rollup_name = ?`, run.TargetEventID, usagepricing.RollupName)
+				}
+			},
+		},
+		{
+			name: "analytics cube schema",
+			mutate: func(t *testing.T, db *sql.DB, _ Run) func() {
+				archiveTestExec(t, db, `update usage_analytics_cube_state set schema_version = 99
+					where rollup_name = ?`, usagecube.RollupName)
+				return func() {
+					archiveTestExec(t, db, `update usage_analytics_cube_state set schema_version = ?
+						where rollup_name = ?`, usagecube.SchemaVersion, usagecube.RollupName)
+				}
+			},
+		},
+		{
+			name: "analytics cube revision",
+			mutate: func(t *testing.T, db *sql.DB, _ Run) func() {
+				revision := archiveTestString(t, db, `select structure_revision
+					from usage_analytics_cube_state where rollup_name = ?`, usagecube.RollupName)
+				archiveTestExec(t, db, `update usage_analytics_cube_state set structure_revision = 'stale'
+					where rollup_name = ?`, usagecube.RollupName)
+				return func() {
+					archiveTestExec(t, db, `update usage_analytics_cube_state set structure_revision = ?
+						where rollup_name = ?`, revision, usagecube.RollupName)
+				}
+			},
+		},
+		{
+			name: "analytics cube status",
+			mutate: func(t *testing.T, db *sql.DB, _ Run) func() {
+				archiveTestExec(t, db, `update usage_analytics_cube_state set status = 'rebuilding'
+					where rollup_name = ?`, usagecube.RollupName)
+				return func() {
+					archiveTestExec(t, db, `update usage_analytics_cube_state set status = 'ready'
+						where rollup_name = ?`, usagecube.RollupName)
+				}
+			},
+		},
+		{
+			name: "analytics cube coverage",
+			mutate: func(t *testing.T, db *sql.DB, run Run) func() {
+				archiveTestExec(t, db, `update usage_analytics_cube_state set coverage_event_id = ?
+					where rollup_name = ?`, run.TargetEventID-1, usagecube.RollupName)
+				return func() {
+					archiveTestExec(t, db, `update usage_analytics_cube_state set coverage_event_id = ?
+						where rollup_name = ?`, run.TargetEventID, usagecube.RollupName)
 				}
 			},
 		},
@@ -2302,6 +2414,19 @@ func catchUpDeleteReadiness(t *testing.T, ctx context.Context, db *sql.DB, nowMS
 			t.Fatal("pricing catch-up remained pending")
 		}
 	}
+	cube := usagecube.New(db)
+	for attempt := range 10 {
+		result, err := cube.CatchUp(ctx, 100, nowMS+50+int64(attempt))
+		if err != nil {
+			t.Fatalf("catch up analytics cube: %v", err)
+		}
+		if !result.Pending {
+			break
+		}
+		if attempt == 9 {
+			t.Fatal("analytics cube catch-up remained pending")
+		}
+	}
 
 	monitoring := usagemonitoring.New(db)
 	for _, catchUp := range []struct {
@@ -2414,6 +2539,46 @@ func TestRawCoverageReportsThePermanentlyIncompleteDays(t *testing.T) {
 	}
 }
 
+func TestRawCoverageBoundsTxSkipsUsageEvents(t *testing.T) {
+	ctx := context.Background()
+	// Delete the first two events, retaining the third in the same query range.
+	db, repo, run := prepareVerifiedArchiveRunWithEvents(t, "bounds-tx", archiveTestEvents(), 2_500)
+	if _, err := repo.BeginDelete(ctx, run.ID, 50_008); err != nil {
+		t.Fatal(err)
+	}
+	if del, err := repo.DeleteBatch(ctx, run.ID, 10, 50_009, archiveTestFileVerifier); err != nil || !del.Completed || del.Deleted != 2 {
+		t.Fatalf("delete batch = %+v, err = %v", del, err)
+	}
+	mark := coverageincomplete.Day{Day: "1970-01-01", Reason: coverageincomplete.ReasonReconcileMismatch}
+	if _, err := coverageincomplete.New(db).Mark(ctx, []coverageincomplete.Day{mark}, 50_010); err != nil {
+		t.Fatal(err)
+	}
+	const from, to = 500, 3_500
+	exact, err := repo.RawCoverage(ctx, from, to)
+	if err != nil || exact.RawEventCount != 1 {
+		t.Fatalf("retained count = %d, err = %v", exact.RawEventCount, err)
+	}
+
+	// In the same snapshot only the exact path should need the raw table.
+	archiveTestExec(t, db, `drop table usage_events`)
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	got, err := repo.RawCoverageBoundsTx(ctx, tx, from, to)
+	if err != nil || got.RawDeletedEventCount != 2 || got.MinDeletedTimestampMS != 1_000 || got.MaxDeletedTimestampMS != 2_000 ||
+		!got.Incomplete || len(got.IncompleteDays) != 1 || got.IncompleteDays[0].Day != mark.Day || got.IncompleteDays[0].Reason != mark.Reason {
+		t.Fatalf("bounds without usage_events = %+v, err = %v", got, err)
+	}
+	if deleted, err := repo.HasDeletedRawTx(ctx, tx, 1_001, 2_000); err != nil || deleted {
+		t.Fatalf("sparse gap deleted = %v, err = %v", deleted, err)
+	}
+	if _, err := repo.RawCoverageTx(ctx, tx, from, to); err == nil || !strings.Contains(err.Error(), "usage_events") {
+		t.Fatalf("expected missing usage_events on exact read, got %v", err)
+	}
+}
+
 func openArchiveTestDB(t *testing.T) *sql.DB {
 	t.Helper()
 	db, err := sqlite.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
@@ -2503,6 +2668,35 @@ func BenchmarkRawCoverage100k(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestRawCoverageBoundsSkipsRetainedEvents(t *testing.T) {
+	db := openArchiveTestDB(t)
+	ctx := context.Background()
+	repo := New(db)
+	from, to := 2*utcDayMS, 3*utcDayMS
+	archiveTestExec(t, db, `insert into usage_events (event_hash, timestamp_ms, timestamp, model, created_at_ms)
+		values ('live', ?, '1970-01-03T00:00:00Z', 'test', 1)`, from)
+	archiveTestExec(t, db, `insert into usage_archive_deleted_coverage_daily
+		(utc_day, deleted_event_count, min_timestamp_ms, max_timestamp_ms) values (2, 2, ?, ?)`, from+1, to-1)
+	mark := coverageincomplete.Day{Day: "1970-01-03", Reason: coverageincomplete.ReasonReconcileMismatch}
+	if _, err := coverageincomplete.New(db).Mark(ctx, []coverageincomplete.Day{mark}, 1); err != nil {
+		t.Fatal(err)
+	}
+	exact, err := repo.RawCoverage(ctx, from, to)
+	if err != nil || exact.RawEventCount != 1 {
+		t.Fatalf("exact coverage = %+v, err = %v", exact, err)
+	}
+
+	// Even with deletions, reading the bounds must not depend on the raw table.
+	archiveTestExec(t, db, `drop table usage_events`)
+	got, err := repo.RawCoverageBounds(ctx, from, to)
+	if err != nil || got.FromTimestampMS != from || got.ToTimestampMS != to || got.RawEventCount != 0 ||
+		got.RawDeletedEventCount != 2 || got.MinDeletedTimestampMS != from+1 ||
+		got.MaxDeletedTimestampMS != to-1 || !got.Incomplete || len(got.IncompleteDays) != 1 ||
+		got.IncompleteDays[0].Day != mark.Day || got.IncompleteDays[0].Reason != mark.Reason {
+		t.Fatalf("coverage bounds = %+v, err = %v", got, err)
 	}
 }
 
@@ -4142,6 +4336,7 @@ func TestRepositoryDeleteBatchScaleLinearTenThousandRows(t *testing.T) {
 	for _, stmt := range []string{
 		`update usage_hourly_aggregate_state set coverage_event_id = ? where aggregate_name = '` + usageaggregate.AggregateName + `'`,
 		`update usage_pricing_rollup_state set coverage_event_id = ? where rollup_name = '` + usagepricing.RollupName + `'`,
+		`update usage_analytics_cube_state set coverage_event_id = ? where rollup_name = '` + usagecube.RollupName + `'`,
 		`update usage_monitoring_rollup_state set coverage_event_id = ?`,
 		`update usage_rollup_checkpoints set last_event_id = ? where name = '` + usagerollup.AccountHistoryCheckpointName + `'`,
 		`update usage_data_migrations set status = '` + datamigration.StatusCompleted + `', last_event_id = ?, target_event_id = ? where name = '` + datamigration.UsageCacheAccountingMigrationName + `'`,
@@ -4209,5 +4404,665 @@ func TestRepositoryDeleteBatchScaleLinearTenThousandRows(t *testing.T) {
 	}
 	if _, locked, err := repo.MaintenanceLock(ctx); err != nil || locked {
 		t.Fatalf("maintenance lock after 10k completion: locked=%v err=%v, want false/nil", locked, err)
+	}
+}
+
+func TestUpgradedArchivedDBAndStateBMigratedCubeAllowSubsequentArchiveDeletion(t *testing.T) {
+	ctx := context.Background()
+	db := openArchiveTestDB(t)
+	nowMS := int64(1_800_000_000_000)
+	hourMS := int64(3_600_000)
+	bucketMS := nowMS - (nowMS % hourMS)
+	catchUpHourlyAggregate(t, ctx, db, nowMS-3000)
+	catchUpDeleteReadiness(t, ctx, db, nowMS-2500)
+	archiveTestExec(t, db, `update usage_analytics_cube_state set structure_revision = '', status = 'pending', backfill_last_event_id = 0, coverage_event_id = 0, target_event_id = 0, processed_events = 0, baseline_floor_event_id = 0, historical_banding_partial = 0 where rollup_name = '`+usagecube.RollupName+`'`)
+
+	hourlyRev := usageidentity.HourlyCoreStructureRevision
+
+	// Mark cache accounting migration completed and pre-existing archive run-0 as already deleted
+	// while cube state is still uninitialized (structure_revision = '').
+	archiveTestExec(t, db, `update usage_data_migrations set status = '`+datamigration.StatusCompleted+`', last_event_id = 1, target_event_id = 1 where name = '`+datamigration.UsageCacheAccountingMigrationName+`'`)
+	archiveTestExec(t, db, `insert into usage_archive_runs (
+		id, schema_version, format, status, cutoff_timestamp_ms, target_event_id, event_count, deleted_event_count, last_deleted_event_id, created_at_ms, updated_at_ms
+	) values ('run-pre-upgrade', 1, 'jsonl.gz', 'completed', ?, 1, 1, 1, 1, ?, ?)`, bucketMS-hourMS, nowMS-2000, nowMS-1000)
+	archiveTestExec(t, db, `insert into usage_archive_segments (
+		run_id, sequence, status, file_name, first_event_id, last_event_id,
+		min_timestamp_ms, max_timestamp_ms, event_count, uncompressed_bytes, compressed_bytes,
+		content_sha256, event_hash_digest, created_at_ms
+	) values ('run-pre-upgrade', 1, 'verified', 'seg-pre.jsonl.gz', 1, 1, ?, ?, 1, 10, 10, 'sha', 'digest', ?)`,
+		bucketMS-hourMS, bucketMS-hourMS, nowMS-2000)
+	ev1Hash := fmt.Sprintf("%064x", 1)
+	archiveTestExec(t, db, `insert into usage_event_identity_ledger (
+		event_hash, raw_event_id, timestamp_ms, bucket_ms,
+		aggregate_schema_version, aggregate_structure_revision,
+		first_seen_at_ms, updated_at_ms
+	) values (?, null, ?, ?, ?, ?, ?, ?)`,
+		ev1Hash, bucketMS-hourMS, bucketMS-hourMS, usageaggregate.SchemaVersion, hourlyRev, nowMS-2000, nowMS-1000)
+	archiveTestExec(t, db, `insert into usage_archive_event_refs (
+		event_hash, run_id, segment_sequence, raw_event_id, timestamp_ms, archived_at_ms, raw_deleted_at_ms
+	) values (?, 'run-pre-upgrade', 1, 1, ?, ?, ?)`,
+		ev1Hash, bucketMS-hourMS, nowMS-2000, nowMS-1000)
+
+	// Insert live event 2 eligible for a new archive run.
+	ev2Hash := fmt.Sprintf("%064x", 2)
+	archiveTestExec(t, db, `insert into usage_events (
+		id, event_hash, timestamp_ms, timestamp, model, provider,
+		input_tokens, output_tokens, total_tokens, failed, client_category, created_at_ms
+	) values (2, ?, ?, '2027-01-15T08:00:05Z', 'gpt-4o', 'openai', 100, 20, 120, 0, 'claude-code', ?)`,
+		ev2Hash, bucketMS+5000, bucketMS+5000)
+
+	// Catch up usagecube on upgraded pre-cube archived DB.
+	cubeRepo := usagecube.New(db)
+	if _, err := cubeRepo.CatchUp(ctx, 100, nowMS); err != nil {
+		t.Fatalf("cube CatchUp on upgraded archived DB: %v", err)
+	}
+	cubeRes, err := cubeRepo.QueryRange(ctx, usagecube.Filter{FromMS: bucketMS, ToMS: bucketMS + hourMS, IncludeFailed: true})
+	if err != nil {
+		t.Fatalf("cube QueryRange: %v", err)
+	}
+	if !cubeRes.Coverage.Ready || !cubeRes.Coverage.PreCubeDeletedHistory || cubeRes.Coverage.BaselineFloorEventID != 1 {
+		t.Fatalf("cube coverage = %#v, want Ready=true PreCubeDeletedHistory=true BaselineFloorEventID=1", cubeRes.Coverage)
+	}
+
+	// Catch up other derived states through event 2 and create a verified archive run for event 2.
+	pricingRev, err := usagepricing.StructureRevision(ctx, db)
+	if err != nil {
+		t.Fatalf("pricing StructureRevision: %v", err)
+	}
+	projRev := usageidentity.MonitoringProjectionStructureRevision()
+	archiveTestExec(t, db, `update usage_hourly_aggregate_state set structure_revision = ?, status = 'ready', coverage_event_id = 2, target_event_id = 2 where aggregate_name = '`+usageaggregate.AggregateName+`'`, hourlyRev)
+	archiveTestExec(t, db, `update usage_pricing_rollup_state set structure_revision = ?, status = 'ready', coverage_event_id = 2, target_event_id = 2 where rollup_name = '`+usagepricing.RollupName+`'`, pricingRev)
+	archiveTestExec(t, db, `update usage_monitoring_rollup_state set status = 'ready', coverage_event_id = 2, target_event_id = 2`)
+	archiveTestExec(t, db, `update usage_monitoring_rollup_state set structure_revision = ? where rollup_name = 'stats_v1'`, pricingRev)
+	archiveTestExec(t, db, `update usage_monitoring_rollup_state set structure_revision = ? where rollup_name = 'projection_v1'`, projRev)
+	archiveTestExec(t, db, `update usage_monitoring_rollup_state set structure_revision = '1' where rollup_name = 'codex_legacy_identity_v1'`)
+	archiveTestExec(t, db, `insert into usage_rollup_checkpoints (name, last_event_id, updated_at_ms) values ('`+usagerollup.AccountHistoryCheckpointName+`', 2, ?) on conflict(name) do update set last_event_id = 2`, nowMS)
+	archiveTestExec(t, db, `update usage_data_migrations set status = '`+datamigration.StatusCompleted+`', last_event_id = 2, target_event_id = 2 where name = '`+datamigration.UsageCacheAccountingMigrationName+`'`)
+	archiveTestExec(t, db, `update gateway_usage_identity_projection_state set status = 'ready', last_processed_event_id = 2, target_event_id = 2, processed_events = 2 where state_name = 'canonical_identity_v1'`)
+	archiveTestExec(t, db, `insert into usage_event_identity_ledger (
+		event_hash, raw_event_id, timestamp_ms, bucket_ms,
+		aggregate_schema_version, aggregate_structure_revision,
+		first_seen_at_ms, updated_at_ms
+	) values (?, 2, ?, ?, ?, ?, ?, ?)`,
+		ev2Hash, bucketMS+5000, bucketMS, usageaggregate.SchemaVersion, hourlyRev, nowMS, nowMS)
+	archiveTestExec(t, db, `insert into usage_monitoring_event_projection_v1 (
+		event_id, timestamp_ms, search_text, account_key, provider, executor_type,
+		model, requested_model, analytics_model, resolved_model, auth_index,
+		source, source_hash, api_key_hash, account_snapshot, auth_label_snapshot,
+		auth_file_snapshot, auth_provider_snapshot, auth_account_id_snapshot,
+		auth_project_id_snapshot, reasoning_effort, service_tier, failed,
+		input_tokens, output_tokens, reasoning_tokens, cached_tokens, cache_tokens,
+		cache_read_tokens, cache_creation_tokens, normalized_total_input_tokens,
+		total_tokens, header_quota_plan_type, header_error_kind, header_error_code,
+		header_trace_id, updated_at_ms
+	) values (2, ?, '', '', 'openai', '', 'gpt-4o', '', 'gpt-4o', '', '', '', '', '', '', '', '', '', '', '', '', '', 0, 100, 20, 0, 0, 0, 0, 0, 100, 120, '', '', '', '', ?)`, bucketMS+5000, nowMS)
+	archiveTestExec(t, db, `insert into gateway_usage_identity_projection_v1 (
+		usage_event_id, event_hash, request_id, evidence_timestamp_ms,
+		api_key_state, api_key_id, api_key_source_hash,
+		credential_state, credential_id, credential_source_auth_id,
+		schema_version, projected_at_ms
+	) values (2, ?, '', ?, 'unknown', null, '', 'unknown', null, '', 1, ?)`, ev2Hash, bucketMS+5000, nowMS)
+	archiveTestExec(t, db, `insert into usage_archive_runs (
+		id, mode, schema_version, format, status, cutoff_timestamp_ms, target_event_id,
+		event_count, estimated_bytes, last_archived_event_id, archived_event_count,
+		archived_uncompressed_bytes, archived_compressed_bytes, archive_digest,
+		manifest_file, manifest_sha256, created_at_ms, updated_at_ms, started_at_ms,
+		archived_at_ms, verified_at_ms
+	) values ('run-post-upgrade', ?, ?, ?, ?, ?, 2, 1, 10, 2, 1, 10, 10, 'digest2', 'run-post-upgrade/manifest.json', 'manifest-sha2', ?, ?, ?, ?, ?)`,
+		RunModeManual, SchemaVersion, FormatGzipJSONLV1, StatusVerified, bucketMS+hourMS, nowMS, nowMS, nowMS, nowMS, nowMS)
+	archiveTestExec(t, db, `insert into usage_archive_segments (
+		run_id, sequence, status, file_name, first_event_id, last_event_id,
+		min_timestamp_ms, max_timestamp_ms, event_count, uncompressed_bytes, compressed_bytes,
+		content_sha256, event_hash_digest, created_at_ms, verified_at_ms
+	) values ('run-post-upgrade', 1, ?, 'run-post-upgrade/segment-000001.jsonl.gz', 2, 2, ?, ?, 1, 10, 10, 'sha2', 'digest2', ?, ?)`,
+		SegmentStatusVerified, bucketMS+5000, bucketMS+5000, nowMS, nowMS)
+	archiveTestExec(t, db, `insert into usage_archive_event_refs (
+		event_hash, run_id, segment_sequence, raw_event_id, timestamp_ms, archived_at_ms
+	) values (?, 'run-post-upgrade', 1, 2, ?, ?)`, ev2Hash, bucketMS+5000, nowMS)
+
+	repo := New(db)
+	if _, err := repo.BeginDelete(ctx, "run-post-upgrade", nowMS+10); err != nil {
+		t.Fatalf("BeginDelete on upgraded DB failed: %v", err)
+	}
+	delRes, err := repo.DeleteBatch(ctx, "run-post-upgrade", 10, nowMS+20, archiveTestFileVerifier)
+	if err != nil || !delRes.Completed || delRes.Run.DeletedEventCount != 1 {
+		t.Fatalf("DeleteBatch on upgraded DB = %+v, err=%v", delRes, err)
+	}
+
+	// Now simulate a State B used price-tier change after raw deletion, migrate cube,
+	// and verify a subsequent archive deletion for event 3 also succeeds.
+	archiveTestExec(t, db, `insert into model_prices (model, prompt_per_1m, completion_per_1m, cache_per_1m, updated_at_ms) values ('gpt-4o', 1, 2, 0.5, ?)`, nowMS+30)
+	archiveTestExec(t, db, `insert into model_price_context_tiers (model, threshold_tokens, prompt_per_1m, completion_per_1m, cache_per_1m) values ('gpt-4o', 50, 2, 4, 0.5)`)
+	ev3Hash := fmt.Sprintf("%064x", 3)
+	archiveTestExec(t, db, `insert into usage_events (
+		id, event_hash, timestamp_ms, timestamp, model, provider,
+		input_tokens, output_tokens, total_tokens, failed, client_category, created_at_ms
+	) values (3, ?, ?, '2027-01-15T08:00:10Z', 'gpt-4o', 'openai', 100, 20, 120, 0, 'claude-code', ?)`,
+		ev3Hash, bucketMS+10_000, bucketMS+10_000)
+	if _, err := cubeRepo.CatchUp(ctx, 100, nowMS+40); err != nil {
+		t.Fatalf("cube CatchUp after State B price change: %v", err)
+	}
+	afterB, err := cubeRepo.QueryRange(ctx, usagecube.Filter{FromMS: bucketMS, ToMS: bucketMS + hourMS, IncludeFailed: true})
+	if err != nil {
+		t.Fatalf("cube QueryRange after State B: %v", err)
+	}
+	if !afterB.Coverage.Ready || !afterB.Coverage.HistoricalBandingPartial {
+		t.Fatalf("cube coverage after State B = %#v, want Ready=true HistoricalBandingPartial=true", afterB.Coverage)
+	}
+	newPricingRev, err := usagepricing.StructureRevision(ctx, db)
+	if err != nil {
+		t.Fatalf("new pricing StructureRevision: %v", err)
+	}
+	newProjRev := usageidentity.MonitoringProjectionStructureRevision()
+	archiveTestExec(t, db, `update usage_hourly_aggregate_state set coverage_event_id = 3, target_event_id = 3 where aggregate_name = '`+usageaggregate.AggregateName+`'`)
+	archiveTestExec(t, db, `update usage_pricing_rollup_state set structure_revision = ?, status = 'ready', coverage_event_id = 3, target_event_id = 3 where rollup_name = '`+usagepricing.RollupName+`'`, newPricingRev)
+	archiveTestExec(t, db, `update usage_monitoring_rollup_state set status = 'ready', coverage_event_id = 3, target_event_id = 3`)
+	archiveTestExec(t, db, `update usage_monitoring_rollup_state set structure_revision = ? where rollup_name = 'stats_v1'`, newPricingRev)
+	archiveTestExec(t, db, `update usage_monitoring_rollup_state set structure_revision = ? where rollup_name = 'projection_v1'`, newProjRev)
+	archiveTestExec(t, db, `update usage_rollup_checkpoints set last_event_id = 3 where name = '`+usagerollup.AccountHistoryCheckpointName+`'`)
+	archiveTestExec(t, db, `update usage_data_migrations set last_event_id = 3, target_event_id = 3 where name = '`+datamigration.UsageCacheAccountingMigrationName+`'`)
+	archiveTestExec(t, db, `update gateway_usage_identity_projection_state set last_processed_event_id = 3, target_event_id = 3, processed_events = 3 where state_name = 'canonical_identity_v1'`)
+	archiveTestExec(t, db, `insert into usage_event_identity_ledger (
+		event_hash, raw_event_id, timestamp_ms, bucket_ms,
+		aggregate_schema_version, aggregate_structure_revision,
+		first_seen_at_ms, updated_at_ms
+	) values (?, 3, ?, ?, ?, ?, ?, ?)`,
+		ev3Hash, bucketMS+10_000, bucketMS, usageaggregate.SchemaVersion, hourlyRev, nowMS+40, nowMS+40)
+	archiveTestExec(t, db, `insert into usage_monitoring_event_projection_v1 (
+		event_id, timestamp_ms, search_text, account_key, provider, executor_type,
+		model, requested_model, analytics_model, resolved_model, auth_index,
+		source, source_hash, api_key_hash, account_snapshot, auth_label_snapshot,
+		auth_file_snapshot, auth_provider_snapshot, auth_account_id_snapshot,
+		auth_project_id_snapshot, reasoning_effort, service_tier, failed,
+		input_tokens, output_tokens, reasoning_tokens, cached_tokens, cache_tokens,
+		cache_read_tokens, cache_creation_tokens, normalized_total_input_tokens,
+		total_tokens, header_quota_plan_type, header_error_kind, header_error_code,
+		header_trace_id, updated_at_ms
+	) values (3, ?, '', '', 'openai', '', 'gpt-4o', '', 'gpt-4o', '', '', '', '', '', '', '', '', '', '', '', '', '', 0, 100, 20, 0, 0, 0, 0, 0, 100, 120, '', '', '', '', ?)`, bucketMS+10_000, nowMS+40)
+	archiveTestExec(t, db, `insert into gateway_usage_identity_projection_v1 (
+		usage_event_id, event_hash, request_id, evidence_timestamp_ms,
+		api_key_state, api_key_id, api_key_source_hash,
+		credential_state, credential_id, credential_source_auth_id,
+		schema_version, projected_at_ms
+	) values (3, ?, '', ?, 'unknown', null, '', 'unknown', null, '', 1, ?)`, ev3Hash, bucketMS+10_000, nowMS+40)
+	archiveTestExec(t, db, `insert into usage_archive_runs (
+		id, mode, schema_version, format, status, cutoff_timestamp_ms, target_event_id,
+		event_count, estimated_bytes, last_archived_event_id, archived_event_count,
+		archived_uncompressed_bytes, archived_compressed_bytes, archive_digest,
+		manifest_file, manifest_sha256, created_at_ms, updated_at_ms, started_at_ms,
+		archived_at_ms, verified_at_ms
+	) values ('run-post-state-b', ?, ?, ?, ?, ?, 3, 1, 10, 3, 1, 10, 10, 'digest3', 'run-post-state-b/manifest.json', 'manifest-sha3', ?, ?, ?, ?, ?)`,
+		RunModeManual, SchemaVersion, FormatGzipJSONLV1, StatusVerified, bucketMS+hourMS, nowMS+40, nowMS+40, nowMS+40, nowMS+40, nowMS+40)
+	archiveTestExec(t, db, `insert into usage_archive_segments (
+		run_id, sequence, status, file_name, first_event_id, last_event_id,
+		min_timestamp_ms, max_timestamp_ms, event_count, uncompressed_bytes, compressed_bytes,
+		content_sha256, event_hash_digest, created_at_ms, verified_at_ms
+	) values ('run-post-state-b', 1, ?, 'run-post-state-b/segment-000001.jsonl.gz', 3, 3, ?, ?, 1, 10, 10, 'sha3', 'digest3', ?, ?)`,
+		SegmentStatusVerified, bucketMS+10_000, bucketMS+10_000, nowMS+40, nowMS+40)
+	archiveTestExec(t, db, `insert into usage_archive_event_refs (
+		event_hash, run_id, segment_sequence, raw_event_id, timestamp_ms, archived_at_ms
+	) values (?, 'run-post-state-b', 1, 3, ?, ?)`, ev3Hash, bucketMS+10_000, nowMS+40)
+
+	if _, err := repo.BeginDelete(ctx, "run-post-state-b", nowMS+50); err != nil {
+		t.Fatalf("BeginDelete after State B cube migration failed: %v", err)
+	}
+	delRes2, err := repo.DeleteBatch(ctx, "run-post-state-b", 10, nowMS+60, archiveTestFileVerifier)
+	if err != nil || !delRes2.Completed || delRes2.Run.DeletedEventCount != 1 {
+		t.Fatalf("DeleteBatch after State B cube migration = %+v, err=%v", delRes2, err)
+	}
+}
+
+func TestRepositoryDeferredHistoricalBackfillGate(t *testing.T) {
+	ctx := context.Background()
+	db := openArchiveTestDB(t)
+	if _, err := usageevent.New(db).InsertBatch(ctx, archiveTestEvents()); err != nil {
+		t.Fatalf("insert usage events: %v", err)
+	}
+
+	repo := New(db)
+	backfillRepo := upgradebackfill.New(db)
+
+	seedPendingBackfill := func(status model.UpgradeBackfillStatus) {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("begin backfill seed tx: %v", err)
+		}
+		rec := model.UpgradeHistoricalBackfill{
+			Status:               status,
+			SourcePath:           "/legacy/usage.sqlite",
+			SourceDBSHA256:       strings.Repeat("a", 64),
+			SourceFingerprint:    strings.Repeat("b", 64),
+			HotWindowMS:          7 * 24 * 60 * 60 * 1000,
+			HotCutoffTimestampMS: 1_500,
+			SourceMinEventID:     1,
+			SourceMaxEventID:     2,
+			TotalSourceEvents:    2,
+			HotCopiedEvents:      1,
+			UpdatedAtMS:          5_000,
+		}
+		if status == model.UpgradeBackfillStatusCompleted {
+			completedAt := int64(6_000)
+			verifiedAt := int64(5_900)
+			rec.CompletedAtMS = &completedAt
+			rec.VerifiedAtMS = &verifiedAt
+		}
+		if err := backfillRepo.InitTx(ctx, tx, rec); err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("InitTx: %v", err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatalf("commit backfill seed: %v", err)
+		}
+	}
+
+	// Non-completed backfill statuses block CreateRun and CreateRetentionRun.
+	for _, status := range []model.UpgradeBackfillStatus{
+		model.UpgradeBackfillStatusPending,
+		model.UpgradeBackfillStatusRunning,
+		model.UpgradeBackfillStatusPaused,
+		model.UpgradeBackfillStatusVerifying,
+		model.UpgradeBackfillStatusFailed,
+	} {
+		seedPendingBackfill(status)
+		if _, err := repo.CreateRun(ctx, "manual-blocked", 2_500, 10_000); !errors.Is(err, ErrHistoricalBackfillPending) {
+			t.Fatalf("CreateRun(%s) = %v, want ErrHistoricalBackfillPending", status, err)
+		}
+		if _, err := repo.CreateRetentionRun(ctx, "retention-blocked", 2_500, 10_000); !errors.Is(err, ErrHistoricalBackfillPending) {
+			t.Fatalf("CreateRetentionRun(%s) = %v, want ErrHistoricalBackfillPending", status, err)
+		}
+	}
+
+	// Completing backfill lifts the gate so a run can be created.
+	seedPendingBackfill(model.UpgradeBackfillStatusCompleted)
+	run, err := repo.CreateRun(ctx, "manual-allowed", 2_500, 10_000)
+	if err != nil {
+		t.Fatalf("CreateRun after backfill completion: %v", err)
+	}
+
+	// Re-introducing a pending backfill blocks stage transition / resume / recovery / delete entry points.
+	seedPendingBackfill(model.UpgradeBackfillStatusRunning)
+	if _, _, err := repo.RequestStage(ctx, run.ID, StatusArchiving, 10_001); !errors.Is(err, ErrHistoricalBackfillPending) {
+		t.Fatalf("RequestStage while pending = %v, want ErrHistoricalBackfillPending", err)
+	}
+	if err := repo.RecoverRequestedStages(ctx); !errors.Is(err, ErrHistoricalBackfillPending) {
+		t.Fatalf("RecoverRequestedStages while pending = %v, want ErrHistoricalBackfillPending", err)
+	}
+	if _, err := repo.BeginArchive(ctx, run.ID, 10_002); !errors.Is(err, ErrHistoricalBackfillPending) {
+		t.Fatalf("BeginArchive while pending = %v, want ErrHistoricalBackfillPending", err)
+	}
+	if _, err := repo.BeginVerification(ctx, run.ID, 10_003); !errors.Is(err, ErrHistoricalBackfillPending) {
+		t.Fatalf("BeginVerification while pending = %v, want ErrHistoricalBackfillPending", err)
+	}
+	if _, err := repo.BeginDelete(ctx, run.ID, 10_004); !errors.Is(err, ErrHistoricalBackfillPending) {
+		t.Fatalf("BeginDelete while pending = %v, want ErrHistoricalBackfillPending", err)
+	}
+	if _, err := repo.DeleteBatch(ctx, run.ID, 100, 10_005, archiveTestFileVerifier); !errors.Is(err, ErrHistoricalBackfillPending) {
+		t.Fatalf("DeleteBatch while pending = %v, want ErrHistoricalBackfillPending", err)
+	}
+
+	// Once completed again, BeginArchive proceeds cleanly.
+	seedPendingBackfill(model.UpgradeBackfillStatusCompleted)
+	if _, err := repo.BeginArchive(ctx, run.ID, 10_010); err != nil {
+		t.Fatalf("BeginArchive after backfill completion: %v", err)
+	}
+}
+
+func TestDeleteBatchAllowsVerifiedLegacyArchiveGapOnResumedLegacyRunAndRejectsTamper(t *testing.T) {
+	ctx := context.Background()
+	db := openArchiveTestDB(t)
+	repo := New(db)
+
+	// Seed events 1 and 2, build normal 1.x derived read models, then simulate
+	// a 1.x archive run where event 1 was already deleted in 1.x before upgrade
+	// (no v2 canonical projection existed) and event 2 remained in usage_events.
+	if _, err := db.Exec(`insert into usage_events (
+		id, request_id, event_hash, timestamp_ms, timestamp, model,
+		input_tokens, output_tokens, total_tokens, latency_ms, ttft_ms, failed, raw_json, created_at_ms
+	) values
+		(1, 'req-1', 'hash-1', 1000, '1970-01-01T00:00:01Z', 'gpt-4o', 1, 1, 2, 5, 1, 0, '{}', 1000),
+		(2, 'req-2', 'hash-2', 2000, '1970-01-01T00:00:02Z', 'gpt-4o', 1, 1, 2, 5, 1, 0, '{}', 2000)`); err != nil {
+		t.Fatalf("seed events: %v", err)
+	}
+	if _, err := db.Exec(`insert into usage_event_identity_ledger (
+		event_hash, raw_event_id, timestamp_ms, bucket_ms, first_seen_at_ms, updated_at_ms
+	) values
+		('hash-1', 1, 1000, 0, 1000, 1000),
+		('hash-2', 2, 2000, 0, 2000, 2000)`); err != nil {
+		t.Fatalf("seed ledger: %v", err)
+	}
+	if _, err := db.Exec(`update usage_data_migrations set status = ?, last_event_id = 2, target_event_id = 2 where name = ?`,
+		datamigration.StatusCompleted, datamigration.UsageCacheAccountingMigrationName); err != nil {
+		t.Fatalf("complete cache migration: %v", err)
+	}
+	catchUpHourlyAggregate(t, ctx, db, 2400)
+	catchUpDeleteReadiness(t, ctx, db, 2500)
+
+	// Simulate pre-upgrade 1.x half-deleted archive run & uninitialized v2 canonical projection.
+	for _, stmt := range []string{
+		`delete from gateway_usage_identity_projection_v1`,
+		`update gateway_usage_identity_projection_state
+			set status = 'pending', last_processed_event_id = 0, target_event_id = 0,
+				processed_events = 0, binding_revision = -1, finished_at_ms = null, last_error = null
+			where state_name = 'canonical_identity_v1'`,
+		`insert into upgrade_operations (
+			id, stage, last_forward_stage, revision, domains_done, source_kind, source_version,
+			source_root, source_fingerprint_before, source_fingerprint_after, backup_manifest_sha256,
+			reconciliation, verification, manual_items, error_code, error_detail, created_at_ms, updated_at_ms
+		) values (
+			1, 'complete', 'complete', 1, '["source_copy"]', 'upgraded-legacy', 'v1.14.10',
+			'/legacy', 'fp-before', 'fp-after', 'backup-sha', '{}', '{}', '[]', '', '', 1000, 1000
+		)`,
+		`insert into usage_archive_runs (
+			id, mode, schema_version, format, status, cutoff_timestamp_ms, target_event_id,
+			event_count, archived_event_count, archived_uncompressed_bytes, archived_compressed_bytes,
+			deleted_event_count, last_archived_event_id, last_deleted_event_id,
+			manifest_file, manifest_sha256, archive_digest,
+			created_at_ms, updated_at_ms, archived_at_ms, verified_at_ms, delete_started_at_ms
+		) values ('legacy-half-run', 'manual', 1, 'gzip-jsonl-v1', 'deleting', 5000, 2, 2, 2, 20, 10, 1, 2, 1, 'legacy-half-run/manifest.json', 'msha', 'adig', 1000, 1500, 1050, 1100, 1150)`,
+		`insert into usage_archive_segments (
+			run_id, sequence, status, file_name, first_event_id, last_event_id,
+			min_timestamp_ms, max_timestamp_ms, event_count, uncompressed_bytes, compressed_bytes,
+			content_sha256, event_hash_digest, created_at_ms, verified_at_ms
+		) values ('legacy-half-run', 1, 'verified', 'seg-1.jsonl.gz', 1, 2, 1000, 2000, 2, 20, 10, 'sha', 'dig', 1000, 1100)`,
+		`insert into usage_maintenance_locks (name, run_id, operation, acquired_at_ms, updated_at_ms)
+			values ('` + MaintenanceLockName + `', 'legacy-half-run', 'deleting', 1150, 1500)
+			on conflict(name) do update set run_id = excluded.run_id, operation = excluded.operation, updated_at_ms = excluded.updated_at_ms`,
+		`insert into usage_archive_event_refs (
+			event_hash, run_id, segment_sequence, raw_event_id, timestamp_ms, archived_at_ms, raw_deleted_at_ms
+		) values
+			('hash-1', 'legacy-half-run', 1, 1, 1000, 1100, 1200),
+			('hash-2', 'legacy-half-run', 1, 2, 2000, 1100, null)`,
+		`update usage_event_identity_ledger set raw_event_id = null where event_hash = 'hash-1'`,
+		`delete from usage_events where id = 1`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("simulate 1.x half-deleted archive (%s): %v", stmt, err)
+		}
+	}
+
+	if sealed, err := sqlite.SealLegacyIdentityArchiveGapIfEligible(ctx, db, 1600); err != nil || !sealed {
+		t.Fatalf("SealLegacyIdentityArchiveGapIfEligible = %t, err = %v", sealed, err)
+	}
+	canonical := identityprojection.New(db)
+	for i := range 10 {
+		res, err := canonical.CatchUp(ctx, 100, 2600+int64(i))
+		if err != nil {
+			t.Fatalf("canonical CatchUp after legacy gap seal: %v", err)
+		}
+		if !res.Pending {
+			break
+		}
+	}
+	if _, err := db.Exec(`insert into usage_rollup_checkpoints (name, last_event_id, updated_at_ms) values (?, 2, 2650)
+		on conflict(name) do update set last_event_id = excluded.last_event_id, updated_at_ms = excluded.updated_at_ms`,
+		usagerollup.AccountHistoryCheckpointName); err != nil {
+		t.Fatalf("seed account history checkpoint: %v", err)
+	}
+	if _, err := db.Exec(`update usage_monitoring_search_index_state set ready = 1 where id = 1`); err != nil {
+		t.Fatalf("mark search index ready: %v", err)
+	}
+
+	// Tampered provenance must fail closed with ErrCoverageIncomplete.
+	if _, err := db.Exec(`update upgrade_operations set backup_manifest_sha256 = 'tampered'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.DeleteBatch(ctx, "legacy-half-run", 10, 3000, archiveTestFileVerifier); !errors.Is(err, ErrCoverageIncomplete) {
+		t.Fatalf("DeleteBatch with tampered legacy gap = %v, want ErrCoverageIncomplete", err)
+	}
+
+	// Restoring provenance and inserting a spurious unknown projection row for
+	// the sealed legacy ref must STILL fail closed with ErrCoverageIncomplete.
+	if _, err := db.Exec(`update upgrade_operations set backup_manifest_sha256 = 'backup-sha'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`insert into gateway_usage_identity_projection_v1 (
+		usage_event_id, event_hash, request_id, evidence_timestamp_ms,
+		api_key_state, api_key_source_hash, credential_state, credential_source_auth_id,
+		schema_version, projected_at_ms
+	) values (1, 'hash-1', '', 1000, 'unknown', '', 'unknown', '', 1, 2700)`); err != nil {
+		t.Fatalf("insert spurious unknown projection: %v", err)
+	}
+	if _, err := repo.DeleteBatch(ctx, "legacy-half-run", 10, 3001, archiveTestFileVerifier); !errors.Is(err, ErrCoverageIncomplete) {
+		t.Fatalf("DeleteBatch with spurious unknown projection on sealed ref = %v, want ErrCoverageIncomplete", err)
+	}
+	if _, err := db.Exec(`delete from gateway_usage_identity_projection_v1 where usage_event_id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	// Removing the singleton seal row while upgrade_operations still records
+	// legacy_archive_gap_state = 'sealed' must fail closed with ErrCoverageIncomplete.
+	var savedGap struct {
+		schemaVersion          int
+		reason                 string
+		sourceKind             string
+		backupManifestSHA256   string
+		sourceFingerprintAfter string
+		deletedRefCount        int64
+		minEventID             int64
+		maxEventID             int64
+		minTimestampMS         int64
+		maxTimestampMS         int64
+		maxRawDeletedAtMS      int64
+		refsDigest             string
+		sealedAtMS             int64
+	}
+	if err := db.QueryRow(`select schema_version, reason, source_kind, backup_manifest_sha256,
+		source_fingerprint_after, deleted_ref_count, min_event_id, max_event_id,
+		min_timestamp_ms, max_timestamp_ms, max_raw_deleted_at_ms, refs_digest, sealed_at_ms
+		from gateway_usage_identity_legacy_archive_gap where id = 1`).Scan(
+		&savedGap.schemaVersion, &savedGap.reason, &savedGap.sourceKind, &savedGap.backupManifestSHA256,
+		&savedGap.sourceFingerprintAfter, &savedGap.deletedRefCount, &savedGap.minEventID, &savedGap.maxEventID,
+		&savedGap.minTimestampMS, &savedGap.maxTimestampMS, &savedGap.maxRawDeletedAtMS, &savedGap.refsDigest, &savedGap.sealedAtMS,
+	); err != nil {
+		t.Fatalf("read saved legacy archive gap: %v", err)
+	}
+	if _, err := db.Exec(`delete from gateway_usage_identity_legacy_archive_gap where id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.DeleteBatch(ctx, "legacy-half-run", 10, 3001, archiveTestFileVerifier); !errors.Is(err, ErrCoverageIncomplete) {
+		t.Fatalf("DeleteBatch with sealed marker + missing seal row = %v, want ErrCoverageIncomplete", err)
+	}
+	if _, err := db.Exec(`insert into gateway_usage_identity_legacy_archive_gap (
+		id, schema_version, reason, source_kind, backup_manifest_sha256,
+		source_fingerprint_after, deleted_ref_count, min_event_id, max_event_id,
+		min_timestamp_ms, max_timestamp_ms, max_raw_deleted_at_ms, refs_digest, sealed_at_ms
+	) values (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		savedGap.schemaVersion, savedGap.reason, savedGap.sourceKind, savedGap.backupManifestSHA256,
+		savedGap.sourceFingerprintAfter, savedGap.deletedRefCount, savedGap.minEventID, savedGap.maxEventID,
+		savedGap.minTimestampMS, savedGap.maxTimestampMS, savedGap.maxRawDeletedAtMS, savedGap.refsDigest, savedGap.sealedAtMS,
+	); err != nil {
+		t.Fatalf("restore legacy archive gap: %v", err)
+	}
+
+	// With un-tampered seal & valid projection for retained event 2, DeleteBatch completes cleanly.
+	res, err := repo.DeleteBatch(ctx, "legacy-half-run", 10, 3002, archiveTestFileVerifier)
+	if err != nil || !res.Completed || res.Deleted != 1 {
+		t.Fatalf("DeleteBatch on verified resumed legacy run = %+v, err = %v", res, err)
+	}
+}
+
+func TestRepositoryCreateRunComputesAuthoritativeScopeAndValidatesSchema(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("insert eligible row after estimate", func(t *testing.T) {
+		db := openArchiveTestDB(t)
+		repo := New(db)
+		if err := repo.ValidateDataPlaneSchema(ctx); err != nil {
+			t.Fatalf("ValidateDataPlaneSchema: %v", err)
+		}
+		events := archiveTestEvents()
+		if _, err := usageevent.New(db).InsertBatch(ctx, events[:1]); err != nil {
+			t.Fatalf("insert initial event: %v", err)
+		}
+		run, err := repo.createRunWithHook(ctx, "scope-insert", RunModeManual, 2_500, 10_000, func() error {
+			_, err := usageevent.New(db).InsertBatch(ctx, events[1:2])
+			return err
+		})
+		if err != nil {
+			t.Fatalf("createRunWithHook: %v", err)
+		}
+		if run.TargetEventID != 2 || run.EventCount != 2 {
+			t.Fatalf("CreateRun scope = (target=%d, count=%d), want (2, 2)", run.TargetEventID, run.EventCount)
+		}
+		if run.EstimatedBytes <= 0 {
+			t.Fatalf("CreateRun EstimatedBytes = %d, want > 0", run.EstimatedBytes)
+		}
+		if _, err := repo.CreateRun(ctx, "scope-locked", 3_500, 10_001); !errors.Is(err, ErrMaintenanceLocked) {
+			t.Fatalf("locked CreateRun error = %v, want ErrMaintenanceLocked", err)
+		}
+	})
+
+	t.Run("delete last eligible row after estimate", func(t *testing.T) {
+		db := openArchiveTestDB(t)
+		repo := New(db)
+		events := archiveTestEvents()
+		if _, err := usageevent.New(db).InsertBatch(ctx, events[:1]); err != nil {
+			t.Fatalf("insert initial event: %v", err)
+		}
+		_, err := repo.createRunWithHook(ctx, "scope-empty", RunModeManual, 1_500, 10_000, func() error {
+			_, err := db.ExecContext(ctx, `delete from usage_events where id = 1`)
+			return err
+		})
+		if !errors.Is(err, ErrNoEvents) {
+			t.Fatalf("createRunWithHook error = %v, want ErrNoEvents", err)
+		}
+	})
+
+	t.Run("archive ref added after estimate", func(t *testing.T) {
+		db := openArchiveTestDB(t)
+		repo := New(db)
+		events := archiveTestEvents()
+		if _, err := usageevent.New(db).InsertBatch(ctx, events[:2]); err != nil {
+			t.Fatalf("insert events: %v", err)
+		}
+		run, err := repo.createRunWithHook(ctx, "scope-ref-excluded", RunModeManual, 2_500, 10_000, func() error {
+			if _, err := db.ExecContext(ctx, `insert into usage_archive_runs (
+				id, mode, schema_version, format, status, cutoff_timestamp_ms, target_event_id,
+				event_count, estimated_bytes, created_at_ms, updated_at_ms
+			) values ('prior-done', 'manual', 1, 'gzip-jsonl-v1', 'completed', 1500, 1, 1, 0, 1000, 1000)`); err != nil {
+				return err
+			}
+			if _, err := db.ExecContext(ctx, `insert into usage_archive_segments (
+				run_id, sequence, status, file_name, first_event_id, last_event_id,
+				min_timestamp_ms, max_timestamp_ms, event_count, uncompressed_bytes, compressed_bytes,
+				content_sha256, event_hash_digest, created_at_ms
+			) values ('prior-done', 1, 'verified', 'prior/seg.gz', 1, 1, 1000, 1000, 1, 10, 10, ?, ?, 1000)`,
+				strings.Repeat("a", 64), strings.Repeat("b", 64)); err != nil {
+				return err
+			}
+			_, err := db.ExecContext(ctx, `insert into usage_archive_event_refs (
+				event_hash, run_id, segment_sequence, raw_event_id, timestamp_ms, archived_at_ms
+			) values (?, 'prior-done', 1, 1, 1000, 1000)`, events[0].EventHash)
+			return err
+		})
+		if err != nil {
+			t.Fatalf("createRunWithHook: %v", err)
+		}
+		if run.TargetEventID != 2 || run.EventCount != 1 {
+			t.Fatalf("CreateRun scope = (target=%d, count=%d), want (2, 1)", run.TargetEventID, run.EventCount)
+		}
+	})
+
+	t.Run("noncanonical hash inserted after estimate", func(t *testing.T) {
+		db := openArchiveTestDB(t)
+		repo := New(db)
+		events := archiveTestEvents()
+		if _, err := usageevent.New(db).InsertBatch(ctx, events[:1]); err != nil {
+			t.Fatalf("insert event: %v", err)
+		}
+		_, err := repo.createRunWithHook(ctx, "scope-noncanonical", RunModeManual, 2_500, 10_000, func() error {
+			bad := events[1]
+			_, err := db.ExecContext(ctx, `insert into usage_events (
+				id, request_id, event_hash, timestamp_ms, timestamp, provider, executor_type, model,
+				cache_input_mode, input_tokens, output_tokens, total_tokens, raw_json, created_at_ms
+			) values (?, ?, 'not-a-canonical-sha256', ?, ?, ?, ?, ?, 'included_in_input', 1, 1, 2, '{}', ?)`,
+				2, bad.RequestID, bad.TimestampMS, bad.Timestamp, bad.Provider, bad.ExecutorType, bad.Model, bad.CreatedAtMS)
+			return err
+		})
+		if !errors.Is(err, ErrUnrestorableEventHash) {
+			t.Fatalf("createRunWithHook error = %v, want ErrUnrestorableEventHash", err)
+		}
+	})
+}
+
+func TestRepositoryCreateRunWaitsForConcurrentBackfillCompletion(t *testing.T) {
+	ctx := context.Background()
+	db := openArchiveTestDB(t)
+	db.SetMaxOpenConns(4)
+	if _, err := usageevent.New(db).InsertBatch(ctx, archiveTestEvents()); err != nil {
+		t.Fatalf("insert usage events: %v", err)
+	}
+	repo := New(db)
+	backfillRepo := upgradebackfill.New(db)
+
+	// Seed pending backfill as committed state.
+	seedTx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin seed tx: %v", err)
+	}
+	rec := model.UpgradeHistoricalBackfill{
+		Status:               model.UpgradeBackfillStatusRunning,
+		SourcePath:           "/legacy/usage.sqlite",
+		SourceDBSHA256:       strings.Repeat("a", 64),
+		SourceFingerprint:    strings.Repeat("b", 64),
+		HotWindowMS:          7 * 24 * 60 * 60 * 1000,
+		HotCutoffTimestampMS: 1_500,
+		SourceMinEventID:     1,
+		SourceMaxEventID:     2,
+		TotalSourceEvents:    2,
+		HotCopiedEvents:      1,
+		UpdatedAtMS:          5_000,
+	}
+	if err := backfillRepo.InitTx(ctx, seedTx, rec); err != nil {
+		_ = seedTx.Rollback()
+		t.Fatalf("seed running backfill: %v", err)
+	}
+	if err := seedTx.Commit(); err != nil {
+		t.Fatalf("commit seed backfill: %v", err)
+	}
+
+	// Hold the SQLite writer lock with an uncommitted MarkCompleted transition.
+	writerTx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin writer tx: %v", err)
+	}
+	completedAt := int64(6_000)
+	verifiedAt := int64(5_900)
+	rec.Status = model.UpgradeBackfillStatusCompleted
+	rec.CompletedAtMS = &completedAt
+	rec.VerifiedAtMS = &verifiedAt
+	if err := backfillRepo.InitTx(ctx, writerTx, rec); err != nil {
+		_ = writerTx.Rollback()
+		t.Fatalf("update backfill to completed: %v", err)
+	}
+
+	// Start CreateRun concurrently while WAL readers still see status=running.
+	// Synchronize via afterEstimate so writerTx commits only after the read-side
+	// probe ran against the pending backfill snapshot.
+	type createResult struct {
+		run Run
+		err error
+	}
+	probed := make(chan struct{})
+	done := make(chan createResult, 1)
+	go func() {
+		run, err := repo.createRunWithHook(ctx, "after-concurrent-backfill", RunModeManual, 2_500, 10_000, func() error {
+			close(probed)
+			return nil
+		})
+		done <- createResult{run: run, err: err}
+	}()
+	<-probed
+	if err := writerTx.Commit(); err != nil {
+		t.Fatalf("commit writer tx: %v", err)
+	}
+	res := <-done
+	if res.err != nil {
+		t.Fatalf("CreateRun after concurrent backfill completion = %v, want nil", res.err)
+	}
+	if res.run.TargetEventID != 2 || res.run.EventCount != 2 {
+		t.Fatalf("CreateRun scope = (target=%d, count=%d), want (2, 2)", res.run.TargetEventID, res.run.EventCount)
+	}
+	if res.run.EstimatedBytes != 0 {
+		t.Fatalf("CreateRun EstimatedBytes = %d, want 0 when pre-tx probe skipped payload scan", res.run.EstimatedBytes)
 	}
 }

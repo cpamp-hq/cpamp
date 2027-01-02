@@ -19,7 +19,9 @@ package freshadopt
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -692,7 +694,8 @@ func TestOAuthSecurityBoundariesFailClosed(t *testing.T) {
 	})
 	xaiJWTAlice := makeTestJWT(map[string]any{"sub": "xai-alice", "email": "alice@x.ai"})
 	xaiJWTBob := makeTestJWT(map[string]any{"sub": "xai-bob", "email": "alice@x.ai"})
-
+	agSrcBinding := expectedAntigravityGrantBinding("rt-1", "at-1")
+	agDstBinding := expectedAntigravityGrantBinding("rt-1", "at-2")
 	type secCase struct {
 		name       string
 		sourceType string
@@ -983,10 +986,248 @@ func TestOAuthSecurityBoundariesFailClosed(t *testing.T) {
 			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
 		},
 		{
-			name:       "antigravity unexpected last_refresh field rejected",
+			name:       "antigravity invalid non-RFC3339 last_refresh rejected",
 			sourceType: "antigravity",
 			sourceJSON: `{"type":"antigravity","email":"alice@example.com","access_token":"at-1","refresh_token":"rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z"}`,
+			destJSON:   `{"type":"antigravity","email":"alice@example.com","access_token":"at-2","refresh_token":"rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"not-rfc3339"}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "antigravity regressing last_refresh rejected",
+			sourceType: "antigravity",
+			sourceJSON: `{"type":"antigravity","email":"alice@example.com","access_token":"at-1","refresh_token":"rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z","last_refresh":"2026-04-01T11:30:00Z"}`,
 			destJSON:   `{"type":"antigravity","email":"alice@example.com","access_token":"at-2","refresh_token":"rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z"}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "antigravity dropped last_refresh rejected",
+			sourceType: "antigravity",
+			sourceJSON: `{"type":"antigravity","email":"alice@example.com","access_token":"at-1","refresh_token":"rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z","last_refresh":"2026-04-01T10:00:00Z"}`,
+			destJSON:   `{"type":"antigravity","email":"alice@example.com","access_token":"at-2","refresh_token":"rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z"}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "antigravity mismatched cpa_signature_cache_grant_binding hash rejected",
+			sourceType: "antigravity",
+			sourceJSON: `{"type":"antigravity","email":"alice@example.com","access_token":"at-1","refresh_token":"rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z"}`,
+			destJSON:   `{"type":"antigravity","email":"alice@example.com","access_token":"at-2","refresh_token":"rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z","cpa_signature_cache_grant":"` + agSrcBinding + `","cpa_signature_cache_grant_binding":"grant:0000000000000000"}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "antigravity altered cpa_signature_cache_grant rejected",
+			sourceType: "antigravity",
+			sourceJSON: `{"type":"antigravity","email":"alice@example.com","access_token":"at-1","refresh_token":"rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z","cpa_signature_cache_grant":"grant:kept000011112222","cpa_signature_cache_grant_binding":"` + agSrcBinding + `"}`,
+			destJSON:   `{"type":"antigravity","email":"alice@example.com","access_token":"at-2","refresh_token":"rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z","cpa_signature_cache_grant":"grant:other99998888777","cpa_signature_cache_grant_binding":"` + agDstBinding + `"}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "antigravity retained grant rejected when source binding was stale",
+			sourceType: "antigravity",
+			sourceJSON: `{"type":"antigravity","email":"alice@example.com","access_token":"at-1","refresh_token":"rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z","cpa_signature_cache_grant":"grant:stale00001111222","cpa_signature_cache_grant_binding":"grant:wrong00001111222"}`,
+			destJSON:   `{"type":"antigravity","email":"alice@example.com","access_token":"at-2","refresh_token":"rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z","cpa_signature_cache_grant":"grant:stale00001111222","cpa_signature_cache_grant_binding":"` + agDstBinding + `"}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "antigravity dropped cpa_signature_cache_grant_binding rejected",
+			sourceType: "antigravity",
+			sourceJSON: `{"type":"antigravity","email":"alice@example.com","access_token":"at-1","refresh_token":"rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z","cpa_signature_cache_grant":"grant:kept000011112222","cpa_signature_cache_grant_binding":"` + agSrcBinding + `"}`,
+			destJSON:   `{"type":"antigravity","email":"alice@example.com","access_token":"at-2","refresh_token":"rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z","cpa_signature_cache_grant":"grant:kept000011112222"}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "antigravity non-string cpa_signature_cache_grant rejected",
+			sourceType: "antigravity",
+			sourceJSON: `{"type":"antigravity","email":"alice@example.com","access_token":"at-1","refresh_token":"rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z"}`,
+			destJSON:   `{"type":"antigravity","email":"alice@example.com","access_token":"at-2","refresh_token":"rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z","cpa_signature_cache_grant":123,"cpa_signature_cache_grant_binding":"` + agDstBinding + `"}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "antigravity whitespace cpa_signature_cache_grant_binding rejected",
+			sourceType: "antigravity",
+			sourceJSON: `{"type":"antigravity","email":"alice@example.com","access_token":"at-1","refresh_token":"rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z"}`,
+			destJSON:   `{"type":"antigravity","email":"alice@example.com","access_token":"at-2","refresh_token":"rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z","cpa_signature_cache_grant":"` + agSrcBinding + `","cpa_signature_cache_grant_binding":"   "}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "antigravity non-string paid_tier rejected",
+			sourceType: "antigravity",
+			sourceJSON: `{"type":"antigravity","email":"alice@example.com","access_token":"at-1","refresh_token":"rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z"}`,
+			destJSON:   `{"type":"antigravity","email":"alice@example.com","access_token":"at-2","refresh_token":"rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z","paid_tier":123}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "antigravity empty paid_tier rejected",
+			sourceType: "antigravity",
+			sourceJSON: `{"type":"antigravity","email":"alice@example.com","access_token":"at-1","refresh_token":"rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z","paid_tier":"g1-pro-tier"}`,
+			destJSON:   `{"type":"antigravity","email":"alice@example.com","access_token":"at-2","refresh_token":"rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z","paid_tier":""}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "claude non-string organization_type rejected",
+			sourceType: "claude",
+			sourceJSON: `{"type":"claude","email":"alice@example.com","account_uuid":"uuid-1","access_token":"at-1","refresh_token":"rt-1","expired":"2026-04-01T10:00:00Z"}`,
+			destJSON:   `{"type":"claude","email":"alice@example.com","account_uuid":"uuid-1","access_token":"at-2","refresh_token":"rt-1","expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z","organization_type":true}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "claude whitespace rate_limit_tier rejected",
+			sourceType: "claude",
+			sourceJSON: `{"type":"claude","email":"alice@example.com","account_uuid":"uuid-1","access_token":"at-1","refresh_token":"rt-1","expired":"2026-04-01T10:00:00Z"}`,
+			destJSON:   `{"type":"claude","email":"alice@example.com","account_uuid":"uuid-1","access_token":"at-2","refresh_token":"rt-1","expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z","rate_limit_tier":"   "}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "xai token_endpoint redirected to another host rejected",
+			sourceType: "xai",
+			sourceJSON: `{"type":"xai","sub":"xai-alice","email":"alice@x.ai","access_token":"at-1","refresh_token":"rt-1","token_type":"Bearer","expires_in":3600,"token_endpoint":"https://auth.x.ai/oauth/token","expired":"2026-04-01T10:00:00Z"}`,
+			destJSON:   `{"type":"xai","sub":"xai-alice","email":"alice@x.ai","access_token":"at-2","refresh_token":"rt-1","token_type":"Bearer","expires_in":3600,"token_endpoint":"https://other.example/oauth/token","expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z"}`,
+			wantMatch:  credentialMatchIdentityConflict, wantReason: "identity_conflict",
+		},
+		{
+			name:       "xai token_endpoint added when absent in source rejected",
+			sourceType: "xai",
+			sourceJSON: `{"type":"xai","sub":"xai-alice","email":"alice@x.ai","access_token":"at-1","refresh_token":"rt-1","token_type":"Bearer","expires_in":3600,"expired":"2026-04-01T10:00:00Z"}`,
+			destJSON:   `{"type":"xai","sub":"xai-alice","email":"alice@x.ai","access_token":"at-2","refresh_token":"rt-1","token_type":"Bearer","expires_in":3600,"token_endpoint":"https://auth.x.ai/oauth/token","expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z"}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "xai token_endpoint dropped when present in source rejected",
+			sourceType: "xai",
+			sourceJSON: `{"type":"xai","sub":"xai-alice","email":"alice@x.ai","access_token":"at-1","refresh_token":"rt-1","token_type":"Bearer","expires_in":3600,"token_endpoint":"https://auth.x.ai/oauth/token","expired":"2026-04-01T10:00:00Z"}`,
+			destJSON:   `{"type":"xai","sub":"xai-alice","email":"alice@x.ai","access_token":"at-2","refresh_token":"rt-1","token_type":"Bearer","expires_in":3600,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z"}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "xai non-https token_endpoint rejected",
+			sourceType: "xai",
+			sourceJSON: `{"type":"xai","sub":"xai-alice","email":"alice@x.ai","access_token":"at-1","refresh_token":"rt-1","token_type":"Bearer","expires_in":3600,"token_endpoint":"http://auth.x.ai/oauth/token","expired":"2026-04-01T10:00:00Z"}`,
+			destJSON:   `{"type":"xai","sub":"xai-alice","email":"alice@x.ai","access_token":"at-2","refresh_token":"rt-1","token_type":"Bearer","expires_in":3600,"token_endpoint":"http://auth.x.ai/oauth/token","expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z"}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "antigravity last_refresh-only addition with frozen timestamp and expired rejected",
+			sourceType: "antigravity",
+			sourceJSON: `{"type":"antigravity","email":"alice@example.com","access_token":"at-1","refresh_token":"rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z"}`,
+			destJSON:   `{"type":"antigravity","email":"alice@example.com","access_token":"at-2","refresh_token":"rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z","last_refresh":"1970-01-01T00:00:01Z"}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "antigravity last_refresh-only bump with frozen timestamp and expired rejected",
+			sourceType: "antigravity",
+			sourceJSON: `{"type":"antigravity","email":"alice@example.com","access_token":"at-1","refresh_token":"rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z","last_refresh":"2026-04-01T09:00:00Z"}`,
+			destJSON:   `{"type":"antigravity","email":"alice@example.com","access_token":"at-2","refresh_token":"rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z","last_refresh":"2026-04-01T09:30:00Z"}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "antigravity partial cpa_signature_cache_grant introduced without binding rejected",
+			sourceType: "antigravity",
+			sourceJSON: `{"type":"antigravity","email":"alice@example.com","access_token":"at-1","refresh_token":"rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z"}`,
+			destJSON:   `{"type":"antigravity","email":"alice@example.com","access_token":"at-2","refresh_token":"rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z","cpa_signature_cache_grant":"` + agSrcBinding + `"}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "antigravity partial cpa_signature_cache_grant_binding introduced without grant rejected",
+			sourceType: "antigravity",
+			sourceJSON: `{"type":"antigravity","email":"alice@example.com","access_token":"at-1","refresh_token":"rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z"}`,
+			destJSON:   `{"type":"antigravity","email":"alice@example.com","access_token":"at-2","refresh_token":"rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z","cpa_signature_cache_grant_binding":"` + agDstBinding + `"}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "antigravity cpa_signature_cache_grant_home_binding added on re-bind when absent in source rejected",
+			sourceType: "antigravity",
+			sourceJSON: `{"type":"antigravity","email":"alice@example.com","access_token":"at-1","refresh_token":"rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z"}`,
+			destJSON:   `{"type":"antigravity","email":"alice@example.com","access_token":"at-2","refresh_token":"rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z","cpa_signature_cache_grant":"` + agSrcBinding + `","cpa_signature_cache_grant_binding":"` + agDstBinding + `","cpa_signature_cache_grant_home_binding":"home-bind:1111222233334444"}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "antigravity cpa_signature_cache_grant_home_binding added without re-bind when absent in source rejected",
+			sourceType: "antigravity",
+			sourceJSON: `{"type":"antigravity","email":"alice@example.com","access_token":"at-1","refresh_token":"rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z"}`,
+			destJSON:   `{"type":"antigravity","email":"alice@example.com","access_token":"at-2","refresh_token":"rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z","cpa_signature_cache_grant_home_binding":"home-bind:1111222233334444"}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "antigravity cpa_signature_cache_grant_home_binding retained on valid re-bind rejected",
+			sourceType: "antigravity",
+			sourceJSON: `{"type":"antigravity","email":"alice@example.com","access_token":"at-1","refresh_token":"rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z","cpa_signature_cache_grant":"grant:kept000011112222","cpa_signature_cache_grant_binding":"` + agSrcBinding + `","cpa_signature_cache_grant_home_binding":"home-bind:1111222233334444"}`,
+			destJSON:   `{"type":"antigravity","email":"alice@example.com","access_token":"at-2","refresh_token":"rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z","cpa_signature_cache_grant":"grant:kept000011112222","cpa_signature_cache_grant_binding":"` + agDstBinding + `","cpa_signature_cache_grant_home_binding":"home-bind:1111222233334444"}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "antigravity cpa_signature_cache_grant_home_binding mutated on valid re-bind rejected",
+			sourceType: "antigravity",
+			sourceJSON: `{"type":"antigravity","email":"alice@example.com","access_token":"at-1","refresh_token":"rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z","cpa_signature_cache_grant":"grant:kept000011112222","cpa_signature_cache_grant_binding":"` + agSrcBinding + `","cpa_signature_cache_grant_home_binding":"home-bind:1111222233334444"}`,
+			destJSON:   `{"type":"antigravity","email":"alice@example.com","access_token":"at-2","refresh_token":"rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z","cpa_signature_cache_grant":"grant:kept000011112222","cpa_signature_cache_grant_binding":"` + agDstBinding + `","cpa_signature_cache_grant_home_binding":"home-bind:9999888877776666"}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "antigravity cpa_signature_cache_grant_home_binding mutated without grant re-bind rejected",
+			sourceType: "antigravity",
+			sourceJSON: `{"type":"antigravity","email":"alice@example.com","access_token":"at-1","refresh_token":"rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z","cpa_signature_cache_grant":"grant:kept000011112222","cpa_signature_cache_grant_binding":"` + agSrcBinding + `","cpa_signature_cache_grant_home_binding":"home-bind:1111222233334444"}`,
+			destJSON:   `{"type":"antigravity","email":"alice@example.com","access_token":"at-2","refresh_token":"rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z","cpa_signature_cache_grant":"grant:kept000011112222","cpa_signature_cache_grant_binding":"` + agSrcBinding + `","cpa_signature_cache_grant_home_binding":"home-bind:9999888877776666"}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "antigravity cpa_signature_cache_grant_home_binding cleared without grant re-bind rejected",
+			sourceType: "antigravity",
+			sourceJSON: `{"type":"antigravity","email":"alice@example.com","access_token":"at-1","refresh_token":"rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z","cpa_signature_cache_grant":"grant:kept000011112222","cpa_signature_cache_grant_binding":"` + agSrcBinding + `","cpa_signature_cache_grant_home_binding":"home-bind:1111222233334444"}`,
+			destJSON:   `{"type":"antigravity","email":"alice@example.com","access_token":"at-2","refresh_token":"rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z","cpa_signature_cache_grant":"grant:kept000011112222","cpa_signature_cache_grant_binding":"` + agSrcBinding + `"}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "antigravity cpa_signature_cache_grant_home_binding cleared when grant and binding absent rejected",
+			sourceType: "antigravity",
+			sourceJSON: `{"type":"antigravity","email":"alice@example.com","access_token":"at-1","refresh_token":"rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z","cpa_signature_cache_grant_home_binding":"home-bind:1111222233334444"}`,
+			destJSON:   `{"type":"antigravity","email":"alice@example.com","access_token":"at-2","refresh_token":"rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z"}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "antigravity paid_tier changed from empty string to whitespace rejected",
+			sourceType: "antigravity",
+			sourceJSON: `{"type":"antigravity","email":"alice@example.com","access_token":"at-1","refresh_token":"rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z","paid_tier":""}`,
+			destJSON:   `{"type":"antigravity","email":"alice@example.com","access_token":"at-2","refresh_token":"rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z","paid_tier":"   "}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "xai identical non-x.ai https token_endpoint rejected",
+			sourceType: "xai",
+			sourceJSON: `{"type":"xai","sub":"xai-alice","email":"alice@x.ai","access_token":"at-1","refresh_token":"rt-1","token_type":"Bearer","expires_in":3600,"token_endpoint":"https://other.example/oauth/token","expired":"2026-04-01T10:00:00Z"}`,
+			destJSON:   `{"type":"xai","sub":"xai-alice","email":"alice@x.ai","access_token":"at-2","refresh_token":"rt-1","token_type":"Bearer","expires_in":3600,"token_endpoint":"https://other.example/oauth/token","expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z"}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "xai lookalike non-x.ai host token_endpoint rejected",
+			sourceType: "xai",
+			sourceJSON: `{"type":"xai","sub":"xai-alice","email":"alice@x.ai","access_token":"at-1","refresh_token":"rt-1","token_type":"Bearer","expires_in":3600,"token_endpoint":"https://otherx.ai/oauth/token","expired":"2026-04-01T10:00:00Z"}`,
+			destJSON:   `{"type":"xai","sub":"xai-alice","email":"alice@x.ai","access_token":"at-2","refresh_token":"rt-1","token_type":"Bearer","expires_in":3600,"token_endpoint":"https://otherx.ai/oauth/token","expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z"}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "xai token_endpoint with userinfo rejected",
+			sourceType: "xai",
+			sourceJSON: `{"type":"xai","sub":"xai-alice","email":"alice@x.ai","access_token":"at-1","refresh_token":"rt-1","token_type":"Bearer","expires_in":3600,"token_endpoint":"https://user:pass@auth.x.ai/oauth/token","expired":"2026-04-01T10:00:00Z"}`,
+			destJSON:   `{"type":"xai","sub":"xai-alice","email":"alice@x.ai","access_token":"at-2","refresh_token":"rt-1","token_type":"Bearer","expires_in":3600,"token_endpoint":"https://user:pass@auth.x.ai/oauth/token","expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z"}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "xai token_endpoint with query rejected",
+			sourceType: "xai",
+			sourceJSON: `{"type":"xai","sub":"xai-alice","email":"alice@x.ai","access_token":"at-1","refresh_token":"rt-1","token_type":"Bearer","expires_in":3600,"token_endpoint":"https://auth.x.ai/oauth/token?x=1","expired":"2026-04-01T10:00:00Z"}`,
+			destJSON:   `{"type":"xai","sub":"xai-alice","email":"alice@x.ai","access_token":"at-2","refresh_token":"rt-1","token_type":"Bearer","expires_in":3600,"token_endpoint":"https://auth.x.ai/oauth/token?x=1","expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z"}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "xai token_endpoint with fragment rejected",
+			sourceType: "xai",
+			sourceJSON: `{"type":"xai","sub":"xai-alice","email":"alice@x.ai","access_token":"at-1","refresh_token":"rt-1","token_type":"Bearer","expires_in":3600,"token_endpoint":"https://auth.x.ai/oauth/token#frag","expired":"2026-04-01T10:00:00Z"}`,
+			destJSON:   `{"type":"xai","sub":"xai-alice","email":"alice@x.ai","access_token":"at-2","refresh_token":"rt-1","token_type":"Bearer","expires_in":3600,"token_endpoint":"https://auth.x.ai/oauth/token#frag","expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z"}`,
+			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
+		},
+		{
+			name:       "xai relative token_endpoint rejected",
+			sourceType: "xai",
+			sourceJSON: `{"type":"xai","sub":"xai-alice","email":"alice@x.ai","access_token":"at-1","refresh_token":"rt-1","token_type":"Bearer","expires_in":3600,"token_endpoint":"/oauth/token","expired":"2026-04-01T10:00:00Z"}`,
+			destJSON:   `{"type":"xai","sub":"xai-alice","email":"alice@x.ai","access_token":"at-2","refresh_token":"rt-1","token_type":"Bearer","expires_in":3600,"token_endpoint":"/oauth/token","expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z"}`,
 			wantMatch:  credentialMatchMismatch, wantReason: "verify_mismatch",
 		},
 	}
@@ -1609,4 +1850,1007 @@ func TestCodexSIWCEarliestRefreshAtSupportsJSONNumberAndRejectsInvalidValues(t *
 			}
 		})
 	}
+}
+
+func expectedAntigravityGrantBinding(refreshToken, accessToken string) string {
+	rt := strings.TrimSpace(refreshToken)
+	at := strings.TrimSpace(accessToken)
+	if rt == "" && at == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(rt + "\x00" + at))
+	return "grant:" + hex.EncodeToString(sum[:8])
+}
+
+// [SAFE] CPA v8 Antigravity refresh applies ApplyAntigravityGrant (including
+// last_refresh), BindAntigravitySignatureGrant (cpa_signature_cache_grant and
+// cpa_signature_cache_grant_binding), and optional paid_tier discovery/clearing.
+func TestAntigravityRefreshSignatureGrantLastRefreshAndPaidTier(t *testing.T) {
+	t.Run("binding hash helper matches golden CPA SHA-256 vectors", func(t *testing.T) {
+		// Golden vectors computed independently from sha256(rt + "\x00" + at)[:8]:
+		//   sha256("rt-sample\x00at-sample") = 753454ffd4790336...
+		//   sha256("rt-only\x00")            = 169753e89148bb96...
+		const (
+			goldenSample = "grant:753454ffd4790336"
+			goldenRTOnly = "grant:169753e89148bb96"
+		)
+		got := antigravitySignatureBinding("  rt-sample  ", "  at-sample  ")
+		if got != goldenSample {
+			t.Fatalf("antigravitySignatureBinding(rt-sample, at-sample) = %q, want golden %q", got, goldenSample)
+		}
+		if helperWant := expectedAntigravityGrantBinding("rt-sample", "at-sample"); helperWant != goldenSample {
+			t.Fatalf("expectedAntigravityGrantBinding drifted from golden %q: got %q", goldenSample, helperWant)
+		}
+		if emptyAT := antigravitySignatureBinding("rt-only", ""); emptyAT != goldenRTOnly {
+			t.Fatalf("antigravitySignatureBinding(empty at) = %q, want golden %q", emptyAT, goldenRTOnly)
+		}
+		if emptyBoth := antigravitySignatureBinding("  ", ""); emptyBoth != "" {
+			t.Fatalf("antigravitySignatureBinding(empty both) = %q, want empty", emptyBoth)
+		}
+	})
+
+	t.Run("first-time signature grant binding with last_refresh and paid_tier added", func(t *testing.T) {
+		src := []byte(`{"type":"antigravity","email":"alice@example.com","access_token":"ag-at-1","refresh_token":"ag-rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z"}`)
+		srcBinding := expectedAntigravityGrantBinding("ag-rt-1", "ag-at-1")
+		dstBindingSameRT := expectedAntigravityGrantBinding("ag-rt-1", "ag-at-2")
+		dst := []byte(`{"type":"antigravity","email":"alice@example.com","project_id":"proj-1","paid_tier":"g1-pro-tier","access_token":"ag-at-2","refresh_token":"ag-rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z","cpa_signature_cache_grant":"` + srcBinding + `","cpa_signature_cache_grant_binding":"` + dstBindingSameRT + `"}`)
+
+		got := matchCredentialDocument(src, dst, false, false)
+		if got.Kind != credentialMatchRefreshed || got.RefreshTokenRotated || got.Provider != "antigravity" {
+			t.Fatalf("first-time antigravity refresh must match: %+v", got)
+		}
+
+		dstBindingRotated := expectedAntigravityGrantBinding("ag-rt-2", "ag-at-2")
+		dstRotated := []byte(`{"type":"antigravity","email":"alice@example.com","project_id":"proj-1","paid_tier":"g1-pro-tier","access_token":"ag-at-2","refresh_token":"ag-rt-2","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z","cpa_signature_cache_grant":"` + srcBinding + `","cpa_signature_cache_grant_binding":"` + dstBindingRotated + `"}`)
+		if ack := matchCredentialDocument(src, dstRotated, false, true); ack.Kind != credentialMatchRefreshed || !ack.RefreshTokenRotated {
+			t.Fatalf("acknowledged rotated antigravity refresh must match: %+v", ack)
+		}
+		if unack := matchCredentialDocument(src, dstRotated, false, false); unack.Kind != credentialMatchRefreshTokenDiverged {
+			t.Fatalf("unacknowledged rotated antigravity refresh must diverge: %+v", unack)
+		}
+	})
+
+	t.Run("subsequent refresh preserves retained grant while updating binding and paid_tier", func(t *testing.T) {
+		retainedGrant := "grant:0123456789abcdef"
+		srcBinding := expectedAntigravityGrantBinding("ag-rt-1", "ag-at-1")
+		dstBinding := expectedAntigravityGrantBinding("ag-rt-1", "ag-at-2")
+		src := []byte(`{"type":"antigravity","email":"alice@example.com","project_id":"proj-1","paid_tier":"g1-pro-tier","access_token":"ag-at-1","refresh_token":"ag-rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z","last_refresh":"2026-04-01T09:00:00Z","cpa_signature_cache_grant":"` + retainedGrant + `","cpa_signature_cache_grant_binding":"` + srcBinding + `"}`)
+		dst := []byte(`{"type":"antigravity","email":"alice@example.com","project_id":"proj-1","paid_tier":"g1-ultra-tier","access_token":"ag-at-2","refresh_token":"ag-rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z","cpa_signature_cache_grant":"` + retainedGrant + `","cpa_signature_cache_grant_binding":"` + dstBinding + `"}`)
+
+		got := matchCredentialDocument(src, dst, false, false)
+		if got.Kind != credentialMatchRefreshed || got.RefreshTokenRotated {
+			t.Fatalf("retained grant with updated binding and paid_tier must match: %+v", got)
+		}
+	})
+
+	t.Run("legacy stale binding re-derives grant from source tokens and allows paid_tier deletion", func(t *testing.T) {
+		srcBinding := expectedAntigravityGrantBinding("ag-rt-1", "ag-at-1")
+		dstBinding := expectedAntigravityGrantBinding("ag-rt-1", "ag-at-2")
+		src := []byte(`{"type":"antigravity","email":"alice@example.com","project_id":"proj-1","paid_tier":"g1-pro-tier","access_token":"ag-at-1","refresh_token":"ag-rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z","cpa_signature_cache_grant":"grant:legacy0000111122","cpa_signature_cache_grant_binding":"grant:stale00001111222"}`)
+		dst := []byte(`{"type":"antigravity","email":"alice@example.com","project_id":"proj-1","access_token":"ag-at-2","refresh_token":"ag-rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z","cpa_signature_cache_grant":"` + srcBinding + `","cpa_signature_cache_grant_binding":"` + dstBinding + `"}`)
+
+		got := matchCredentialDocument(src, dst, false, false)
+		if got.Kind != credentialMatchRefreshed || got.RefreshTokenRotated {
+			t.Fatalf("stale binding re-derivation with deleted paid_tier must match: %+v", got)
+		}
+	})
+
+	t.Run("manual refresh leaving signature grant untouched and advancing timestamp expired and last_refresh", func(t *testing.T) {
+		srcBinding := expectedAntigravityGrantBinding("ag-rt-1", "ag-at-1")
+		src := []byte(`{"type":"antigravity","email":"alice@example.com","project_id":"proj-1","access_token":"ag-at-1","refresh_token":"ag-rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z","last_refresh":"2026-04-01T09:00:00Z","cpa_signature_cache_grant":"grant:kept000011112222","cpa_signature_cache_grant_binding":"` + srcBinding + `","cpa_signature_cache_grant_home_binding":"home-bind:1111222233334444"}`)
+		dst := []byte(`{"type":"antigravity","email":"alice@example.com","project_id":"proj-1","access_token":"ag-at-2","refresh_token":"ag-rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z","cpa_signature_cache_grant":"grant:kept000011112222","cpa_signature_cache_grant_binding":"` + srcBinding + `","cpa_signature_cache_grant_home_binding":"home-bind:1111222233334444"}`)
+
+		got := matchCredentialDocument(src, dst, false, false)
+		if got.Kind != credentialMatchRefreshed {
+			t.Fatalf("untouched signature grant with preserved home_binding and advancing timestamp/expired must match: %+v", got)
+		}
+	})
+
+	t.Run("cpa_signature_cache_grant_home_binding cleared on valid re-bind and preserved when grant untouched", func(t *testing.T) {
+		srcBinding := expectedAntigravityGrantBinding("ag-rt-1", "ag-at-1")
+		dstBinding := expectedAntigravityGrantBinding("ag-rt-1", "ag-at-2")
+
+		srcRetained := []byte(`{"type":"antigravity","email":"alice@example.com","project_id":"proj-1","access_token":"ag-at-1","refresh_token":"ag-rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z","cpa_signature_cache_grant":"grant:kept000011112222","cpa_signature_cache_grant_binding":"` + srcBinding + `","cpa_signature_cache_grant_home_binding":"home-bind:1111222233334444"}`)
+		dstRebound := []byte(`{"type":"antigravity","email":"alice@example.com","project_id":"proj-1","access_token":"ag-at-2","refresh_token":"ag-rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z","cpa_signature_cache_grant":"grant:kept000011112222","cpa_signature_cache_grant_binding":"` + dstBinding + `"}`)
+		if got := matchCredentialDocument(srcRetained, dstRebound, false, false); got.Kind != credentialMatchRefreshed {
+			t.Fatalf("valid retained re-bind clearing home_binding must match: %+v", got)
+		}
+
+		srcHomeOnly := []byte(`{"type":"antigravity","email":"alice@example.com","project_id":"proj-1","access_token":"ag-at-1","refresh_token":"ag-rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z","cpa_signature_cache_grant_home_binding":"home-bind:1111222233334444"}`)
+		dstInitialBind := []byte(`{"type":"antigravity","email":"alice@example.com","project_id":"proj-1","access_token":"ag-at-2","refresh_token":"ag-rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z","cpa_signature_cache_grant":"` + srcBinding + `","cpa_signature_cache_grant_binding":"` + dstBinding + `"}`)
+		if got := matchCredentialDocument(srcHomeOnly, dstInitialBind, false, false); got.Kind != credentialMatchRefreshed {
+			t.Fatalf("valid initial re-bind clearing home_binding must match: %+v", got)
+		}
+
+		dstHomeOnlyPreserved := []byte(`{"type":"antigravity","email":"alice@example.com","project_id":"proj-1","access_token":"ag-at-2","refresh_token":"ag-rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z","cpa_signature_cache_grant_home_binding":"home-bind:1111222233334444"}`)
+		if got := matchCredentialDocument(srcHomeOnly, dstHomeOnlyPreserved, false, false); got.Kind != credentialMatchRefreshed {
+			t.Fatalf("untouched grant/binding preserving home_binding must match: %+v", got)
+		}
+	})
+
+	t.Run("home-origin refresh with unchanged tokens clears home_binding only when grant and binding are valid", func(t *testing.T) {
+		srcBinding := expectedAntigravityGrantBinding("ag-rt-1", "ag-at-1")
+
+		srcRetained := []byte(`{"type":"antigravity","email":"alice@example.com","project_id":"proj-1","access_token":"ag-at-1","refresh_token":"ag-rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z","cpa_signature_cache_grant":"home-grant:0011223344556677","cpa_signature_cache_grant_binding":"` + srcBinding + `","cpa_signature_cache_grant_home_binding":"home-bind:1111222233334444"}`)
+		dstSameTokensClearedHome := []byte(`{"type":"antigravity","email":"alice@example.com","project_id":"proj-1","access_token":"ag-at-1","refresh_token":"ag-rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z","cpa_signature_cache_grant":"home-grant:0011223344556677","cpa_signature_cache_grant_binding":"` + srcBinding + `"}`)
+		if got := matchCredentialDocument(srcRetained, dstSameTokensClearedHome, false, false); got.Kind != credentialMatchRefreshed || got.RefreshTokenRotated {
+			t.Fatalf("home-origin refresh with unchanged tokens clearing home_binding must match refreshed: %+v", got)
+		}
+
+		// Without a genuine refresh (frozen timestamp/expired), clearing home_binding must fail closed.
+		dstFrozenClearedHome := []byte(`{"type":"antigravity","email":"alice@example.com","project_id":"proj-1","access_token":"ag-at-1","refresh_token":"ag-rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z","cpa_signature_cache_grant":"home-grant:0011223344556677","cpa_signature_cache_grant_binding":"` + srcBinding + `"}`)
+		if got := matchCredentialDocument(srcRetained, dstFrozenClearedHome, false, true); got.Kind != credentialMatchMismatch {
+			t.Fatalf("clearing home_binding without token refresh advancement must fail closed, got %+v", got)
+		}
+
+		// Clearing home_binding alongside valid capability hints while timestamp/expired are frozen must also fail closed.
+		dstFrozenClearedHomeWithHints := []byte(`{"type":"antigravity","email":"alice@example.com","project_id":"proj-1","access_token":"ag-at-1","refresh_token":"ag-rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z","cpa_signature_cache_grant":"home-grant:0011223344556677","cpa_signature_cache_grant_binding":"` + srcBinding + `","antigravity_capability_hints":{"model_ids":["gemini-2.5-pro"],"project_id":"proj-1"}}`)
+		if got := matchCredentialDocument(srcRetained, dstFrozenClearedHomeWithHints, false, true); got.Kind != credentialMatchMismatch {
+			t.Fatalf("clearing home_binding with frozen timestamps plus capability hints must fail closed, got %+v", got)
+		}
+
+		// Clearing home_binding on refresh when grant/binding are absent must fail closed.
+		srcHomeOnly := []byte(`{"type":"antigravity","email":"alice@example.com","project_id":"proj-1","access_token":"ag-at-1","refresh_token":"ag-rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z","cpa_signature_cache_grant_home_binding":"home-bind:1111222233334444"}`)
+		dstDroppedHomeWithoutBind := []byte(`{"type":"antigravity","email":"alice@example.com","project_id":"proj-1","access_token":"ag-at-1","refresh_token":"ag-rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z"}`)
+		if got := matchCredentialDocument(srcHomeOnly, dstDroppedHomeWithoutBind, false, true); got.Kind != credentialMatchMismatch {
+			t.Fatalf("clearing home_binding without valid grant/binding must fail closed, got %+v", got)
+		}
+
+		// Clearing home_binding on refresh while keeping a stale binding must fail closed.
+		srcStaleBind := []byte(`{"type":"antigravity","email":"alice@example.com","project_id":"proj-1","access_token":"ag-at-1","refresh_token":"ag-rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z","cpa_signature_cache_grant":"home-grant:0011223344556677","cpa_signature_cache_grant_binding":"grant:deadbeefdeadbeef","cpa_signature_cache_grant_home_binding":"home-bind:1111222233334444"}`)
+		dstStaleBindClearedHome := []byte(`{"type":"antigravity","email":"alice@example.com","project_id":"proj-1","access_token":"ag-at-1","refresh_token":"ag-rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z","cpa_signature_cache_grant":"home-grant:0011223344556677","cpa_signature_cache_grant_binding":"grant:deadbeefdeadbeef"}`)
+		if got := matchCredentialDocument(srcStaleBind, dstStaleBindClearedHome, false, true); got.Kind != credentialMatchMismatch {
+			t.Fatalf("clearing home_binding with stale grant binding must fail closed, got %+v", got)
+		}
+	})
+
+	t.Run("untouched legacy empty paid_tier preserved across refresh", func(t *testing.T) {
+		src := []byte(`{"type":"antigravity","email":"alice@example.com","project_id":"proj-1","paid_tier":"","access_token":"ag-at-1","refresh_token":"ag-rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z"}`)
+		dst := []byte(`{"type":"antigravity","email":"alice@example.com","project_id":"proj-1","paid_tier":"","access_token":"ag-at-2","refresh_token":"ag-rt-1","expires_in":3599,"timestamp":1775041200000,"expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z"}`)
+		if got := matchCredentialDocument(src, dst, false, false); got.Kind != credentialMatchRefreshed {
+			t.Fatalf("untouched legacy empty paid_tier must match: %+v", got)
+		}
+	})
+
+	t.Run("end-to-end cpa-import upload with immediate antigravity refresh", func(t *testing.T) {
+		source := newFakeCPA(t, "src-key")
+		source.config = map[string]any{"config-version": 8}
+		srcRaw := []byte(`{"type":"antigravity","email":"alice@example.com","access_token":"ag-at-1","refresh_token":"ag-rt-1","expires_in":3599,"timestamp":1775039760000,"expired":"2026-04-01T10:00:00Z"}`)
+		source.seedAuthFile("antigravity-alice.json", "antigravity", srcRaw, false)
+
+		destination := destinationFixture(t)
+		destination.transformOnUpload = func(_ string, raw []byte) []byte {
+			var obj map[string]any
+			if err := json.Unmarshal(raw, &obj); err != nil {
+				t.Fatalf("decode upload body: %v", err)
+			}
+			oldRT, _ := obj["refresh_token"].(string)
+			oldAT, _ := obj["access_token"].(string)
+			newAT := "ag-at-2"
+			newRT := "ag-rt-2"
+			obj["access_token"] = newAT
+			obj["refresh_token"] = newRT
+			obj["expires_in"] = 3599
+			obj["timestamp"] = int64(1775041200000)
+			obj["expired"] = "2026-04-01T12:00:00Z"
+			obj["last_refresh"] = "2026-04-01T11:00:00Z"
+			obj["project_id"] = "proj-discovered"
+			obj["paid_tier"] = "g1-pro-tier"
+			obj["cpa_signature_cache_grant"] = expectedAntigravityGrantBinding(oldRT, oldAT)
+			obj["cpa_signature_cache_grant_binding"] = expectedAntigravityGrantBinding(newRT, newAT)
+			return mustJSONIndent(t, obj)
+		}
+
+		result := runMigrationResult(t, source, destination, freshstore.AdoptionSummary{}, nil)
+		item := itemByName(t, result.Summary, credentialItemName("antigravity-alice.json"))
+		if item.Outcome != freshstore.AdoptionMigrated || item.Reason != "" {
+			t.Fatalf("acknowledged antigravity refresh must migrate: outcome=%s reason=%q", item.Outcome, item.Reason)
+		}
+		obs := observationFor(result, "antigravity-alice.json")
+		if obs == nil || !obs.Refreshed || !obs.RefreshTokenRotated || obs.Provider != "antigravity" {
+			t.Fatalf("observation = %+v, want refreshed+rotated+antigravity", obs)
+		}
+	})
+}
+
+// [SAFE] Claude SyncClaudePlanMetadata can add, update, or clear
+// organization_type and rate_limit_tier during refresh, while RefreshXAI
+// preserves and trims an existing HTTPS token_endpoint.
+func TestClaudePlanMetadataEvolutionAndXAITokenEndpoint(t *testing.T) {
+	t.Run("claude organization_type and rate_limit_tier added updated and cleared", func(t *testing.T) {
+		baseSrc := `{"type":"claude","email":"alice@example.com","account_uuid":"uuid-alice","organization_uuid":"org-1","access_token":"cl-at-1","refresh_token":"cl-rt-1","expired":"2026-04-01T10:00:00Z"}`
+		dstAdded := `{"type":"claude","email":"alice@example.com","account_uuid":"uuid-alice","organization_uuid":"org-1","organization_type":"claude_max","rate_limit_tier":"default_claude_max_20x","access_token":"cl-at-2","refresh_token":"cl-rt-1","expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z"}`
+		if got := matchCredentialDocument([]byte(baseSrc), []byte(dstAdded), false, false); got.Kind != credentialMatchRefreshed {
+			t.Fatalf("claude adding organization_type and rate_limit_tier must match: %+v", got)
+		}
+
+		srcWithPlan := `{"type":"claude","email":"alice@example.com","account_uuid":"uuid-alice","organization_uuid":"org-1","organization_type":"claude_pro","rate_limit_tier":"default_claude_pro","access_token":"cl-at-1","refresh_token":"cl-rt-1","expired":"2026-04-01T10:00:00Z"}`
+		dstUpdated := `{"type":"claude","email":"alice@example.com","account_uuid":"uuid-alice","organization_uuid":"org-1","organization_type":"claude_max","rate_limit_tier":"default_claude_max_5x","access_token":"cl-at-2","refresh_token":"cl-rt-1","expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z"}`
+		if got := matchCredentialDocument([]byte(srcWithPlan), []byte(dstUpdated), false, false); got.Kind != credentialMatchRefreshed {
+			t.Fatalf("claude updating organization_type and rate_limit_tier must match: %+v", got)
+		}
+
+		dstClearedTier := `{"type":"claude","email":"alice@example.com","account_uuid":"uuid-alice","organization_uuid":"org-1","organization_type":"claude_enterprise","access_token":"cl-at-2","refresh_token":"cl-rt-1","expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z"}`
+		if got := matchCredentialDocument([]byte(srcWithPlan), []byte(dstClearedTier), false, false); got.Kind != credentialMatchRefreshed {
+			t.Fatalf("claude clearing stale rate_limit_tier must match: %+v", got)
+		}
+
+		dstClearedBoth := `{"type":"claude","email":"alice@example.com","account_uuid":"uuid-alice","organization_uuid":"org-1","access_token":"cl-at-2","refresh_token":"cl-rt-1","expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z"}`
+		if got := matchCredentialDocument([]byte(srcWithPlan), []byte(dstClearedBoth), false, false); got.Kind != credentialMatchRefreshed {
+			t.Fatalf("claude clearing both plan fields on authoritative profile must match: %+v", got)
+		}
+
+		srcEmptyPlan := `{"type":"claude","email":"alice@example.com","account_uuid":"uuid-alice","organization_uuid":"org-1","organization_type":"","rate_limit_tier":"","access_token":"cl-at-1","refresh_token":"cl-rt-1","expired":"2026-04-01T10:00:00Z"}`
+		dstEmptyPlan := `{"type":"claude","email":"alice@example.com","account_uuid":"uuid-alice","organization_uuid":"org-1","organization_type":"","rate_limit_tier":"","access_token":"cl-at-2","refresh_token":"cl-rt-1","expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z"}`
+		if got := matchCredentialDocument([]byte(srcEmptyPlan), []byte(dstEmptyPlan), false, false); got.Kind != credentialMatchRefreshed {
+			t.Fatalf("claude preserving untouched legacy empty plan fields must match: %+v", got)
+		}
+	})
+
+	t.Run("xai token_endpoint preserved and whitespace-normalized end to end", func(t *testing.T) {
+		srcPreserved := `{"type":"xai","sub":"xai-alice","email":"alice@x.ai","access_token":"xai-at-1","refresh_token":"xai-rt-1","token_type":"Bearer","expires_in":3600,"token_endpoint":"https://auth.x.ai/oauth/token","expired":"2026-04-01T10:00:00Z"}`
+		dstPreserved := `{"type":"xai","sub":"xai-alice","email":"alice@x.ai","access_token":"xai-at-2","refresh_token":"xai-rt-1","token_type":"Bearer","expires_in":3600,"token_endpoint":"https://auth.x.ai/oauth/token","expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z"}`
+		if got := matchCredentialDocument([]byte(srcPreserved), []byte(dstPreserved), false, false); got.Kind != credentialMatchRefreshed {
+			t.Fatalf("xai preserved token_endpoint must match: %+v", got)
+		}
+
+		srcApex := `{"type":"xai","sub":"xai-alice","email":"alice@x.ai","access_token":"xai-at-1","refresh_token":"xai-rt-1","token_type":"Bearer","expires_in":3600,"token_endpoint":"https://x.ai/oauth/token","expired":"2026-04-01T10:00:00Z"}`
+		dstApex := `{"type":"xai","sub":"xai-alice","email":"alice@x.ai","access_token":"xai-at-2","refresh_token":"xai-rt-1","token_type":"Bearer","expires_in":3600,"token_endpoint":"https://x.ai/oauth/token","expired":"2026-04-01T12:00:00Z","last_refresh":"2026-04-01T11:00:00Z"}`
+		if got := matchCredentialDocument([]byte(srcApex), []byte(dstApex), false, false); got.Kind != credentialMatchRefreshed {
+			t.Fatalf("xai apex x.ai token_endpoint must match: %+v", got)
+		}
+
+		srcTrimSrc := `{"type":"xai","sub":"xai-alice","email":"alice@x.ai","access_token":"xai-at-1","refresh_token":"xai-rt-1","token_type":"Bearer","expires_in":3600,"token_endpoint":"  https://auth.x.ai/oauth/token  ","expired":"2026-04-01T10:00:00Z"}`
+		if got := matchCredentialDocument([]byte(srcTrimSrc), []byte(dstPreserved), false, false); got.Kind != credentialMatchRefreshed {
+			t.Fatalf("xai whitespace-normalized token_endpoint must match: %+v", got)
+		}
+		if validateXAITokenEndpoint(
+			map[string]any{"token_endpoint": "https://auth.x.ai/oauth/token"},
+			map[string]any{"token_endpoint": "https://other.example/oauth/token"},
+		) {
+			t.Fatal("validateXAITokenEndpoint must reject endpoint redirection")
+		}
+		for _, badEndpoint := range []string{
+			"https://other.example/oauth/token",
+			"https://user:pass@auth.x.ai/oauth/token",
+			"https://auth.x.ai/oauth/token?x=1",
+			"https://auth.x.ai/oauth/token?",
+			"https://auth.x.ai/oauth/token#frag",
+			"https://auth.x.ai/oauth/token#",
+			"https:auth.x.ai/oauth/token",
+			"https://.x.ai/oauth/token",
+			"/oauth/token",
+		} {
+			if validateXAITokenEndpoint(
+				map[string]any{"token_endpoint": badEndpoint},
+				map[string]any{"token_endpoint": badEndpoint},
+			) {
+				t.Fatalf("validateXAITokenEndpoint must reject %q", badEndpoint)
+			}
+		}
+
+		source := newFakeCPA(t, "src-key")
+		source.config = map[string]any{"config-version": 8}
+		source.seedAuthFile("xai-alice.json", "xai", []byte(srcTrimSrc), false)
+
+		destination := destinationFixture(t)
+		destination.transformOnUpload = func(_ string, raw []byte) []byte {
+			var obj map[string]any
+			_ = json.Unmarshal(raw, &obj)
+			obj["access_token"] = "xai-at-2"
+			obj["refresh_token"] = "xai-rt-2"
+			obj["token_endpoint"] = strings.TrimSpace(obj["token_endpoint"].(string))
+			obj["expired"] = "2026-04-01T12:00:00Z"
+			obj["last_refresh"] = "2026-04-01T11:00:00Z"
+			return mustJSONIndent(t, obj)
+		}
+		result := runMigrationResult(t, source, destination, freshstore.AdoptionSummary{}, nil)
+		item := itemByName(t, result.Summary, credentialItemName("xai-alice.json"))
+		if item.Outcome != freshstore.AdoptionMigrated || item.Reason != "" {
+			t.Fatalf("acknowledged xai refresh with trimmed token_endpoint must migrate: outcome=%s reason=%q", item.Outcome, item.Reason)
+		}
+	})
+}
+
+func richAntigravityCapabilityHints(projectID string) map[string]any {
+	hints := map[string]any{
+		"model_ids":             []any{"gemini-2.5-pro", "gemini-3.5-flash"},
+		"unavailable_model_ids": []any{"gemini-legacy-preview"},
+		"endpoint":              "https://daily-cloudcode-pa.googleapis.com",
+		"route_fingerprint":     "route-fp-v1",
+		"grant_fingerprint":     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		"updated_at":            "2026-04-01T10:05:00Z",
+		"expires_at":            "2026-04-01T16:05:00Z",
+		"web_search_model_ids":  []any{"gemini-2.5-pro"},
+		"thinking_web_search":   map[string]any{"gemini-2.5-pro": true},
+		"deprecated_model_reroutes": map[string]any{
+			"gemini-2.0-pro": "gemini-2.5-pro",
+		},
+		"deprecated_model_enums": map[string]any{
+			"gemini-2.0-pro": "MODEL_PLACEHOLDER_M100",
+		},
+		"adaptiveThinkingModelIds":                     []any{"gemini-2.5-pro"},
+		"thoughtCirculationModelIds":                   []any{"gemini-2.5-pro"},
+		"deferredToolLoadingModelIds":                  []any{"gemini-2.5-pro"},
+		"midConversationDeveloperInstructionsModelIds": []any{"gemini-2.5-pro"},
+		"modelThinkingLevels": map[string]any{
+			"gemini-2.5-pro":   "high",
+			"gemini-3.5-flash": "max",
+		},
+		"aicode_experiences": map[string]any{
+			"gemini-2.5-pro": "exp-agent-default",
+		},
+		"aicode_user_tier":          "g1-pro-tier",
+		"aicode_user_tier_endpoint": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+		"aicode_experiment_flags": map[string]any{
+			"enable_aicode_surface": true,
+			"enable_preprod":        false,
+		},
+		"aicode_catalog_endpoint": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+		"aicode_flags_loaded":     true,
+		"tieredModelIds": map[string]any{
+			"flashLite": []any{"gemini-3.5-flash-lite"},
+			"flash":     []any{"gemini-3.5-flash"},
+			"pro":       []any{"gemini-2.5-pro"},
+		},
+		"aicode_surface_config": map[string]any{
+			"imageGenerationExperiences": map[string]any{
+				"experienceNames":   []any{"exp-img-1"},
+				"defaultExperience": "exp-img-1",
+			},
+			"commitMessageExperiences": map[string]any{
+				"defaultExperience": "exp-commit-1",
+			},
+			"webSearchExperiences": map[string]any{
+				"experienceNames": []any{"exp-search-1", "exp-search-2"},
+			},
+			"agentExperiences": map[string]any{
+				"experienceNames":   []any{"exp-agent-default"},
+				"defaultExperience": "exp-agent-default",
+			},
+			"tieredFlashLiteExperiences": map[string]any{
+				"defaultExperience": "exp-fl",
+			},
+			"tieredFlashExperiences": map[string]any{
+				"defaultExperience": "exp-f",
+			},
+			"tieredProExperiences": map[string]any{
+				"defaultExperience": "exp-p",
+			},
+			"audioTranscriptionExperiences": map[string]any{
+				"experienceNames": []any{"exp-audio-1"},
+			},
+		},
+	}
+	if projectID != "" {
+		hints["project_id"] = projectID
+	}
+	return hints
+}
+
+func baseAntigravityDoc() map[string]any {
+	return map[string]any{
+		"type":          "antigravity",
+		"email":         "alice@example.com",
+		"project_id":    "proj-1",
+		"access_token":  "ag-at-1",
+		"refresh_token": "ag-rt-1",
+		"expires_in":    3599,
+		"timestamp":     int64(1775039760000),
+		"expired":       "2026-04-01T10:00:00Z",
+		"proxy_url":     "http://127.0.0.1:7890",
+	}
+}
+
+func refreshedAntigravityDoc(rotateRT bool) map[string]any {
+	doc := baseAntigravityDoc()
+	oldRT := doc["refresh_token"].(string)
+	oldAT := doc["access_token"].(string)
+	newAT := "ag-at-2"
+	newRT := oldRT
+	if rotateRT {
+		newRT = "ag-rt-2"
+	}
+	doc["access_token"] = newAT
+	doc["refresh_token"] = newRT
+	doc["timestamp"] = int64(1775041200000)
+	doc["expired"] = "2026-04-01T12:00:00Z"
+	doc["last_refresh"] = "2026-04-01T11:00:00Z"
+	doc["cpa_signature_cache_grant"] = expectedAntigravityGrantBinding(oldRT, oldAT)
+	doc["cpa_signature_cache_grant_binding"] = expectedAntigravityGrantBinding(newRT, newAT)
+	return doc
+}
+
+// [SAFE] CPA v8's async Antigravity capability probe persists
+// antigravity_capability_hints (or JSON null on strict AICode denial) both with
+// and without an OAuth token refresh. Hints-only writes settle as exact without
+// inflating OAuthRefreshedCount, while malformed, cross-project, foreign-provider,
+// or unrefreshed credential mutations fail closed.
+func TestAntigravityCapabilityHintsEvolutionAndValidation(t *testing.T) {
+	t.Run("hints-only async probe without token refresh passes read-back, retry/resume, and post-disable", func(t *testing.T) {
+		srcRaw := mustJSONIndent(t, baseAntigravityDoc())
+		dstObj := baseAntigravityDoc()
+		dstObj["antigravity_capability_hints"] = richAntigravityCapabilityHints("proj-1")
+		dstRaw := mustJSONIndent(t, dstObj)
+
+		for _, ack := range []bool{false, true} {
+			got := matchCredentialDocument(srcRaw, dstRaw, false, ack)
+			if got.Kind != credentialMatchExact || got.Provider != "antigravity" || got.RefreshTokenRotated {
+				t.Fatalf("acknowledgedUpload=%v: hints-only evolution must match exact without refresh, got %+v", ack, got)
+			}
+		}
+
+		// Known-empty catalog (model_ids: []) is valid per BuildPersistedAntigravityCapabilityHints.
+		emptyCatalogObj := baseAntigravityDoc()
+		emptyCatalogObj["antigravity_capability_hints"] = map[string]any{"model_ids": []any{}}
+		if got := matchCredentialDocument(srcRaw, mustJSONIndent(t, emptyCatalogObj), false, false); got.Kind != credentialMatchExact {
+			t.Fatalf("empty model_ids array must match exact, got %+v", got)
+		}
+
+		// End-to-end immediate read-back after upload (no token refresh).
+		source := newFakeCPA(t, "src-key")
+		source.config = map[string]any{"config-version": 8}
+		source.seedAuthFile("antigravity-fresh.json", "antigravity", srcRaw, false)
+
+		destination := destinationFixture(t)
+		destination.transformOnUpload = func(name string, raw []byte) []byte {
+			if name != "antigravity-fresh.json" {
+				return raw
+			}
+			return dstRaw
+		}
+		result := runMigrationResult(t, source, destination, freshstore.AdoptionSummary{}, nil)
+		item := itemByName(t, result.Summary, credentialItemName("antigravity-fresh.json"))
+		if item.Outcome != freshstore.AdoptionMigrated || item.Reason != "" {
+			t.Fatalf("immediate read-back with hints-only probe must migrate: outcome=%s reason=%q", item.Outcome, item.Reason)
+		}
+		if item.SourceSHA256 == item.DestinationSHA256 {
+			t.Fatalf("digests must record distinct observed source and destination bytes: %s", item.SourceSHA256)
+		}
+		if result.OAuthRefreshedCount != 0 || result.OAuthRotatedCount != 0 || observationFor(result, "antigravity-fresh.json") != nil {
+			t.Fatalf("hints-only probe must not emit OAuth refresh telemetry: refreshed=%d rotated=%d obs=%+v",
+				result.OAuthRefreshedCount, result.OAuthRotatedCount, observationFor(result, "antigravity-fresh.json"))
+		}
+		if counts := uploadCounts(destination.uploadNames()); counts["antigravity-fresh.json"] != 1 {
+			t.Fatalf("want exactly one upload, got %v", counts)
+		}
+
+		// End-to-end lost upload reply with hints-only probe still settles as migrated without resending.
+		destinationLostReply := destinationFixture(t)
+		destinationLostReply.lostUploadBody = true
+		destinationLostReply.transformOnUpload = func(name string, raw []byte) []byte {
+			if name != "antigravity-fresh.json" {
+				return raw
+			}
+			return dstRaw
+		}
+		lostReplyResult := runMigrationResult(t, source, destinationLostReply, freshstore.AdoptionSummary{}, nil)
+		lostReplyItem := itemByName(t, lostReplyResult.Summary, credentialItemName("antigravity-fresh.json"))
+		if lostReplyItem.Outcome != freshstore.AdoptionMigrated || lostReplyItem.Reason != "" {
+			t.Fatalf("lost upload reply with hints-only probe must migrate: outcome=%s reason=%q", lostReplyItem.Outcome, lostReplyItem.Reason)
+		}
+		if counts := uploadCounts(destinationLostReply.uploadNames()); counts["antigravity-fresh.json"] != 1 {
+			t.Fatalf("lost upload reply must never resend: %v", counts)
+		}
+		if lostReplyResult.OAuthRefreshedCount != 0 || lostReplyResult.OAuthRotatedCount != 0 {
+			t.Fatalf("lost upload reply hints-only must not count refresh: refreshed=%d rotated=%d",
+				lostReplyResult.OAuthRefreshedCount, lostReplyResult.OAuthRotatedCount)
+		}
+
+		// End-to-end retry/resume when destination already holds the probed file.
+		destinationResume := destinationFixture(t)
+		destinationResume.seedAuthFile("antigravity-fresh.json", "antigravity", dstRaw, false)
+		resumeResult := runMigrationResult(t, source, destinationResume, freshstore.AdoptionSummary{}, nil)
+		resumeItem := itemByName(t, resumeResult.Summary, credentialItemName("antigravity-fresh.json"))
+		if resumeItem.Outcome != freshstore.AdoptionMigrated || resumeItem.Reason != "" {
+			t.Fatalf("retry/resume with pre-existing probed file must migrate: outcome=%s reason=%q", resumeItem.Outcome, resumeItem.Reason)
+		}
+		if len(destinationResume.uploadNames()) != 0 {
+			t.Fatalf("retry/resume must not re-upload pre-existing hints-only file: %v", destinationResume.uploadNames())
+		}
+		if resumeResult.OAuthRefreshedCount != 0 || resumeResult.OAuthRotatedCount != 0 {
+			t.Fatalf("retry/resume hints-only must not count refresh: refreshed=%d rotated=%d",
+				resumeResult.OAuthRefreshedCount, resumeResult.OAuthRotatedCount)
+		}
+
+		// End-to-end post-disable read-back when destination writes hints and disabled=true.
+		sourceDisabled := newFakeCPA(t, "src-key")
+		sourceDisabled.config = map[string]any{"config-version": 8}
+		sourceDisabled.seedAuthFile("antigravity-disabled.json", "antigravity", srcRaw, true)
+		destinationDisabled := destinationFixture(t)
+		destinationDisabled.transformOnUpload = func(name string, raw []byte) []byte {
+			if name != "antigravity-disabled.json" {
+				return raw
+			}
+			return dstRaw
+		}
+		destinationDisabled.transformOnStatusPatch = func(name string, raw []byte, disabled bool) []byte {
+			if name != "antigravity-disabled.json" {
+				return raw
+			}
+			var obj map[string]any
+			if err := json.Unmarshal(raw, &obj); err != nil {
+				t.Fatalf("decode status-patch body: %v", err)
+			}
+			obj["disabled"] = disabled
+			return mustJSONIndent(t, obj)
+		}
+		disabledResult := runMigrationResult(t, sourceDisabled, destinationDisabled, freshstore.AdoptionSummary{}, nil)
+		disabledItem := itemByName(t, disabledResult.Summary, credentialItemName("antigravity-disabled.json"))
+		if disabledItem.Outcome != freshstore.AdoptionMigrated || disabledItem.Reason != "" {
+			t.Fatalf("post-disable read-back with hints-only probe must migrate: outcome=%s reason=%q", disabledItem.Outcome, disabledItem.Reason)
+		}
+		if disabledResult.OAuthRefreshedCount != 0 || disabledResult.OAuthRotatedCount != 0 {
+			t.Fatalf("post-disable hints-only must not count refresh: refreshed=%d rotated=%d",
+				disabledResult.OAuthRefreshedCount, disabledResult.OAuthRotatedCount)
+		}
+	})
+
+	t.Run("strict AICode denial persisting null antigravity_capability_hints without refresh passes", func(t *testing.T) {
+		srcNoHints := mustJSONIndent(t, baseAntigravityDoc())
+		srcWithHintsObj := baseAntigravityDoc()
+		srcWithHintsObj["antigravity_capability_hints"] = richAntigravityCapabilityHints("proj-1")
+		srcWithHints := mustJSONIndent(t, srcWithHintsObj)
+
+		dstNullObj := baseAntigravityDoc()
+		dstNullObj["antigravity_capability_hints"] = nil
+		dstNull := mustJSONIndent(t, dstNullObj)
+
+		for _, tc := range []struct {
+			name string
+			src  []byte
+		}{
+			{"absent to null", srcNoHints},
+			{"object cleared to null", srcWithHints},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				for _, ack := range []bool{false, true} {
+					got := matchCredentialDocument(tc.src, dstNull, false, ack)
+					if got.Kind != credentialMatchExact || got.Provider != "antigravity" {
+						t.Fatalf("acknowledgedUpload=%v: null capability hints must match exact, got %+v", ack, got)
+					}
+				}
+			})
+		}
+
+		source := newFakeCPA(t, "src-key")
+		source.config = map[string]any{"config-version": 8}
+		source.seedAuthFile("antigravity-denied.json", "antigravity", srcNoHints, false)
+		destination := destinationFixture(t)
+		destination.transformOnUpload = func(_ string, _ []byte) []byte { return dstNull }
+		result := runMigrationResult(t, source, destination, freshstore.AdoptionSummary{}, nil)
+		item := itemByName(t, result.Summary, credentialItemName("antigravity-denied.json"))
+		if item.Outcome != freshstore.AdoptionMigrated || item.Reason != "" {
+			t.Fatalf("strict AICode denial null hints must migrate: outcome=%s reason=%q", item.Outcome, item.Reason)
+		}
+		if result.OAuthRefreshedCount != 0 || result.OAuthRotatedCount != 0 {
+			t.Fatalf("null hints without refresh must not emit refresh count: refreshed=%d rotated=%d",
+				result.OAuthRefreshedCount, result.OAuthRotatedCount)
+		}
+	})
+
+	t.Run("antigravity OAuth refresh adding, updating, nulling, or preserving capability hints passes", func(t *testing.T) {
+		srcNoHints := mustJSONIndent(t, baseAntigravityDoc())
+		srcOldHintsObj := baseAntigravityDoc()
+		srcOldHintsObj["antigravity_capability_hints"] = map[string]any{
+			"model_ids":  []any{"gemini-2.0-pro"},
+			"project_id": "proj-1",
+		}
+		srcOldHints := mustJSONIndent(t, srcOldHintsObj)
+
+		srcLegacyHintsObj := baseAntigravityDoc()
+		srcLegacyHintsObj["antigravity_capability_hints"] = map[string]any{
+			"legacy_unstructured": "preserved-verbatim",
+		}
+		srcLegacyHints := mustJSONIndent(t, srcLegacyHintsObj)
+
+		dstAddedObj := refreshedAntigravityDoc(false)
+		dstAddedObj["antigravity_capability_hints"] = richAntigravityCapabilityHints("proj-1")
+		dstAdded := mustJSONIndent(t, dstAddedObj)
+		if got := matchCredentialDocument(srcNoHints, dstAdded, false, false); got.Kind != credentialMatchRefreshed || got.RefreshTokenRotated {
+			t.Fatalf("refresh adding rich hints must match refreshed: %+v", got)
+		}
+
+		dstRotatedAddedObj := refreshedAntigravityDoc(true)
+		dstRotatedAddedObj["antigravity_capability_hints"] = richAntigravityCapabilityHints("proj-1")
+		dstRotatedAdded := mustJSONIndent(t, dstRotatedAddedObj)
+		if got := matchCredentialDocument(srcNoHints, dstRotatedAdded, false, true); got.Kind != credentialMatchRefreshed || !got.RefreshTokenRotated {
+			t.Fatalf("acknowledged rotated refresh adding rich hints must match refreshed+rotated: %+v", got)
+		}
+
+		if got := matchCredentialDocument(srcOldHints, dstAdded, false, false); got.Kind != credentialMatchRefreshed {
+			t.Fatalf("refresh updating hints must match refreshed: %+v", got)
+		}
+
+		dstNullObj := refreshedAntigravityDoc(false)
+		dstNullObj["antigravity_capability_hints"] = nil
+		if got := matchCredentialDocument(srcOldHints, mustJSONIndent(t, dstNullObj), false, false); got.Kind != credentialMatchRefreshed {
+			t.Fatalf("refresh setting hints to null must match refreshed: %+v", got)
+		}
+
+		dstPreservedLegacyObj := refreshedAntigravityDoc(false)
+		dstPreservedLegacyObj["antigravity_capability_hints"] = map[string]any{
+			"legacy_unstructured": "preserved-verbatim",
+		}
+		if got := matchCredentialDocument(srcLegacyHints, mustJSONIndent(t, dstPreservedLegacyObj), false, false); got.Kind != credentialMatchRefreshed {
+			t.Fatalf("refresh preserving untouched legacy hints must match refreshed: %+v", got)
+		}
+	})
+
+	t.Run("invalid antigravity_capability_hints shapes fail closed both without refresh and during refresh", func(t *testing.T) {
+		srcNoHints := mustJSONIndent(t, baseAntigravityDoc())
+		srcWithHintsObj := baseAntigravityDoc()
+		srcWithHintsObj["antigravity_capability_hints"] = richAntigravityCapabilityHints("proj-1")
+		srcWithHints := mustJSONIndent(t, srcWithHintsObj)
+
+		badHintsCases := []struct {
+			name  string
+			hints any
+		}{
+			{
+				name: "unknown extra key",
+				hints: map[string]any{
+					"model_ids":   []any{"gemini-2.5-pro"},
+					"unknown_key": "unexpected",
+				},
+			},
+			{
+				name: "conflicting project_id",
+				hints: map[string]any{
+					"model_ids":  []any{"gemini-2.5-pro"},
+					"project_id": "proj-other",
+				},
+			},
+			{
+				name: "missing model_ids",
+				hints: map[string]any{
+					"project_id": "proj-1",
+				},
+			},
+			{
+				name: "null model_ids",
+				hints: map[string]any{
+					"model_ids": nil,
+				},
+			},
+			{
+				name: "non-array model_ids",
+				hints: map[string]any{
+					"model_ids": "gemini-2.5-pro",
+				},
+			},
+			{
+				name: "non-string element in model_ids",
+				hints: map[string]any{
+					"model_ids": []any{"gemini-2.5-pro", 42},
+				},
+			},
+			{
+				name: "empty string element in model_ids",
+				hints: map[string]any{
+					"model_ids": []any{""},
+				},
+			},
+			{
+				name: "non-string element in web_search_model_ids",
+				hints: map[string]any{
+					"model_ids":            []any{"gemini-2.5-pro"},
+					"web_search_model_ids": []any{true},
+				},
+			},
+			{
+				name: "non-RFC3339 updated_at",
+				hints: map[string]any{
+					"model_ids":  []any{"gemini-2.5-pro"},
+					"updated_at": "2026-04-01 10:05:00",
+				},
+			},
+			{
+				name: "non-RFC3339 expires_at",
+				hints: map[string]any{
+					"model_ids":  []any{"gemini-2.5-pro"},
+					"expires_at": "not-a-timestamp",
+				},
+			},
+			{
+				name: "non-HTTPS endpoint",
+				hints: map[string]any{
+					"model_ids": []any{"gemini-2.5-pro"},
+					"endpoint":  "http://daily-cloudcode-pa.googleapis.com",
+				},
+			},
+			{
+				name: "endpoint with userinfo",
+				hints: map[string]any{
+					"model_ids": []any{"gemini-2.5-pro"},
+					"endpoint":  "https://user:pass@daily-cloudcode-pa.googleapis.com",
+				},
+			},
+			{
+				name: "endpoint with trailing slash",
+				hints: map[string]any{
+					"model_ids": []any{"gemini-2.5-pro"},
+					"endpoint":  "https://daily-cloudcode-pa.googleapis.com/",
+				},
+			},
+			{
+				name: "endpoint with query",
+				hints: map[string]any{
+					"model_ids": []any{"gemini-2.5-pro"},
+					"endpoint":  "https://daily-cloudcode-pa.googleapis.com?foo=bar",
+				},
+			},
+			{
+				name: "endpoint with empty host",
+				hints: map[string]any{
+					"model_ids": []any{"gemini-2.5-pro"},
+					"endpoint":  "https://",
+				},
+			},
+			{
+				name: "thinking_web_search non-bool value",
+				hints: map[string]any{
+					"model_ids":           []any{"gemini-2.5-pro"},
+					"thinking_web_search": map[string]any{"gemini-2.5-pro": "yes"},
+				},
+			},
+			{
+				name: "deprecated_model_reroutes self-reroute",
+				hints: map[string]any{
+					"model_ids":                 []any{"gemini-2.5-pro"},
+					"deprecated_model_reroutes": map[string]any{"gemini-2.5-pro": "gemini-2.5-pro"},
+				},
+			},
+			{
+				name: "modelThinkingLevels invalid thinking level",
+				hints: map[string]any{
+					"model_ids":           []any{"gemini-2.5-pro"},
+					"modelThinkingLevels": map[string]any{"gemini-2.5-pro": "turbo"},
+				},
+			},
+			{
+				name: "aicode_flags_loaded non-bool",
+				hints: map[string]any{
+					"model_ids":           []any{"gemini-2.5-pro"},
+					"aicode_flags_loaded": "true",
+				},
+			},
+			{
+				name: "tieredModelIds empty object",
+				hints: map[string]any{
+					"model_ids":      []any{"gemini-2.5-pro"},
+					"tieredModelIds": map[string]any{},
+				},
+			},
+			{
+				name: "tieredModelIds unknown tier key",
+				hints: map[string]any{
+					"model_ids":      []any{"gemini-2.5-pro"},
+					"tieredModelIds": map[string]any{"ultra": []any{"gemini-2.5-pro"}},
+				},
+			},
+			{
+				name: "tieredModelIds empty tier list",
+				hints: map[string]any{
+					"model_ids":      []any{"gemini-2.5-pro"},
+					"tieredModelIds": map[string]any{"pro": []any{}},
+				},
+			},
+			{
+				name: "aicode_surface_config empty object",
+				hints: map[string]any{
+					"model_ids":             []any{"gemini-2.5-pro"},
+					"aicode_surface_config": map[string]any{},
+				},
+			},
+			{
+				name: "aicode_surface_config unknown surface key",
+				hints: map[string]any{
+					"model_ids": []any{"gemini-2.5-pro"},
+					"aicode_surface_config": map[string]any{
+						"unknownSurface": map[string]any{"defaultExperience": "exp-1"},
+					},
+				},
+			},
+			{
+				name: "aicode_surface_config empty experience group",
+				hints: map[string]any{
+					"model_ids": []any{"gemini-2.5-pro"},
+					"aicode_surface_config": map[string]any{
+						"agentExperiences": map[string]any{},
+					},
+				},
+			},
+			{
+				name: "aicode_surface_config unknown group key",
+				hints: map[string]any{
+					"model_ids": []any{"gemini-2.5-pro"},
+					"aicode_surface_config": map[string]any{
+						"agentExperiences": map[string]any{
+							"defaultExperience": "exp-1",
+							"extraKey":          "bad",
+						},
+					},
+				},
+			},
+			{
+				name: "aicode_surface_config empty experienceNames",
+				hints: map[string]any{
+					"model_ids": []any{"gemini-2.5-pro"},
+					"aicode_surface_config": map[string]any{
+						"agentExperiences": map[string]any{
+							"experienceNames": []any{},
+						},
+					},
+				},
+			},
+			{
+				name:  "non-object hints scalar",
+				hints: "not-an-object",
+			},
+		}
+
+		for _, tc := range badHintsCases {
+			t.Run("no_refresh/"+tc.name, func(t *testing.T) {
+				dstObj := baseAntigravityDoc()
+				dstObj["antigravity_capability_hints"] = tc.hints
+				got := matchCredentialDocument(srcNoHints, mustJSONIndent(t, dstObj), false, true)
+				if got.Kind != credentialMatchMismatch {
+					t.Fatalf("bad hints without refresh (%s) must mismatch, got %+v", tc.name, got)
+				}
+			})
+			t.Run("with_refresh/"+tc.name, func(t *testing.T) {
+				dstObj := refreshedAntigravityDoc(false)
+				dstObj["antigravity_capability_hints"] = tc.hints
+				got := matchCredentialDocument(srcNoHints, mustJSONIndent(t, dstObj), false, true)
+				if got.Kind != credentialMatchMismatch {
+					t.Fatalf("bad hints during refresh (%s) must mismatch, got %+v", tc.name, got)
+				}
+			})
+		}
+
+		// Deleting antigravity_capability_hints when present in src fails closed
+		// (CPA persists null on clear rather than removing the key).
+		t.Run("deleting existing hints fails closed without refresh and during refresh", func(t *testing.T) {
+			if got := matchCredentialDocument(srcWithHints, srcNoHints, false, true); got.Kind != credentialMatchMismatch {
+				t.Fatalf("deleting hints without refresh must mismatch, got %+v", got)
+			}
+			if got := matchCredentialDocument(srcWithHints, mustJSONIndent(t, refreshedAntigravityDoc(false)), false, true); got.Kind != credentialMatchMismatch {
+				t.Fatalf("deleting hints during refresh must mismatch, got %+v", got)
+			}
+		})
+	})
+
+	t.Run("non-antigravity and apikey credentials reject antigravity_capability_hints", func(t *testing.T) {
+		validHints := richAntigravityCapabilityHints("")
+		cases := []struct {
+			name string
+			src  map[string]any
+			dst  map[string]any
+		}{
+			{
+				name: "codex hints-only",
+				src: map[string]any{
+					"type": "codex", "email": "u@example.com", "account_id": "acct-1",
+					"access_token": "at-1", "refresh_token": "rt-1", "expired": "2026-04-01T10:00:00Z",
+				},
+				dst: map[string]any{
+					"type": "codex", "email": "u@example.com", "account_id": "acct-1",
+					"access_token": "at-1", "refresh_token": "rt-1", "expired": "2026-04-01T10:00:00Z",
+					"antigravity_capability_hints": validHints,
+				},
+			},
+			{
+				name: "codex during refresh",
+				src: map[string]any{
+					"type": "codex", "email": "u@example.com", "account_id": "acct-1",
+					"access_token": "at-1", "refresh_token": "rt-1", "expired": "2026-04-01T10:00:00Z",
+				},
+				dst: map[string]any{
+					"type": "codex", "email": "u@example.com", "account_id": "acct-1",
+					"access_token": "at-2", "refresh_token": "rt-1", "expired": "2026-04-01T12:00:00Z",
+					"last_refresh":                 "2026-04-01T11:00:00Z",
+					"antigravity_capability_hints": validHints,
+				},
+			},
+			{
+				name: "claude hints-only",
+				src: map[string]any{
+					"type": "claude", "email": "u@example.com", "account_uuid": "uuid-1",
+					"access_token": "at-1", "refresh_token": "rt-1", "expired": "2026-04-01T10:00:00Z",
+				},
+				dst: map[string]any{
+					"type": "claude", "email": "u@example.com", "account_uuid": "uuid-1",
+					"access_token": "at-1", "refresh_token": "rt-1", "expired": "2026-04-01T10:00:00Z",
+					"antigravity_capability_hints": validHints,
+				},
+			},
+			{
+				name: "claude during refresh",
+				src: map[string]any{
+					"type": "claude", "email": "u@example.com", "account_uuid": "uuid-1",
+					"access_token": "at-1", "refresh_token": "rt-1", "expired": "2026-04-01T10:00:00Z",
+				},
+				dst: map[string]any{
+					"type": "claude", "email": "u@example.com", "account_uuid": "uuid-1",
+					"access_token": "at-2", "refresh_token": "rt-1", "expired": "2026-04-01T12:00:00Z",
+					"last_refresh":                 "2026-04-01T11:00:00Z",
+					"antigravity_capability_hints": validHints,
+				},
+			},
+			{
+				name: "antigravity apikey credential",
+				src: map[string]any{
+					"type": "antigravity", "auth_kind": "apikey", "api_key": "sk-1",
+				},
+				dst: map[string]any{
+					"type": "antigravity", "auth_kind": "apikey", "api_key": "sk-1",
+					"antigravity_capability_hints": validHints,
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := matchCredentialDocument(mustJSONIndent(t, tc.src), mustJSONIndent(t, tc.dst), false, true)
+				if got.Kind != credentialMatchMismatch {
+					t.Fatalf("%s must fail closed with mismatch, got %+v", tc.name, got)
+				}
+			})
+		}
+	})
+
+	t.Run("unrelated token, anchor, or config mutation alongside valid hints fails closed", func(t *testing.T) {
+		srcRaw := mustJSONIndent(t, baseAntigravityDoc())
+		validHints := richAntigravityCapabilityHints("proj-1")
+
+		cases := []struct {
+			name   string
+			mutate func(map[string]any)
+			want   credentialMatchKind
+		}{
+			{
+				name: "access_token changed without timestamp advancement",
+				mutate: func(obj map[string]any) {
+					obj["access_token"] = "ag-at-mutated"
+					obj["antigravity_capability_hints"] = validHints
+				},
+				want: credentialMatchMismatch,
+			},
+			{
+				name: "proxy_url changed alongside valid hints",
+				mutate: func(obj map[string]any) {
+					obj["proxy_url"] = "http://127.0.0.1:9999"
+					obj["antigravity_capability_hints"] = validHints
+				},
+				want: credentialMatchMismatch,
+			},
+			{
+				name: "email anchor changed alongside valid hints",
+				mutate: func(obj map[string]any) {
+					obj["email"] = "bob@example.com"
+					obj["antigravity_capability_hints"] = validHints
+				},
+				want: credentialMatchIdentityConflict,
+			},
+			{
+				name: "refresh_token changed alongside valid hints without refresh",
+				mutate: func(obj map[string]any) {
+					obj["refresh_token"] = "ag-rt-other"
+					obj["antigravity_capability_hints"] = validHints
+				},
+				want: credentialMatchRefreshTokenDiverged,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dstObj := baseAntigravityDoc()
+				tc.mutate(dstObj)
+				got := matchCredentialDocument(srcRaw, mustJSONIndent(t, dstObj), false, true)
+				if got.Kind != tc.want {
+					t.Fatalf("%s: got %+v, want %v", tc.name, got, tc.want)
+				}
+			})
+		}
+	})
 }

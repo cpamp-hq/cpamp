@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, chownSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test, { after, before } from 'node:test';
@@ -56,7 +56,7 @@ const allowedEnvValueReads = new Set([
   'CPAMP_UPGRADE_WORKER_SOCKET', 'CPAMP_UPGRADE_SOURCE_ROOT',
   'CPAMP_UPGRADE_CPA_ROOT', 'CPAMP_UPGRADE_CPA_AUTH_ROOT',
   'CPAMP_UPGRADE_CPA_VERSION', 'CPAMP_LEGACY_ROOT', 'CPAMP_RUNTIME_DATA_DIR',
-  'CPAMP_STORAGE_ID',
+  'CPAMP_STORAGE_ID', 'CPAMP_BACKFILL_READER_SOCKET',
   'CPA_UPSTREAM_URL', 'HTTP_ADDR', 'PANEL_PATH', 'CPA_MANAGEMENT_KEY_FILE',
   'CPA_CONFIG_PATH', 'CPAMP_RUNTIME_TOKEN_FILE', 'HOST', 'PORT', 'TZ',
 ]);
@@ -260,6 +260,35 @@ if (args[0] === 'ps') {
   throw new Error('Unknown container discovery');
 }
 if (args[0] === 'inspect') {
+  if (args[1] === '--type') {
+    const fmt = opt('--format');
+    if (args[2] !== 'container' || !fmt || fmt.includes('.Config.Env')) throw new Error('Invalid status inspect');
+    const stateDir = s.stateDirForLockCheck;
+    if (fs.existsSync(stateDir + '/.lock')) throw new Error('Read-only status acquired the state lock');
+    if (s.statusRace === 'lock') fs.mkdirSync(stateDir + '/.lock', { mode: 0o700 });
+    if (s.statusRace === 'bytes' || s.statusRace === 'replace') {
+      const original = stateDir + '/manifest';
+      const bytes = fs.readFileSync(original);
+      if (s.statusRace === 'bytes') fs.writeFileSync(original, bytes.toString().replace('phase\tdeployed', 'phase\tprepared'));
+      else {
+        fs.writeFileSync(original + '.swap', bytes, { mode: 0o600 });
+        fs.renameSync(original + '.swap', original);
+      }
+    }
+    if (s.statusDaemonError) refuse(s.statusDaemonError);
+    if (s.statusInspectOutput) out(s.statusInspectOutput);
+    const matched = container(args.at(-1));
+    if (!matched) {
+      const leading = s.statusMissingWithStdoutNewline ? '\n' : '';
+      refuse(leading + (s.statusMissingErrorPrefix ?? 'Error: No such object: ') + args.at(-1));
+    }
+    out([
+      matched.id, '/' + matched.name, s.statusContainerState ?? (matched.running ? 'running' : 'exited'), matched.image,
+      matched.labels?.['dev.cpamp.upgrade.operation'] ?? '',
+      matched.labels?.['com.docker.compose.project'] ?? '',
+      matched.labels?.['com.docker.compose.service'] ?? '',
+    ].join('|'));
+  }
   const c = container(args.at(-1));
   if (!c) refuse('Error: No such object: ' + args.at(-1));
   const fmt = args.includes('--format') ? opt('--format') : '';
@@ -338,12 +367,32 @@ if (args[0] === 'network') {
   }
 }
 if (args[0] === 'run') {
-  recordMutationLock();
+  if (!args.includes('--no-healthcheck')) throw new Error('Offline upgrade CLI must run with --no-healthcheck');
   if (opt('--network') !== 'none') throw new Error('Offline upgrade CLI must run with --network none');
   if (opt('--user') !== '0:0') throw new Error('Offline upgrade CLI must run with --user 0:0');
   const entry = opt('--entrypoint');
   const mounts = values('--mount').map(parseMount);
   if (mounts.some(m => m.dst === '/legacy' || m.dst.startsWith('/legacy/'))) throw new Error('Forbidden /legacy mount');
+  if (entry === '/bin/sh') {
+    if (!args.includes('--no-healthcheck')) throw new Error('Pre-stop /bin/sh probe must run with --no-healthcheck');
+    const shCmd = args[args.length - 1] || '';
+    if (shCmd.includes('/usr/local/bin/cli-proxy-api')) {
+      if (mounts.length !== 0) throw new Error('Managed image binary probe must not mount any volumes');
+      if (s.failManagedProbe) { save(); exit(125); }
+      out(s.slimImage ? 'missing' : 'present');
+    }
+    if (shCmd.includes('/upgrade/source/usage.sqlite')) {
+      recordMutationLock();
+      const rawMount = values('--mount')[0] || '';
+      const srcM = mounts.find(m => m.dst === '/upgrade/source');
+      if (mounts.length !== 1 || !srcM || !srcM.readonly || srcM.type !== 'volume' || !rawMount.includes('volume-nocopy')) {
+        throw new Error('Volume size probe must mount only RO volume-nocopy source volume: ' + rawMount);
+      }
+      out((s.volumeSourceDBBytes || 0) + ' ' + (s.volumeSourceWALBytes || 0));
+    }
+    throw new Error('Unexpected /bin/sh probe command: ' + shCmd);
+  }
+  recordMutationLock();
   if (entry === '/usr/local/bin/cpamp-launcher') {
     if (!s.allowSingleBindMode) throw new Error('Unexpected cpamp-launcher run outside single-bind mode');
     const cmdIdx = args.indexOf('storage-check');
@@ -504,6 +553,7 @@ if (args[0] === 'create') {
     };
     out(probeID);
   }
+  if (args.includes('--no-healthcheck')) throw new Error('Production deployment container must keep inherited image HEALTHCHECK');
   if (s.failTargetCreateOnce) { s.failTargetCreateOnce = false; refuse('Synthetic target create interruption'); }
   recordMutationLock();
   const name = opt('--name');
@@ -539,6 +589,10 @@ if (args[0] === 'update') {
   const c = container(args[3]);
   if (!c) refuse('No synthetic container');
   if (c.labels['dev.cpamp.upgrade.mount-probe']) throw new Error('Mount probe must never be updated');
+  if (s.failUpdateRestartOnce === c.id && args[2] === 'always') {
+    s.failUpdateRestartOnce = '';
+    refuse('Synthetic restart policy restore interruption');
+  }
   if (s.startOriginalOnUpdate === c.id) {
     s.startOriginalOnUpdate = '';
     c.running = true;
@@ -563,6 +617,11 @@ if (args[0] === 'container' && args[1] === 'rm') {
     delete s.containers.target;
     out(target.id);
   }
+  const ct = s.containers.composeTarget;
+  if (s.allowSingleBindMode && ct && ct.id === args[2] && !ct.running) {
+    delete s.containers.composeTarget;
+    out(ct.id);
+  }
   throw new Error('Forbidden container rm target: ' + args[2]);
 }
 if (args[0] === 'stop' || args[0] === 'start') {
@@ -582,9 +641,15 @@ if (args[0] === 'stop' || args[0] === 'start') {
   out(c.id);
 }
 if (args[0] === 'exec') {
-  const c = container(args[1]);
+  let execIdx = 1;
+  let execUser = '';
+  if (args[execIdx] === '--user' || args[execIdx] === '-u') {
+    execUser = args[execIdx + 1] || '';
+    execIdx += 2;
+  }
+  const c = container(args[execIdx]);
   if (!c || !c.running) refuse('Target container is not running');
-  const cmd = args.slice(2);
+  const cmd = args.slice(execIdx + 1);
   if (cmd[0] === 'wget') {
     if (cmd.includes('--spider')) refuse('HEAD/spider probe rejected; use GET');
     const url = cmd.at(-1);
@@ -626,15 +691,26 @@ if (args[0] === 'exec') {
     save(); exit(1);
   }
   if (cmd[0] === '/usr/local/bin/cpamp' && cmd[1] === 'upgrade' && cmd[2] === 'status') {
+    if (execUser !== '10002:10002') throw new Error('Expected --user 10002:10002 for upgrade status, got ' + (execUser || '<none>'));
     if (cmd[cmd.indexOf('--db-path') + 1] !== '/data/usage.sqlite') throw new Error('Unexpected status --db-path');
+    if (Array.isArray(s.statusFailureSequence) && s.statusFailureSequence.length > 0) {
+      const next = s.statusFailureSequence.length > 1 ? s.statusFailureSequence.shift() : s.statusFailureSequence[0];
+      save(); exit(next.code ?? 2, next.stdout || '', next.stderr || '');
+    }
     if (s.statusTransientFailures && s.statusTransientFailures > 0) {
       s.statusTransientFailures -= 1;
-      save(); exit(2);
+      save(); exit(2, '', s.statusFailureStderr || '');
+    }
+    if (s.statusAlwaysFailStderr) {
+      save(); exit(2, '', s.statusAlwaysFailStderr);
     }
     if (!s.operationStage) {
       out(cmd.includes('--json') ? JSON.stringify({ recorded: false }) : 'no upgrade operation recorded');
     }
     if (cmd.includes('--json')) {
+      if (typeof s.rawUpgradeStatusJson === 'string') {
+        out(s.rawUpgradeStatusJson);
+      }
       out(goJSON({
         recorded: true,
         operation: {
@@ -643,13 +719,16 @@ if (args[0] === 'exec') {
           routingCommitted: Boolean(s.committedControlPath),
           controlBasePath: s.committedControlPath || '',
         },
+        ...(s.historicalBackfill !== undefined ? { historicalBackfill: s.historicalBackfill } : {}),
       }));
     }
     out('stage: ' + s.operationStage + '\ndomains done: source_copy');
   }
   if (cmd[0] === '/usr/local/bin/cpamp' && cmd[1] === 'access' && cmd[2] === 'show') {
+    if (execUser !== '10002:10002') throw new Error('Expected --user 10002:10002 for access show, got ' + (execUser || '<none>'));
     if (cmd[cmd.indexOf('--db-path') + 1] !== '/data/usage.sqlite') throw new Error('Unexpected access show --db-path');
-    if (s.accessShowFails) refuse('Cannot read access configuration');
+    if (cmd[cmd.indexOf('--ingress-control-url') + 1] !== 'http://127.0.0.1:9082') throw new Error('Expected explicit --ingress-control-url http://127.0.0.1:9082 for access show, got ' + cmd.join(' '));
+    if (s.accessShowFails) refuse(typeof s.accessShowFails === 'string' ? s.accessShowFails : 'Cannot read access configuration');
     if (s.committedExternalCpaUrl) {
       out('Console control path: ' + (s.committedControlPath || '/cpamp') + '\nConfigured External CPA base (direct): ' + s.committedExternalCpaUrl);
     }
@@ -660,7 +739,7 @@ if (args[0] === 'exec') {
     if (host === 'host.docker.internal' && !(c.extraHosts || []).includes('host.docker.internal:host-gateway')) {
       save(); exit(1);
     }
-    if (s.failExternalCpaFromCompose && c.id === s.composeID) {
+    if ((s.failExternalCpaFromCompose && c.id === s.composeID) || s.failExternalCpaForId === c.id) {
       save(); exit(1);
     }
     out('');
@@ -713,7 +792,7 @@ if (args[0] === 'compose') {
   for (const cf of composeFiles) {
     if (!fs.existsSync(cf)) refuse('Missing compose file: ' + cf);
   }
-  const overrideFile = composeFiles.find(cf => cf.endsWith('compose.handoff.override.yml'));
+  const overrideFile = composeFiles.find(cf => /(?:^|\/)compose\.handoff\.override\.yml(?:\.\d+\.detach-stage)?$/.test(cf));
   const overrideText = overrideFile ? fs.readFileSync(overrideFile, 'utf8') : '';
   const parseOverrideLabels = () => {
     const res = { 'com.docker.compose.project': projectName, 'com.docker.compose.service': 'cpamp' };
@@ -743,12 +822,63 @@ if (args[0] === 'compose') {
       HOST: '127.0.0.1',
       PORT: '18318',
     };
-    const tzMatch = overrideText.match(/^\s{6}TZ:\s*'([^']*)'/m);
+    const tzMatch = overrideText.match(/^\s{6}TZ:\s*'((?:[^']|'')*)'/m);
     if (tzMatch) res.TZ = tzMatch[1].replace(/''/g, "'").replace(/\$\$/g, '$');
+    const bfSockMatch = overrideText.match(/^\s{6}CPAMP_BACKFILL_READER_SOCKET:\s*'((?:[^']|'')*)'/m);
+    if (bfSockMatch) res.CPAMP_BACKFILL_READER_SOCKET = bfSockMatch[1].replace(/''/g, "'").replace(/\$\$/g, '$');
     for (const m of overrideText.matchAll(/^\s{6}([A-Za-z_][A-Za-z0-9_]*):\s*'\$\{([A-Za-z_][A-Za-z0-9_]*)\}'/gm)) {
       res[m[1]] = effectiveVar(m[2]);
     }
+    if (s.injectComposeEnvOverrides && typeof s.injectComposeEnvOverrides === 'object') {
+      for (const [k, v] of Object.entries(s.injectComposeEnvOverrides)) {
+        if (v === undefined || v === null) delete res[k];
+        else res[k] = v;
+      }
+    }
     return res;
+  };
+  const parseOverrideVolumes = () => {
+    const serviceVolumes = [];
+    const svcVolHeader = overrideText.match(/(?:^|\n)    volumes:\n([\s\S]*?)(?=\n    [a-z_]+:|\n[a-z]+:|$)/);
+    if (svcVolHeader) {
+      const items = svcVolHeader[1].split(/^      - /m).slice(1);
+      for (const item of items) {
+        const typeM = item.match(/^type:\s*(\S+)/m);
+        const srcM = item.match(/^\s*source:\s*'((?:[^']|'')*)'/m) || item.match(/^\s*source:\s*(\S+)/m);
+        const tgtM = item.match(/^\s*target:\s*(\S+)/m);
+        const roM = item.match(/^\s*read_only:\s*(true|false)/m);
+        const chpM = item.match(/^\s*create_host_path:\s*(true|false)/m);
+        if (typeM && srcM && tgtM) {
+          serviceVolumes.push({
+            type: typeM[1],
+            source: srcM[1].replace(/''/g, "'").replace(/\$\$/g, '$'),
+            target: tgtM[1],
+            read_only: roM ? roM[1] === 'true' : undefined,
+            create_host_path: chpM ? chpM[1] === 'true' : undefined,
+          });
+        }
+      }
+    }
+    const topVolumes = [];
+    const topVolIdx = overrideText.indexOf('\nvolumes:\n');
+    if (topVolIdx >= 0) {
+      const block = overrideText.slice(topVolIdx + '\nvolumes:\n'.length);
+      let cur = null;
+      for (const line of block.split('\n')) {
+        if (!line) continue;
+        if (!line.startsWith(' ')) break;
+        const nameM = line.match(/^  (?:'((?:[^']|'')*)'|"([^"]*)"|([A-Za-z0-9._-]+)):\s*$/);
+        if (nameM) {
+          const rawName = nameM[1] !== undefined ? nameM[1].replace(/''/g, "'").replace(/\$\$/g, '$') : (nameM[2] ?? nameM[3]);
+          cur = { name: rawName, external: false };
+          topVolumes.push(cur);
+          continue;
+        }
+        const extM = line.match(/^    external:\s*(true|false)\s*$/);
+        if (extM && cur) cur.external = extM[1] === 'true';
+      }
+    }
+    return { serviceVolumes, topVolumes };
   };
   const parseOverrideNetworks = () => {
     if (overrideText.includes('network_mode: bridge')) return { mode: 'bridge', list: ['bridge'], isBridgeMode: true };
@@ -757,6 +887,7 @@ if (args[0] === 'compose') {
     const block = overrideText.slice(topIdx + '\nnetworks:\n'.length);
     const list = [];
     for (const line of block.split('\n')) {
+      if (line && !line.startsWith(' ')) break;
       const m = line.match(/^  ([A-Za-z0-9._-]+):\s*$/);
       if (m) list.push(m[1]);
     }
@@ -785,6 +916,7 @@ if (args[0] === 'compose') {
     }
     const labels = parseOverrideLabels();
     const envs = parseOverrideEnv();
+    const parsedVols = parseOverrideVolumes();
     const ports = s.injectBadPortInConfig ? [{ ip: '0.0.0.0', port: '9999', proto: '18317/tcp' }] : parseOverridePorts();
     const netCfg = parseOverrideNetworks();
     const rawComposeText = fs.readFileSync(composeFiles[0], 'utf8');
@@ -827,12 +959,36 @@ if (args[0] === 'compose') {
       '        target: /data',
       '        bind: {}',
     );
+    const cfgSvcVols = (s.tamperBackfillMounts ?? parsedVols.serviceVolumes);
+    for (const vol of cfgSvcVols) {
+      lines.push('      - type: ' + vol.type);
+      lines.push('        source: ' + yamlQuote(vol.source));
+      lines.push('        target: ' + vol.target);
+      if (vol.read_only !== undefined) lines.push('        read_only: ' + String(vol.read_only));
+      if (vol.type === 'bind') {
+        if (vol.create_host_path !== undefined && vol.create_host_path !== false) {
+          lines.push('        bind:', '          create_host_path: ' + String(vol.create_host_path));
+        } else {
+          lines.push('        bind: {}');
+        }
+      }
+    }
     if (s.injectRuntimeMountInConfig) {
       lines.push('      - type: volume', '        source: bad-rt', '        target: /runtime');
     }
     if (!netCfg.isBridgeMode) {
       lines.push('networks:');
       for (const n of netCfg.list) lines.push('  ' + n + ':', '    external: true');
+    }
+    const cfgTopVols = s.tamperTopVolumes ?? parsedVols.topVolumes;
+    if (cfgTopVols.length > 0) {
+      lines.push('volumes:');
+      for (const tv of cfgTopVols) {
+        lines.push('  ' + yamlQuote(tv.name) + ':');
+        if (tv.omitName !== true) lines.push('    name: ' + yamlQuote(tv.renderedName ?? tv.name));
+        if (tv.external !== undefined) lines.push('    external: ' + String(tv.external));
+        if (tv.extraAttr) lines.push('    ' + tv.extraAttr);
+      }
     }
     out(lines.join('\n'));
   }
@@ -848,13 +1004,34 @@ if (args[0] === 'compose') {
     const bindSrc = (s.daemonBindPrefix && !effDataDir.startsWith(s.daemonBindPrefix + '/'))
       ? s.daemonBindPrefix + effDataDir
       : effDataDir;
-    const cid = s.composeID || 'e'.repeat(64);
+    const cid = s.nextComposeID || s.composeID || 'e'.repeat(64);
     const netCfg = parseOverrideNetworks();
     const envs = parseOverrideEnv();
+    const parsedVols = parseOverrideVolumes();
     const containerEnv = { ...envs, ...(s.createdEnvOverrides || {}) };
+    if (s.createdDeleteEnvKeys) {
+      for (const dk of s.createdDeleteEnvKeys) delete containerEnv[dk];
+    }
     const rawEnvEntries = Array.isArray(s.createdRawEnvAppend)
       ? [...Object.entries(containerEnv).filter(([, v]) => v !== undefined).map(([k, v]) => k + '=' + v), ...s.createdRawEnvAppend]
       : undefined;
+    const composeMounts = [{ type: 'bind', src: bindSrc, dst: '/data', readonly: false }];
+    for (const vol of parsedVols.serviceVolumes) {
+      if (vol.type === 'bind') {
+        const vSrc = (s.daemonBindPrefix && !vol.source.startsWith(s.daemonBindPrefix + '/'))
+          ? s.daemonBindPrefix + vol.source
+          : vol.source;
+        composeMounts.push({ type: 'bind', src: vSrc, dst: vol.target, readonly: Boolean(vol.read_only) });
+      } else {
+        composeMounts.push({
+          type: 'volume',
+          name: vol.source,
+          src: '/var/lib/docker/volumes/' + vol.source + '/_data',
+          dst: vol.target,
+          readonly: Boolean(vol.read_only),
+        });
+      }
+    }
     s.containers.composeTarget = {
       id: cid,
       name: projectName + '-cpamp-1',
@@ -867,7 +1044,7 @@ if (args[0] === 'compose') {
       networkMode: netCfg.mode,
       extraHosts: parseOverrideExtraHosts(),
       labels: parseOverrideLabels(),
-      mounts: [{ type: 'bind', src: bindSrc, dst: '/data', readonly: false }],
+      mounts: s.createdMountsOverride || composeMounts,
       networks: netCfg.list,
       env: containerEnv,
       ...(rawEnvEntries ? { rawEnvEntries } : {}),
@@ -877,7 +1054,7 @@ if (args[0] === 'compose') {
   }
   if (sub[0] === 'start') throw new Error('Start must address the verified full ID');
   if (sub[0] === 'ps' && (sub[1] === '-q' || sub[1] === '-aq') && sub[2] === 'cpamp') {
-    if (s.failAfterUnrecordedComposeCreate) {
+    if (s.failAfterUnrecordedComposeCreate && s.containers.composeTarget) {
       s.failAfterUnrecordedComposeCreate = false;
       refuse('Synthetic interruption after compose create before recording container ID');
     }
@@ -1313,6 +1490,7 @@ const commands = state => state.calls.filter(call => {
   return false;
 });
 const runs = state => state.calls.filter(call => call[0] === 'run');
+const engineRuns = state => state.calls.filter(call => call[0] === 'run' && call.includes('/usr/local/bin/cpamp'));
 const succeeded = result => assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
 const manifestMap = stateDir => Object.fromEntries(
   readFileSync(join(stateDir, 'manifest'), 'utf8').trimEnd().split('\n').map(line => {
@@ -1320,6 +1498,361 @@ const manifestMap = stateDir => Object.fromEntries(
     return [line.slice(0, tab), line.slice(tab + 1)];
   }),
 );
+
+function assertStatusCalls(f, refs) {
+  const calls = f.get().calls;
+  assert.deepEqual(calls.map(call => call.at(-1)), refs);
+  for (const [verb, typeFlag, type, formatFlag, fmt] of calls) {
+    assert.deepEqual([verb, typeFlag, type, formatFlag], ['inspect', '--type', 'container', '--format']);
+    assert.match(fmt, /\{\{\.Id\}\}.*\{\{\.State\.Status\}\}/);
+    assert.doesNotMatch(fmt, /\.Config\.Env|\bjson\b/);
+  }
+}
+
+function statusOnly(f, refs, options = {}) {
+  const stateDir = options.stateDir ?? f.stateDir;
+  const manifest = join(stateDir, 'manifest');
+  const before = readFileSync(manifest);
+  const stat = statSync(manifest, { bigint: true });
+  const dirMtime = statSync(stateDir, { bigint: true }).mtimeNs;
+  const entries = readdirSync(stateDir).sort();
+  assert.ok(!entries.includes('.lock'));
+  const rootEntries = readdirSync(f.root).sort();
+  f.change(s => { s.calls = []; });
+  const beforeDocker = f.get();
+  const result = f.invoke(['--status'], false, options);
+  succeeded(result);
+  assert.equal(result.stderr, '');
+  assertStatusCalls(f, refs);
+  assert.deepEqual({ ...f.get(), calls: [] }, beforeDocker);
+  assert.deepEqual(readFileSync(manifest), before);
+  assert.equal(statSync(manifest, { bigint: true }).ino, stat.ino);
+  assert.equal(statSync(manifest, { bigint: true }).mtimeNs, stat.mtimeNs);
+  assert.equal(statSync(stateDir, { bigint: true }).mtimeNs, dirMtime);
+  assert.deepEqual(readdirSync(stateDir).sort(), entries);
+  assert.deepEqual(readdirSync(f.root).sort(), rootEntries);
+  assert.equal(existsSync(join(stateDir, '.lock')), false);
+  assert.doesNotMatch(result.stdout, /synthetic-(?:admin|cpa)-secret-not-for-host-state/);
+  return result.stdout;
+}
+
+test('--status validates only its allowed arguments and existing private state without Docker or writes', t => {
+  const f = fixture(t);
+  const manifest = join(f.stateDir, 'manifest');
+  const reject = (args, expected, options = {}) => {
+    const r = f.invoke(args, false, options);
+    assert.equal(r.status, 1, args.join(' '));
+    assert.equal(r.stdout, '');
+    assert.match(r.stderr, expected);
+    assert.deepEqual(f.get().calls, []);
+  };
+  const help = f.invoke(['--help']);
+  succeeded(help);
+  assert.match(help.stdout, /--status --state-dir PATH/);
+  reject(['--status'], /requires --state-dir/, { omitStateDir: true });
+  reject(['--status', '--state-dir'], /requires --state-dir/, { omitStateDir: true });
+  reject(['--status', '--state-dir', ''], /is empty/, { omitStateDir: true });
+  reject(['--status', '--status'], /Repeat of --status/);
+  reject(['--status', '--state-dir', f.stateDir], /Repeat of --state-dir/);
+  const switches = ['--help', '-h', '--confirm', '--plan-only', '--rollback', '--handoff-compose',
+    '--detach-backfill-source', '--confirm-v2-removed', '--authorize-cpa-stop-import', '--unknown', '--'];
+  const valueFlags = ['--image', '--manager', '--source-mount', '--source-version', '--cpa', '--cpa-version',
+    '--mode', '--network', '--inherit-env', '--public-host', '--public-origin', '--target-data-dir',
+    '--scratch-dir', '--history-mode', '--hot-window', '--compose-file', '--compose-project', '--handoff-env-file'];
+  for (const extra of switches.map(flag => [flag]).concat(valueFlags.map(flag => [flag, 'value']))) {
+    reject([...extra, '--status'], /accepts only/);
+    reject(['--status', ...extra], /accepts only/);
+  }
+  reject(['--status', 'positional'], /accepts only/);
+  reject(['--status'], /existing non-symlink directory/);
+  assert.equal(existsSync(f.stateDir), false);
+  mkdirSync(f.stateDir, { mode: 0o700 });
+  reject(['--status'], /existing regular non-symlink file/);
+  writeFileSync(manifest, '', { mode: 0o600 });
+  reject(['--status'], /State manifest is malformed/);
+  chmodSync(f.stateDir, 0o750);
+  reject(['--status'], /State directory must have private permissions/);
+  chmodSync(f.stateDir, 0o700);
+  chmodSync(manifest, 0o640);
+  reject(['--status'], /State manifest must have private permissions/);
+  chmodSync(manifest, 0o600);
+
+  const dirLink = join(f.root, 'state-link');
+  symlinkSync(f.stateDir, dirLink);
+  reject(['--status'], /existing non-symlink directory/, { stateDir: dirLink });
+  reject(['--status'], /existing non-symlink directory/, { stateDir: `${dirLink}/` });
+  reject(['--status'], /without a trailing dot segment/, { stateDir: `${dirLink}/.` });
+  reject(['--status'], /existing non-symlink directory/, { stateDir: manifest });
+
+  if (process.getuid() === 0) {
+    chownSync(f.stateDir, 12345, process.getgid());
+    reject(['--status'], /owned by UID 12345; inspect as the owning user/);
+    chownSync(f.stateDir, 0, process.getgid());
+  } else {
+    // Non-root CI cannot chown; emulate stat reporting root ownership.
+    const stat = join(f.executableDir, 'stat');
+    writeFileSync(stat, '#!/bin/sh\nprintf "1:2:0:0:0:0:700\\n"\n', { mode: 0o700 });
+    reject(['--status'], /owned by UID 0; inspect as the owning user.*sudo/);
+    rmSync(stat);
+  }
+
+  for (const [bytes, expected] of [
+    ['not-a-column\n', /Malformed manifest line/],
+    ['phase\tdeployed\nphase\tstopped\n', /Repeated manifest key/],
+    ['phase\tdeployed\0\n', /State manifest is malformed/],
+    ['echo $(touch should-not-exist)\t1\n', /Unknown manifest key/],
+  ]) {
+    writeFileSync(manifest, bytes);
+    reject(['--status'], expected);
+    assert.equal(readFileSync(manifest, 'utf8'), bytes);
+  }
+  const saved = join(f.root, 'saved-manifest');
+  renameSync(manifest, saved);
+  symlinkSync(saved, manifest);
+  reject(['--status'], /existing regular non-symlink file/);
+  assert.equal(existsSync(join(f.root, 'should-not-exist')), false);
+  assert.deepEqual(readdirSync(f.stateDir), ['manifest']);
+});
+
+test('--status observes named-volume checkpoints and container identity without changing state', t => {
+  const f = fixture(t);
+  const deployed = f.invoke(['--confirm', '--authorize-cpa-stop-import'], true);
+  succeeded(deployed);
+  assert.ok(deployed.stdout.includes('Target volume: ' + operation + '-data'));
+  assert.ok(deployed.stdout.includes('Backup volume: ' + operation + '-backup'));
+  assert.ok(deployed.stdout.includes('Runtime volume: ' + operation + '-runtime'));
+  assert.match(deployed.stdout, /--status --state-dir/);
+  for (const text of [deployed.stdout, statusOnly(f, [targetID])]) {
+    assert.match(text, /-> \/data \(usage\.sqlite, data\.key, \/data\/runtime-secret\)/);
+    assert.match(text, /-> \/runtime\. Back up BOTH the Manager data and runtime volumes/);
+    assert.match(text, /\/runtime\/supervisor\/destination\/\{config\.yaml,auth\/\}/);
+    assert.match(text, /\/runtime\/gateway\/\{plugins\/,data\/\}/);
+    assert.match(text, /logging-to-file=false; check container logs first/);
+    assert.match(text, /0710\/0700; use sudo\/root/);
+  }
+  const manifest = join(f.stateDir, 'manifest');
+  const saved = readFileSync(manifest, 'utf8');
+  chmodSync(f.stateDir, 0o500);
+  chmodSync(manifest, 0o400);
+  try {
+    const text = statusOnly(f, [targetID], { env: { CPAMP_PUBLIC_ORIGIN: 'ignored-for-status' } });
+    assert.match(text, /Recorded phase: deployed/);
+    assert.match(text, /Recorded topology: named-volumes/);
+    assert.match(text, /Recorded management owner: standalone-container/);
+    assert.ok(text.includes('Observed container state: running (verified matching ID ' + targetID + ')'));
+    assert.match(text, /not probed in strict read-only --status/);
+    assert.ok(text.includes('docker exec --user 10002:10002 ' + targetID + ' /usr/local/bin/cpamp upgrade status --json --db-path /data/usage.sqlite'));
+    assert.ok(text.includes('docker exec --user 10002:10002 ' + targetID + ' /usr/local/bin/cpamp access show --db-path /data/usage.sqlite'));
+    assert.doesNotMatch(text, /--handoff-compose/);
+  } finally {
+    chmodSync(f.stateDir, 0o700);
+    chmodSync(manifest, 0o600);
+  }
+
+  f.change(s => { s.statusDaemonError = 'Cannot connect to Docker daemon (synthetic-daemon-error-canary)'; });
+  const offline = statusOnly(f, [targetID]);
+  assert.match(offline, /Recorded phase: deployed/);
+  assert.match(offline, /Observed container state: unavailable/);
+  assert.doesNotMatch(offline, /synthetic-daemon-error-canary|Optional.*diagnostic/);
+  f.change(s => { delete s.statusDaemonError; });
+
+  const noDocker = join(f.root, 'no-docker-bin');
+  mkdirSync(noDocker);
+  const stat = spawnSync('/bin/bash', ['-c', 'command -v stat'], { encoding: 'utf8' });
+  succeeded(stat);
+  symlinkSync(stat.stdout.trim(), join(noDocker, 'stat'));
+  assert.match(statusOnly(f, [], { env: { PATH: noDocker } }), /unavailable \(Docker CLI not found\)/);
+
+  f.change(s => { s.containers.target.running = false; });
+  assert.match(statusOnly(f, [targetID]), /stopped \(verified matching ID/);
+  f.change(s => { s.statusContainerState = 'paused'; });
+  const paused = statusOnly(f, [targetID]);
+  assert.match(paused, /paused \(verified matching ID/);
+  assert.doesNotMatch(paused, /Optional.*diagnostic/);
+  f.change(s => { delete s.statusContainerState; });
+  f.change(s => { s.containers.target.id = '7'.repeat(64); });
+  assert.match(statusOnly(f, [targetID, operation]), /replaced \(name resolves to a different container ID\)/);
+  f.change(s => { s.statusInspectOutput = 'ambiguous synthetic metadata\nmultiple rows'; });
+  assert.match(statusOnly(f, [targetID]), /ambiguous \(unexpected container metadata\)/);
+  f.change(s => { delete s.statusInspectOutput; });
+  for (const phase of ['prepared', 'stopped', 'preflighted', 'copied-in', 'reconcile-pending', 'reconciled']) {
+    writeFileSync(manifest, saved.replace('phase\tdeployed\n', 'phase\t' + phase + '\n').replace('target_id\t' + targetID, 'target_id\t'));
+    const text = statusOnly(f, [operation]);
+    assert.ok(text.includes('Recorded phase: ' + phase + '\n'));
+    assert.match(text, /ambiguous \(name resolves but no container ID is recorded\)/);
+    assert.doesNotMatch(text, /Optional.*diagnostic|--handoff-compose|--rollback/);
+  }
+  f.change(s => { delete s.containers.target; s.statusMissingWithStdoutNewline = true; s.statusMissingErrorPrefix = 'Error response from daemon: No such container: '; });
+  writeFileSync(manifest, saved.replace('phase\tdeployed\n', 'phase\trolled-back\n'));
+  const rolledBack = statusOnly(f, [targetID, operation]);
+  assert.match(rolledBack, /Recorded phase: rolled-back/);
+  assert.match(rolledBack, /Recorded management owner: rolled-back/);
+  assert.match(rolledBack, /Observed container state: missing/);
+  assert.doesNotMatch(rolledBack, /Optional.*diagnostic|--handoff-compose|--rollback/);
+  // Verify real Docker CLI stdout '\n' + daemon error still detects replaced containers.
+  f.change(s => {
+    s.containers.replaced = { id: 'e'.repeat(64), name: operation, running: true, image: s.imageID, labels: {} };
+  });
+  writeFileSync(manifest, saved);
+  const replacedRealCli = statusOnly(f, [targetID, operation]);
+  assert.match(replacedRealCli, /replaced \(name resolves to a different container ID\)/);
+  f.change(s => { delete s.containers.replaced; delete s.statusMissingWithStdoutNewline; delete s.statusMissingErrorPrefix; });
+});
+
+test('--status leaves existing lock paths alone and refuses a changed snapshot', t => {
+  const f = fixture(t);
+  succeeded(f.invoke(['--mode', 'external', '--confirm'], true));
+  const lock = join(f.stateDir, '.lock');
+  const manifest = join(f.stateDir, 'manifest');
+  const saved = readFileSync(manifest, 'utf8');
+  const busy = () => {
+    f.change(s => { s.calls = []; });
+    const r = f.invoke(['--status']);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /State is busy: \.lock exists/);
+    assert.equal(r.stdout, '');
+    assertStatusCalls(f, []);
+    assert.ok(readdirSync(f.stateDir).includes('.lock'));
+    assert.equal(readFileSync(manifest, 'utf8'), saved);
+  };
+  mkdirSync(lock, { mode: 0o700 });
+  const pid = join(lock, 'pid');
+  for (const value of [String(process.pid), '2147483647']) {
+    writeFileSync(pid, value);
+    busy();
+    assert.equal(readFileSync(pid, 'utf8'), value);
+  }
+  rmSync(lock, { recursive: true });
+  writeFileSync(lock, 'unsafe lock file');
+  busy();
+  assert.equal(readFileSync(lock, 'utf8'), 'unsafe lock file');
+  rmSync(lock);
+  symlinkSync(join(f.root, 'no-such-lock'), lock);
+  busy();
+  rmSync(lock);
+
+  for (const race of ['lock', 'bytes', 'replace']) {
+    f.change(s => { s.calls = []; s.statusRace = race; });
+    const r = f.invoke(['--status']);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, race === 'lock' ? /State is busy/ : /state changed; retry --status/);
+    assert.equal(r.stdout, '');
+    assertStatusCalls(f, [targetID]);
+    if (race === 'lock') {
+      assert.deepEqual(readdirSync(lock), []);
+      rmSync(lock, { recursive: true });
+    }
+    writeFileSync(manifest, saved);
+  }
+  assert.deepEqual(readdirSync(f.stateDir), ['manifest']);
+});
+
+test('--status bounds Docker metadata waits without a scratch file or recovery attempt', t => {
+  const f = fixture(t);
+  succeeded(f.invoke(['--mode', 'external', '--confirm'], true));
+  const docker = join(f.executableDir, 'docker');
+  writeFileSync(docker, `#!/bin/sh\nexec "${process.execPath}" -e "setTimeout(() => {}, 20000)"\n`);
+  const started = Date.now();
+  assert.match(statusOnly(f, []), /Observed container state: unavailable/);
+  assert.ok(Date.now() - started < 15_000, 'observe status before the Docker process would finish');
+});
+
+test('--status distinguishes a recorded Compose handoff and a pending deferred detach', t => {
+  const f = fixture(t, { bind: true });
+  const data = join(f.root, "bound data's path");
+  mkdirSync(data);
+  f.change(s => { s.allowSingleBindMode = true; });
+  succeeded(f.invoke(['--mode', 'external', '--target-data-dir', data, '--history-mode', 'deferred', '--confirm'], true));
+  const manifest = join(f.stateDir, 'manifest');
+  const observed = statusOnly(f, [targetID]);
+  assert.match(observed, /Recorded phase: deployed/);
+  assert.match(observed, /Recorded topology: single-bind-data/);
+  assert.match(observed, /Recorded history mode: deferred/);
+  assert.match(observed, /no active Compose source-mount checkpoint/);
+  assert.match(observed, /External CPA: no local Managed CPA credential directory/);
+  assert.match(observed, /use sudo\/root on the host to list restricted paths/);
+  assert.match(observed, /runtime root \/data\/runtime/);
+  assert.match(observed, /After verifying upgrade activation and routing, request Compose handoff: bash .* --handoff-compose/);
+  assert.doesNotMatch(observed, /--detach-backfill-source/);
+
+  const compose = join(f.root, "operator's compose.yml");
+  const env = join(f.root, "operator's compose.env");
+  const override = join(f.stateDir, 'compose.handoff.override.yml');
+  for (const file of [compose, env, override]) writeFileSync(file, '# synthetic configuration\n', { mode: 0o600 });
+  const composeID = '9'.repeat(64);
+  const handoffFields = {
+    handoff_compose_file: realpathSync(compose), handoff_env_file: realpathSync(env), handoff_project: 'synthetic-handoff', handoff_container_id: '',
+  };
+  const saved = manifestMap(f.stateDir);
+  const checkpoint = (phase, fields = {}) => {
+    const values = { ...saved, ...handoffFields, phase, ...fields };
+    writeFileSync(manifest, Object.entries(values).map(([k, v]) => `${k}\t${v}\n`).join(''));
+  };
+  for (const phase of ['handoff-prepared', 'handoff-stopped']) {
+    f.change(s => { s.containers.target.running = phase === 'handoff-prepared'; });
+    checkpoint(phase, { handoff_backfill_active: '1' });
+    const pending = statusOnly(f, [targetID]);
+    assert.ok(pending.includes('Recorded phase: ' + phase + '\n'));
+    assert.match(pending, /Recorded management owner: standalone-container/);
+    assert.match(pending, /retained for deferred backfill at \/upgrade\/source \(read-only\)/);
+    assert.match(pending, /Resume recorded Compose handoff.* --handoff-compose/);
+    assert.doesNotMatch(pending, /--detach-backfill-source/);
+  }
+  f.change(s => { s.containers.target.running = true; });
+  assert.doesNotMatch(statusOnly(f, [targetID]), /Resume recorded Compose handoff/);
+  f.change(s => {
+    const target = s.containers.target;
+    s.containers.composeTarget = {
+      ...target, id: composeID, name: 'synthetic-handoff-cpamp-1',
+      labels: { ...target.labels, 'com.docker.compose.project': 'synthetic-handoff', 'com.docker.compose.service': 'cpamp' },
+    };
+  });
+  checkpoint('handed-off', { target_id: '', handoff_container_id: composeID, handoff_backfill_active: '1' });
+  const handed = statusOnly(f, [composeID]);
+  assert.match(handed, /Recorded phase: handed-off/);
+  assert.match(handed, /Recorded management owner: docker-compose/);
+  assert.match(handed, /running \(verified matching ID/);
+  assert.match(handed, /retained for deferred backfill/);
+  assertComposeStatusArgs(handed, realpathSync(compose), realpathSync(override), 'synthetic-handoff', realpathSync(env));
+  assert.doesNotMatch(handed, /--handoff-compose|--detach-backfill-source/);
+  checkpoint('handed-off', { target_id: '', handoff_container_id: composeID });
+  assert.match(statusOnly(f, [composeID]), /not retained for deferred backfill/);
+  rmSync(override);
+  assert.match(statusOnly(f, [composeID]), /Compose status command omitted/);
+  checkpoint('handoff-detaching', { target_id: '', handoff_container_id: composeID });
+  const detaching = statusOnly(f, [composeID]);
+  assert.match(detaching, /Recorded phase: handoff-detaching/);
+  assert.match(detaching, /Recorded management owner: docker-compose/);
+  assert.match(detaching, /detach in progress; not verified live/);
+  assert.match(detaching, /Resume recorded source detach .* --detach-backfill-source/);
+  checkpoint('handoff-detaching', { target_id: '' });
+  assert.match(statusOnly(f, []), /unverified \(no Compose container ID recorded\)[\s\S]*Resume recorded source detach/);
+
+  // Post-handoff --rollback clears target_id and preserves handoff_container_id; --status must observe handoff_container_id.
+  checkpoint('rolled-back', { target_id: '', handoff_container_id: composeID });
+  f.change(s => { s.containers.composeTarget.running = false; });
+  const postHandoffRbStopped = statusOnly(f, [composeID]);
+  assert.match(postHandoffRbStopped, /Recorded phase: rolled-back/);
+  assert.match(postHandoffRbStopped, /Recorded management owner: rolled-back/);
+  assert.match(postHandoffRbStopped, new RegExp(`stopped \\(verified matching ID ${composeID}`));
+  assert.doesNotMatch(postHandoffRbStopped, /Optional.*diagnostic|--handoff-compose|--detach-backfill-source/);
+  f.change(s => { s.containers.composeTarget.running = true; });
+  const postHandoffRbRunning = statusOnly(f, [composeID]);
+  assert.match(postHandoffRbRunning, /Recorded phase: rolled-back/);
+  assert.match(postHandoffRbRunning, /Recorded management owner: rolled-back/);
+  assert.match(postHandoffRbRunning, new RegExp(`running \\(verified matching ID ${composeID}`));
+});
+
+function assertComposeStatusArgs(stdout, baseFile, overrideFile, project, envFile) {
+  const template = stdout.split('\n').find(line => line.startsWith('Compose status: '));
+  assert.ok(template, stdout);
+  const parsed = spawnSync('/bin/bash', ['-c', 'docker() { printf "%s\\0" "$@"; }\n' + template.slice('Compose status: '.length)], { encoding: 'utf8' });
+  succeeded(parsed);
+  assert.deepEqual(parsed.stdout.split('\0').slice(0, -1), [
+    'compose', '-f', baseFile, '-f', overrideFile, '--project-name', project, '--env-file', envFile, 'ps', '--all', 'cpamp',
+  ]);
+}
+
 test('Managed mode requires explicit --authorize-cpa-stop-import separately from --confirm and fails closed on conflicts', t => {
   const f = fixture(t, { bind: true });
   const before = f.get();
@@ -1717,6 +2250,111 @@ test('Readiness polls through startup delay, fails closed without auto-rollback 
   assert.notEqual(forgedHealth.invoke(['--confirm', '--authorize-cpa-stop-import'], true).status, 0);
 });
 
+test('Diagnostic stderr is reported and bounded for upgrade status and access show failures', t => {
+  const hugeStderr = 'status-err-' + 'x'.repeat(5000) + '-tail-marker\n';
+  const failing = fixture(t, { forgedHealthOnly: true });
+  failing.change(s => { s.statusAlwaysFailStderr = hugeStderr; });
+  const failRes = failing.invoke(['--confirm', '--authorize-cpa-stop-import'], true);
+  assert.notEqual(failRes.status, 0);
+  const expectedTruncated = 'status-err-' + 'x'.repeat(400 - 'status-err-'.length) + '...';
+  assert.ok(
+    failRes.stderr.includes(`Last upgrade status stderr (exit 2) in container ${targetID}: ${expectedTruncated}\n`),
+    `expected exact 400-char truncated stderr, got:\n${failRes.stderr}`
+  );
+  assert.equal(failRes.stderr.includes('tail-marker'), false);
+
+  // Control characters and whitespace are sanitized in captured diagnostic stderr.
+  const ctrlFx = fixture(t, { forgedHealthOnly: true });
+  ctrlFx.change(s => {
+    s.statusAlwaysFailStderr = '  \x1b[31merr\x07\x0b\x0c\x1fline1\r\n\t  line2\x7f  \n';
+  });
+  const ctrlRes = ctrlFx.invoke(['--confirm', '--authorize-cpa-stop-import'], true);
+  assert.notEqual(ctrlRes.status, 0);
+  assert.ok(
+    ctrlRes.stderr.includes(`Last upgrade status stderr (exit 2) in container ${targetID}: [31merrline1 line2\n`),
+    `expected sanitized stderr line, got:\n${ctrlRes.stderr}`
+  );
+  assert.equal(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(ctrlRes.stderr), false);
+
+  // Direct unit check of trim_diagnostic_stderr covering NUL bytes, control chars, and >400-char truncation.
+  const scriptSrc = readFileSync(script, 'utf8');
+  const trimFnMatch = scriptSrc.match(/^trim_diagnostic_stderr\(\) \{[\s\S]*?^\}/m);
+  assert.ok(trimFnMatch, 'trim_diagnostic_stderr definition should exist in upgrade-cpamp-v2.sh');
+  const trimDir = mkdtempSync(join(tmpdir(), 'cpamp-trim-diag-'));
+  t.after(() => rmSync(trimDir, { recursive: true, force: true }));
+  const ctrlFile = join(trimDir, 'ctrl.err');
+  writeFileSync(ctrlFile, Buffer.from('  \x1b[31merr\x00\x07\x0b\x0c\x1fline1\r\n\t  line2\x7f  \n'));
+  const trimCtrl = spawnSync('/bin/bash', ['-c', `${trimFnMatch[0]}\ntrim_diagnostic_stderr "$1"`, '_', ctrlFile], { encoding: 'utf8' });
+  assert.equal(trimCtrl.status, 0, trimCtrl.stderr);
+  assert.equal(trimCtrl.stdout, '[31merrline1 line2');
+  const longFile = join(trimDir, 'long.err');
+  writeFileSync(longFile, 'p'.repeat(450) + '\n');
+  const trimLong = spawnSync('/bin/bash', ['-c', `${trimFnMatch[0]}\ntrim_diagnostic_stderr "$1"`, '_', longFile], { encoding: 'utf8' });
+  assert.equal(trimLong.status, 0, trimLong.stderr);
+  assert.equal(trimLong.stdout, 'p'.repeat(400) + '...');
+
+  // A subsequent exit-0 status poll clears stale stderr from an earlier transient failure.
+  const cleared = fixture(t, { forgedHealthOnly: true });
+  cleared.change(s => {
+    s.statusTransientFailures = 1;
+    s.statusFailureStderr = 'stale-transient-status-err\n';
+  });
+  const clearedRes = cleared.invoke(['--confirm', '--authorize-cpa-stop-import'], true);
+  assert.notEqual(clearedRes.status, 0);
+  assert.equal(clearedRes.stderr.includes('stale-transient-status-err'), false);
+
+  // A later failing poll with empty stderr clears stale stderr from an earlier failing poll
+  // instead of mispairing the newer exit code with the earlier stderr.
+  const emptyAfterErr = fixture(t, { forgedHealthOnly: true });
+  emptyAfterErr.change(s => {
+    s.statusFailureSequence = [
+      { code: 2, stderr: 'earlier-poll-stderr\n' },
+      { code: 3, stderr: '' },
+    ];
+  });
+  const emptyAfterErrRes = emptyAfterErr.invoke(['--confirm', '--authorize-cpa-stop-import'], true);
+  assert.notEqual(emptyAfterErrRes.status, 0);
+  assert.equal(emptyAfterErrRes.stderr.includes('earlier-poll-stderr'), false);
+  assert.match(emptyAfterErrRes.stderr, new RegExp(`Last upgrade status exited with status 3 in container ${targetID} \\(no stderr output\\)`));
+
+  // When mktemp fails during diagnostic capture, stderr goes directly to FD 2 and the
+  // timeout summary omits the misleading "(no stderr output)" suffix.
+  const realMktemp = spawnSync('/bin/sh', ['-c', 'command -v mktemp'], { encoding: 'utf8' }).stdout.trim();
+  assert.ok(realMktemp, 'mktemp executable should exist on PATH');
+  const mktempFallback = fixture(t, { forgedHealthOnly: true });
+  writeFileSync(
+    join(mktempFallback.root, 'executables', 'mktemp'),
+    `#!/bin/sh\nif [ "$#" -eq 0 ]; then exit 1; fi\nexec '${realMktemp.replace(/'/g, "'\\''")}' "$@"\n`,
+    { mode: 0o700 }
+  );
+  mktempFallback.change(s => {
+    s.statusFailureSequence = [{ code: 4, stderr: 'direct-fd2-stderr\n' }];
+  });
+  const mktempFallbackRes = mktempFallback.invoke(['--confirm', '--authorize-cpa-stop-import'], true);
+  assert.notEqual(mktempFallbackRes.status, 0);
+  assert.ok(mktempFallbackRes.stderr.includes('direct-fd2-stderr'), `expected direct FD 2 stderr, got:\n${mktempFallbackRes.stderr}`);
+  assert.ok(
+    mktempFallbackRes.stderr.includes(`Last upgrade status exited with status 4 in container ${targetID}\n`),
+    `expected timeout summary without "(no stderr output)", got:\n${mktempFallbackRes.stderr}`
+  );
+  assert.equal(mktempFallbackRes.stderr.includes('(no stderr output)'), false);
+
+  // Handoff deployed check propagates upgrade status stderr.
+  const handoffFx = fixture(t);
+  handoffFx.change(s => { s.allowSingleBindMode = true; s.composeID = '9'.repeat(64); });
+  const hostDir = join(handoffFx.root, 'v2-data');
+  mkdirSync(hostDir, { mode: 0o755 });
+  succeeded(handoffFx.invoke(['--target-data-dir', hostDir, '--confirm', '--authorize-cpa-stop-import'], true));
+  handoffFx.change(s => {
+    s.operationStage = 'complete';
+    s.committedControlPath = '/cpamp-ops';
+    s.statusAlwaysFailStderr = 'handoff-db-unreadable\n';
+  });
+  const handoffFail = handoffFx.invoke(['--handoff-compose', '--confirm']);
+  assert.notEqual(handoffFail.status, 0);
+  assert.match(handoffFail.stderr, /Failed to inspect upgrade status before Compose handoff \(exit 2\): handoff-db-unreadable/);
+});
+
 test('Validated --public-origin and CPAMP_PUBLIC_ORIGIN bind target env, manifest and URLs; malformed origins fail before effects', t => {
   const invalidOrigins = [
     'ftp://cpamp.example.com',
@@ -1824,7 +2462,7 @@ test('Manager OCI version auto-discovery normalizes exact 1.14.x tags and keeps 
       assert.notEqual(labeledOut.status, 0);
     }
     assert.match(labeledOut.stdout, new RegExp(`Manager release: ${expectedNormalized.replaceAll('.', '\\.')}$`, 'm'));
-    const labeledRuns = runs(labeledManager.get());
+    const labeledRuns = engineRuns(labeledManager.get());
     assert.equal(labeledRuns.length, fullRun ? 3 : 1);
     assert.ok(labeledRuns.every(c => {
       const idx = c.indexOf('--source-version');
@@ -1852,7 +2490,7 @@ test('Manager OCI version auto-discovery normalizes exact 1.14.x tags and keeps 
       assert.notEqual(unlabeledOut.status, 0);
     }
     assert.match(unlabeledOut.stdout, /Manager release: unknown \(engine must qualify source family\)$/m);
-    const unlabeledRuns = runs(unlabeledManager.get());
+    const unlabeledRuns = engineRuns(unlabeledManager.get());
     assert.equal(unlabeledRuns.length, fullRun ? 3 : 1);
     assert.ok(unlabeledRuns.every(c => !c.includes('--source-version')));
   }
@@ -1861,11 +2499,11 @@ test('Manager OCI version auto-discovery normalizes exact 1.14.x tags and keeps 
   const explicitValid = fixture(t, { managerLabelVersion: 'v1.14.10' });
   succeeded(explicitValid.invoke(['--source-version', 'v1.14.4', '--confirm', '--authorize-cpa-stop-import'], true));
   assert.equal(manifestMap(explicitValid.stateDir).source_version, 'v1.14.4');
-  assert.ok(runs(explicitValid.get()).every(c => c[c.indexOf('--source-version') + 1] === 'v1.14.4'));
+  assert.ok(engineRuns(explicitValid.get()).every(c => c[c.indexOf('--source-version') + 1] === 'v1.14.4'));
 
   const explicitUnsupported = fixture(t, { managerLabelVersion: 'v1.14.10' });
   assert.notEqual(explicitUnsupported.invoke(['--source-version', 'v1.13.9', '--confirm', '--authorize-cpa-stop-import'], true).status, 0);
-  const unsupportedRuns = runs(explicitUnsupported.get());
+  const unsupportedRuns = engineRuns(explicitUnsupported.get());
   assert.equal(unsupportedRuns.length, 1);
   assert.equal(unsupportedRuns[0][unsupportedRuns[0].indexOf('--source-version') + 1], 'v1.13.9');
 });
@@ -2550,6 +3188,7 @@ test('Legacy 33-key manifest on /host_mnt resumed from phase=preflighted preserv
     'target_source_source\t', 'target_cpa_config_source\t', 'target_cpa_auth_source\t',
     'manager_restart_policy\t', 'cpa_restart_policy\t',
     'host_ips\t', 'manager_tz\t', 'inherited_env_names\t',
+    'history_mode\t', 'hot_window\t', 'handoff_backfill_active\t',
   ];
   const legacyPreflightedLines = readFileSync(join(f.stateDir, 'manifest'), 'utf8')
     .trimEnd()
@@ -2975,7 +3614,7 @@ test('Managed cutover clears --restart always before stop, detects live policy d
       .trimEnd()
       .split('\n')
       .filter(l => {
-        if (['manager_restart_policy\t', 'cpa_restart_policy\t', 'host_ips\t', 'manager_tz\t', 'inherited_env_names\t', 'cpa_stop_import_authorized\t'].some(p => l.startsWith(p))) return false;
+        if (['manager_restart_policy\t', 'cpa_restart_policy\t', 'host_ips\t', 'manager_tz\t', 'inherited_env_names\t', 'cpa_stop_import_authorized\t', 'history_mode\t', 'hot_window\t', 'handoff_backfill_active\t'].some(p => l.startsWith(p))) return false;
         if (legacyKind === '33' && ['public_origin\t', 'cpa_auth_destination\t', 'target_source_source\t', 'target_cpa_config_source\t', 'target_cpa_auth_source\t'].some(p => l.startsWith(p))) return false;
         return true;
       });
@@ -3459,7 +4098,10 @@ test('--target-data-dir writes manifest_version=2, runs single-bind-data topolog
   }
 
   // Compose handoff completes deployed -> handoff-prepared -> handoff-stopped -> handed-off even with hijacked caller ambient env.
-  const handoffRes = fx.invoke(['--handoff-compose', '--confirm'], false, {
+  const quotedBase = join(fx.root, "operator's bind file.yml");
+  const quotedEnv = join(fx.root, "operator's bind env.env");
+  writeFileSync(quotedBase, readFileSync(resolve(dirname(script), '../docker-compose.bind.yml')));
+  const handoffRes = fx.invoke(['--handoff-compose', '--compose-file', quotedBase, '--handoff-env-file', quotedEnv, '--confirm'], false, {
     env: {
       CPAMP_DATA_DIR: '/hijacked/dir',
       CPAMP_STORAGE_ID: 'cpamp-storage-00000000',
@@ -3475,7 +4117,8 @@ test('--target-data-dir writes manifest_version=2, runs single-bind-data topolog
   assert.equal(mHanded.phase, 'handed-off');
   assert.equal(mHanded.target_id, '');
   assert.equal(mHanded.handoff_container_id, '9'.repeat(64));
-  assert.ok(mHanded.handoff_compose_file.endsWith('docker-compose.bind.yml'));
+  assert.equal(mHanded.handoff_compose_file, realpathSync(quotedBase));
+  assert.equal(mHanded.handoff_env_file, realpathSync(quotedEnv));
   assert.equal(mHanded.handoff_project, `cpamp-${managerID.slice(0, 12)}`);
 
   const postHandoff = fx.get();
@@ -3498,6 +4141,17 @@ test('--target-data-dir writes manifest_version=2, runs single-bind-data topolog
   const overridePath = join(fx.stateDir, 'compose.handoff.override.yml');
   const overrideContent = readFileSync(overridePath, 'utf8');
   const baselineComposePath = join(fx.stateDir, 'compose.baseline.bind.yml');
+  assert.ok(handoffRes.stdout.includes('Compose file: ' + mHanded.handoff_compose_file));
+  assert.ok(handoffRes.stdout.includes('Compose override file: ' + realpathSync(overridePath)));
+  assert.ok(handoffRes.stdout.includes('Compose env file: ' + mHanded.handoff_env_file));
+  assertComposeStatusArgs(handoffRes.stdout, realpathSync(quotedBase), realpathSync(overridePath), mHanded.handoff_project, realpathSync(quotedEnv));
+  assert.doesNotMatch(handoffRes.stdout, /compose\.baseline\.bind\.yml/);
+  assert.match(handoffRes.stdout, /Ambient COMPOSE_\* and CPAMP_\* variables can override --env-file/);
+  assert.match(handoffRes.stdout, /Inherited environment variable names: CUSTOM_PROXY/);
+  assert.match(handoffRes.stdout, /Recreating with up -d requires supplying the original trusted values/);
+  assert.match(handoffRes.stdout, /CPAMP_IMAGE is pinned to the immutable image ID.*in-app hot-update slots/);
+  assert.match(handoffRes.stdout, /Host paths .*runtime\/supervisor\/destination\/\{config\.yaml,auth\/\}.*runtime\/gateway\/\{plugins\/,data\/\}/);
+  assert.doesNotMatch(handoffRes.stdout + handoffRes.stderr, /http:\/\/proxy\.internal:8080|evil-override|synthetic-(?:admin|cpa)-secret-not-for-host-state/);
   assert.equal(readFileSync(baselineComposePath, 'utf8'), readFileSync(resolve(dirname(script), '../docker-compose.bind.yml'), 'utf8'));
   assert.match(overrideContent, /dev\.cpamp\.upgrade\.operation:/);
   assert.match(overrideContent, /host\.docker\.internal:host-gateway/);
@@ -3547,7 +4201,9 @@ test('--target-data-dir writes manifest_version=2, runs single-bind-data topolog
   assert.match(repeatHandoff.stdout, /already complete/);
 
   // Plain resume after handed-off fails closed instead of recreating transient container.
-  assert.notEqual(fx.invoke().status, 0);
+  const normalResume = fx.invoke();
+  assert.notEqual(normalResume.status, 0);
+  assert.match(normalResume.stderr, /use --status with the same --state-dir for read-only inspection/);
 });
 
 test('Checkpointed Compose handoff resumes and rolls back cleanly from every boundary and verifies external CPA reachability', t => {
@@ -3580,6 +4236,9 @@ test('Checkpointed Compose handoff resumes and rolls back cleanly from every bou
       const result = fx.invoke(['--handoff-compose', '--confirm']);
       assert.notEqual(result.status, 0);
       assert.match(result.stderr, /Cannot verify CPA/);
+      if (fault.accessShowFails) {
+        assert.match(result.stderr, /access show failed in container .*: Cannot read access configuration/);
+      }
       assert.equal(fx.get().containers.target.running, true);
       fx.change(s => { delete s.accessShowFails; delete s.committedExternalCpaUrl; });
     }
@@ -4188,5 +4847,894 @@ test('--scratch-dir rejects --rollback, leaves dry-run uncreated, rejects symlin
       assert.equal(existsSync(badScratch), label === 'CPA config parent', `${label} overlap must not create scratch dir`);
       assert.equal(fx.get().calls.some(c => c[0] === 'stop'), false, `${label} overlap must fail before docker stop`);
     }
+  }
+});
+
+test('Deferred history CLI validation, manifest persistence, resume conflict rejection, and offline/temp container propagation', t => {
+  // 1. CLI rejections before any docker pull/stop/mutation.
+  {
+    const fx = fixture(t, { bind: true });
+    for (const [label, badArgs, errRe] of [
+      ['implicit full with --hot-window', ['--hot-window', '7d', '--confirm', '--authorize-cpa-stop-import'], /only valid with --history-mode deferred/],
+      ['explicit full with --hot-window', ['--history-mode', 'full', '--hot-window', '7d', '--confirm', '--authorize-cpa-stop-import'], /only valid with --history-mode deferred/],
+      ['invalid --history-mode', ['--history-mode', 'partial', '--confirm', '--authorize-cpa-stop-import'], /must be full or deferred/],
+      ['invalid --hot-window syntax', ['--history-mode', 'deferred', '--hot-window', '7 days', '--confirm', '--authorize-cpa-stop-import'], /Invalid --hot-window/],
+      ['negative --hot-window', ['--history-mode', 'deferred', '--hot-window', '-7d', '--confirm', '--authorize-cpa-stop-import'], /Invalid --hot-window/],
+      ['empty --hot-window', ['--history-mode', 'deferred', '--hot-window', '', '--confirm', '--authorize-cpa-stop-import'], /--hot-window is empty/],
+      ['empty --hot-window without deferred', ['--hot-window', '', '--confirm', '--authorize-cpa-stop-import'], /--hot-window is empty/],
+      ['whitespace --hot-window', ['--history-mode', 'deferred', '--hot-window', '   ', '--confirm', '--authorize-cpa-stop-import'], /Invalid --hot-window/],
+      ['overflow days --hot-window 106752d', ['--history-mode', 'deferred', '--hot-window', '106752d', '--confirm', '--authorize-cpa-stop-import'], /Invalid --hot-window/],
+      ['mixed d+h overflow --hot-window 106751d24h', ['--history-mode', 'deferred', '--hot-window', '106751d24h', '--confirm', '--authorize-cpa-stop-import'], /Invalid --hot-window/],
+      ['overflow hours --hot-window 2562048h', ['--history-mode', 'deferred', '--hot-window', '2562048h', '--confirm', '--authorize-cpa-stop-import'], /Invalid --hot-window/],
+      ['overflow max+1ns --hot-window', ['--history-mode', 'deferred', '--hot-window', '2562047h47m16.854775808s', '--confirm', '--authorize-cpa-stop-import'], /Invalid --hot-window/],
+      ['overflow ns --hot-window 9223372036854775808ns', ['--history-mode', 'deferred', '--hot-window', '9223372036854775808ns', '--confirm', '--authorize-cpa-stop-import'], /Invalid --hot-window/],
+      ['--detach-backfill-source missing state-dir', ['--detach-backfill-source'], /requires --state-dir/],
+    ]) {
+      const res = fx.invoke(badArgs, true, label.includes('missing state-dir') ? { omitStateDir: true } : {});
+      assert.notEqual(res.status, 0, `${label} must fail`);
+      assert.match(res.stderr, errRe, `${label} stderr mismatch`);
+      assert.equal(commands(fx.get()).length, 0, `${label} must not mutate docker`);
+      assert.equal(fx.get().containers.manager.running, true, `${label} must not stop manager`);
+      assert.equal(fx.get().containers.cpa.running, true, `${label} must not stop cpa`);
+    }
+    for (const validEdgeWindow of ['0d', '0s', '106751d', '2562047h47m16.854775807s', '9223372036854775807ns', '100µs']) {
+      const planEdge = fx.invoke(['--history-mode', 'deferred', '--hot-window', validEdgeWindow, '--plan-only'], true);
+      succeeded(planEdge);
+      assert.match(planEdge.stdout, new RegExp(`History mode: deferred \\(hot window: ${validEdgeWindow.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\)`));
+    }
+    assert.equal(commands(fx.get()).length, 0);
+  }
+
+  // 2. --plan-only supports --history-mode deferred + --hot-window 7d cleanly without mutating state.
+  {
+    const fx = fixture(t, { bind: true });
+    const plan = fx.invoke(['--history-mode', 'deferred', '--hot-window', '7d', '--plan-only'], true);
+    succeeded(plan);
+    assert.match(plan.stdout, /History mode: deferred \(hot window: 7d\)/);
+    assert.equal(existsSync(fx.stateDir), false);
+    assert.equal(commands(fx.get()).length, 0);
+  }
+    // Pure-cold 0d and 0s hot-window persist cleanly and propagate to preflight & run and resume.
+    for (const zeroWindow of ['0d', '0s']) {
+      const fxZero = fixture(t, { bind: true });
+      succeeded(fxZero.invoke(['--history-mode', 'deferred', '--hot-window', zeroWindow, '--confirm', '--authorize-cpa-stop-import'], true));
+      assert.equal(manifestMap(fxZero.stateDir).hot_window, zeroWindow);
+      const preCall = fxZero.get().calls.find(c => c[0] === 'run' && c.includes('preflight'));
+      const runCall = fxZero.get().calls.find(c => c[0] === 'run' && c.includes('upgrade') && c.includes('run'));
+      assert.equal(preCall[preCall.indexOf('--hot-window') + 1], zeroWindow);
+      assert.equal(runCall[runCall.indexOf('--hot-window') + 1], zeroWindow);
+      // Resume without repeating --hot-window validates persisted 0d/0s cleanly.
+      succeeded(fxZero.invoke([]));
+    }
+
+  // 3. Deferred + hot-window passes args to preflight & run (not reconcile), sets CPAMP_BACKFILL_READER_SOCKET on temp target, persists manifest, and enforces resume conflicts.
+  {
+    const fx = fixture(t, { bind: true, exitCodes: { run: 1 } });
+    assert.notEqual(fx.invoke(['--history-mode', 'deferred', '--hot-window', '7d', '--confirm', '--authorize-cpa-stop-import'], true).status, 0);
+    const preflightManifest = manifestMap(fx.stateDir);
+    assert.equal(preflightManifest.history_mode, 'deferred');
+    assert.equal(preflightManifest.hot_window, '7d');
+    assert.equal(preflightManifest.handoff_backfill_active, '0');
+
+    // Conflicting resume flags fail closed without advancing phase.
+    for (const [badResumeArgs, errRe] of [
+      [['--history-mode', 'full'], /Conflicting --history-mode/],
+      [['--history-mode', 'deferred', '--hot-window', '14d'], /Conflicting --hot-window/],
+      [['--hot-window', '7d'], /only valid with --history-mode deferred/],
+    ]) {
+      const badRes = fx.invoke(badResumeArgs);
+      assert.notEqual(badRes.status, 0);
+      assert.match(badRes.stderr, errRe);
+      assert.equal(manifestMap(fx.stateDir).phase, 'preflighted');
+    }
+
+    fx.change(s => { s.exitCodes = {}; });
+    succeeded(fx.invoke(['--history-mode', 'deferred', '--hot-window', '7d']));
+    assert.equal(manifestMap(fx.stateDir).phase, 'deployed');
+
+    const calls = fx.get().calls;
+    const preflightCall = calls.find(c => c[0] === 'run' && c.includes('preflight'));
+    const runCall = calls.find(c => c[0] === 'run' && c.includes('upgrade') && c.includes('run'));
+    const reconcileCall = calls.find(c => c[0] === 'run' && c.includes('reconcile'));
+    assert.ok(preflightCall && preflightCall.includes('--history-mode') && preflightCall[preflightCall.indexOf('--history-mode') + 1] === 'deferred');
+    assert.ok(preflightCall.includes('--hot-window') && preflightCall[preflightCall.indexOf('--hot-window') + 1] === '7d');
+    assert.ok(runCall && runCall.includes('--history-mode') && runCall[runCall.indexOf('--history-mode') + 1] === 'deferred');
+    assert.ok(runCall.includes('--hot-window') && runCall[runCall.indexOf('--hot-window') + 1] === '7d');
+    assert.equal(reconcileCall.includes('--history-mode'), false);
+    assert.equal(reconcileCall.includes('--hot-window'), false);
+
+    assert.equal(fx.get().containers.target.env.CPAMP_BACKFILL_READER_SOCKET, '/run/cpamp-backfill/reader.sock');
+
+    // target_identity rejects deferred target missing CPAMP_BACKFILL_READER_SOCKET.
+    fx.change(s => { delete s.containers.target.env.CPAMP_BACKFILL_READER_SOCKET; });
+    const missingSockRes = fx.invoke([]);
+    assert.notEqual(missingSockRes.status, 0);
+    assert.match(missingSockRes.stderr, /CPAMP_BACKFILL_READER_SOCKET env differs/);
+  }
+
+  // 4. Full mode omits --history-mode/--hot-window and CPAMP_BACKFILL_READER_SOCKET, and target_identity forbids it.
+  {
+    const fx = fixture(t, { bind: true });
+    succeeded(fx.invoke(['--confirm', '--authorize-cpa-stop-import'], true));
+    const calls = fx.get().calls;
+    const preflightCall = calls.find(c => c[0] === 'run' && c.includes('preflight'));
+    assert.equal(preflightCall.includes('--history-mode'), false);
+    assert.equal(preflightCall.includes('--hot-window'), false);
+    assert.equal(fx.get().containers.target.env.CPAMP_BACKFILL_READER_SOCKET, undefined);
+    assert.equal(manifestMap(fx.stateDir).history_mode, 'full');
+
+    fx.change(s => { s.containers.target.env.CPAMP_BACKFILL_READER_SOCKET = '/run/cpamp-backfill/reader.sock'; });
+    const fullTamper = fx.invoke([]);
+    assert.notEqual(fullTamper.status, 0);
+    assert.match(fullTamper.stderr, /Full-mode target must not set CPAMP_BACKFILL_READER_SOCKET/);
+  }
+
+  // 5. Deferred mode without explicit --hot-window passes --history-mode deferred without --hot-window.
+  {
+    const fx = fixture(t, { bind: true });
+    succeeded(fx.invoke(['--history-mode', 'deferred', '--confirm', '--authorize-cpa-stop-import'], true));
+    const preflightCall = fx.get().calls.find(c => c[0] === 'run' && c.includes('preflight'));
+    assert.ok(preflightCall.includes('--history-mode') && preflightCall[preflightCall.indexOf('--history-mode') + 1] === 'deferred');
+    assert.equal(preflightCall.includes('--hot-window'), false);
+    assert.equal(manifestMap(fx.stateDir).hot_window, '');
+  }
+});
+
+test('Deferred A1 Compose handoff (bind & volume), all 4 validators, auto-detach, and --detach-backfill-source lifecycle', t => {
+  const whichRes = spawnSync('/bin/sh', ['-c', 'command -v docker'], { encoding: 'utf8' });
+  const maybeRealDocker = (whichRes.stdout || '').trim();
+  const hasRealCompose = Boolean(maybeRealDocker && spawnSync(maybeRealDocker, ['compose', 'version'], { stdio: 'ignore' }).status === 0);
+
+  // 1. Bind source with spaces, literal $value, and /host_mnt daemonBindPrefix while backfill is running, plus all 4 validator tamper checks and detach.
+  {
+    const fx = fixture(t, { bind: true, daemonBindPrefix: '/host_mnt' });
+    const targetDataDir = join(fx.root, 'deferred-bind-data');
+    mkdirSync(targetDataDir, { mode: 0o755 });
+    fx.change(s => {
+      s.allowSingleBindMode = true;
+      s.composeID = 'e'.repeat(64);
+      s.nextComposeID = '';
+      if (hasRealCompose) {
+        s.realDockerBin = maybeRealDocker;
+        s.realPath = process.env.PATH;
+      }
+    });
+
+    // Reject --detach-backfill-source before handed-off phase or combined with disallowed flags.
+    succeeded(fx.invoke(['--target-data-dir', targetDataDir, '--history-mode', 'deferred', '--hot-window', '7d', '--confirm', '--authorize-cpa-stop-import'], true));
+    for (const badDetach of [
+      ['--detach-backfill-source'],
+      ['--detach-backfill-source', '--rollback'],
+      ['--detach-backfill-source', '--handoff-compose'],
+      ['--detach-backfill-source', '--history-mode', 'deferred'],
+      ['--detach-backfill-source', '--image', 'synthetic/manager:v2.0.0-beta.1'],
+    ]) {
+      const res = fx.invoke(badDetach);
+      assert.notEqual(res.status, 0);
+    }
+
+    // Failed historicalBackfill fails closed on --handoff-compose before prompting HANDOFF.
+    fx.change(s => {
+      s.operationStage = 'complete';
+      s.committedControlPath = '/cpamp-ops';
+      s.historicalBackfill = {
+        status: 'failed',
+        canRemoveSourceMount: false,
+        lastError: '{"status":"completed","canRemoveSourceMount":true}',
+      };
+    });
+    const failedBfHandoff = fx.invoke(['--handoff-compose', '--confirm']);
+    assert.notEqual(failedBfHandoff.status, 0);
+    assert.match(failedBfHandoff.stderr, /failed state/);
+    assert.equal(manifestMap(fx.stateDir).phase, 'deployed');
+
+    // Running historicalBackfill passes real docker compose config + all 4 validators with A1 RO bind mount and CPAMP_BACKFILL_READER_SOCKET.
+    fx.change(s => {
+      s.historicalBackfill = { status: 'running', copiedEvents: 100, totalEvents: 500, canRemoveSourceMount: false };
+    });
+    const handoffOut = fx.invoke(['--handoff-compose', '--confirm']);
+    succeeded(handoffOut);
+    assert.match(handoffOut.stdout, /--detach-backfill-source/);
+    assert.equal(manifestMap(fx.stateDir).phase, 'handed-off');
+    assert.equal(manifestMap(fx.stateDir).handoff_backfill_active, '1');
+    assert.equal(manifestMap(fx.stateDir).handoff_container_id, 'e'.repeat(64));
+
+    const overrideText = readFileSync(join(fx.stateDir, 'compose.handoff.override.yml'), 'utf8');
+    assert.match(overrideText, /CPAMP_BACKFILL_READER_SOCKET: '\/run\/cpamp-backfill\/reader\.sock'/);
+    assert.match(overrideText, /target: \/upgrade\/source/);
+    assert.match(overrideText, /read_only: true/);
+    assert.match(overrideText, /create_host_path: false/);
+    assert.equal(overrideText.includes('\nvolumes:\n'), false);
+
+    const composeTarget = fx.get().containers.composeTarget;
+    assert.equal(composeTarget.env.CPAMP_BACKFILL_READER_SOCKET, '/run/cpamp-backfill/reader.sock');
+    const canonDataDir = manifestMap(fx.stateDir).target_data_dir;
+    assert.deepEqual(composeTarget.mounts, [
+      { type: 'bind', src: `/host_mnt${canonDataDir}`, dst: '/data', readonly: false },
+      { type: 'bind', src: `/host_mnt${fx.source}`, dst: '/upgrade/source', readonly: true },
+    ]);
+
+    // Idempotent re-run of --handoff-compose while still running keeps A1 mounted and prints detach command.
+    const repeatRunning = fx.invoke(['--handoff-compose']);
+    succeeded(repeatRunning);
+    assert.match(repeatRunning.stdout, /deferred historical backfill active/);
+    assert.match(repeatRunning.stdout, /--detach-backfill-source/);
+    assert.equal(manifestMap(fx.stateDir).handoff_backfill_active, '1');
+
+    // Explicit --detach-backfill-source while running (or completed without canRemoveSourceMount=true) fails closed.
+    const detachRunning = fx.invoke(['--detach-backfill-source']);
+    assert.notEqual(detachRunning.status, 0);
+    assert.match(detachRunning.stderr, /status is 'running'/);
+    fx.change(s => { s.historicalBackfill = { status: 'completed', canRemoveSourceMount: false }; });
+    const detachUnverified = fx.invoke(['--detach-backfill-source']);
+    assert.notEqual(detachUnverified.status, 0);
+    assert.match(detachUnverified.stderr, /canRemoveSourceMount=0/);
+
+    // Once completed + canRemoveSourceMount=true, simulate crash on stop once, then recover via --detach-backfill-source.
+    fx.change(s => {
+      s.historicalBackfill = { status: 'completed', canRemoveSourceMount: true };
+      s.failStopContainerOnce = 'e'.repeat(64);
+      s.nextComposeID = 'f'.repeat(64);
+    });
+    const detachInterrupted = fx.invoke(['--detach-backfill-source']);
+    assert.notEqual(detachInterrupted.status, 0);
+    assert.equal(manifestMap(fx.stateDir).phase, 'handoff-detaching');
+    assert.equal(manifestMap(fx.stateDir).handoff_backfill_active, '0');
+
+    // Resume after interruption completes detach cleanly into a fresh 1-mount container with zero backfill env/mount.
+    const detachDone = fx.invoke(['--detach-backfill-source']);
+    succeeded(detachDone);
+    assert.match(detachDone.stdout, /Detached completed historical backfill source mount/);
+    assert.equal(manifestMap(fx.stateDir).phase, 'handed-off');
+    assert.equal(manifestMap(fx.stateDir).handoff_backfill_active, '0');
+    assert.equal(manifestMap(fx.stateDir).handoff_container_id, 'f'.repeat(64));
+
+    const detachedOverride = readFileSync(join(fx.stateDir, 'compose.handoff.override.yml'), 'utf8');
+    assert.equal(detachedOverride.includes('CPAMP_BACKFILL_READER_SOCKET'), false);
+    assert.equal(detachedOverride.includes('/upgrade/source'), false);
+    const detachedContainer = fx.get().containers.composeTarget;
+    assert.equal(detachedContainer.env.CPAMP_BACKFILL_READER_SOCKET, undefined);
+    assert.deepEqual(detachedContainer.mounts, [
+      { type: 'bind', src: `/host_mnt${canonDataDir}`, dst: '/data', readonly: false },
+    ]);
+
+    // Re-running --detach-backfill-source is idempotent.
+    const idempotentDetach = fx.invoke(['--detach-backfill-source']);
+    succeeded(idempotentDetach);
+    assert.match(idempotentDetach.stdout, /already detached/);
+  }
+
+  // 2. Volume source (external top-level volume) with real docker compose config + idempotent --handoff-compose auto-detach + tamper rejections.
+  {
+    const fx = fixture(t, { bind: false });
+    const targetDataDir = join(fx.root, 'deferred-vol-data');
+    mkdirSync(targetDataDir, { mode: 0o755 });
+    fx.change(s => {
+      s.allowSingleBindMode = true;
+      s.composeID = '8'.repeat(64);
+      if (hasRealCompose) {
+        s.realDockerBin = maybeRealDocker;
+        s.realPath = process.env.PATH;
+      }
+    });
+    succeeded(fx.invoke(['--target-data-dir', targetDataDir, '--history-mode', 'deferred', '--confirm', '--authorize-cpa-stop-import'], true));
+    fx.change(s => {
+      s.operationStage = 'complete';
+      s.committedControlPath = '/cpamp-ops';
+      s.historicalBackfill = { status: 'paused', canRemoveSourceMount: false };
+    });
+    succeeded(fx.invoke(['--handoff-compose', '--confirm']));
+    assert.equal(manifestMap(fx.stateDir).phase, 'handed-off');
+    assert.equal(manifestMap(fx.stateDir).handoff_backfill_active, '1');
+
+    const overrideVol = readFileSync(join(fx.stateDir, 'compose.handoff.override.yml'), 'utf8');
+    assert.match(overrideVol, /type: volume/);
+    assert.match(overrideVol, /source: 'synthetic-manager-data'/);
+    assert.match(overrideVol, /\nvolumes:\n  'synthetic-manager-data':\n    external: true/);
+    const canonDataDir = manifestMap(fx.stateDir).target_data_dir;
+    assert.deepEqual(fx.get().containers.composeTarget.mounts, [
+      { type: 'bind', src: canonDataDir, dst: '/data', readonly: false },
+      {
+        type: 'volume',
+        name: 'synthetic-manager-data',
+        src: '/var/lib/docker/volumes/synthetic-manager-data/_data',
+        dst: '/upgrade/source',
+        readonly: true,
+      },
+    ]);
+
+    // Re-running --handoff-compose once backfill is completed auto-detaches cleanly (testing crash after container rm before write_state!).
+    fx.change(s => {
+      s.historicalBackfill = { status: 'completed', canRemoveSourceMount: true };
+      s.nextComposeID = '9'.repeat(64);
+      s.failAfterUnrecordedComposeCreate = true;
+    });
+    const crashMidAutoDetach = fx.invoke(['--handoff-compose']);
+    assert.notEqual(crashMidAutoDetach.status, 0);
+    assert.equal(manifestMap(fx.stateDir).phase, 'handoff-detaching');
+    assert.equal(manifestMap(fx.stateDir).handoff_container_id, '');
+    assert.equal(fx.get().containers.composeTarget.id, '9'.repeat(64));
+    const autoDetached = fx.invoke(['--handoff-compose']);
+    succeeded(autoDetached);
+    assert.match(autoDetached.stdout, /completed backfill source mount has been detached/);
+    assert.equal(manifestMap(fx.stateDir).phase, 'handed-off');
+    assert.equal(manifestMap(fx.stateDir).handoff_backfill_active, '0');
+    assert.equal(manifestMap(fx.stateDir).handoff_container_id, '9'.repeat(64));
+    assert.equal(readFileSync(join(fx.stateDir, 'compose.handoff.override.yml'), 'utf8').includes('synthetic-manager-data'), false);
+  }
+
+  // 3. Tamper rejections across Validators 2 & 4 (synthetic compose config and container verification) + completed-before-handoff clean 1-mount handoff.
+  {
+    const fx = fixture(t, { bind: false });
+    const targetDataDir = join(fx.root, 'deferred-tamper-data');
+    mkdirSync(targetDataDir, { mode: 0o755 });
+    fx.change(s => {
+      s.allowSingleBindMode = true;
+      s.composeID = '1'.repeat(64);
+    });
+    succeeded(fx.invoke(['--target-data-dir', targetDataDir, '--history-mode', 'deferred', '--confirm', '--authorize-cpa-stop-import'], true));
+    fx.change(s => {
+      s.operationStage = 'complete';
+      s.committedControlPath = '/cpamp-ops';
+      s.historicalBackfill = { status: 'verifying', canRemoveSourceMount: false };
+    });
+
+    // Validator 2 rejections before HANDOFF creates container:
+    for (const [label, tamperFn, errRe] of [
+      ['RW /upgrade/source', s => { s.tamperBackfillMounts = [{ type: 'volume', source: 'synthetic-manager-data', target: '/upgrade/source', read_only: false }]; }, /must be read-only/],
+      ['extra mount', s => {
+        s.tamperBackfillMounts = [
+          { type: 'volume', source: 'synthetic-manager-data', target: '/upgrade/source', read_only: true },
+          { type: 'volume', source: 'extra-vol', target: '/extra', read_only: true },
+        ];
+      }, /unexpected target \/extra/],
+      ['wrong socket path', s => { s.injectComposeEnvOverrides = { CPAMP_BACKFILL_READER_SOCKET: '/tmp/evil.sock' }; }, /CPAMP_BACKFILL_READER_SOCKET mismatch/],
+      ['extra top-level volume', s => {
+        s.tamperTopVolumes = [
+          { name: 'synthetic-manager-data', external: true },
+          { name: 'sneaky-vol', external: true },
+        ];
+      }, /only declare external volume/],
+      ['non-external top-level volume', s => { s.tamperTopVolumes = [{ name: 'synthetic-manager-data', external: false }]; }, /missing valid external top-level volume/],
+    ]) {
+      fx.change(tamperFn);
+      const bad = fx.invoke(['--handoff-compose', '--confirm']);
+      assert.notEqual(bad.status, 0, `${label} must fail Validator 2`);
+      assert.match(bad.stderr, errRe, `${label} stderr mismatch`);
+      assert.equal(manifestMap(fx.stateDir).phase, 'deployed');
+      fx.change(s => {
+        delete s.tamperBackfillMounts;
+        delete s.injectComposeEnvOverrides;
+        delete s.tamperTopVolumes;
+      });
+    }
+
+    // Validator 4 rejections on created Compose container:
+    succeeded(fx.invoke(['--handoff-compose', '--confirm']));
+    const canonDataDir = manifestMap(fx.stateDir).target_data_dir;
+    assert.equal(manifestMap(fx.stateDir).phase, 'handed-off');
+    // Remove /upgrade/source from composeTarget mounts -> verify_compose_container_identity rejects on idempotent check.
+    fx.change(s => {
+      s.containers.composeTarget.mounts = [{ type: 'bind', src: canonDataDir, dst: '/data', readonly: false }];
+    });
+    const missingSrcMount = fx.invoke(['--handoff-compose']);
+    assert.notEqual(missingSrcMount.status, 0);
+    assert.match(missingSrcMount.stderr, /must have exactly 2 mounts/);
+
+    // RW /upgrade/source on container -> Validator 4 rejects.
+    fx.change(s => {
+      s.containers.composeTarget.mounts = [
+        { type: 'bind', src: canonDataDir, dst: '/data', readonly: false },
+        { type: 'volume', name: 'synthetic-manager-data', src: '/var/lib/docker/volumes/synthetic-manager-data/_data', dst: '/upgrade/source', readonly: false },
+      ];
+    });
+    const rwSrcMount = fx.invoke(['--handoff-compose']);
+    assert.notEqual(rwSrcMount.status, 0);
+    assert.match(rwSrcMount.stderr, /not read-only/);
+
+    // Wrong socket on container -> Validator 4 rejects.
+    fx.change(s => {
+      s.containers.composeTarget.mounts[1].readonly = true;
+      s.containers.composeTarget.env.CPAMP_BACKFILL_READER_SOCKET = '/wrong/sock';
+    });
+    const badSock = fx.invoke(['--handoff-compose']);
+    assert.notEqual(badSock.status, 0);
+    assert.match(badSock.stderr, /CPAMP_BACKFILL_READER_SOCKET differs/);
+
+    // Explicit --rollback works cleanly from a deferred handed-off 2-mount Compose container and clears handoff_backfill_active=0.
+    fx.change(s => { s.containers.composeTarget.env.CPAMP_BACKFILL_READER_SOCKET = '/run/cpamp-backfill/reader.sock'; });
+    succeeded(fx.invoke(['--rollback', '--confirm']));
+    assert.equal(manifestMap(fx.stateDir).phase, 'rolled-back');
+    assert.equal(manifestMap(fx.stateDir).handoff_backfill_active, '0');
+    assert.equal(fx.get().containers.composeTarget.running, false);
+    assert.equal(fx.get().containers.manager.running, true);
+    assert.equal(fx.get().containers.cpa.running, true);
+    const postRollbackResume = fx.invoke([]);
+    assert.notEqual(postRollbackResume.status, 0);
+    assert.match(postRollbackResume.stderr, /Original service may have written after rollback/);
+    assert.equal(/Invalid recorded handoff_backfill_active/.test(postRollbackResume.stderr), false);
+  }
+
+  // 4. Deferred mode whose backfill ALREADY completed before initial --handoff-compose hands off cleanly with 1 mount and zero backfill socket.
+  {
+    const fx = fixture(t, { bind: true });
+    const targetDataDir = join(fx.root, 'deferred-precompleted-data');
+    mkdirSync(targetDataDir, { mode: 0o755 });
+    fx.change(s => {
+      s.allowSingleBindMode = true;
+      s.composeID = '2'.repeat(64);
+    });
+    succeeded(fx.invoke(['--target-data-dir', targetDataDir, '--history-mode', 'deferred', '--confirm', '--authorize-cpa-stop-import'], true));
+    fx.change(s => {
+      s.operationStage = 'complete';
+      s.committedControlPath = '/cpamp-ops';
+      s.historicalBackfill = { status: 'completed', canRemoveSourceMount: true };
+    });
+    const cleanHandoff = fx.invoke(['--handoff-compose', '--confirm']);
+    succeeded(cleanHandoff);
+    assert.equal(cleanHandoff.stdout.includes('--detach-backfill-source'), false);
+    assert.equal(manifestMap(fx.stateDir).phase, 'handed-off');
+    assert.equal(manifestMap(fx.stateDir).handoff_backfill_active, '0');
+    assert.equal(fx.get().containers.composeTarget.env.CPAMP_BACKFILL_READER_SOCKET, undefined);
+    assert.deepEqual(fx.get().containers.composeTarget.mounts, [
+      { type: 'bind', src: manifestMap(fx.stateDir).target_data_dir, dst: '/data', readonly: false },
+    ]);
+
+    // Detached / 1-mount handed-off container rejects unexpected CPAMP_BACKFILL_READER_SOCKET in Validator 4.
+    fx.change(s => { s.containers.composeTarget.env.CPAMP_BACKFILL_READER_SOCKET = '/run/cpamp-backfill/reader.sock'; });
+    const extraSockFail = fx.invoke(['--handoff-compose']);
+    assert.notEqual(extraSockFail.status, 0);
+    assert.match(extraSockFail.stderr, /unexpectedly defines CPAMP_BACKFILL_READER_SOCKET/);
+  }
+
+  // 5. Interrupted --rollback after phase=rolled-back is persisted (before restart policy restore/start) clears handoff_backfill_active=0 and replays cleanly.
+  {
+    const fx = fixture(t, { bind: true });
+    const targetDataDir = join(fx.root, 'deferred-rollback-replay-data');
+    mkdirSync(targetDataDir, { mode: 0o755 });
+    fx.change(s => {
+      s.allowSingleBindMode = true;
+      s.composeID = '4'.repeat(64);
+      s.containers.manager.restartPolicy = { name: 'always', maxRetryCount: 0 };
+      s.containers.cpa.restartPolicy = { name: 'always', maxRetryCount: 0 };
+    });
+    succeeded(fx.invoke(['--target-data-dir', targetDataDir, '--history-mode', 'deferred', '--confirm', '--authorize-cpa-stop-import'], true));
+    fx.change(s => {
+      s.operationStage = 'complete';
+      s.committedControlPath = '/cpamp-ops';
+      s.historicalBackfill = { status: 'running', canRemoveSourceMount: false };
+    });
+    succeeded(fx.invoke(['--handoff-compose', '--confirm']));
+    assert.equal(manifestMap(fx.stateDir).phase, 'handed-off');
+    assert.equal(manifestMap(fx.stateDir).handoff_backfill_active, '1');
+
+    fx.change(s => { s.failUpdateRestartOnce = fx.get().containers.cpa.id; });
+    const interruptedRollback = fx.invoke(['--rollback', '--confirm']);
+    assert.notEqual(interruptedRollback.status, 0);
+    assert.equal(manifestMap(fx.stateDir).phase, 'rolled-back');
+    assert.equal(manifestMap(fx.stateDir).handoff_backfill_active, '0');
+    assert.equal(fx.get().containers.composeTarget.running, false);
+    assert.equal(fx.get().containers.composeTarget.mounts.some(m => m.dst === '/upgrade/source'), true);
+    assert.equal(fx.get().containers.manager.running, false);
+    assert.equal(fx.get().containers.cpa.running, false);
+    assert.equal(fx.get().containers.manager.restartPolicy.name, 'no');
+    assert.equal(fx.get().containers.cpa.restartPolicy.name, 'no');
+
+    // Reloading state dir after rollback reads manifest cleanly without load_state handoff_backfill_active errors.
+    const postRollbackResume = fx.invoke([]);
+    assert.notEqual(postRollbackResume.status, 0);
+    assert.match(postRollbackResume.stderr, /Original service may have written after rollback/);
+    assert.equal(/Invalid recorded handoff_backfill_active/.test(postRollbackResume.stderr), false);
+
+    // Replaying --rollback accepts the stopped 2-mount Compose container and finishes restoring restart policies & starting originals.
+    succeeded(fx.invoke(['--rollback', '--confirm']));
+    assert.equal(manifestMap(fx.stateDir).phase, 'rolled-back');
+    assert.equal(manifestMap(fx.stateDir).handoff_backfill_active, '0');
+    assert.equal(fx.get().containers.composeTarget.running, false);
+    assert.equal(fx.get().containers.manager.running, true);
+    assert.equal(fx.get().containers.cpa.running, true);
+    assert.equal(fx.get().containers.manager.restartPolicy.name, 'always');
+    assert.equal(fx.get().containers.cpa.restartPolicy.name, 'always');
+  }
+});
+
+test('Deferred Round-1 validation: numeric volume key, staged detach safety, JSON escapes/duplicates, failed status, and bind create_host_path', t => {
+  const whichRes = spawnSync('/bin/sh', ['-c', 'command -v docker'], { encoding: 'utf8' });
+  const maybeRealDocker = (whichRes.stdout || '').trim();
+  const hasRealCompose = Boolean(maybeRealDocker && spawnSync(maybeRealDocker, ['compose', 'version'], { stdio: 'ignore' }).status === 0);
+
+  // 1. Numeric volume name (12345) passes real docker compose config and AWK unquote_yaml cleanly.
+  {
+    const fx = fixture(t, {
+      bind: false,
+      managerMounts: [{ type: 'volume', name: '12345', src: '/var/lib/docker/volumes/12345/_data', dst: '/data', readonly: false }],
+    });
+    const targetDataDir = join(fx.root, 'deferred-numeric-vol-data');
+    mkdirSync(targetDataDir, { mode: 0o755 });
+    fx.change(s => {
+      s.allowSingleBindMode = true;
+      s.composeID = '3'.repeat(64);
+      if (hasRealCompose) {
+        s.realDockerBin = maybeRealDocker;
+        s.realPath = process.env.PATH;
+      }
+    });
+    succeeded(fx.invoke(['--target-data-dir', targetDataDir, '--history-mode', 'deferred', '--confirm', '--authorize-cpa-stop-import'], true));
+    fx.change(s => {
+      s.operationStage = 'complete';
+      s.committedControlPath = '/cpamp-ops';
+      s.historicalBackfill = { status: 'running', canRemoveSourceMount: false };
+    });
+    succeeded(fx.invoke(['--handoff-compose', '--confirm']));
+    assert.equal(manifestMap(fx.stateDir).phase, 'handed-off');
+    assert.equal(manifestMap(fx.stateDir).handoff_backfill_active, '1');
+    const overrideNumVol = readFileSync(join(fx.stateDir, 'compose.handoff.override.yml'), 'utf8');
+    assert.match(overrideNumVol, /source: '12345'/);
+    assert.match(overrideNumVol, /\nvolumes:\n  '12345':\n    external: true/);
+    const canonDataDir = manifestMap(fx.stateDir).target_data_dir;
+    assert.deepEqual(fx.get().containers.composeTarget.mounts, [
+      { type: 'bind', src: canonDataDir, dst: '/data', readonly: false },
+      {
+        type: 'volume',
+        name: '12345',
+        src: '/var/lib/docker/volumes/12345/_data',
+        dst: '/upgrade/source',
+        readonly: true,
+      },
+    ]);
+  }
+
+  // 2. Staged detach validation failure leaves live override & manifest untouched; repeat --handoff-compose on failed backfill fails closed; crash-resume in handoff-detaching updates stale override.
+  {
+    const fx = fixture(t, { bind: true });
+    const targetDataDir = join(fx.root, 'deferred-staged-detach-data');
+    mkdirSync(targetDataDir, { mode: 0o755 });
+    fx.change(s => {
+      s.allowSingleBindMode = true;
+      s.composeID = '4'.repeat(64);
+      s.nextComposeID = '5'.repeat(64);
+      if (hasRealCompose) {
+        s.realDockerBin = maybeRealDocker;
+        s.realPath = process.env.PATH;
+      }
+    });
+    succeeded(fx.invoke(['--target-data-dir', targetDataDir, '--history-mode', 'deferred', '--confirm', '--authorize-cpa-stop-import'], true));
+    fx.change(s => {
+      s.operationStage = 'complete';
+      s.committedControlPath = '/cpamp-ops';
+      s.historicalBackfill = { status: 'running', canRemoveSourceMount: false };
+    });
+    succeeded(fx.invoke(['--handoff-compose', '--confirm']));
+    const overridePath = join(fx.stateDir, 'compose.handoff.override.yml');
+    const liveOverrideBefore = readFileSync(overridePath, 'utf8');
+    assert.match(liveOverrideBefore, /\/upgrade\/source/);
+    assert.match(liveOverrideBefore, /CPAMP_BACKFILL_READER_SOCKET/);
+
+    // Terminal failed backfill on repeat --handoff-compose fails closed with clear message instead of reporting active.
+    fx.change(s => {
+      s.historicalBackfill = { status: 'failed', canRemoveSourceMount: false, lastError: 'synthetic fatal backfill error' };
+    });
+    const repeatFailed = fx.invoke(['--handoff-compose']);
+    assert.notEqual(repeatFailed.status, 0);
+    assert.match(repeatFailed.stderr, /terminal failed state/);
+    assert.match(repeatFailed.stderr, /cpamp upgrade status/);
+    assert.match(repeatFailed.stderr, /logs/);
+    assert.equal(repeatFailed.stdout.includes('deferred historical backfill active'), false);
+    assert.equal(repeatFailed.stdout.includes('--detach-backfill-source'), false);
+    assert.equal(manifestMap(fx.stateDir).phase, 'handed-off');
+    assert.equal(manifestMap(fx.stateDir).handoff_backfill_active, '1');
+
+    // Staged detach validation failure leaves live override and manifest untouched, with zero leftover *.detach-stage files.
+    fx.change(s => {
+      s.historicalBackfill = { status: 'completed', canRemoveSourceMount: true };
+      s.failComposeConfig = true;
+      s.composeCalls = [];
+    });
+    const stagedFail = fx.invoke(['--detach-backfill-source']);
+    assert.notEqual(stagedFail.status, 0);
+    assert.match(stagedFail.stderr, /Docker Compose configuration check failed/);
+    assert.equal(readFileSync(overridePath, 'utf8'), liveOverrideBefore);
+    assert.equal(manifestMap(fx.stateDir).phase, 'handed-off');
+    assert.equal(manifestMap(fx.stateDir).handoff_backfill_active, '1');
+    assert.equal(readdirSync(fx.stateDir).some(name => name.includes('.detach-stage')), false);
+    const stagedConfigCall = fx.get().composeCalls.find(c => c.sub[0] === 'config');
+    assert.ok(stagedConfigCall && stagedConfigCall.composeFiles.some(f => f.includes('.detach-stage')));
+
+    // Also test crash between checkpointing handoff-detaching and moving staged override (manifest=handoff-detaching while live override still has 2 mounts).
+    fx.change(s => { s.failComposeConfig = false; });
+    const manifestPath = join(fx.stateDir, 'manifest');
+    const simulatedDetachingManifest = readFileSync(manifestPath, 'utf8')
+      .replace(/^phase\thanded-off$/m, 'phase\thandoff-detaching')
+      .replace(/^handoff_backfill_active\t1$/m, 'handoff_backfill_active\t0');
+    writeFileSync(manifestPath, simulatedDetachingManifest, { mode: 0o600 });
+    assert.equal(manifestMap(fx.stateDir).phase, 'handoff-detaching');
+    assert.match(readFileSync(overridePath, 'utf8'), /\/upgrade\/source/);
+
+    const resumedDetach = fx.invoke(['--detach-backfill-source']);
+    succeeded(resumedDetach);
+    assert.equal(manifestMap(fx.stateDir).phase, 'handed-off');
+    assert.equal(manifestMap(fx.stateDir).handoff_backfill_active, '0');
+    assert.equal(manifestMap(fx.stateDir).handoff_container_id, '5'.repeat(64));
+    const detachedOverride = readFileSync(overridePath, 'utf8');
+    assert.equal(detachedOverride.includes('/upgrade/source'), false);
+    assert.equal(detachedOverride.includes('CPAMP_BACKFILL_READER_SOCKET'), false);
+    assert.equal(readdirSync(fx.stateDir).some(name => name.includes('.detach-stage')), false);
+  }
+
+  // 3. Duplicate JSON keys & invalid escapes rejected by parse_upgrade_status_backfill, plus non-boolean create_host_path rejection on /upgrade/source bind.
+  {
+    const fx = fixture(t, { bind: true });
+    const targetDataDir = join(fx.root, 'deferred-json-chp-data');
+    mkdirSync(targetDataDir, { mode: 0o755 });
+    fx.change(s => {
+      s.allowSingleBindMode = true;
+      s.composeID = '6'.repeat(64);
+    });
+    succeeded(fx.invoke(['--target-data-dir', targetDataDir, '--history-mode', 'deferred', '--confirm', '--authorize-cpa-stop-import'], true));
+    fx.change(s => {
+      s.operationStage = 'complete';
+      s.committedControlPath = '/cpamp-ops';
+      s.historicalBackfill = { status: 'running', canRemoveSourceMount: false };
+    });
+
+    for (const [label, chpValue] of [
+      ['create_host_path true', true],
+      ['create_host_path yes', 'yes'],
+      ['create_host_path 1', '1'],
+    ]) {
+      fx.change(s => {
+        s.tamperBackfillMounts = [{
+          type: 'bind',
+          source: fx.source,
+          target: '/upgrade/source',
+          read_only: true,
+          create_host_path: chpValue,
+        }];
+      });
+      const badChp = fx.invoke(['--handoff-compose', '--confirm']);
+      assert.notEqual(badChp.status, 0, `${label} must fail Validator 2`);
+      assert.match(badChp.stderr, /create_host_path: false/);
+      assert.equal(manifestMap(fx.stateDir).phase, 'deployed');
+      fx.change(s => { delete s.tamperBackfillMounts; });
+    }
+
+    for (const [label, rawJson] of [
+      ['duplicate historicalBackfill', '{"recorded":true,"operation":{"stage":"complete","routingCommitted":true,"controlBasePath":"/cpamp-ops"},"historicalBackfill":{"status":"running"},"historicalBackfill":{"status":"completed","canRemoveSourceMount":true}}'],
+      ['duplicate status', '{"recorded":true,"operation":{"stage":"complete","routingCommitted":true,"controlBasePath":"/cpamp-ops"},"historicalBackfill":{"status":"running","status":"completed","canRemoveSourceMount":true}}'],
+      ['duplicate canRemoveSourceMount', '{"recorded":true,"operation":{"stage":"complete","routingCommitted":true,"controlBasePath":"/cpamp-ops"},"historicalBackfill":{"status":"completed","canRemoveSourceMount":false,"canRemoveSourceMount":true}}'],
+      ['unicode-escaped duplicate status', '{"recorded":true,"operation":{"stage":"complete","routingCommitted":true,"controlBasePath":"/cpamp-ops"},"historicalBackfill":{"status":"completed","\\u0073tatus":"running","canRemoveSourceMount":true}}'],
+      ['invalid \\x escape', '{"recorded":true,"operation":{"stage":"complete","routingCommitted":true,"controlBasePath":"/cpamp-ops"},"historicalBackfill":{"status":"running","canRemoveSourceMount":false,"lastError":"bad\\x41"}}'],
+      ['invalid \\a escape', '{"recorded":true,"operation":{"stage":"complete","routingCommitted":true,"controlBasePath":"/cpamp-ops"},"historicalBackfill":{"status":"running","canRemoveSourceMount":false,"lastError":"bad\\a"}}'],
+      ['invalid \\\' escape', '{"recorded":true,"operation":{"stage":"complete","routingCommitted":true,"controlBasePath":"/cpamp-ops"},"historicalBackfill":{"status":"running","canRemoveSourceMount":false,"lastError":"bad\\\'quote"}}'],
+      ['invalid \\u hex escape', '{"recorded":true,"operation":{"stage":"complete","routingCommitted":true,"controlBasePath":"/cpamp-ops"},"historicalBackfill":{"status":"running","canRemoveSourceMount":false,"lastError":"bad\\u12G4"}}'],
+      ['invalid escape in nested skipped object', '{"recorded":true,"operation":{"stage":"complete","routingCommitted":true,"controlBasePath":"/cpamp-ops","note":"bad\\x41"},"historicalBackfill":{"status":"running","canRemoveSourceMount":false}}'],
+      ['invalid ignored primitive', '{"recorded":true,"operation":{"stage":"complete","routingCommitted":true,"controlBasePath":"/cpamp-ops"},"extra":bogus,"historicalBackfill":{"status":"completed","canRemoveSourceMount":true}}'],
+      ['mismatched delimiters', '{"recorded":true,"operation":{"stage":"complete","routingCommitted":true},"extra":[}}'],
+      ['trailing comma', '{"recorded":true,"operation":{"stage":"complete","routingCommitted":true},}'],
+      ['unescaped control char', '{"recorded":true,"operation":{"stage":"complete","routingCommitted":true},"note":"bad\nnewline","historicalBackfill":{"status":"completed","canRemoveSourceMount":true}}'],
+      ['duplicate recorded', '{"recorded":true,"recorded":false,"operation":{"stage":"complete","routingCommitted":true},"historicalBackfill":{"status":"completed","canRemoveSourceMount":true}}'],
+      ['duplicate operation.stage', '{"recorded":true,"operation":{"stage":"complete","stage":"reconcile","routingCommitted":true},"historicalBackfill":{"status":"completed","canRemoveSourceMount":true}}'],
+      ['duplicate operation.routingCommitted', '{"recorded":true,"operation":{"stage":"complete","routingCommitted":true,"routingCommitted":false},"historicalBackfill":{"status":"completed","canRemoveSourceMount":true}}'],
+    ]) {
+      fx.change(s => { s.rawUpgradeStatusJson = rawJson; });
+      const badJson = fx.invoke(['--handoff-compose', '--confirm']);
+      assert.notEqual(badJson.status, 0, `${label} must fail closed`);
+      assert.match(badJson.stderr, /Failed to parse upgrade status JSON/);
+      assert.equal(manifestMap(fx.stateDir).phase, 'deployed');
+    }
+
+    fx.change(s => {
+      s.rawUpgradeStatusJson = '{"recorded":true,"operation":{"stage":"complete","routingCommitted":true,"controlBasePath":"/cpamp-ops","note":"\\"\\\\\\/\\b\\f\\n\\r\\t\\u0026"},"historicalBackfill":{"status":"completed","canRemoveSourceMount":true,"lastError":"ok\\u0026done"}}';
+    });
+    const validEscapes = fx.invoke(['--handoff-compose', '--confirm']);
+    succeeded(validEscapes);
+    assert.equal(manifestMap(fx.stateDir).phase, 'handed-off');
+    assert.equal(manifestMap(fx.stateDir).handoff_backfill_active, '0');
+  }
+  // Deferred initial handoff fails closed on missing/null historicalBackfill and spoofed nested stage/recorded outside operation.
+  {
+    const fx = fixture(t, { bind: true });
+    const targetDataDir = join(fx.root, 'deferred-strict-json-data');
+    mkdirSync(targetDataDir, { mode: 0o755 });
+    fx.change(s => {
+      s.allowSingleBindMode = true;
+      s.composeID = '3'.repeat(64);
+    });
+    succeeded(fx.invoke(['--target-data-dir', targetDataDir, '--history-mode', 'deferred', '--confirm', '--authorize-cpa-stop-import'], true));
+    fx.change(s => {
+      s.operationStage = 'complete';
+      s.committedControlPath = '/cpamp-ops';
+    });
+    for (const [label, rawJson] of [
+      ['absent historicalBackfill', '{"recorded":true,"operation":{"stage":"complete","routingCommitted":true,"controlBasePath":"/cpamp-ops"}}'],
+      ['null historicalBackfill', '{"recorded":true,"operation":{"stage":"complete","routingCommitted":true,"controlBasePath":"/cpamp-ops"},"historicalBackfill":null}'],
+    ]) {
+      fx.change(s => { s.rawUpgradeStatusJson = rawJson; });
+      const res = fx.invoke(['--handoff-compose', '--confirm']);
+      assert.notEqual(res.status, 0, `${label} must fail closed`);
+      assert.match(res.stderr, /missing historicalBackfill metadata/);
+      assert.equal(manifestMap(fx.stateDir).phase, 'deployed');
+    }
+
+    for (const [label, rawJson] of [
+      ['spoofed nested stage outside operation', '{"recorded":true,"note":{"stage":"complete","routingCommitted":true},"operation":{"stage":"reconcile","routingCommitted":false,"controlBasePath":"/cpamp-ops"},"historicalBackfill":{"status":"completed","canRemoveSourceMount":true}}'],
+      ['spoofed nested recorded outside top-level', '{"recorded":false,"note":{"recorded":true},"operation":{"stage":"complete","routingCommitted":true,"controlBasePath":"/cpamp-ops"},"historicalBackfill":{"status":"completed","canRemoveSourceMount":true}}'],
+    ]) {
+      fx.change(s => { s.rawUpgradeStatusJson = rawJson; });
+      const res = fx.invoke(['--handoff-compose', '--confirm']);
+      assert.notEqual(res.status, 0, `${label} must fail closed`);
+      assert.match(res.stderr, /not completed reconciliation and activation/);
+      assert.equal(manifestMap(fx.stateDir).phase, 'deployed');
+    }
+  }
+
+  // Live external CPA pre-probe fails BEFORE replacing 2-mount container, and post-probe failure in handoff-detaching reuses clean replacement container.
+  {
+    const fx = fixture(t, { bind: true });
+    const targetDataDir = join(fx.root, 'deferred-cpa-probe-detach-data');
+    mkdirSync(targetDataDir, { mode: 0o755 });
+    fx.change(s => {
+      s.allowSingleBindMode = true;
+      s.composeID = '5'.repeat(64);
+      s.committedExternalCpaUrl = 'http://host.docker.internal:8317';
+    });
+    succeeded(fx.invoke(['--target-data-dir', targetDataDir, '--history-mode', 'deferred', '--confirm', '--authorize-cpa-stop-import'], true));
+    fx.change(s => {
+      s.operationStage = 'complete';
+      s.committedControlPath = '/cpamp-ops';
+      s.historicalBackfill = { status: 'running', canRemoveSourceMount: false };
+    });
+    succeeded(fx.invoke(['--handoff-compose', '--confirm']));
+    assert.equal(manifestMap(fx.stateDir).phase, 'handed-off');
+    assert.equal(manifestMap(fx.stateDir).handoff_backfill_active, '1');
+
+    // Backfill finishes, but external CPA route is broken: pre-probe must fail BEFORE stopping/removing '5'*64.
+    fx.change(s => {
+      s.historicalBackfill = { status: 'completed', canRemoveSourceMount: true };
+      s.failExternalCpaFromCompose = true;
+    });
+    for (const cmdArgs of [['--detach-backfill-source'], ['--handoff-compose']]) {
+      const callsBefore = fx.get().calls.length;
+      const preFail = fx.invoke(cmdArgs);
+      assert.notEqual(preFail.status, 0);
+      assert.match(preFail.stderr, /Cannot verify CPA routing and reachability before detaching backfill source mount/);
+      const callsAfter = fx.get().calls.slice(callsBefore);
+      assert.equal(callsAfter.some(c => c[0] === 'stop' || (c[0] === 'container' && c[1] === 'rm') || (c[0] === 'compose' && c.includes('up'))), false);
+      assert.equal(manifestMap(fx.stateDir).phase, 'handed-off');
+      assert.equal(manifestMap(fx.stateDir).handoff_backfill_active, '1');
+      assert.equal(manifestMap(fx.stateDir).handoff_container_id, '5'.repeat(64));
+      assert.equal(fx.get().containers.composeTarget.id, '5'.repeat(64));
+      assert.equal(fx.get().containers.composeTarget.running, true);
+      assert.equal(fx.get().containers.composeTarget.mounts.length, 2);
+      const ovText = readFileSync(join(fx.stateDir, 'compose.handoff.override.yml'), 'utf8');
+      assert.match(ovText, /\/upgrade\/source/);
+      assert.match(ovText, /CPAMP_BACKFILL_READER_SOCKET/);
+    }
+
+    // Pre-probe passes; clean replacement container '6'*64 is created and checkpointed in handoff-detaching, then post-replace CPA probe fails.
+    fx.change(s => {
+      s.failExternalCpaFromCompose = false;
+      s.nextComposeID = '6'.repeat(64);
+      s.failExternalCpaForId = '6'.repeat(64);
+    });
+    const postFail = fx.invoke(['--detach-backfill-source']);
+    assert.notEqual(postFail.status, 0);
+    assert.match(postFail.stderr, /not reachable from external CPA/);
+    assert.equal(manifestMap(fx.stateDir).phase, 'handoff-detaching');
+    assert.equal(manifestMap(fx.stateDir).handoff_backfill_active, '0');
+    assert.equal(manifestMap(fx.stateDir).handoff_container_id, '6'.repeat(64));
+    assert.equal(fx.get().containers.composeTarget.id, '6'.repeat(64));
+    assert.equal(fx.get().containers.composeTarget.mounts.length, 1);
+
+    fx.change(s => { s.failExternalCpaForId = ''; });
+    // Retrying --detach-backfill-source must REUSE '6'*64 without stopping, removing, or recreating it!
+    const callsBeforeRetry = fx.get().calls.length;
+    const retryOk = fx.invoke(['--detach-backfill-source']);
+    succeeded(retryOk);
+    const retryCalls = fx.get().calls.slice(callsBeforeRetry);
+    assert.equal(retryCalls.some(c => c[0] === 'stop' || (c[0] === 'container' && c[1] === 'rm') || (c[0] === 'compose' && c.includes('up'))), false);
+    assert.equal(manifestMap(fx.stateDir).phase, 'handed-off');
+    assert.equal(manifestMap(fx.stateDir).handoff_backfill_active, '0');
+    assert.equal(manifestMap(fx.stateDir).handoff_container_id, '6'.repeat(64));
+    assert.equal(fx.get().containers.composeTarget.id, '6'.repeat(64));
+    assert.equal(fx.get().containers.composeTarget.mounts.length, 1);
+    assert.equal(fx.get().containers.composeTarget.env.CPAMP_BACKFILL_READER_SOCKET, undefined);
+  }
+});
+
+test('pre-stop source size guidance, managed slim-image check, and Docker stage banners', t => {
+  // 1. Bind mount >= 512 MiB with active WAL shows Deferred tip in --plan-only without blocking or calling docker run.
+  {
+    const fx = fixture(t, { bind: true });
+    const dbPath = join(fx.source, 'usage.sqlite');
+    const walPath = join(fx.source, 'usage.sqlite-wal');
+    writeFileSync(dbPath, '');
+    truncateSync(dbPath, 600 * 1024 * 1024);
+    writeFileSync(walPath, '');
+    truncateSync(walPath, 8 * 1024 * 1024);
+
+    const planFull = fx.invoke(['--mode', 'external', '--plan-only'], true);
+    succeeded(planFull);
+    assert.match(planFull.stdout, /Source database size \(estimated before stop\): 608\.0 MiB/);
+    assert.match(planFull.stdout, /includes WAL 8\.0 MiB; a running Manager typically checkpoints WAL on stop/);
+    assert.match(planFull.stdout, /Large database notice \(608\.0 MiB >= 512 MiB\)/);
+    assert.match(planFull.stdout, /consider --history-mode deferred/);
+    assert.equal(fx.get().calls.some(c => c[0] === 'run'), false);
+
+    // Explicit --history-mode deferred preserves user selection and acknowledges large DB without suggesting switching again.
+    const planDef = fx.invoke(['--mode', 'external', '--history-mode', 'deferred', '--plan-only'], true);
+    succeeded(planDef);
+    assert.match(planDef.stdout, /Deferred history mode selected for large database \(608\.0 MiB\)/);
+    assert.doesNotMatch(planDef.stdout, /consider --history-mode deferred/);
+  }
+
+  // 2. Bind mount < 512 MiB prints estimated size without large-DB Deferred notice.
+  {
+    const fx = fixture(t, { bind: true });
+    const dbPath = join(fx.source, 'usage.sqlite');
+    writeFileSync(dbPath, '');
+    truncateSync(dbPath, 64 * 1024 * 1024);
+
+    const planSmall = fx.invoke(['--mode', 'external', '--plan-only'], true);
+    succeeded(planSmall);
+    assert.match(planSmall.stdout, /Source database size \(estimated before stop\): 64\.0 MiB/);
+    assert.doesNotMatch(planSmall.stdout, /Large database notice/);
+  }
+
+  // 3. --mode managed refuses slim image missing /usr/local/bin/cli-proxy-api BEFORE creating state_dir or stopping Manager/CPA,
+  //    so retrying with --mode external (or a full image) in the SAME --state-dir succeeds cleanly.
+  {
+    const fx = fixture(t);
+    fx.change(s => { s.slimImage = true; });
+    const res = fx.invoke(['--mode', 'managed', '--confirm', '--authorize-cpa-stop-import'], true);
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /Target image does not include bundled \/usr\/local\/bin\/cli-proxy-api required for --mode managed/);
+    assert.equal(fx.get().calls.some(c => c[0] === 'stop'), false, 'must not stop Manager or CPA when slim image lacks cli-proxy-api');
+    assert.equal(existsSync(fx.stateDir), false, 'must not persist state_dir when managed slim-image check rejects before preparation');
+    assert.equal(fx.get().containers.manager.running, true);
+    assert.equal(fx.get().containers.cpa.running, true);
+
+    // Probe execution failure is distinguished from missing binary and also leaves state_dir & services untouched.
+    fx.change(s => { s.failManagedProbe = true; });
+    const probeErr = fx.invoke(['--mode', 'managed', '--confirm', '--authorize-cpa-stop-import'], true);
+    assert.notEqual(probeErr.status, 0);
+    assert.match(probeErr.stderr, /Unable to verify bundled \/usr\/local\/bin\/cli-proxy-api in target image/);
+    assert.equal(existsSync(fx.stateDir), false);
+
+    // Retrying with --mode external in the exact same --state-dir succeeds.
+    fx.change(s => { s.failManagedProbe = false; });
+    const retryExt = fx.invoke(['--mode', 'external', '--confirm'], true);
+    succeeded(retryExt);
+  }
+
+  // 3b. Remote Docker endpoint does not falsely stat local paths for bind mounts.
+  {
+    const fx = fixture(t, { bind: true, contextHost: 'ssh://remote-docker' });
+    const dbPath = join(fx.source, 'usage.sqlite');
+    writeFileSync(dbPath, '');
+    truncateSync(dbPath, 600 * 1024 * 1024);
+    const planRemote = fx.invoke(['--mode', 'external', '--public-host', 'remote.example', '--plan-only'], true);
+    succeeded(planRemote);
+    assert.match(planRemote.stdout, /unavailable for remote Docker host/);
+    assert.doesNotMatch(planRemote.stdout, /600\.0 MiB/);
+  }
+
+  // 4. Named volume >= 512 MiB prints pre-stop Deferred guidance before stopping Manager, and full run prints [Upgrade] stage banners.
+  {
+    const fx = fixture(t);
+    fx.change(s => {
+      s.volumeSourceDBBytes = 700 * 1024 * 1024;
+      s.volumeSourceWALBytes = 0;
+    });
+    const res = fx.invoke(['--mode', 'external', '--confirm'], true);
+    succeeded(res);
+    assert.match(res.stdout, /Source database size \(estimated before stop\): 700\.0 MiB/);
+    assert.match(res.stdout, /Large database notice \(700\.0 MiB >= 512 MiB\)/);
+    assert.match(res.stdout, /\[Upgrade\] Original Manager stopped\. Running offline preflight\.\.\./);
+    assert.match(res.stdout, /\[Upgrade\] Preflight ready\. Running offline copy-in and backup verification/);
+    assert.match(res.stdout, /\[Upgrade\] Copy-in finished\. Running offline reconciliation\.\.\./);
+    const runIdx = fx.get().calls.findIndex(c => c[0] === 'run' && c.includes('/bin/sh'));
+    const stopIdx = fx.get().calls.findIndex(c => c[0] === 'stop');
+    assert.ok(runIdx >= 0 && stopIdx >= 0 && runIdx < stopIdx, 'volume size probe must run before stopping original Manager');
   }
 });

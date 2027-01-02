@@ -13,11 +13,13 @@ export function FreshExternalBlocker({
   onRebind,
   onReload,
   onDismiss,
+  floating = false,
 }: {
   state: ExternalBlocker;
   onRebind?: () => void;
   onReload?: () => void;
   onDismiss?: () => void;
+  floating?: boolean;
 }) {
   const title =
     state.kind === 'key_rejected'
@@ -45,7 +47,11 @@ export function FreshExternalBlocker({
   const detail = state.kind === 'key_rejected' ? state.detail : undefined;
   return (
     <section
-      className="key-notice key-notice-warning fresh-external-blocker"
+      className={
+        floating
+          ? 'key-notice key-notice-warning key-notice-floating fresh-external-blocker'
+          : 'key-notice key-notice-warning fresh-external-blocker'
+      }
       data-testid={`external-blocker-${state.kind}`}
       data-blocker={state.kind}
       role="alert"

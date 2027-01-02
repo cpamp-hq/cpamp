@@ -533,4 +533,76 @@ describe('AccountQuotaTab initial state', () => {
     ).toHaveLength(0);
     act(() => renderer.unmount());
   });
+
+  it('renders a danger notice with a clickable verification link when quota has a validation error', () => {
+    const verifyUrl = 'https://accounts.google.com/signin/continue?sarp=1&scc=1&plt=abc123';
+    const detailView = makeDetailView(0);
+    detailView.quota.error = 'Verify your account to continue.';
+    detailView.quota.errorStatus = 403;
+    detailView.quota.validation = { url: verifyUrl, kind: 'validation' };
+    detailView.quota.actionLink = { url: verifyUrl, kind: 'validation' };
+
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(
+        <AccountQuotaTab
+          detailView={detailView}
+          windowUsageError=""
+          historyAvailable={false}
+          historyRefreshing={false}
+          onRefreshHistory={vi.fn()}
+          onResetQuota={vi.fn()}
+          resetQuotaDisabled
+        />
+      );
+    });
+
+    expect(renderer.root.findAllByProps({ 'data-testid': 'account-quota-error-notice' })).toHaveLength(1);
+    expect(JSON.stringify(renderer.toJSON())).toContain('Verify your account to continue.');
+    const link = renderer.root.findByProps({ 'data-error-action-link': 'validation' });
+    expect(link.props.href).toBe(verifyUrl);
+    expect(link.props.target).toBe('_blank');
+    act(() => renderer.unmount());
+  });
+
+  it('renders Claude cooldown copy and reason for cpamp_claude_quota_429 manager cooldowns', () => {
+    const detailView = makeDetailView(0);
+    detailView.identity.provider = 'claude';
+    detailView.quota.cooldown = {
+      authFileName: 'claude-a.json',
+      provider: 'claude',
+      owner: 'cpamp_claude_quota_429',
+      reasonCode: 'claude_shared_quota_exhausted',
+      windowKind: 'five_hour',
+      recoverAtMs: 1_794_542_430_000,
+    };
+
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(
+        <AccountQuotaTab
+          detailView={detailView}
+          windowUsageError=""
+          historyAvailable={false}
+          historyRefreshing={false}
+          onRefreshHistory={vi.fn()}
+          onResetQuota={vi.fn()}
+          resetQuotaDisabled
+          clearCooldown={{
+            onClick: vi.fn(),
+            loading: false,
+            disabled: false,
+          }}
+        />
+      );
+    });
+
+    const serialized = JSON.stringify(renderer.toJSON());
+    expect(serialized).toContain('claude_quota.cooldown_title');
+    expect(serialized).toContain('claude_quota.cooldown_description');
+    expect(serialized).toContain('claude_quota.cooldown_reason_usage_429');
+    expect(serialized).toContain('claude_quota.cooldown_clear_button');
+    expect(serialized).not.toContain('codex_quota.cooldown_description');
+    act(() => renderer.unmount());
+  });
 });

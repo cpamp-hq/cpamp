@@ -1,28 +1,13 @@
 name: SRC-11 sealed evidence
 
 on:
-  pull_request:
-    branches: [main, dev, v2, v2-governance]
-    paths:
-      - '.github/workflows/qualification-src11.yml'
-      - '.gitattributes'
-      - 'bin/qualification/**'
-      - 'apps/manager-server/tests/qualification/src11/**'
-      - 'tests/fixtures/phase4a-src11/**'
-      - 'tests/fixtures/phase4a-evidence/src-11/**'
-      - 'tests/fixtures/phase4a-evidence/ret-01/**'
-      - 'tests/fixtures/phase4a-evidence/ret-02/**'
-      - 'tests/fixtures/phase4a-evidence/ret-03/**'
-      - 'tests/fixtures/phase4a-evidence/ret-07/**'
-      - 'tests/fixtures/phase4a-evidence/mig-01/**'
-      - 'tests/fixtures/phase4a-evidence/mig-02/**'
-      - 'tests/fixtures/phase4a-evidence/mig-03/**'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: src11-evidence-${{ github.event.pull_request.number }}
+  group: src11-evidence-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

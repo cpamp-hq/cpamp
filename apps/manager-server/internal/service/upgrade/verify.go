@@ -75,6 +75,7 @@ import (
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/processlock"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/coverageincomplete"
 	managersqlite "github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/sqlite"
+	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/upgradebackfill"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/repository/upgradeoperation"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/security"
 	"github.com/seakee/cpa-manager-plus/apps/manager-server/internal/service/cpa"
@@ -157,14 +158,16 @@ type VerifyResult struct {
 	ManualItems []string `json:"manualItems"`
 	// AlreadyVerified reports that the row already held this exact verdict and
 	// nothing was written.
-	AlreadyVerified    bool   `json:"alreadyVerified"`
-	UpdatedAtMS        int64  `json:"updatedAtMs"`
-	ControlBasePath    string `json:"controlBasePath,omitempty"`
-	InferenceBasePath  string `json:"inferenceBasePath,omitempty"`
-	SharedEntry        bool   `json:"sharedEntry,omitempty"`
-	RoutingCommitted   bool   `json:"routingCommitted,omitempty"`
-	InferenceCommitted bool   `json:"inferenceCommitted,omitempty"`
-	ExternalBaseURL    string `json:"externalBaseUrl,omitempty"`
+	AlreadyVerified         bool   `json:"alreadyVerified"`
+	UpdatedAtMS             int64  `json:"updatedAtMs"`
+	ControlBasePath         string `json:"controlBasePath,omitempty"`
+	InferenceBasePath       string `json:"inferenceBasePath,omitempty"`
+	SharedEntry             bool   `json:"sharedEntry,omitempty"`
+	RoutingCommitted        bool   `json:"routingCommitted,omitempty"`
+	InferenceCommitted      bool   `json:"inferenceCommitted,omitempty"`
+	ExternalBaseURL         string `json:"externalBaseUrl,omitempty"`
+	DeferredBackfillPending bool   `json:"deferredBackfillPending,omitempty"`
+	DeferredBackfillTotal   int64  `json:"deferredBackfillTotal,omitempty"`
 }
 
 // Verify proves the recorded operation and records the one verdict it may reach.
@@ -493,10 +496,16 @@ func Verify(ctx context.Context, options VerifyOptions) (VerifyResult, error) {
 		return VerifyResult{}, newUpgradeError(UpgradeErrorVerifySourceMismatch,
 			"the 1.x source changed while the operation was being verified, so the observation no longer describes the volume the copy-in made; nothing was recorded", nil)
 	}
+	backfillRecord, hasBackfill, bfErr := readBackfillFromQueryer(ctx, tx)
+	if bfErr != nil {
+		return VerifyResult{}, fmt.Errorf("read deferred historical backfill state: %w", bfErr)
+	}
 	if err := tx.Commit(); err != nil {
 		return VerifyResult{}, fmt.Errorf("record the verification: %w", err)
 	}
-	return verifyResult(operation, mode, already, binding, hasBinding), nil
+	res := verifyResult(operation, mode, already, binding, hasBinding)
+	applyBackfillToVerifyResult(&res, backfillRecord, hasBackfill)
+	return res, nil
 }
 
 // completedVerifyResult reports a row that already carries the verdict. Nothing
@@ -679,7 +688,31 @@ func completedVerifyResultForStore(ctx context.Context, db *sql.DB, paths target
 				"the recorded operation is complete but the Manager's sealed CPA connection cannot administer the destination its verdict proved, so its verdict cannot be reported; restore the v2 store from its backup", err)
 		}
 	}
+	backfillRecord, hasBackfill, bfErr := ReadBackfillFrom(ctx, db)
+	if bfErr != nil {
+		return VerifyResult{}, fmt.Errorf("read deferred historical backfill state: %w", bfErr)
+	}
+	applyBackfillToVerifyResult(&result, backfillRecord, hasBackfill)
 	return result, nil
+}
+
+func readBackfillFromQueryer(ctx context.Context, q upgradebackfill.Queryer) (model.UpgradeHistoricalBackfill, bool, error) {
+	var count int
+	if err := q.QueryRowContext(ctx, `select count(*) from sqlite_master where type = 'table' and name = 'upgrade_historical_backfill'`).Scan(&count); err != nil {
+		return model.UpgradeHistoricalBackfill{}, false, err
+	}
+	if count != 1 {
+		return model.UpgradeHistoricalBackfill{}, false, nil
+	}
+	return upgradebackfill.GetTx(ctx, q)
+}
+
+func applyBackfillToVerifyResult(result *VerifyResult, record model.UpgradeHistoricalBackfill, found bool) {
+	if !found || result == nil {
+		return
+	}
+	result.DeferredBackfillPending = record.Status.IsPending()
+	result.DeferredBackfillTotal = record.TotalSourceEvents
 }
 
 func completedVerifyReplayResultForStore(
@@ -837,7 +870,13 @@ func handleCompletedVerify(
 		}
 		return VerifyResult{}, mapVerifyRecordError(err)
 	}
-	return verifyResult(repaired, verifiedNow.TargetMode, repaired.Revision == current.Revision, binding, hasBinding), nil
+	res := verifyResult(repaired, verifiedNow.TargetMode, repaired.Revision == current.Revision, binding, hasBinding)
+	backfillRecord, hasBackfill, bfErr := ReadBackfillFrom(ctx, db)
+	if bfErr != nil {
+		return VerifyResult{}, fmt.Errorf("read deferred historical backfill state: %w", bfErr)
+	}
+	applyBackfillToVerifyResult(&res, backfillRecord, hasBackfill)
+	return res, nil
 }
 
 // verifyRecordReadError maps the one stored-row failure the gate cannot report as

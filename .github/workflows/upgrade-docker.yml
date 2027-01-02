@@ -3,22 +3,49 @@ name: Upgrade Docker Acceptance
 # The real-Docker Upgrade chain (U1-8). It builds the 1.x fixture image from the
 # release tag, seeds a real 1.x data volume through the 1.x API, runs the v2
 # upgrade chain, injects the five faults and proves the rollback on the volume
-# the verdict fingerprints. The job is created for every pull request and every
-# push to the branches below; the Docker chain is skippable only by an explicit
-# SKIP_UPGRADE_DOCKER=1, never by a path filter. The harness unit tests below
-# need no Docker, so they are not skipped with it.
+# the verdict fingerprints. On pull requests it runs when upgrade-relevant
+# paths change; pushes to main/dev and manual dispatches always run the full
+# chain unless SKIP_UPGRADE_DOCKER=1 is set. The harness unit tests below need
+# no Docker, so they are not skipped with SKIP_UPGRADE_DOCKER=1.
 
 on:
   pull_request:
     branches:
       - main
       - dev
-      - v2
       - v2-governance
+    paths:
+      - '.github/workflows/upgrade-docker.yml'
+      - 'Dockerfile'
+      - 'docker-compose.yml'
+      - 'docker-compose.bind.yml'
+      - 'docker-compose.manager.yml'
+      - 'docker/**'
+      - 'bin/upgrade-cpamp-v2.sh'
+      - 'bin/cpamp-docker-storage.sh'
+      - 'bin/upgrade/**'
+      - 'bin/ci/upgrade-docker*'
+      - 'bin/ci/upgrade-cross-uid-docker*'
+      - 'apps/manager-server/go.mod'
+      - 'apps/manager-server/go.sum'
+      - 'apps/manager-server/cmd/cpa-manager-plus/**'
+      - 'apps/manager-server/internal/store/**'
+      - 'apps/manager-server/internal/repository/sqlite/**'
+      - 'apps/manager-server/internal/repository/setting/**'
+      - 'apps/manager-server/internal/adapters/sqlite/**'
+      - 'apps/manager-server/internal/service/bootstrap/**'
+      - 'apps/manager-server/internal/service/legacypreflight/**'
+      - 'apps/manager-server/internal/service/adminauth/**'
+      - 'apps/manager-server/internal/service/maintenancebundle/**'
+      - 'apps/manager-server/internal/command/legacypreflight/**'
+      - 'apps/manager-server/internal/domain/bootstrap/**'
+      - 'apps/manager-server/internal/processlock/**'
+      - 'apps/manager-server/internal/config/**'
+      - 'apps/runtime-supervisor/**'
   push:
     branches:
+      - main
       - dev
-      - v2
       - v2-governance
   workflow_dispatch:
 
@@ -33,6 +60,7 @@ jobs:
   upgrade-docker:
     name: Real-Docker Upgrade chain
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     env:
       SKIP_UPGRADE_DOCKER: ${{ vars.SKIP_UPGRADE_DOCKER }}

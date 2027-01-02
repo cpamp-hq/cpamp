@@ -11,7 +11,7 @@ on:
         required: true
         type: string
       dry_run:
-        description: 'Rehearse without publishing (workflow_dispatch on v2 requires true; real v2 Beta publishes require pushing a v2.x.y-beta.N tag)'
+        description: 'Rehearse without publishing (workflow_dispatch on v2 requires true; real v2 publishes require pushing a protected v2 tag)'
         required: true
         type: boolean
         default: true
@@ -84,18 +84,20 @@ jobs:
           if [[ "${release_tag}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-beta\.(0|[1-9][0-9]*)$ ]]; then channel=beta;
           elif [[ "${release_tag}" == *-* ]]; then channel=rc; fi
           if [ "${release_major}" = "2" ]; then
-            channel="$(node --input-type=module - "${release_tag}" <<'NODE'
+            policy_json="$(node --input-type=module - "${release_tag}" <<'NODE'
           import { v2ReleaseLinePolicy } from './bin/release/release-line-policy.mjs';
-          process.stdout.write(v2ReleaseLinePolicy(process.argv[2]).channel);
+          process.stdout.write(JSON.stringify(v2ReleaseLinePolicy(process.argv[2])));
           NODE
           )"
-            if [ "${channel}" != "beta" ] && [ "${channel}" != "rc" ] && [ "${dry_run}" != "true" ]; then
-              echo "v2 release publishing only allows v2.x.y-beta.N and v2.x.y-rc.N tags; v2 Stable remains fail-closed" >&2
+            channel="$(printf '%s' "${policy_json}" | jq -r '.channel')"
+            live_publish_enabled="$(printf '%s' "${policy_json}" | jq -r 'if .livePublishEnabled == true then "true" else "false" end')"
+            if [ "${live_publish_enabled}" != "true" ] && [ "${dry_run}" != "true" ]; then
+              echo "v2 ${channel} release publishing is fail-closed; set dry_run=true for policy rehearsal" >&2
               exit 1
             fi
           fi
           if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${release_major}" = "2" ] && [ "${dry_run}" != "true" ]; then
-            echo "v2 prerelease workflow_dispatch only allows dry_run=true; real v2 Beta/RC publishes require pushing a protected v2.x.y-beta.N or v2.x.y-rc.N tag" >&2
+            echo "v2 workflow_dispatch only allows dry_run=true; real v2 publishes require pushing a protected v2.x.y-beta.N, v2.x.y-rc.N, or v2.x.y tag" >&2
             exit 1
           fi
           if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${EVENT_REF}" != "refs/heads/main" ]; then
@@ -160,7 +162,7 @@ jobs:
           fi
           if [ "${RELEASE_MAJOR}" = "2" ]; then
             # Resolve source from the same stage policy used by the context and
-            # topology validator. Live Stable publication remains fail-closed.
+            # topology validator.
             v2_source_ref="$(node --input-type=module - "${RELEASE_TAG}" <<'NODE'
           import { v2ReleaseLinePolicy } from './bin/release/release-line-policy.mjs';
           const policy = v2ReleaseLinePolicy(process.argv[2]);
@@ -480,17 +482,22 @@ jobs:
                 exit 1
               fi
               if [ "${RELEASE_MAJOR}" = "2" ]; then
-                node --input-type=module - "${release_json}" "${RELEASE_TAG}" dist/release/release-notes.md <<'NODE'
+                node --input-type=module - "${release_json}" "${RELEASE_TAG}" dist/release/release-notes.md "${EXPECTED_PRERELEASE}" "${is_draft}" <<'NODE'
           import { readFileSync } from 'node:fs';
           const release = JSON.parse(readFileSync(process.argv[2], 'utf8'));
           const tag = process.argv[3];
           const expectedBody = readFileSync(process.argv[4], 'utf8').replace(/\r\n/g, '\n').trimEnd();
+          const expectedPrerelease = process.argv[5] === 'true';
+          const isDraft = process.argv[6] === 'true';
           const actualBody = String(release.body ?? '').replace(/\r\n/g, '\n').trimEnd();
           if (release.tag_name !== tag) {
             throw new Error(`Existing GitHub Release tag mismatch: expected ${tag}, received ${release.tag_name}`);
           }
-          if (release.prerelease !== true || release.make_latest === true || release.make_latest === 'true') {
-            throw new Error(`Existing v2 Beta GitHub Release ${tag} must be a non-Latest Prerelease`);
+          if (release.prerelease !== expectedPrerelease) {
+            throw new Error(`Existing v2 GitHub Release ${tag} prerelease mismatch: expected ${expectedPrerelease}, received ${release.prerelease}`);
+          }
+          if ((expectedPrerelease || isDraft) && (release.make_latest === true || release.make_latest === 'true')) {
+            throw new Error(`Existing v2 GitHub Release ${tag} must not be marked Latest`);
           }
           if (actualBody !== expectedBody) {
             throw new Error(`Existing GitHub Release ${tag} body differs from checked release notes`);
@@ -974,8 +981,8 @@ jobs:
 
   update_dockerhub_overview:
     name: Update DockerHub overview
-    needs: [preflight, build_and_push_docker]
-    if: needs.preflight.outputs.dry_run != 'true' && needs.build_and_push_docker.outputs.dockerhub_enabled == 'true'
+    needs: [preflight, build_and_push_docker, promote_v2_github_latest]
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.preflight.outputs.dry_run != 'true' && needs.build_and_push_docker.result == 'success' && needs.build_and_push_docker.outputs.dockerhub_enabled == 'true' && (needs.preflight.outputs.release_major != '2' || needs.preflight.outputs.channel != 'stable' || needs.promote_v2_github_latest.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1015,6 +1022,7 @@ jobs:
     env:
       RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
       RELEASE_CHANNEL: ${{ needs.preflight.outputs.channel }}
+      EXPECTED_PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
       DRY_RUN: ${{ needs.preflight.outputs.dry_run }}
       EPHEMERAL_SLOT_KEY: ${{ needs.build_release_assets.outputs.ephemeral_slot_key }}
     steps:
@@ -1264,18 +1272,19 @@ jobs:
               echo "release_id=${release_id}" >> "${GITHUB_OUTPUT}"
               is_draft="$(jq -r '.draft' "${release_json}")"
               if [ "${is_draft}" = "true" ]; then
-                missing_upload_files="$(node --input-type=module - "${RELEASE_TAG}" "${release_json}" dist/release/release-notes.md <<'NODE'
+                missing_upload_files="$(node --input-type=module - "${RELEASE_TAG}" "${release_json}" dist/release/release-notes.md "${EXPECTED_PRERELEASE}" <<'NODE'
           import { readFileSync } from 'node:fs';
           import { buildExpectedReleaseAssets } from './bin/release/verify-published-release.mjs';
           const tag = process.argv[2];
           const release = JSON.parse(readFileSync(process.argv[3], 'utf8'));
           const expectedBody = readFileSync(process.argv[4], 'utf8').replace(/\r\n/g, '\n').trimEnd();
+          const expectedPrerelease = process.argv[5] === 'true';
           const actualBody = String(release.body ?? '').replace(/\r\n/g, '\n').trimEnd();
-          if (release.tag_name !== tag || release.draft !== true || release.prerelease !== true || release.make_latest === true || release.make_latest === 'true') {
-            throw new Error(`Existing v2 Beta draft Release ${tag} metadata mismatch`);
+          if (release.tag_name !== tag || release.draft !== true || release.prerelease !== expectedPrerelease || release.make_latest === true || release.make_latest === 'true') {
+            throw new Error(`Existing v2 draft Release ${tag} metadata mismatch`);
           }
           if (actualBody !== expectedBody) {
-            throw new Error(`Existing v2 Beta draft Release ${tag} body differs from checked release notes`);
+            throw new Error(`Existing v2 draft Release ${tag} body differs from checked release notes`);
           }
           const expected = buildExpectedReleaseAssets('dist/release', tag, { allowV2Beta: true });
           const byName = new Map(expected.map((asset) => [asset.name, asset]));
@@ -1312,7 +1321,7 @@ jobs:
                   --assets-dir dist/release \
                   --body-path dist/release/release-notes.md \
                   --release-json "${release_json}" \
-                  --prerelease true \
+                  --prerelease "${EXPECTED_PRERELEASE}" \
                   --mode published \
                   --allow-v2-beta true \
                   --allow-missing-assets false
@@ -1340,7 +1349,7 @@ jobs:
           files: ${{ steps.v2_release_state.outputs.upload_files }}
           body_path: dist/release/release-notes.md
           draft: true
-          prerelease: true
+          prerelease: ${{ needs.preflight.outputs.prerelease == 'true' }}
           make_latest: false
           overwrite_files: false
           fail_on_unmatched_files: true
@@ -1408,7 +1417,7 @@ jobs:
             --assets-dir dist/release \
             --body-path dist/release/release-notes.md \
             --release-json "${release_json}" \
-            --prerelease true \
+            --prerelease "${EXPECTED_PRERELEASE}" \
             --mode draft \
             --allow-v2-beta true \
             --allow-missing-assets false
@@ -1572,6 +1581,9 @@ jobs:
             exit 1
           fi
 
+          if [ "${RELEASE_MAJOR}" = "2" ]; then
+            v2_args+=(--expected-make-latest false)
+          fi
           node bin/release/verify-published-release.mjs \
             --dry-run false \
             --tag "${RELEASE_TAG}" \
@@ -1662,10 +1674,137 @@ jobs:
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: bash bin/release/publish-v2-oci-tags.sh
 
+  reconcile_v2_stable_aliases:
+    name: Reconcile v2 Stable image aliases
+    needs: [preflight, publish_github_release, publish_update_index]
+    if: needs.preflight.outputs.release_major == '2' && needs.preflight.outputs.channel == 'stable' && needs.preflight.outputs.dry_run != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+      VERSION_TAG: ${{ needs.preflight.outputs.version_tag }}
+      REGISTRY_OPERATION: stable-aliases
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Reconcile published Stable aliases by digest
+        shell: bash
+        env:
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: bash bin/release/publish-v2-oci-tags.sh --reconcile-stable-aliases
+
+  promote_v2_github_latest:
+    name: Promote v2 Stable GitHub Latest
+    needs: [preflight, publish_github_release, publish_update_index, reconcile_v2_stable_aliases]
+    if: needs.preflight.outputs.release_major == '2' && needs.preflight.outputs.channel == 'stable' && needs.preflight.outputs.dry_run != 'true' && needs.publish_update_index.result == 'success' && needs.reconcile_v2_stable_aliases.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24.22.1'
+
+      - name: Promote verified v2 Stable release to GitHub Latest (Phase 2)
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          active_stable="$(curl --fail --silent --show-error --location \
+            --header "Accept: application/vnd.github.raw+json" \
+            --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/contents/update-index-v2.json?ref=update-channel" |
+            jq -er '.channels.stable.version | strings')"
+          if ! [[ "${active_stable}" =~ ^v2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "STOP: update-index-v2.json channels.stable.version (${active_stable}) is not a canonical v2 Stable tag." >&2
+            exit 1
+          fi
+          if [ "${active_stable}" != "${RELEASE_TAG}" ]; then
+            echo "Active v2 stable in update-index-v2.json is ${active_stable}, not ${RELEASE_TAG}; leaving GitHub Latest unchanged."
+            exit 0
+          fi
+          release_json="${RUNNER_TEMP}/v2-stable-release.json"
+          http_code="$(curl --silent --show-error \
+            --output "${release_json}" \
+            --write-out "%{http_code}" \
+            --header "Accept: application/vnd.github+json" \
+            --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}")"
+          if [ "${http_code}" != "200" ]; then
+            echo "Published v2 Stable GitHub Release lookup failed with HTTP ${http_code}." >&2
+            exit 1
+          fi
+          release_id="$(jq -er '.id | select(type == "number" and . > 0)' "${release_json}")"
+          node bin/release/verify-published-release.mjs \
+            --mode metadata \
+            --dry-run false \
+            --tag "${RELEASE_TAG}" \
+            --body-path "docs/release-notes/${RELEASE_TAG}-zh.md" \
+            --release-json "${release_json}" \
+            --prerelease false \
+            --allow-v2-beta true
+          promoted_json="${RUNNER_TEMP}/v2-stable-promoted.json"
+          patch_code="$(curl --silent --show-error \
+            --request PATCH \
+            --output "${promoted_json}" \
+            --write-out "%{http_code}" \
+            --header "Accept: application/vnd.github+json" \
+            --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            --header "Content-Type: application/json" \
+            --data '{"make_latest":"true"}' \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/${release_id}")"
+          if [ "${patch_code}" != "200" ]; then
+            echo "Promoting v2 Stable GitHub Release ${RELEASE_TAG} to Latest failed with HTTP ${patch_code}." >&2
+            exit 1
+          fi
+          latest_json="${RUNNER_TEMP}/v2-github-latest.json"
+          latest_code="$(curl --silent --show-error \
+            --output "${latest_json}" \
+            --write-out "%{http_code}" \
+            --header "Accept: application/vnd.github+json" \
+            --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/latest")"
+          if [ "${latest_code}" != "200" ]; then
+            echo "Verifying GitHub Latest after v2 Stable promotion failed with HTTP ${latest_code}." >&2
+            exit 1
+          fi
+          node bin/release/verify-published-release.mjs \
+            --mode metadata \
+            --dry-run false \
+            --tag "${RELEASE_TAG}" \
+            --body-path "docs/release-notes/${RELEASE_TAG}-zh.md" \
+            --release-json "${promoted_json}" \
+            --latest-release-json "${latest_json}" \
+            --prerelease false \
+            --expected-make-latest true \
+            --allow-v2-beta true
+          echo "Verified Phase 2 promotion: GitHub Latest now points to ${RELEASE_TAG}." >> "${GITHUB_STEP_SUMMARY}"
+
   notify_telegram:
     name: Notify Telegram
-    needs: [preflight, publish_github_release, publish_update_index, reconcile_v2_beta_aliases]
-    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.preflight.outputs.dry_run != 'true' && github.run_attempt == 1 && needs.publish_github_release.result == 'success' && needs.publish_update_index.result == 'success' && (needs.preflight.outputs.release_major == '1' || (needs.preflight.outputs.release_major == '2' && needs.preflight.outputs.channel == 'rc') || (needs.preflight.outputs.release_major == '2' && needs.preflight.outputs.channel == 'beta' && needs.reconcile_v2_beta_aliases.result == 'success')) }}
+    needs: [preflight, publish_github_release, publish_update_index, reconcile_v2_beta_aliases, reconcile_v2_stable_aliases, promote_v2_github_latest]
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.preflight.outputs.dry_run != 'true' && github.run_attempt == 1 && needs.publish_github_release.result == 'success' && needs.publish_update_index.result == 'success' && (needs.preflight.outputs.release_major == '1' || (needs.preflight.outputs.release_major == '2' && needs.preflight.outputs.channel == 'rc') || (needs.preflight.outputs.release_major == '2' && needs.preflight.outputs.channel == 'beta' && needs.reconcile_v2_beta_aliases.result == 'success') || (needs.preflight.outputs.release_major == '2' && needs.preflight.outputs.channel == 'stable' && needs.reconcile_v2_stable_aliases.result == 'success' && needs.promote_v2_github_latest.result == 'success')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

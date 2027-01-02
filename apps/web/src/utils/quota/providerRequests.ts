@@ -31,6 +31,10 @@ import { createScopedApiRequestConfig, type ApiClientRequestScope } from '@/serv
 import { isRecord } from '@/utils/helpers';
 import { sha256Hex } from '@/utils/apiKeyHash';
 import {
+  AntigravityValidationError,
+  getAntigravityValidationError,
+} from '@/utils/antigravityErrorLinks';
+import {
   antigravitySubscriptionApi,
   type AntigravitySubscriptionSummary,
 } from '@/services/api/antigravitySubscription';
@@ -61,7 +65,7 @@ import {
   XAI_REQUEST_HEADERS,
   normalizeXaiInferenceUserAgent,
 } from './constants';
-import { buildAntigravityQuotaGroups, buildKimiQuotaRows } from './builders';
+import { buildAntigravityQuotaGroupsWithMeta, buildKimiQuotaRows } from './builders';
 import {
   createStatusError,
   formatQuotaResetTime,
@@ -175,10 +179,13 @@ export type KimiQuotaData = {
 const hasOwn = (value: object, key: PropertyKey): boolean =>
   Object.prototype.hasOwnProperty.call(value, key);
 
-const hasExplicitEmptyAntigravityInventory = (payload: AntigravityQuotaSummaryPayload): boolean => {
-  if (Array.isArray(payload.groups) && payload.groups.length === 0) return true;
-  return isRecord(payload.models) && Object.keys(payload.models).length === 0;
-};
+const hasExplicitEmptyAntigravitySummaryInventory = (
+  payload: AntigravityQuotaSummaryPayload
+): boolean => Array.isArray(payload.groups) && payload.groups.length === 0;
+
+const hasExplicitEmptyAntigravityModelsFallback = (
+  payload: AntigravityQuotaSummaryPayload
+): boolean => isRecord(payload.models) && Object.keys(payload.models).length === 0;
 
 type AntigravityQuotaSubscriptionResult = {
   subscription: AntigravityQuotaSubscription | null;
@@ -316,9 +323,11 @@ export const fetchAntigravityQuota = async (
 
   let lastError = '';
   let lastStatus: number | undefined;
+  let validationError: AntigravityValidationError | undefined;
   let priorityStatus: number | undefined;
   let hadSuccess = false;
   let quotaInventoryObserved = false;
+  let emptyInventoryRecovered = false;
 
   for (const url of [...ANTIGRAVITY_QUOTA_SUMMARY_URLS, ...ANTIGRAVITY_AVAILABLE_MODELS_URLS]) {
     try {
@@ -334,6 +343,11 @@ export const fetchAntigravityQuota = async (
       );
 
       if (result.statusCode < 200 || result.statusCode >= 300) {
+        if (result.statusCode === 403 && !validationError?.url) {
+          validationError =
+            getAntigravityValidationError(result, t('antigravity_quota.verify_account')) ??
+            validationError;
+        }
         lastError = getApiCallErrorMessage(result);
         lastStatus = result.statusCode;
         if (result.statusCode === 429) {
@@ -354,9 +368,12 @@ export const fetchAntigravityQuota = async (
         continue;
       }
 
-      const groups = buildAntigravityQuotaGroups(payload);
+      const { groups, hasStructuredGroups } = buildAntigravityQuotaGroupsWithMeta(payload);
       if (groups.length === 0) {
-        quotaInventoryObserved ||= hasExplicitEmptyAntigravityInventory(payload);
+        const explicitEmptySummary = hasExplicitEmptyAntigravitySummaryInventory(payload);
+        quotaInventoryObserved ||= explicitEmptySummary;
+        emptyInventoryRecovered ||=
+          explicitEmptySummary || hasExplicitEmptyAntigravityModelsFallback(payload);
         lastError = t('antigravity_quota.empty_models');
         continue;
       }
@@ -364,7 +381,7 @@ export const fetchAntigravityQuota = async (
       const subscriptionResult = await subscriptionPromise;
       return {
         groups,
-        quotaInventoryObserved: true,
+        quotaInventoryObserved: hasStructuredGroups,
         subscription: subscriptionResult.subscription,
         serverTimeOffsetMs: resolveResponseServerTimeOffsetMs(result.header),
         ...(subscriptionResult.rateLimited ? { rateLimited: true } : {}),
@@ -384,7 +401,7 @@ export const fetchAntigravityQuota = async (
     }
   }
 
-  if (hadSuccess) {
+  if (hadSuccess && (!validationError || emptyInventoryRecovered)) {
     const subscriptionResult = await subscriptionPromise;
     return {
       groups: [],
@@ -395,6 +412,9 @@ export const fetchAntigravityQuota = async (
     };
   }
 
+  if (validationError) {
+    throw validationError;
+  }
   throw createStatusError(lastError || t('common.unknown_error'), priorityStatus ?? lastStatus);
 };
 

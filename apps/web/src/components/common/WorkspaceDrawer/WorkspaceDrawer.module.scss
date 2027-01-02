@@ -458,7 +458,7 @@
 
 .notice {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
   padding: 10px 12px;
@@ -467,11 +467,6 @@
   border-radius: var(--app-radius-sm);
   background: var(--app-surface-strong);
   color: var(--text-primary);
-
-  @include mobile {
-    flex-direction: column;
-    align-items: flex-start;
-  }
 }
 
 .noticeDanger {
@@ -551,7 +546,35 @@
 }
 
 .noticeAction {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   flex-shrink: 0;
+}
+
+.noticeDismissBtn {
+  @include button-reset;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--app-radius-xs);
+  color: var(--text-tertiary);
+  cursor: pointer;
+  transition:
+    background $transition-fast,
+    color $transition-fast;
+
+  &:hover {
+    background: color-mix(in srgb, var(--text-primary) 8%, transparent);
+    color: var(--text-primary);
+  }
+
+  &:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary-color) 24%, transparent);
+  }
 }
 
 .sectionCard {
@@ -919,20 +942,27 @@
   border-radius: var(--app-radius-sm);
   background: color-mix(in srgb, var(--data-red-base) 7%, var(--app-surface-strong));
 
-  span {
+  > span {
     color: var(--error-color);
     font-size: 10px;
     font-weight: 700;
     letter-spacing: 0.02em;
   }
 
-  p {
+  > p {
     margin: 0;
     overflow-wrap: anywhere;
     color: var(--text-primary);
     font-size: 12px;
     line-height: 1.45;
   }
+}
+
+.recentStatusAction {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .coverageNotice {

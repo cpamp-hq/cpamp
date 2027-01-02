@@ -16,7 +16,6 @@ import {
   type AuthFileLookupTarget,
   type AuthFilesApiRequestScope,
 } from '@/services/api';
-import { apiClient, createScopedApiRequestConfig } from '@/services/api/client';
 import { useNotificationStore } from '@/stores';
 import { useAuthStore } from '@/stores/useAuthStore';
 import { getAccountModelExclusionPriority } from '@/features/accounts/model/accountModelRules';
@@ -61,6 +60,19 @@ import {
   readAuthFileStatusRuntimeId,
   resolveAuthFileStatusMutationTarget,
 } from '@/utils/authFileStatusMutation';
+import {
+  buildSwrScopeKey,
+  captureSwrWriteToken,
+  invalidateSwr,
+  readSwrSnapshot,
+  trackSwrActivity,
+  writeSwrSnapshot,
+  type SwrSnapshot,
+  type SwrWriteToken,
+} from '@/services/cache/swrCache';
+import { invalidateAuthInventoryCaches } from '@/services/cache/swrInvalidation';
+
+const AUTH_FILES_SWR_QUERY_KEY = ['auth-files-list'] as const;
 
 export type AuthFilesBatchPatchResult = {
   success: number;
@@ -107,6 +119,7 @@ export type UseAuthFilesDataResult = {
   loadFiles: (options?: {
     throwOnError?: boolean;
     silent?: boolean;
+    force?: boolean;
   }) => Promise<AuthFileItem[] | undefined>;
   handleUploadClick: () => void;
   handleFileChange: (event: ChangeEvent<HTMLInputElement>) => Promise<void>;
@@ -196,6 +209,7 @@ type InFlightAuthFilesLoad = {
   requestID: number;
   generation: number;
   connectionFingerprint: string;
+  swrScopeKey: string;
   silent: boolean;
   revision: number;
   promise: Promise<AuthFileItem[] | undefined>;
@@ -951,10 +965,19 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
   const connectionFingerprint = options.connectionFingerprint?.trim() ?? '';
   const requestScope = options.requestScope;
   const onCredentialMutation = options.onCredentialMutation;
+  const swrScopeKey = buildSwrScopeKey([
+    requestScope?.apiBase,
+    requestScope?.managementKey,
+    connectionFingerprint,
+  ]);
 
-  const [files, setFiles] = useState<AuthFileItem[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [hasLoaded, setHasLoaded] = useState(false);
+  const [initialSnapshot] = useState<SwrSnapshot<AuthFileItem[]> | null>(() =>
+    readSwrSnapshot<AuthFileItem[]>(swrScopeKey, AUTH_FILES_SWR_QUERY_KEY)
+  );
+
+  const [files, setFiles] = useState<AuthFileItem[]>(() => initialSnapshot?.data ?? []);
+  const [loading, setLoading] = useState(() => !initialSnapshot);
+  const [hasLoaded, setHasLoaded] = useState(() => Boolean(initialSnapshot));
   const [error, setError] = useState('');
   const [uploading, setUploading] = useState(false);
   const [authJsonPasteSaving, setAuthJsonPasteSaving] = useState(false);
@@ -967,6 +990,12 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const connectionFingerprintRef = useRef(connectionFingerprint);
+  const swrScopeKeyRef = useRef(swrScopeKey);
+  const hasLoadedRef = useRef(Boolean(initialSnapshot));
+  const hydratedMountLoadPendingRef = useRef<{
+    generation: number;
+    swrScopeKey: string;
+  } | null>(null);
   const authFilesOperationGenerationRef = useRef(0);
   const uploadOperationRef = useRef<symbol | null>(null);
   const authJsonPasteOperationRef = useRef<symbol | null>(null);
@@ -975,7 +1004,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
   const loadFilesRequestRef = useRef(0);
   const visibleLoadFilesRequestRef = useRef(0);
   const inFlightLoadFilesRef = useRef<InFlightAuthFilesLoad | null>(null);
-  const filesRef = useRef<AuthFileItem[]>([]);
+  const filesRef = useRef<AuthFileItem[]>(initialSnapshot?.data ?? []);
   const filesRevisionRef = useRef(0);
   const batchStatusPendingRef = useRef<number | null>(null);
   const statusMutationPendingRef = useRef<Map<string, number>>(new Map());
@@ -983,12 +1012,49 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
   const credentialRefreshPendingRef = useRef<Map<string, number>>(new Map());
   const credentialRefreshGenerationRef = useRef(0);
   const selectionCount = selectedFiles.size;
+  const setLoadedState = useCallback((loaded: boolean) => {
+    hasLoadedRef.current = loaded;
+    setHasLoaded(loaded);
+  }, []);
   const commitFiles = useCallback((next: SetStateAction<AuthFileItem[]>) => {
     filesRevisionRef.current += 1;
     const nextFiles = typeof next === 'function' ? next(filesRef.current) : next;
     filesRef.current = nextFiles;
     setFiles(nextFiles);
   }, []);
+  const syncFilesSnapshot = useCallback(
+    (
+      nextFiles: AuthFileItem[],
+      targetScopeKey: string = swrScopeKeyRef.current,
+      syncOptions?: { invalidate?: boolean }
+    ) => {
+      if (
+        hasLoadedRef.current ||
+        readSwrSnapshot<AuthFileItem[]>(targetScopeKey, AUTH_FILES_SWR_QUERY_KEY) !== null
+      ) {
+        writeSwrSnapshot(targetScopeKey, AUTH_FILES_SWR_QUERY_KEY, nextFiles);
+      }
+      if (syncOptions?.invalidate) {
+        invalidateSwr('auth-files-list', targetScopeKey);
+      }
+    },
+    []
+  );
+  const commitMutationFiles = useCallback(
+    (
+      next: SetStateAction<AuthFileItem[]>,
+      targetScopeKey: string = swrScopeKeyRef.current,
+      syncOptions?: { invalidate?: boolean }
+    ) => {
+      hydratedMountLoadPendingRef.current = null;
+      filesRevisionRef.current += 1;
+      const nextFiles = typeof next === 'function' ? next(filesRef.current) : next;
+      filesRef.current = nextFiles;
+      setFiles(nextFiles);
+      syncFilesSnapshot(nextFiles, targetScopeKey, syncOptions);
+    },
+    [syncFilesSnapshot]
+  );
   const lookupFiles = useCallback(
     (target: AuthFileLookupTarget) =>
       requestScope ? authFilesApi.lookup(target, requestScope) : authFilesApi.lookup(target),
@@ -1010,7 +1076,9 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
   useLayoutEffect(() => {
     const batchDeleteOperations = batchDeleteOperationsRef.current;
     connectionFingerprintRef.current = connectionFingerprint;
+    swrScopeKeyRef.current = swrScopeKey;
     authFilesOperationGenerationRef.current += 1;
+    const activeGeneration = authFilesOperationGenerationRef.current;
     loadFilesRequestRef.current += 1;
     visibleLoadFilesRequestRef.current = 0;
     inFlightLoadFilesRef.current = null;
@@ -1022,10 +1090,22 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
     authJsonPasteSavingRef.current = false;
     deleteOperationRef.current = null;
     batchDeleteOperations.clear();
-    commitFiles([]);
-    setHasLoaded(false);
+    const snapshot = readSwrSnapshot<AuthFileItem[]>(swrScopeKey, AUTH_FILES_SWR_QUERY_KEY);
+    if (snapshot) {
+      commitFiles(snapshot.data);
+      setLoadedState(true);
+      setLoading(false);
+      hydratedMountLoadPendingRef.current = {
+        generation: activeGeneration,
+        swrScopeKey,
+      };
+    } else {
+      commitFiles([]);
+      setLoadedState(false);
+      setLoading(true);
+      hydratedMountLoadPendingRef.current = null;
+    }
     setSelectedFiles(new Set());
-    setLoading(true);
     setError('');
     setUploading(false);
     setAuthJsonPasteSaving(false);
@@ -1042,10 +1122,11 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       loadFilesRequestRef.current += 1;
       visibleLoadFilesRequestRef.current = 0;
       inFlightLoadFilesRef.current = null;
+      hydratedMountLoadPendingRef.current = null;
       batchDeleteOperations.clear();
       credentialRefreshGenerationRef.current += 1;
     };
-  }, [commitFiles, connectionFingerprint]);
+  }, [commitFiles, connectionFingerprint, setLoadedState, swrScopeKey]);
 
   const clearInspectionOwnershipForFile = useCallback(
     (fileName: string) => {
@@ -1131,14 +1212,18 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
   }, []);
 
   const applyDeletedFiles = useCallback(
-    (names: string[]) => {
+    (names: string[], options?: { invalidate?: boolean }) => {
       const deletedNames = Array.from(new Set(names.map((name) => name.trim()).filter(Boolean)));
       if (deletedNames.length === 0) return;
 
       const deletedSet = new Set(deletedNames);
       deletedNames.forEach(clearInspectionOwnershipForFile);
       notifySourceFilesChanged(deletedNames);
-      commitFiles((prev) => prev.filter((file) => !deletedSet.has(file.name)));
+      commitMutationFiles(
+        (prev) => prev.filter((file) => !deletedSet.has(file.name)),
+        swrScopeKeyRef.current,
+        options
+      );
       setSelectedFiles((prev) => {
         if (prev.size === 0) return prev;
         let changed = false;
@@ -1154,7 +1239,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
         return changed ? next : prev;
       });
     },
-    [clearInspectionOwnershipForFile, commitFiles, notifySourceFilesChanged]
+    [clearInspectionOwnershipForFile, commitMutationFiles, notifySourceFilesChanged]
   );
 
   useEffect(() => {
@@ -1178,11 +1263,17 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
     async (options?: {
       throwOnError?: boolean;
       silent?: boolean;
+      force?: boolean;
     }): Promise<AuthFileItem[] | undefined> => {
-      const silent = options?.silent === true;
+      const requestedSilent = options?.silent === true;
       const throwOnError = options?.throwOnError === true;
+      const force = options?.force === true;
       const requestConnectionFingerprint = connectionFingerprint;
-      if (connectionFingerprintRef.current !== requestConnectionFingerprint) {
+      const requestSwrScopeKey = swrScopeKey;
+      if (
+        connectionFingerprintRef.current !== requestConnectionFingerprint ||
+        swrScopeKeyRef.current !== requestSwrScopeKey
+      ) {
         if (throwOnError) throw new Error(t('notification.refresh_failed'));
         return;
       }
@@ -1196,12 +1287,44 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
         deleteOperationRef.current !== null ||
         batchDeleteOperationsRef.current.size > 0;
 
+      const pendingHydratedMountLoad = hydratedMountLoadPendingRef.current;
+      const isHydratedMountLoad =
+        pendingHydratedMountLoad !== null &&
+        pendingHydratedMountLoad.generation === generation &&
+        pendingHydratedMountLoad.swrScopeKey === requestSwrScopeKey;
+      if (isHydratedMountLoad) {
+        hydratedMountLoadPendingRef.current = null;
+      }
+
+      let silent = requestedSilent;
+      if (isHydratedMountLoad && !force) {
+        const snapshot = readSwrSnapshot<AuthFileItem[]>(
+          requestSwrScopeKey,
+          AUTH_FILES_SWR_QUERY_KEY
+        );
+        if (snapshot) {
+          if (!snapshot.isStale && !throwOnError && !hasPendingLocalMutation()) {
+            if (filesRef.current !== snapshot.data) {
+              commitFiles(snapshot.data);
+            }
+            setLoadedState(true);
+            setLoading(false);
+            setError('');
+            return snapshot.data;
+          }
+          if (snapshot.isStale && !throwOnError) {
+            silent = true;
+          }
+        }
+      }
+
       if (silent && !throwOnError) {
         const inFlight = inFlightLoadFilesRef.current;
         if (
           inFlight &&
           inFlight.generation === generation &&
           inFlight.connectionFingerprint === requestConnectionFingerprint &&
+          inFlight.swrScopeKey === requestSwrScopeKey &&
           (!inFlight.silent || inFlight.revision === filesRevisionRef.current)
         ) {
           return inFlight.promise.catch(() => undefined);
@@ -1221,11 +1344,13 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       const isCurrentRequest = () =>
         authFilesOperationGenerationRef.current === generation &&
         connectionFingerprintRef.current === requestConnectionFingerprint &&
+        swrScopeKeyRef.current === requestSwrScopeKey &&
         loadFilesRequestRef.current === requestID;
       const isCurrentVisibleLoad = () =>
         !silent &&
         authFilesOperationGenerationRef.current === generation &&
         connectionFingerprintRef.current === requestConnectionFingerprint &&
+        swrScopeKeyRef.current === requestSwrScopeKey &&
         visibleLoadFilesRequestRef.current === requestID;
 
       let settled = false;
@@ -1233,9 +1358,13 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
         try {
           let data: AuthFilesResponse;
           let revision: number;
+          let swrWriteToken: SwrWriteToken;
           if (silent) {
             revision = initialRevision;
-            data = requestScope ? await authFilesApi.list(requestScope) : await authFilesApi.list();
+            swrWriteToken = captureSwrWriteToken(requestSwrScopeKey, AUTH_FILES_SWR_QUERY_KEY);
+            data = await trackSwrActivity(
+              requestScope ? authFilesApi.list(requestScope) : authFilesApi.list()
+            );
             if (
               !isCurrentRequest() ||
               revision !== filesRevisionRef.current ||
@@ -1249,7 +1378,10 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
             // patch. Re-read until the response belongs to the current revision.
             do {
               revision = filesRevisionRef.current;
-              data = requestScope ? await authFilesApi.list(requestScope) : await authFilesApi.list();
+              swrWriteToken = captureSwrWriteToken(requestSwrScopeKey, AUTH_FILES_SWR_QUERY_KEY);
+              data = await trackSwrActivity(
+                requestScope ? authFilesApi.list(requestScope) : authFilesApi.list()
+              );
             } while (isCurrentRequest() && revision !== filesRevisionRef.current);
             if (!isCurrentRequest()) {
               if (throwOnError) throw new Error(t('notification.refresh_failed'));
@@ -1258,7 +1390,13 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
           }
           const nextFiles = assertValidAuthFileInventoryResponse(data);
           commitFiles(nextFiles);
-          setHasLoaded(true);
+          writeSwrSnapshot(
+            requestSwrScopeKey,
+            AUTH_FILES_SWR_QUERY_KEY,
+            nextFiles,
+            swrWriteToken
+          );
+          setLoadedState(true);
           if (silent) setError('');
           return nextFiles;
         } catch (err: unknown) {
@@ -1294,6 +1432,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
           requestID,
           generation,
           connectionFingerprint: requestConnectionFingerprint,
+          swrScopeKey: requestSwrScopeKey,
           silent,
           revision: initialRevision,
           promise: requestPromise,
@@ -1301,7 +1440,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       }
       return requestPromise;
     },
-    [commitFiles, connectionFingerprint, requestScope, t]
+    [commitFiles, connectionFingerprint, requestScope, setLoadedState, swrScopeKey, t]
   );
 
   const handleUploadClick = useCallback(() => {
@@ -1424,6 +1563,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       const invalidFiles: string[] = [];
       const oversizedFiles: string[] = [];
       const operationGeneration = authFilesOperationGenerationRef.current;
+      const operationSwrScopeKey = swrScopeKey;
       const operationToken = Symbol('auth-file-upload');
       const isCurrentOperation = () =>
         authFilesOperationGenerationRef.current === operationGeneration;
@@ -1476,12 +1616,20 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
               ? await authFilesApi.uploadFiles(prepared.files, requestScope)
               : await authFilesApi.uploadFiles(prepared.files)
             : { status: 'error', uploaded: 0, files: [], failed: [] };
+        if (result.uploaded > 0) {
+          if (isCurrentOperation()) {
+            invalidateAuthInventoryCaches();
+          } else {
+            invalidateSwr('auth-files-list', operationSwrScopeKey);
+          }
+        }
         if (!isCurrentOperation()) return;
         const successCount = result.uploaded;
         const failures = [...prepared.failures, ...result.failed];
         const hasFailureStatus = hasAuthFileUploadFailureStatus(result.status);
 
         if (successCount > 0) {
+          hydratedMountLoadPendingRef.current = null;
           result.files.forEach(clearInspectionOwnershipForFile);
           notifySourceFilesChanged(result.files);
           if (!hasFailureStatus || failures.length > 0) {
@@ -1492,7 +1640,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
               failures.length ? 'warning' : 'success'
             );
           }
-          await loadFiles();
+          await loadFiles({ force: true });
           if (!isCurrentOperation()) return;
         }
 
@@ -1531,6 +1679,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       notifySourceFilesChanged,
       requestScope,
       showNotification,
+      swrScopeKey,
       t,
     ]
   );
@@ -1541,6 +1690,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
         throw new Error(t('auth_files.paste_error_save_in_progress'));
       }
       const operationGeneration = authFilesOperationGenerationRef.current;
+      const operationSwrScopeKey = swrScopeKey;
       const operationToken = Symbol('auth-json-paste');
       const isCurrentOperation = () =>
         authFilesOperationGenerationRef.current === operationGeneration &&
@@ -1578,6 +1728,11 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
             } else {
               await authFilesApi.saveJsonObject(payloads[0].fileName, payloads[0].authJson);
             }
+            if (isCurrentOperation()) {
+              invalidateAuthInventoryCaches();
+            } else {
+              invalidateSwr('auth-files-list', operationSwrScopeKey);
+            }
             if (!isCurrentOperation()) return savedFileNames;
             clearInspectionOwnershipForFile(payloads[0].fileName);
             notifySourceFilesChanged([payloads[0].fileName]);
@@ -1593,6 +1748,13 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
               : await authFilesApi.uploadFiles(uploadFiles);
           } catch {
             throw new Error(t('notification.save_failed'));
+          }
+          if (result.uploaded > 0) {
+            if (isCurrentOperation()) {
+              invalidateAuthInventoryCaches();
+            } else {
+              invalidateSwr('auth-files-list', operationSwrScopeKey);
+            }
           }
           if (!isCurrentOperation()) return savedFileNames;
           result.files.forEach(clearInspectionOwnershipForFile);
@@ -1610,7 +1772,8 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
             const affectedNames = [...failedNames, ...unresolvedNames];
             if (result.uploaded > 0) {
               try {
-                await loadFiles({ throwOnError: true });
+                hydratedMountLoadPendingRef.current = null;
+                await loadFiles({ throwOnError: true, force: true });
                 if (!isCurrentOperation()) return savedFileNames;
               } catch (reloadError) {
                 if (!isCurrentOperation()) return savedFileNames;
@@ -1650,7 +1813,8 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
           );
         };
         try {
-          await loadFiles({ throwOnError: true });
+          hydratedMountLoadPendingRef.current = null;
+          await loadFiles({ throwOnError: true, force: true });
           if (!isCurrentOperation()) return savedFileNames;
         } catch (reloadError) {
           if (!isCurrentOperation()) return savedFileNames;
@@ -1680,6 +1844,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       notifySourceFilesChanged,
       requestScope,
       showNotification,
+      swrScopeKey,
       t,
     ]
   );
@@ -1687,6 +1852,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
   const handleDelete = useCallback(
     (item: AuthFileItem) => {
       const confirmationConnectionFingerprint = connectionFingerprint;
+      const confirmationSwrScopeKey = swrScopeKey;
       const confirmationRequestScope = requestScope;
       const confirmationGeneration = authFilesOperationGenerationRef.current;
       const name = readAuthFileStatusPhysicalName(item);
@@ -1737,6 +1903,13 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
               t('notification.delete_failed'),
               confirmationRequestScope
             );
+            if ((result.deleted > 0 && result.files.length > 0) || result.failed.length > 0) {
+              if (authFilesOperationGenerationRef.current === operationGeneration) {
+                invalidateAuthInventoryCaches();
+              } else {
+                invalidateSwr('auth-files-list', confirmationSwrScopeKey);
+              }
+            }
             if (authFilesOperationGenerationRef.current !== operationGeneration) return;
             if (result.deleted <= 0 || result.files.length === 0) {
               const failure = result.failed.find((item) => item.name === name) ?? result.failed[0];
@@ -1749,6 +1922,11 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
             showNotification(t('auth_files.delete_success'), 'success');
             applyDeletedFiles(result.files);
           } catch (err: unknown) {
+            if (authFilesOperationGenerationRef.current === operationGeneration) {
+              invalidateAuthInventoryCaches();
+            } else {
+              invalidateSwr('auth-files-list', confirmationSwrScopeKey);
+            }
             if (authFilesOperationGenerationRef.current !== operationGeneration) return;
             const errorMessage = err instanceof Error ? err.message : '';
             showNotification(`${t('notification.delete_failed')}: ${errorMessage}`, 'error');
@@ -1768,22 +1946,21 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       requestScope,
       showConfirmation,
       showNotification,
+      swrScopeKey,
       t,
     ]
   );
 
   const handleDownload = useCallback(
     async (name: string) => {
+      const generation = authFilesOperationGenerationRef.current;
       try {
-        const scopedRequestConfig = requestScope ? createScopedApiRequestConfig(requestScope) : {};
-        const response = await apiClient.getRaw(
-          `/auth-files/download?name=${encodeURIComponent(name)}`,
-          { ...scopedRequestConfig, responseType: 'blob' }
-        );
-        const blob = new Blob([response.data]);
+        const blob = await authFilesApi.downloadBlob(name, requestScope);
+        if (generation !== authFilesOperationGenerationRef.current) return;
         downloadBlob({ filename: name, blob });
         showNotification(t('auth_files.download_success'), 'success');
       } catch (err: unknown) {
+        if (generation !== authFilesOperationGenerationRef.current) return;
         const errorMessage = err instanceof Error ? err.message : '';
         showNotification(`${t('notification.download_failed')}: ${errorMessage}`, 'error');
       }
@@ -1797,7 +1974,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       if (!operationKey || credentialRefreshPendingRef.current.has(operationKey)) return;
 
       const generation = credentialRefreshGenerationRef.current;
-
+      const operationSwrScopeKey = swrScopeKey;
       credentialRefreshPendingRef.current.set(operationKey, generation);
       setCredentialRefreshing((prev) => ({ ...prev, [operationKey]: true }));
 
@@ -1842,8 +2019,10 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
             preflightSnapshot.canReplaceLocalSource &&
             filesRevisionRef.current === preflightRevision
           ) {
-            commitFiles((previousFiles) =>
-              replaceAuthFileSourceSnapshot(previousFiles, physicalName, currentFiles)
+            commitMutationFiles(
+              (previousFiles) =>
+                replaceAuthFileSourceSnapshot(previousFiles, physicalName, currentFiles),
+              operationSwrScopeKey
             );
           }
           throw new AuthFileMutationTargetChangedError(
@@ -1858,8 +2037,10 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
           preflightSnapshot.canReplaceLocalSource &&
           filesRevisionRef.current === preflightRevision
         ) {
-          commitFiles((previousFiles) =>
-            replaceAuthFileSourceSnapshot(previousFiles, physicalName, currentFiles)
+          commitMutationFiles(
+            (previousFiles) =>
+              replaceAuthFileSourceSnapshot(previousFiles, physicalName, currentFiles),
+            operationSwrScopeKey
           );
         }
 
@@ -1877,6 +2058,11 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
           );
         } else {
           await authFilesApi.requestCredentialRefresh(currentTarget, sourceIdentities);
+        }
+        if (credentialRefreshGenerationRef.current === generation) {
+          invalidateAuthInventoryCaches();
+        } else {
+          invalidateSwr('auth-files-list', operationSwrScopeKey);
         }
         if (credentialRefreshGenerationRef.current !== generation) return;
 
@@ -2084,8 +2270,11 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
                 getAuthFileSelectionKey(currentFile),
                 getAuthFileSelectionKey(verifiedTarget),
               ]);
-              commitFiles((previousFiles) =>
-                replaceAuthFileSourceSnapshot(previousFiles, physicalName, finalSnapshot.files)
+              invalidateAuthInventoryCaches();
+              commitMutationFiles(
+                (previousFiles) =>
+                  replaceAuthFileSourceSnapshot(previousFiles, physicalName, finalSnapshot.files),
+                operationSwrScopeKey
               );
               showNotification(
                 t('auth_files.credential_refresh_completed', { name: item.name }),
@@ -2105,9 +2294,15 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
           filesRevisionRef.current === pollState.latestSourceSnapshot.revision
         ) {
           const snapshotFiles = pollState.latestSourceSnapshot.files;
-          commitFiles((previousFiles) =>
-            replaceAuthFileSourceSnapshot(previousFiles, physicalName, snapshotFiles)
+          invalidateAuthInventoryCaches();
+          commitMutationFiles(
+            (previousFiles) =>
+              replaceAuthFileSourceSnapshot(previousFiles, physicalName, snapshotFiles),
+            operationSwrScopeKey,
+            { invalidate: true }
           );
+        } else {
+          invalidateAuthInventoryCaches();
         }
         showNotification(
           t('auth_files.credential_refresh_pending', { name: item.name }),
@@ -2135,12 +2330,13 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       }
     },
     [
-      commitFiles,
+      commitMutationFiles,
       listFullInventoryStrict,
       lookupFiles,
       notifyCredentialSelectionChanged,
       requestScope,
       showNotification,
+      swrScopeKey,
       t,
     ]
   );
@@ -2148,6 +2344,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
   const batchSetStatus = useCallback(
     async (targets: AuthFilePatchTarget[], enabled: boolean) => {
       const generation = authFilesOperationGenerationRef.current;
+      const operationSwrScopeKey = swrScopeKey;
       const filesRevision = filesRevisionRef.current;
       if (batchStatusPendingRef.current !== null) return;
 
@@ -2207,12 +2404,14 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
         if (filesRevisionRef.current === filesRevision) {
           if (singleTarget) {
             if (canReplaceSingleTargetSource) {
-              commitFiles((previousFiles) =>
-                replaceAuthFileSourceSnapshot(previousFiles, singleTarget.name, currentFiles)
+              commitMutationFiles(
+                (previousFiles) =>
+                  replaceAuthFileSourceSnapshot(previousFiles, singleTarget.name, currentFiles),
+                operationSwrScopeKey
               );
             }
           } else {
-            commitFiles(currentFiles);
+            commitMutationFiles(currentFiles, operationSwrScopeKey);
           }
         }
 
@@ -2416,16 +2615,22 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
         });
 
         if (confirmedUpdates.length > 0) {
-          commitFiles((prev) =>
-            confirmedUpdates.reduce(
-              (currentFiles, update) => applyConfirmedAuthFileStatusUpdate(currentFiles, update),
-              prev
-            )
+          invalidateAuthInventoryCaches();
+          commitMutationFiles(
+            (prev) =>
+              confirmedUpdates.reduce(
+                (currentFiles, update) => applyConfirmedAuthFileStatusUpdate(currentFiles, update),
+                prev
+              ),
+            operationSwrScopeKey,
+            { invalidate: failCount > 0 || needsReviewCount > 0 }
           );
           notifyCredentialSelectionChanged(
             'status-changed',
             confirmedUpdates.flatMap((update) => update.expectedFiles.map(getAuthFileSelectionKey))
           );
+        } else if (results.some(({ result }) => result.status === 'rejected')) {
+          invalidateAuthInventoryCaches();
         }
 
         if (needsReviewCount > 0) {
@@ -2468,6 +2673,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
               if (authFilesOperationGenerationRef.current !== generation) return;
               if (filesRevisionRef.current === revision) {
                 if (snapshot.hasCollision || !snapshot.canReplaceLocalSource) {
+                  invalidateAuthInventoryCaches();
                   showNotification(
                     `${t('notification.refresh_failed')}: ${t(
                       'auth_files.status_mutation_scope_ambiguous',
@@ -2477,14 +2683,26 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
                   );
                   break;
                 }
-                commitFiles((previousFiles) =>
-                  replaceAuthFileSourceSnapshot(previousFiles, singleTarget.name, snapshot.files)
+                invalidateAuthInventoryCaches();
+                commitMutationFiles(
+                  (previousFiles) =>
+                    replaceAuthFileSourceSnapshot(previousFiles, singleTarget.name, snapshot.files),
+                  operationSwrScopeKey,
+                  { invalidate: failCount > 0 || needsReviewCount > 0 }
                 );
                 break;
               }
-              if (attempt === 1) showNotification(t('notification.refresh_failed'), 'warning');
+              if (attempt === 1) {
+                invalidateAuthInventoryCaches();
+                showNotification(t('notification.refresh_failed'), 'warning');
+              }
             }
           } catch (err: unknown) {
+            if (authFilesOperationGenerationRef.current === generation) {
+              invalidateAuthInventoryCaches();
+            } else {
+              invalidateSwr('auth-files-list', operationSwrScopeKey);
+            }
             if (authFilesOperationGenerationRef.current !== generation) return;
             const errorMessage =
               err instanceof Error ? err.message : t('notification.refresh_failed');
@@ -2494,6 +2712,11 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
 
         deselectAll();
       } catch (err: unknown) {
+        if (authFilesOperationGenerationRef.current === generation) {
+          invalidateAuthInventoryCaches();
+        } else {
+          invalidateSwr('auth-files-list', operationSwrScopeKey);
+        }
         if (authFilesOperationGenerationRef.current !== generation) return;
         const errorMessage = err instanceof Error ? err.message : '';
         showNotification(`${t('notification.update_failed')}: ${errorMessage}`, 'error');
@@ -2514,13 +2737,14 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
     [
       clearInspectionOwnershipForFile,
       clearInspectionOwnershipForIdentity,
-      commitFiles,
+      commitMutationFiles,
       deselectAll,
       listFullInventoryStrict,
       lookupFiles,
       notifyCredentialSelectionChanged,
       requestScope,
       showNotification,
+      swrScopeKey,
       t,
     ]
   );
@@ -2531,6 +2755,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       fields: AuthFileFieldsPatch
     ): Promise<AuthFilesBatchPatchResult | null> => {
       const generation = authFilesOperationGenerationRef.current;
+      const operationSwrScopeKey = swrScopeKey;
       const filesRevision = filesRevisionRef.current;
       if (batchFieldsPendingRef.current !== null) return null;
 
@@ -2572,12 +2797,14 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
         if (filesRevisionRef.current === filesRevision) {
           if (singleTarget) {
             if (canReplaceSingleTargetSource) {
-              commitFiles((previousFiles) =>
-                replaceAuthFileSourceSnapshot(previousFiles, singleTarget.name, currentFiles)
+              commitMutationFiles(
+                (previousFiles) =>
+                  replaceAuthFileSourceSnapshot(previousFiles, singleTarget.name, currentFiles),
+                operationSwrScopeKey
               );
             }
           } else {
-            commitFiles(currentFiles);
+            commitMutationFiles(currentFiles, operationSwrScopeKey);
           }
         }
 
@@ -2670,8 +2897,10 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
 
         if (!singleTarget) {
           if (success > 0) {
+            invalidateAuthInventoryCaches();
             try {
-              await loadFiles({ throwOnError: true });
+              hydratedMountLoadPendingRef.current = null;
+              await loadFiles({ throwOnError: true, force: true });
               if (authFilesOperationGenerationRef.current !== generation) return null;
             } catch (err: unknown) {
               if (authFilesOperationGenerationRef.current !== generation) return null;
@@ -2680,6 +2909,8 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
               showNotification(`${t('notification.refresh_failed')}: ${errorMessage}`, 'warning');
             }
           }
+        } else if (success > 0) {
+          invalidateAuthInventoryCaches();
         }
 
         if (failed === 0) {
@@ -2705,6 +2936,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
               if (authFilesOperationGenerationRef.current !== generation) return null;
               if (filesRevisionRef.current === revision) {
                 if (snapshot.hasCollision || !snapshot.canReplaceLocalSource) {
+                  invalidateAuthInventoryCaches();
                   showNotification(
                     `${t('notification.refresh_failed')}: ${t(
                       'auth_files.status_mutation_scope_ambiguous',
@@ -2714,14 +2946,26 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
                   );
                   break;
                 }
-                commitFiles((previousFiles) =>
-                  replaceAuthFileSourceSnapshot(previousFiles, singleTarget.name, snapshot.files)
+                invalidateAuthInventoryCaches();
+                commitMutationFiles(
+                  (previousFiles) =>
+                    replaceAuthFileSourceSnapshot(previousFiles, singleTarget.name, snapshot.files),
+                  operationSwrScopeKey,
+                  { invalidate: failed > 0 }
                 );
                 break;
               }
-              if (attempt === 1) showNotification(t('notification.refresh_failed'), 'warning');
+              if (attempt === 1) {
+                invalidateAuthInventoryCaches();
+                showNotification(t('notification.refresh_failed'), 'warning');
+              }
             }
           } catch (err: unknown) {
+            if (authFilesOperationGenerationRef.current === generation) {
+              invalidateAuthInventoryCaches();
+            } else {
+              invalidateSwr('auth-files-list', operationSwrScopeKey);
+            }
             if (authFilesOperationGenerationRef.current !== generation) return null;
             const errorMessage =
               err instanceof Error ? err.message : t('notification.refresh_failed');
@@ -2732,6 +2976,11 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
         deselectAll();
         return { success, failed, failedNames: Array.from(failedNames) };
       } catch (err: unknown) {
+        if (authFilesOperationGenerationRef.current === generation) {
+          invalidateAuthInventoryCaches();
+        } else {
+          invalidateSwr('auth-files-list', operationSwrScopeKey);
+        }
         if (authFilesOperationGenerationRef.current !== generation) return null;
         const errorMessage = err instanceof Error ? err.message : t('common.unknown_error');
         showNotification(`${t('notification.update_failed')}: ${errorMessage}`, 'error');
@@ -2750,7 +2999,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       }
     },
     [
-      commitFiles,
+      commitMutationFiles,
       deselectAll,
       listFullInventoryStrict,
       loadFiles,
@@ -2758,6 +3007,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       requestScope,
       serverVersion,
       showNotification,
+      swrScopeKey,
       t,
     ]
   );
@@ -2770,19 +3020,15 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       let successCount = 0;
       let failCount = 0;
 
+      const generation = authFilesOperationGenerationRef.current;
       for (const name of uniqueNames) {
         try {
-          const scopedRequestConfig = requestScope
-            ? createScopedApiRequestConfig(requestScope)
-            : {};
-          const response = await apiClient.getRaw(
-            `/auth-files/download?name=${encodeURIComponent(name)}`,
-            { ...scopedRequestConfig, responseType: 'blob' }
-          );
-          const blob = new Blob([response.data]);
+          const blob = await authFilesApi.downloadBlob(name, requestScope);
+          if (generation !== authFilesOperationGenerationRef.current) return;
           downloadBlob({ filename: name, blob });
           successCount++;
         } catch {
+          if (generation !== authFilesOperationGenerationRef.current) return;
           failCount++;
         }
       }
@@ -2805,6 +3051,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
   const batchDelete = useCallback(
     (targets: AuthFileItem[], options?: AuthFilesBatchDeleteOptions) => {
       const confirmationConnectionFingerprint = connectionFingerprint;
+      const confirmationSwrScopeKey = swrScopeKey;
       const confirmationRequestScope = requestScope;
       const confirmationGeneration = authFilesOperationGenerationRef.current;
       const uniqueNames = Array.from(
@@ -2860,8 +3107,15 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
               t('notification.delete_failed'),
               confirmationRequestScope
             );
+            if ((result.deleted > 0 && result.files.length > 0) || result.failed.length > 0) {
+              if (authFilesOperationGenerationRef.current === operationGeneration) {
+                invalidateAuthInventoryCaches();
+              } else {
+                invalidateSwr('auth-files-list', confirmationSwrScopeKey);
+              }
+            }
             if (authFilesOperationGenerationRef.current !== operationGeneration) return;
-            applyDeletedFiles(result.files);
+            applyDeletedFiles(result.files, { invalidate: result.failed.length > 0 });
 
             if (result.failed.length === 0) {
               showNotification(
@@ -2879,6 +3133,11 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
               );
             }
           } catch (err: unknown) {
+            if (authFilesOperationGenerationRef.current === operationGeneration) {
+              invalidateAuthInventoryCaches();
+            } else {
+              invalidateSwr('auth-files-list', confirmationSwrScopeKey);
+            }
             if (authFilesOperationGenerationRef.current !== operationGeneration) return;
             const errorMessage = err instanceof Error ? err.message : '';
             showNotification(`${t('notification.delete_failed')}: ${errorMessage}`, 'error');
@@ -2895,6 +3154,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       requestScope,
       showConfirmation,
       showNotification,
+      swrScopeKey,
       t,
     ]
   );
@@ -2905,6 +3165,7 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
       if (!trimmedName) return;
 
       const generation = authFilesOperationGenerationRef.current;
+      const operationSwrScopeKey = swrScopeKey;
 
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const revision = filesRevisionRef.current;
@@ -2916,21 +3177,26 @@ export function useAuthFilesData(options: UseAuthFilesDataOptions = {}): UseAuth
         if (authFilesOperationGenerationRef.current !== generation) return;
         if (filesRevisionRef.current === revision) {
           if (snapshot.hasCollision || !snapshot.canReplaceLocalSource) {
+            invalidateAuthInventoryCaches();
             throw new Error(
               t('auth_files.status_mutation_scope_ambiguous', { name: trimmedName })
             );
           }
-          commitFiles((previousFiles) =>
-            replaceAuthFileSourceSnapshot(previousFiles, trimmedName, snapshot.files)
+          invalidateAuthInventoryCaches();
+          commitMutationFiles(
+            (previousFiles) =>
+              replaceAuthFileSourceSnapshot(previousFiles, trimmedName, snapshot.files),
+            operationSwrScopeKey
           );
           return;
         }
       }
 
       if (authFilesOperationGenerationRef.current !== generation) return;
+      invalidateAuthInventoryCaches();
       throw new Error(t('notification.refresh_failed'));
     },
-    [commitFiles, listFullInventoryStrict, lookupFiles, t]
+    [commitMutationFiles, listFullInventoryStrict, lookupFiles, swrScopeKey, t]
   );
 
   return {

@@ -4990,3 +4990,304 @@ func TestRateLimitAutoDisableWorkerSkipsFollowUpVerificationAndPreservesTerminal
 		t.Fatalf("cooldown status after in-flight PATCH rejection = %q (reason=%q), want %q (terminal claim preserved)", status, reason, model.QuotaCooldownStatusSkipped)
 	}
 }
+
+func claudeCooldownTestEvent(now time.Time) usage.Event {
+	return usage.Event{EventHash: "claude-event", TimestampMS: now.UnixMilli(), Failed: true, FailStatusCode: 429,
+		Provider: "claude", AuthType: "oauth", AuthFileSnapshot: "claude.json", AuthIndex: "claude-index",
+		AccountSnapshot: " Team Claude ", ResponseMetadata: &usage.ResponseHeaderMetadata{ClaudeQuota: &usage.ClaudeHeaderQuotaMetadata{
+			FiveHour: &usage.ClaudeHeaderQuotaWindow{Status: "rejected", ResetAtMS: now.Add(5*time.Hour + time.Second).UnixMilli()},
+			SevenDay: &usage.ClaudeHeaderQuotaWindow{Status: "rejected", ResetAtMS: now.Add(7*24*time.Hour + time.Minute).UnixMilli()},
+		}},
+	}
+}
+
+func TestClaudeQuotaCandidateRequiresAllRejectedSharedWindowResets(t *testing.T) {
+	now := time.Unix(1794538800, 0)
+	base := claudeCooldownTestEvent(now)
+	candidate, ok := quotaAutoDisableCandidateFromEvent(base, "http://cpa", "key", now)
+	if !ok || candidate.Owner != model.QuotaCooldownOwnerClaudeUsage429 || candidate.ReasonCode != "claude_shared_quota_exhausted" || candidate.WindowKind != "weekly" || candidate.ResetAt.UnixMilli() != base.ResponseMetadata.ClaudeQuota.SevenDay.ResetAtMS+30000 || candidate.AccountSnapshot != "team claude" {
+		t.Fatalf("candidate: %+v / %v", candidate, ok)
+	}
+	var evidence usage.ClaudeHeaderQuotaMetadata
+	if err := json.Unmarshal([]byte(candidate.EvidenceJSON), &evidence); err != nil || evidence.FiveHour.ResetAtMS != candidate.ClaudeValidUntilMS || evidence.SevenDay.ResetAtMS+30000 != candidate.ResetAt.UnixMilli() {
+		t.Fatalf("evidence: %s / %v", candidate.EvidenceJSON, err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*usage.Event, *usage.ClaudeHeaderQuotaMetadata)
+	}{
+		{"future observation and reset", func(e *usage.Event, q *usage.ClaudeHeaderQuotaMetadata) {
+			e.TimestampMS += int64((48 * time.Hour) / time.Millisecond)
+			q.FiveHour.ResetAtMS += int64((48 * time.Hour) / time.Millisecond)
+			q.SevenDay.ResetAtMS += int64((48 * time.Hour) / time.Millisecond)
+		}},
+		{"not failed", func(e *usage.Event, _ *usage.ClaudeHeaderQuotaMetadata) { e.Failed = false }},
+		{"200", func(e *usage.Event, _ *usage.ClaudeHeaderQuotaMetadata) { e.FailStatusCode = 200 }},
+		{"403", func(e *usage.Event, _ *usage.ClaudeHeaderQuotaMetadata) { e.FailStatusCode = 403 }},
+		{"499", func(e *usage.Event, _ *usage.ClaudeHeaderQuotaMetadata) { e.FailStatusCode = 499 }},
+		{"API key", func(e *usage.Event, _ *usage.ClaudeHeaderQuotaMetadata) { e.AuthType = "api-key" }},
+		{"missing OAuth", func(e *usage.Event, _ *usage.ClaudeHeaderQuotaMetadata) { e.AuthType = "" }},
+		{"custom URL", func(e *usage.Event, _ *usage.ClaudeHeaderQuotaMetadata) {
+			e.RawJSON = `{"metadata":{"base_url":"https://anthropic.example"}}`
+		}},
+		{"missing index", func(e *usage.Event, _ *usage.ClaudeHeaderQuotaMetadata) { e.AuthIndex = "" }},
+		{"missing event time", func(e *usage.Event, _ *usage.ClaudeHeaderQuotaMetadata) { e.TimestampMS = 0 }},
+		{"missing five-hour reset", func(_ *usage.Event, q *usage.ClaudeHeaderQuotaMetadata) {
+			q.FiveHour.ResetAtMS = 0
+			q.UnifiedResetAtMS = now.Add(time.Hour).UnixMilli()
+		}},
+		{"out-of-bounds five-hour reset", func(_ *usage.Event, q *usage.ClaudeHeaderQuotaMetadata) {
+			q.FiveHour.ResetAtMS = now.Add(5*time.Hour + 121*time.Second).UnixMilli()
+		}},
+		{"out-of-bounds weekly reset", func(_ *usage.Event, q *usage.ClaudeHeaderQuotaMetadata) {
+			q.SevenDay.ResetAtMS = now.Add(7*24*time.Hour + 121*time.Second).UnixMilli()
+		}},
+		{"expired reset", func(_ *usage.Event, q *usage.ClaudeHeaderQuotaMetadata) { q.SevenDay.ResetAtMS = now.UnixMilli() }},
+		{"overage only", func(_ *usage.Event, q *usage.ClaudeHeaderQuotaMetadata) {
+			q.OverageStatus, q.OverageResetAtMS = "rejected", q.SevenDay.ResetAtMS
+			q.FiveHour, q.SevenDay = nil, nil
+		}},
+		{"OI only", func(_ *usage.Event, q *usage.ClaudeHeaderQuotaMetadata) {
+			q.SevenDayOIStatus, q.SevenDayOIResetAtMS = "rejected", q.SevenDay.ResetAtMS
+			q.FiveHour, q.SevenDay = nil, nil
+		}},
+		{"unified only", func(_ *usage.Event, q *usage.ClaudeHeaderQuotaMetadata) {
+			q.UnifiedStatus, q.UnifiedResetAtMS = "rejected", q.SevenDay.ResetAtMS
+			q.FiveHour, q.SevenDay = nil, nil
+		}},
+		{"full without rejection", func(_ *usage.Event, q *usage.ClaudeHeaderQuotaMetadata) {
+			full := 100.0
+			q.FiveHour.UsedPercent, q.FiveHour.Status, q.SevenDay.Status = &full, "allowed_warning", "allowed"
+		}},
+		{"rate limited without window", func(e *usage.Event, q *usage.ClaudeHeaderQuotaMetadata) {
+			e.FailSummary = "RPM / TPM / fast mode"
+			q.FiveHour, q.SevenDay = nil, nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			event := claudeCooldownTestEvent(now)
+			tc.change(&event, event.ResponseMetadata.ClaudeQuota)
+			if candidate, ok := quotaAutoDisableCandidateFromEvent(event, "http://cpa", "key", now); ok {
+				t.Fatalf("invalid candidate qualified: %+v", candidate)
+			}
+		})
+	}
+	base.ResponseMetadata.ClaudeQuota.SevenDay.Status = "allowed"
+	candidate, ok = quotaAutoDisableCandidateFromEvent(base, "http://cpa", "key", now)
+	if !ok || candidate.WindowKind != "five_hour" || candidate.ResetAt.UnixMilli() != base.ResponseMetadata.ClaudeQuota.FiveHour.ResetAtMS+30000 {
+		t.Fatalf("only rejected window counts: %+v", candidate)
+	}
+}
+
+func TestClaudeCooldownDisablesOnceAndRecoversDueOrConditionally(t *testing.T) {
+	for _, mode := range []string{"due", "conditional", "new-generation-during-enable", "switch-off", "lost-disable-ack"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			path := filepath.Join(t.TempDir(), "usage.sqlite")
+			st, err := store.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			var disabled atomic.Bool
+			var patches atomic.Int32
+			var liveAccount atomic.Value
+			var quotaState atomic.Int32
+			liveAccount.Store("  TEAM CLAUDE ")
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/v8/management/credentials":
+					_ = json.NewEncoder(w).Encode([]map[string]any{{"id": "runtime-claude", "name": "claude.json", "auth_index": "claude-index", "provider": "claude", "account_type": "oauth", "email": liveAccount.Load(), "disabled": disabled.Load()}})
+				case r.Method == http.MethodPost && r.URL.Path == "/v8/management/requests/api-call":
+					payload := `{"five_hour":{"utilization":20},"seven_day":{"utilization":30}}`
+					if quotaState.Load() == 1 {
+						payload = `{"five_hour":{"utilization":20}}`
+					} else if quotaState.Load() == 2 {
+						payload = `{"five_hour":{"utilization":20},"seven_day":{"utilization":100}}`
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"status_code": 200, "body": payload})
+				case r.Method == http.MethodPatch && r.URL.Path == "/v8/management/credentials/status":
+					var payload struct {
+						Name, AuthIndex string
+						Disabled        bool
+					}
+					var raw map[string]json.RawMessage
+					if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+						t.Error(err)
+						w.WriteHeader(400)
+						return
+					}
+					_ = json.Unmarshal(raw["name"], &payload.Name)
+					_ = json.Unmarshal(raw["auth_index"], &payload.AuthIndex)
+					_ = json.Unmarshal(raw["disabled"], &payload.Disabled)
+					if payload.Name != "runtime-claude" || payload.AuthIndex != "claude-index" {
+						t.Errorf("wrong mutation locator: %+v", payload)
+						w.WriteHeader(400)
+						return
+					}
+					patches.Add(1)
+					disabled.Store(payload.Disabled)
+					if payload.Disabled && mode == "lost-disable-ack" {
+						http.Error(w, "disable outcome not acknowledged", http.StatusBadGateway)
+						return
+					}
+					if !payload.Disabled && mode == "new-generation-during-enable" {
+						_, err := st.UpsertQuotaCooldown(ctx, model.QuotaCooldownUpsert{AuthFileName: "claude.json", AuthIndex: "claude-index", Provider: "claude", AccountSnapshot: "team claude", Owner: model.QuotaCooldownOwnerClaudeUsage429, EventHash: "in-flight-429", RecoverAtMS: time.Now().Add(time.Hour).UnixMilli()})
+						if err != nil {
+							t.Error(err)
+						}
+					}
+					_, _ = io.WriteString(w, `{"status":"ok"}`)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+			cfg := collectorpkg.RuntimeConfig{CPAUpstreamURL: srv.URL, ManagementKey: "test"}
+			worker := NewRateLimitAutoDisableWorker(st, cfg)
+			now := time.Now()
+			event := claudeCooldownTestEvent(now)
+			worker.HandleUsageEvents(ctx, cfg, []usage.Event{event})
+			select {
+			case candidate := <-worker.jobs:
+				if mode == "switch-off" {
+					worker.claudeAdmission = func(context.Context) bool { return false }
+				}
+				worker.handleCandidate(ctx, candidate)
+				worker.handleCandidate(ctx, candidate)
+			default:
+				t.Fatal("live event not queued")
+			}
+			rows, err := st.QuotaCooldowns.ListActive(ctx)
+			if mode == "switch-off" {
+				if err != nil || len(rows) != 0 || disabled.Load() || patches.Load() != 0 {
+					t.Fatalf("queued disable ignored policy change: rows=%+v patches=%d err=%v", rows, patches.Load(), err)
+				}
+				return
+			}
+			if err != nil || len(rows) != 1 || !disabled.Load() || patches.Load() != 1 {
+				t.Fatalf("disable: rows=%+v patches=%d err=%v", rows, patches.Load(), err)
+			}
+			row := rows[0]
+			if mode == "lost-disable-ack" {
+				if row.ReasonCode != model.QuotaCooldownReasonClaudeDisablePending || !row.PreDisabledState {
+					t.Fatalf("uncertain disable must have a durable record without enable authority: %+v", row)
+				}
+				restarted := NewRateLimitAutoDisableWorker(st, cfg)
+				restarted.enableDue(ctx, time.UnixMilli(row.RecoverAtMS))
+				if !disabled.Load() || patches.Load() != 1 {
+					t.Fatal("uncertain disable granted automatic enable authority")
+				}
+				return
+			}
+			if row.AccountSnapshot != "team claude" || row.RecoverAtMS != event.ResponseMetadata.ClaudeQuota.SevenDay.ResetAtMS+30000 || row.EventHash != event.EventHash || row.Owner != model.QuotaCooldownOwnerClaudeUsage429 {
+				t.Fatalf("persisted ownership: %+v", row)
+			}
+			if mode == "due" {
+				worker.enableDue(ctx, time.UnixMilli(row.RecoverAtMS-1))
+				if !disabled.Load() || patches.Load() != 1 {
+					t.Fatal("enabled before due time")
+				}
+				worker.enableDue(ctx, time.UnixMilli(row.RecoverAtMS))
+			} else {
+				expect := model.QuotaCooldownRecoveryExpectation{ID: row.ID, UpdatedAtMS: row.UpdatedAtMS, Conditional: true, AccountSnapshot: " TEAM CLAUDE "}
+				for _, check := range []struct {
+					name, file, index, live, snapshot string
+					version                           int64
+				}{
+					{"generation", row.AuthFileName, row.AuthIndex, "team claude", expect.AccountSnapshot, row.UpdatedAtMS + 1},
+					{"file", "other.json", row.AuthIndex, "team claude", expect.AccountSnapshot, row.UpdatedAtMS},
+					{"index", row.AuthFileName, "other-index", "team claude", expect.AccountSnapshot, row.UpdatedAtMS},
+					{"stored snapshot", row.AuthFileName, row.AuthIndex, "team claude", "other", row.UpdatedAtMS},
+					{"live snapshot", row.AuthFileName, row.AuthIndex, "other", expect.AccountSnapshot, row.UpdatedAtMS},
+					{"live snapshot disappeared", row.AuthFileName, row.AuthIndex, "", expect.AccountSnapshot, row.UpdatedAtMS},
+					{"missing expected snapshot", row.AuthFileName, row.AuthIndex, "team claude", "", row.UpdatedAtMS},
+				} {
+					liveAccount.Store(check.live)
+					wrong := expect
+					wrong.AccountSnapshot, wrong.UpdatedAtMS = check.snapshot, check.version
+					if got, err := worker.RecoverOwnedCooldown(ctx, check.file, check.index, "claude", &wrong); got || err != nil {
+						t.Fatalf("%s: recovered=%v err=%v", check.name, got, err)
+					}
+					if current, ok, err := st.QuotaCooldowns.GetActiveByID(ctx, row.ID); err != nil || !ok || current.UpdatedAtMS != row.UpdatedAtMS || patches.Load() != 1 {
+						t.Fatalf("%s changed ownership: %+v / %v", check.name, current, err)
+					}
+				}
+				liveAccount.Store("Team Claude")
+				for _, state := range []int32{1, 2} {
+					quotaState.Store(state)
+					if got, err := worker.RecoverOwnedCooldown(ctx, row.AuthFileName, row.AuthIndex, "claude", &expect); got || err != nil || patches.Load() != 1 || !disabled.Load() {
+						t.Fatalf("incomplete/exhausted quota enabled the credential: state=%d recovered=%t err=%v", state, got, err)
+					}
+				}
+				quotaState.Store(0)
+				got, err := worker.RecoverOwnedCooldown(ctx, row.AuthFileName, row.AuthIndex, "claude", &expect)
+				if mode == "new-generation-during-enable" {
+					if got || !disabled.Load() || patches.Load() != 3 {
+						t.Fatalf("new 429 lost: recovered=%t disabled=%t patches=%d err=%v", got, disabled.Load(), patches.Load(), err)
+					}
+					active, err := st.QuotaCooldowns.ListActive(ctx)
+					if err != nil || len(active) != 1 || active[0].EventHash != "in-flight-429" {
+						t.Fatalf("new 429 ownership: %+v / %v", active, err)
+					}
+					return
+				}
+				if !got || err != nil {
+					t.Fatalf("conditional recovery=%t / %v", got, err)
+				}
+			}
+			status, _, _ := readQuotaCooldownRow(t, path, row.ID)
+			if disabled.Load() || patches.Load() != 2 || status != model.QuotaCooldownStatusRecovered {
+				t.Fatalf("recovery: disabled=%t patches=%d status=%s", disabled.Load(), patches.Load(), status)
+			}
+		})
+	}
+}
+
+func TestClaudeCooldownSkipsUnverifiedOrPreDisabledCredential(t *testing.T) {
+	for _, tc := range []struct {
+		name, authType, baseURL, email, modtime string
+		disabled                                bool
+	}{
+		{"OAuth missing", "", "", "team claude", "", false},
+		{"API key", "api_key", "", "team claude", "", false},
+		{"custom host", "oauth", "https://other.example", "team claude", "", false},
+		{"manual disable", "oauth", "", "team claude", "", true},
+		{"replaced account", "oauth", "", "other claude", "", false},
+		{"replaced modtime after event", "oauth", "", "team claude", time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := store.Open(filepath.Join(t.TempDir(), "usage.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet {
+					t.Errorf("unexpected mutation: %s", r.Method)
+					w.WriteHeader(500)
+					return
+				}
+				row := map[string]any{"id": "runtime-claude", "name": "claude.json", "auth_index": "claude-index", "provider": "claude", "auth_type": tc.authType, "email": tc.email, "disabled": tc.disabled, "attributes": map[string]string{"base_url": tc.baseURL}}
+				if tc.modtime != "" {
+					row["modtime"] = tc.modtime
+				}
+				_ = json.NewEncoder(w).Encode([]map[string]any{row})
+			}))
+			defer srv.Close()
+			cfg := collectorpkg.RuntimeConfig{CPAUpstreamURL: srv.URL, ManagementKey: "test"}
+			worker := NewRateLimitAutoDisableWorker(st, cfg)
+			ctx := context.Background()
+			worker.HandleUsageEvents(ctx, cfg, []usage.Event{claudeCooldownTestEvent(time.Now())})
+			select {
+			case candidate := <-worker.jobs:
+				worker.handleCandidate(ctx, candidate)
+			default:
+				t.Fatal("valid event not queued")
+			}
+			if rows, err := st.QuotaCooldowns.ListActive(ctx); err != nil || len(rows) != 0 {
+				t.Fatalf("unexpected ownership: %+v / %v", rows, err)
+			}
+		})
+	}
+}

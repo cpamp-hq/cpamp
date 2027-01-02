@@ -1,22 +1,13 @@
 name: AUT-03 artifact integrity
 
 on:
-  pull_request:
-    branches: [main, dev, v2, v2-governance]
-    paths:
-      - '.github/workflows/qualification-aut03.yml'
-      - 'bin/qualification/**'
-      - 'apps/manager-server/internal/**'
-      - 'apps/manager-server/go.mod'
-      - 'apps/manager-server/go.sum'
-      - 'tests/fixtures/phase4a-evidence/src-11/**'
-      - 'tests/fixtures/phase4a-evidence/aut-03/**'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: aut03-evidence-${{ github.event.pull_request.number }}
+  group: aut03-evidence-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

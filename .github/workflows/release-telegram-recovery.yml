@@ -42,7 +42,7 @@ jobs:
             exit 1
           fi
           if [ "${EVENT_REF}" != "refs/heads/main" ] && [ "${EVENT_REF}" != "refs/heads/v2" ]; then
-            echo "Telegram recovery must be dispatched from main (1.x / v2 RC) or v2 (v2 Beta); received ${EVENT_REF}." >&2
+            echo "Telegram recovery must be dispatched from main (1.x / v2 RC / v2 Stable) or v2 (v2 Beta); received ${EVENT_REF}." >&2
             exit 1
           fi
 

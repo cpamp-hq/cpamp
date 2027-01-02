@@ -1,8 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { PageControlBar } from '@/components/common/PageControlBar';
+import { AnnualStorySeasonBanner } from '@/components/common/AnnualStoryEntry';
+import { isAnnualStoryAvailable } from '@/components/common/annualStoryPolicy';
 import { Button } from '@/components/ui/Button';
+import { ConfigSectionSkeleton } from '@/components/ui/Skeleton';
 import {
   IconClock,
   IconBot,
@@ -20,17 +23,26 @@ import {
   type ApiKeyAlias,
   type UsageServiceStatus,
 } from '@/services/api/usageService';
+import {
+  DEFAULT_SWR_STALE_TIME_MS,
+  buildSwrScopeKey,
+  captureSwrWriteToken,
+  readSwrSnapshot,
+  trackSwrActivity,
+  writeSwrSnapshot,
+} from '@/services/cache/swrCache';
 import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
+import { useIsRouteActive } from '@/router/routeActivity';
 import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
-import { loadMonitoringMetaPayload } from '@/features/monitoring/services/monitoringMetaService';
-import { buildMonitoringAuthMetaMap } from '@/features/monitoring/model/authMeta';
 import {
   buildApiKeyDisplayMap,
+  buildAuthFileMapFromMeta,
+  buildMonitoringAuthMetaMap,
   isMaskedApiKeyPreview,
+  loadMonitoringMetaPayload,
   resolveApiKeyDisplayName,
-} from '@/features/monitoring/model/apiKeys';
-import { buildAuthFileMapFromMeta } from '@/features/monitoring/model/sourceDisplay';
-import type { MonitoringChannelMeta } from '@/features/monitoring/model/types';
+  type MonitoringChannelMeta,
+} from '@/entities/monitoring';
 import { buildSourceInfoMap } from '@/utils/sourceResolver';
 import { normalizeRoutingStrategy } from '@/utils/routingStrategy';
 import {
@@ -73,6 +85,44 @@ interface DashboardDisplayMeta {
   channels: MonitoringChannelMeta[];
   apiKeyAliases: ApiKeyAlias[];
 }
+
+interface DashboardStatsSnapshot {
+  stats: {
+    apiKeys: number | null;
+    authFiles: number | null;
+  };
+  providerStats: ProviderStats;
+}
+
+interface DashboardHealthSnapshot {
+  collectorStatus: UsageServiceStatus | null;
+  errorLogs: ErrorLogFile[];
+  errorLogsLoaded: boolean;
+  managerCpaBase: string;
+  displayMeta: DashboardDisplayMeta;
+}
+
+const DASHBOARD_STATS_QUERY_KEY = ['dashboard-stats'] as const;
+const DASHBOARD_HEALTH_QUERY_KEY = ['dashboard-health'] as const;
+const EMPTY_STATS: DashboardStatsSnapshot['stats'] = {
+  apiKeys: null,
+  authFiles: null,
+};
+const EMPTY_PROVIDER_STATS: ProviderStats = {
+  gemini: null,
+  interactions: null,
+  codex: null,
+  xai: null,
+  claude: null,
+  vertex: null,
+  meta: null,
+  openai: null,
+};
+const EMPTY_DISPLAY_META: DashboardDisplayMeta = {
+  authFiles: [],
+  channels: [],
+  apiKeyAliases: [],
+};
 
 const HEALTH_REFRESH_INTERVAL_MS = 60_000;
 const FULL_WEB_API_BASE_PATTERN = /\/api\/v2\/cpamp$/i;
@@ -157,6 +207,7 @@ export function DashboardPage() {
       useApiBaseAsCpaBase={useApiBaseAsCpaBase}
       isFullWebHost={isFullWebHost}
       modelPricesAvailable={featureAvailability.modelPricesAvailable}
+      annualReviewAvailable={isAnnualStoryAvailable(featureAvailability)}
     />
   );
 }
@@ -165,12 +216,15 @@ function DashboardPageContent({
   useApiBaseAsCpaBase,
   isFullWebHost,
   modelPricesAvailable,
+  annualReviewAvailable,
 }: {
   useApiBaseAsCpaBase: boolean;
   isFullWebHost: boolean;
   modelPricesAvailable: boolean;
+  annualReviewAvailable: boolean;
 }) {
   const { t, i18n } = useTranslation();
+  const isRouteActive = useIsRouteActive();
   const connectionStatus = useAuthStore((state) => state.connectionStatus);
   const serverVersion = useAuthStore((state) => state.serverVersion);
   const serverBuildDate = useAuthStore((state) => state.serverBuildDate);
@@ -178,8 +232,30 @@ function DashboardPageContent({
   const managementKey = useAuthStore((state) => state.managementKey);
   const sessionMode = useAuthStore((state) => state.sessionMode);
   const config = useConfigStore((state) => state.config);
+  const configLoading = useConfigStore((state) => state.loading);
   const usageSummary = useDashboardUsageSummary();
   const refreshUsageSummary = usageSummary.refresh;
+  const usageEnabled = usageSummary.enabled;
+  const usageServiceBase = usageSummary.serviceBase;
+  const usageSummaryBootstrapError = Boolean(usageSummary.error && !usageSummary.summary);
+  const dashboardSwrScopeKey = buildSwrScopeKey([apiBase, usageServiceBase, managementKey]);
+
+  const [initialStatsSnapshot] = useState<DashboardStatsSnapshot | null>(
+    () =>
+      readSwrSnapshot<DashboardStatsSnapshot>(
+        dashboardSwrScopeKey,
+        DASHBOARD_STATS_QUERY_KEY,
+        DEFAULT_SWR_STALE_TIME_MS
+      )?.data ?? null
+  );
+  const [initialHealthSnapshot] = useState<DashboardHealthSnapshot | null>(
+    () =>
+      readSwrSnapshot<DashboardHealthSnapshot>(
+        dashboardSwrScopeKey,
+        DASHBOARD_HEALTH_QUERY_KEY,
+        DEFAULT_SWR_STALE_TIME_MS
+      )?.data ?? null
+  );
 
   const models = useModelsStore((state) => state.models);
   const modelsLoading = useModelsStore((state) => state.loading);
@@ -187,49 +263,130 @@ function DashboardPageContent({
   const modelsCache = useModelsStore((state) => state.cache);
   const fetchModelsFromStore = useModelsStore((state) => state.fetchModels);
 
-  const [stats, setStats] = useState<{
-    apiKeys: number | null;
-    authFiles: number | null;
-  }>({
-    apiKeys: null,
-    authFiles: null,
-  });
+  const [stats, setStats] = useState<DashboardStatsSnapshot['stats']>(
+    () => initialStatsSnapshot?.stats ?? EMPTY_STATS
+  );
 
-  const [providerStats, setProviderStats] = useState<ProviderStats>({
-    gemini: null,
-    interactions: null,
-    codex: null,
-    xai: null,
-    claude: null,
-    vertex: null,
-    meta: null,
-    openai: null,
-  });
+  const [providerStats, setProviderStats] = useState<ProviderStats>(
+    () => initialStatsSnapshot?.providerStats ?? EMPTY_PROVIDER_STATS
+  );
 
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => !initialStatsSnapshot);
+  const [statsError, setStatsError] = useState('');
 
   const [lastRefreshedAt, setLastRefreshedAt] = useState(() => new Date());
   const [cardRefreshSignal, setCardRefreshSignal] = useState(0);
-  const [collectorStatus, setCollectorStatus] = useState<UsageServiceStatus | null>(null);
+  const [collectorStatus, setCollectorStatus] = useState<UsageServiceStatus | null>(
+    () => initialHealthSnapshot?.collectorStatus ?? null
+  );
   const [collectorLoading, setCollectorLoading] = useState(false);
   const [collectorError, setCollectorError] = useState('');
-  const [errorLogs, setErrorLogs] = useState<ErrorLogFile[]>([]);
+  const [errorLogs, setErrorLogs] = useState<ErrorLogFile[]>(
+    () => initialHealthSnapshot?.errorLogs ?? []
+  );
   const [errorLogsLoading, setErrorLogsLoading] = useState(false);
-  const [errorLogsLoaded, setErrorLogsLoaded] = useState(false);
+  const [errorLogsLoaded, setErrorLogsLoaded] = useState(
+    () => initialHealthSnapshot?.errorLogsLoaded ?? false
+  );
   const [errorLogsError, setErrorLogsError] = useState('');
-  const [managerCpaBase, setManagerCpaBase] = useState('');
+  const [managerCpaBase, setManagerCpaBase] = useState(
+    () => initialHealthSnapshot?.managerCpaBase ?? ''
+  );
   const [healthMetaError, setHealthMetaError] = useState('');
-  const [displayMeta, setDisplayMeta] = useState<DashboardDisplayMeta>({
-    authFiles: [],
-    channels: [],
-    apiKeyAliases: [],
-  });
+  const [displayMeta, setDisplayMeta] = useState<DashboardDisplayMeta>(
+    () => initialHealthSnapshot?.displayMeta ?? EMPTY_DISPLAY_META
+  );
 
   const apiKeysCache = useRef<string[]>([]);
+  const statsRef = useRef<DashboardStatsSnapshot['stats']>(
+    initialStatsSnapshot?.stats ?? EMPTY_STATS
+  );
+  const providerStatsRef = useRef<ProviderStats>(
+    initialStatsSnapshot?.providerStats ?? EMPTY_PROVIDER_STATS
+  );
+  const collectorStatusRef = useRef<UsageServiceStatus | null>(
+    initialHealthSnapshot?.collectorStatus ?? null
+  );
+  const errorLogsRef = useRef<ErrorLogFile[]>(initialHealthSnapshot?.errorLogs ?? []);
+  const errorLogsLoadedRef = useRef(initialHealthSnapshot?.errorLogsLoaded ?? false);
+  const managerCpaBaseRef = useRef(initialHealthSnapshot?.managerCpaBase ?? '');
+  const displayMetaRef = useRef<DashboardDisplayMeta>(
+    initialHealthSnapshot?.displayMeta ?? EMPTY_DISPLAY_META
+  );
+  const hydratedScopeKeyRef = useRef(dashboardSwrScopeKey);
   const statsRequestId = useRef(0);
   const healthRequestId = useRef(0);
   const channelsSnapshotLoadedRef = useRef(false);
   const modelRequestId = useRef(0);
+  useLayoutEffect(() => {
+    if (hydratedScopeKeyRef.current === dashboardSwrScopeKey) {
+      return;
+    }
+    hydratedScopeKeyRef.current = dashboardSwrScopeKey;
+    statsRequestId.current += 1;
+    healthRequestId.current += 1;
+    apiKeysCache.current = [];
+    const statsSnapshot = readSwrSnapshot<DashboardStatsSnapshot>(
+      dashboardSwrScopeKey,
+      DASHBOARD_STATS_QUERY_KEY,
+      DEFAULT_SWR_STALE_TIME_MS
+    );
+    if (statsSnapshot) {
+      statsRef.current = statsSnapshot.data.stats;
+      providerStatsRef.current = statsSnapshot.data.providerStats;
+      setStats(statsSnapshot.data.stats);
+      setProviderStats(statsSnapshot.data.providerStats);
+      setLoading(false);
+      setStatsError('');
+    } else {
+      statsRef.current = EMPTY_STATS;
+      providerStatsRef.current = EMPTY_PROVIDER_STATS;
+      setStats(EMPTY_STATS);
+      setProviderStats(EMPTY_PROVIDER_STATS);
+      setLoading(true);
+      setStatsError('');
+    }
+    const healthSnapshot = readSwrSnapshot<DashboardHealthSnapshot>(
+      dashboardSwrScopeKey,
+      DASHBOARD_HEALTH_QUERY_KEY,
+      DEFAULT_SWR_STALE_TIME_MS
+    );
+    if (healthSnapshot) {
+      collectorStatusRef.current = healthSnapshot.data.collectorStatus;
+      errorLogsRef.current = healthSnapshot.data.errorLogs;
+      errorLogsLoadedRef.current = healthSnapshot.data.errorLogsLoaded;
+      managerCpaBaseRef.current = healthSnapshot.data.managerCpaBase;
+      displayMetaRef.current = healthSnapshot.data.displayMeta;
+      channelsSnapshotLoadedRef.current = true;
+      setCollectorStatus(healthSnapshot.data.collectorStatus);
+      setCollectorError('');
+      setCollectorLoading(false);
+      setErrorLogs(healthSnapshot.data.errorLogs);
+      setErrorLogsLoaded(healthSnapshot.data.errorLogsLoaded);
+      setErrorLogsError('');
+      setErrorLogsLoading(false);
+      setManagerCpaBase(healthSnapshot.data.managerCpaBase);
+      setHealthMetaError('');
+      setDisplayMeta(healthSnapshot.data.displayMeta);
+    } else {
+      collectorStatusRef.current = null;
+      errorLogsRef.current = [];
+      errorLogsLoadedRef.current = false;
+      managerCpaBaseRef.current = '';
+      displayMetaRef.current = EMPTY_DISPLAY_META;
+      channelsSnapshotLoadedRef.current = false;
+      setCollectorStatus(null);
+      setCollectorError('');
+      setCollectorLoading(false);
+      setErrorLogs([]);
+      setErrorLogsLoaded(false);
+      setErrorLogsError('');
+      setErrorLogsLoading(false);
+      setManagerCpaBase('');
+      setHealthMetaError('');
+      setDisplayMeta(EMPTY_DISPLAY_META);
+    }
+  }, [dashboardSwrScopeKey]);
   useEffect(
     () => () => {
       statsRequestId.current += 1;
@@ -238,8 +395,6 @@ function DashboardPageContent({
     },
     []
   );
-  const [statsError, setStatsError] = useState('');
-
   useEffect(() => {
     apiKeysCache.current = [];
   }, [apiBase, config?.apiKeys]);
@@ -372,100 +527,142 @@ function DashboardPageContent({
     return { counts, hasError };
   }, []);
 
-  const refreshStats = useCallback(async () => {
-    const requestId = ++statsRequestId.current;
+  const refreshStats = useCallback(async (force = false) => {
     if (connectionStatus === 'connected') {
-      setLoading(true);
-      try {
-        const normalizedApiBase = apiBase.trim().replace(/\/+$/, '');
-        const fullWebApiBase =
-          isFullWebHost && FULL_WEB_API_BASE_PATTERN.test(normalizedApiBase)
-            ? normalizedApiBase
-            : '';
-        const keysPromise: Promise<number | string[]> = fullWebApiBase && managementKey
-          ? loadFullWebActiveApiKeyCount(fullWebApiBase, managementKey)
-          : apiKeysApi.list();
-        let keysRes: PromiseSettledResult<number | string[]>;
-        let filesRes: PromiseSettledResult<{ files: AuthFileItem[] }>;
-        let nextProviderStats: ProviderStats;
-        let providerFetchFailed = false;
-
-        if (typeof providersApi.loadAllProvidersV8Snapshot === 'function') {
-          const [keysResult, filesResult, snapshotResult] = await Promise.allSettled([
-            keysPromise,
-            authFilesApi.list(),
-            providersApi.loadAllProvidersV8Snapshot(),
-          ]);
-          if (requestId !== statsRequestId.current) return;
-          keysRes = keysResult;
-          filesRes = filesResult;
-
-          if (snapshotResult.status === 'fulfilled') {
-            const snapshot = snapshotResult.value;
-            nextProviderStats = {
-              gemini: snapshot.gemini.length,
-              interactions: snapshot.interactions.length,
-              codex: snapshot.codex.length,
-              xai: snapshot.xai.length,
-              claude: snapshot.claude.length,
-              vertex: snapshot.vertex.length,
-              meta: snapshot.meta?.length ?? 0,
-              openai: snapshot.openai.length,
-            };
-          } else {
-            const fallback = await loadPerFamilyProviderCounts();
-            if (requestId !== statsRequestId.current) return;
-            nextProviderStats = fallback.counts;
-            providerFetchFailed = fallback.hasError;
-          }
-        } else {
-          const [keysResult, filesResult, fallbackResult] = await Promise.allSettled([
-            keysPromise,
-            authFilesApi.list(),
-            loadPerFamilyProviderCounts(),
-          ]);
-          if (requestId !== statsRequestId.current) return;
-          keysRes = keysResult;
-          filesRes = filesResult;
-          if (fallbackResult.status === 'fulfilled') {
-            nextProviderStats = fallbackResult.value.counts;
-            providerFetchFailed = fallbackResult.value.hasError;
-          } else {
-            nextProviderStats = {
-              gemini: null,
-              interactions: null,
-              codex: null,
-              xai: null,
-              claude: null,
-              vertex: null,
-              meta: null,
-              openai: null,
-            };
-            providerFetchFailed = true;
-          }
+      const cachedStats = readSwrSnapshot<DashboardStatsSnapshot>(
+        dashboardSwrScopeKey,
+        DASHBOARD_STATS_QUERY_KEY,
+        DEFAULT_SWR_STALE_TIME_MS
+      );
+      if (!force && cachedStats && !cachedStats.isStale) {
+        if (statsRef.current !== cachedStats.data.stats) {
+          statsRef.current = cachedStats.data.stats;
+          setStats(cachedStats.data.stats);
         }
+        if (providerStatsRef.current !== cachedStats.data.providerStats) {
+          providerStatsRef.current = cachedStats.data.providerStats;
+          setProviderStats(cachedStats.data.providerStats);
+        }
+        setStatsError('');
+        setLoading(false);
+        return;
+      }
+      const requestId = ++statsRequestId.current;
+      const swrWriteToken = captureSwrWriteToken(
+        dashboardSwrScopeKey,
+        DASHBOARD_STATS_QUERY_KEY
+      );
+      if (!cachedStats) {
+        setLoading(true);
+      }
+      try {
+        const fetchStatsPayload = async () => {
+          const normalizedApiBase = apiBase.trim().replace(/\/+$/, '');
+          const fullWebApiBase =
+            isFullWebHost && FULL_WEB_API_BASE_PATTERN.test(normalizedApiBase)
+              ? normalizedApiBase
+              : '';
+          const keysPromise: Promise<number | string[]> = fullWebApiBase && managementKey
+            ? loadFullWebActiveApiKeyCount(fullWebApiBase, managementKey)
+            : apiKeysApi.list();
+          let keysRes: PromiseSettledResult<number | string[]>;
+          let filesRes: PromiseSettledResult<{ files: AuthFileItem[] }>;
+          let nextProviderStats: ProviderStats;
+          let providerFetchFailed = false;
 
-        setStats((current) => ({
+          if (typeof providersApi.loadAllProvidersV8Snapshot === 'function') {
+            const [keysResult, filesResult, snapshotResult] = await Promise.allSettled([
+              keysPromise,
+              authFilesApi.list(),
+              providersApi.loadAllProvidersV8Snapshot(),
+            ]);
+            if (requestId !== statsRequestId.current) return null;
+            keysRes = keysResult;
+            filesRes = filesResult;
+
+            if (snapshotResult.status === 'fulfilled') {
+              const snapshot = snapshotResult.value;
+              nextProviderStats = {
+                gemini: snapshot.gemini.length,
+                interactions: snapshot.interactions.length,
+                codex: snapshot.codex.length,
+                xai: snapshot.xai.length,
+                claude: snapshot.claude.length,
+                vertex: snapshot.vertex.length,
+                meta: snapshot.meta?.length ?? 0,
+                openai: snapshot.openai.length,
+              };
+            } else {
+              const fallback = await loadPerFamilyProviderCounts();
+              if (requestId !== statsRequestId.current) return null;
+              nextProviderStats = fallback.counts;
+              providerFetchFailed = fallback.hasError;
+            }
+          } else {
+            const [keysResult, filesResult, fallbackResult] = await Promise.allSettled([
+              keysPromise,
+              authFilesApi.list(),
+              loadPerFamilyProviderCounts(),
+            ]);
+            if (requestId !== statsRequestId.current) return null;
+            keysRes = keysResult;
+            filesRes = filesResult;
+            if (fallbackResult.status === 'fulfilled') {
+              nextProviderStats = fallbackResult.value.counts;
+              providerFetchFailed = fallbackResult.value.hasError;
+            } else {
+              nextProviderStats = EMPTY_PROVIDER_STATS;
+              providerFetchFailed = true;
+            }
+          }
+          return { keysRes, filesRes, nextProviderStats, providerFetchFailed };
+        };
+
+        const statsResult = await trackSwrActivity(fetchStatsPayload());
+        if (!statsResult || requestId !== statsRequestId.current) return;
+        const { keysRes, filesRes, nextProviderStats, providerFetchFailed } = statsResult;
+        const mergedStats: DashboardStatsSnapshot['stats'] = {
           apiKeys:
             keysRes.status === 'fulfilled'
               ? typeof keysRes.value === 'number'
                 ? keysRes.value
                 : keysRes.value.length
-              : current.apiKeys,
+              : statsRef.current.apiKeys,
           authFiles:
-            filesRes.status === 'fulfilled' ? filesRes.value.files.length : current.authFiles,
-        }));
+            filesRes.status === 'fulfilled'
+              ? filesRes.value.files.length
+              : statsRef.current.authFiles,
+        };
+        const mergedProviderStats: ProviderStats = {
+          gemini: nextProviderStats.gemini ?? providerStatsRef.current.gemini,
+          interactions: nextProviderStats.interactions ?? providerStatsRef.current.interactions,
+          codex: nextProviderStats.codex ?? providerStatsRef.current.codex,
+          xai: nextProviderStats.xai ?? providerStatsRef.current.xai,
+          claude: nextProviderStats.claude ?? providerStatsRef.current.claude,
+          vertex: nextProviderStats.vertex ?? providerStatsRef.current.vertex,
+          meta: nextProviderStats.meta ?? providerStatsRef.current.meta,
+          openai: nextProviderStats.openai ?? providerStatsRef.current.openai,
+        };
 
-        setProviderStats((current) => ({
-          gemini: nextProviderStats.gemini ?? current.gemini,
-          interactions: nextProviderStats.interactions ?? current.interactions,
-          codex: nextProviderStats.codex ?? current.codex,
-          xai: nextProviderStats.xai ?? current.xai,
-          claude: nextProviderStats.claude ?? current.claude,
-          vertex: nextProviderStats.vertex ?? current.vertex,
-          meta: nextProviderStats.meta ?? current.meta,
-          openai: nextProviderStats.openai ?? current.openai,
-        }));
+        statsRef.current = mergedStats;
+        providerStatsRef.current = mergedProviderStats;
+        setStats(mergedStats);
+        setProviderStats(mergedProviderStats);
+        const statsFullySucceeded =
+          keysRes.status === 'fulfilled' &&
+          filesRes.status === 'fulfilled' &&
+          !providerFetchFailed;
+        if (statsFullySucceeded) {
+          writeSwrSnapshot<DashboardStatsSnapshot>(
+            dashboardSwrScopeKey,
+            DASHBOARD_STATS_QUERY_KEY,
+            {
+              stats: mergedStats,
+              providerStats: mergedProviderStats,
+            },
+            swrWriteToken
+          );
+        }
         setStatsError(
           keysRes.status === 'rejected' || filesRes.status === 'rejected' || providerFetchFailed
             ? t('notification.refresh_failed')
@@ -475,13 +672,19 @@ function DashboardPageContent({
         if (requestId === statsRequestId.current) setLoading(false);
       }
     } else {
+      statsRequestId.current += 1;
       setLoading(false);
     }
-  }, [apiBase, connectionStatus, isFullWebHost, loadPerFamilyProviderCounts, managementKey, t]);
+  }, [
+    apiBase,
+    connectionStatus,
+    dashboardSwrScopeKey,
+    isFullWebHost,
+    loadPerFamilyProviderCounts,
+    managementKey,
+    t,
+  ]);
 
-  const usageEnabled = usageSummary.enabled;
-  const usageServiceBase = usageSummary.serviceBase;
-  const usageSummaryBootstrapError = Boolean(usageSummary.error && !usageSummary.summary);
   const authMetaMap = useMemo(
     () => buildMonitoringAuthMetaMap(displayMeta.authFiles),
     [displayMeta.authFiles]
@@ -525,9 +728,14 @@ function DashboardPageContent({
     return map;
   }, [apiKeyDisplayMap, i18n.language]);
 
-  const refreshHealth = useCallback(async () => {
-    const requestId = ++healthRequestId.current;
+  const refreshHealth = useCallback(async (force = false) => {
     if (!usageEnabled || !usageServiceBase) {
+      healthRequestId.current += 1;
+      collectorStatusRef.current = null;
+      errorLogsRef.current = [];
+      errorLogsLoadedRef.current = false;
+      managerCpaBaseRef.current = '';
+      displayMetaRef.current = EMPTY_DISPLAY_META;
       setCollectorStatus(null);
       setCollectorError('');
       setCollectorLoading(false);
@@ -538,24 +746,71 @@ function DashboardPageContent({
       setManagerCpaBase('');
       setHealthMetaError('');
       channelsSnapshotLoadedRef.current = false;
-      setDisplayMeta({ authFiles: [], channels: [], apiKeyAliases: [] });
+      setDisplayMeta(EMPTY_DISPLAY_META);
       return;
     }
 
-    setCollectorLoading(true);
-    setErrorLogsLoading(true);
+    const cachedHealth = readSwrSnapshot<DashboardHealthSnapshot>(
+      dashboardSwrScopeKey,
+      DASHBOARD_HEALTH_QUERY_KEY,
+      DEFAULT_SWR_STALE_TIME_MS
+    );
+    if (!force && cachedHealth && !cachedHealth.isStale) {
+      if (collectorStatusRef.current !== cachedHealth.data.collectorStatus) {
+        collectorStatusRef.current = cachedHealth.data.collectorStatus;
+        setCollectorStatus(cachedHealth.data.collectorStatus);
+      }
+      if (errorLogsRef.current !== cachedHealth.data.errorLogs) {
+        errorLogsRef.current = cachedHealth.data.errorLogs;
+        setErrorLogs(cachedHealth.data.errorLogs);
+      }
+      if (errorLogsLoadedRef.current !== cachedHealth.data.errorLogsLoaded) {
+        errorLogsLoadedRef.current = cachedHealth.data.errorLogsLoaded;
+        setErrorLogsLoaded(cachedHealth.data.errorLogsLoaded);
+      }
+      if (managerCpaBaseRef.current !== cachedHealth.data.managerCpaBase) {
+        managerCpaBaseRef.current = cachedHealth.data.managerCpaBase;
+        setManagerCpaBase(cachedHealth.data.managerCpaBase);
+      }
+      if (displayMetaRef.current !== cachedHealth.data.displayMeta) {
+        displayMetaRef.current = cachedHealth.data.displayMeta;
+        channelsSnapshotLoadedRef.current = true;
+        setDisplayMeta(cachedHealth.data.displayMeta);
+      }
+      setCollectorError('');
+      setCollectorLoading(false);
+      setErrorLogsError('');
+      setErrorLogsLoading(false);
+      setHealthMetaError('');
+      return;
+    }
 
+    const requestId = ++healthRequestId.current;
+    const swrWriteToken = captureSwrWriteToken(
+      dashboardSwrScopeKey,
+      DASHBOARD_HEALTH_QUERY_KEY
+    );
+    if (!cachedHealth) {
+      setCollectorLoading(true);
+      setErrorLogsLoading(true);
+    }
     const [collectorResult, logsResult, managerConfigResult, metaResult, aliasesResult] =
-      await Promise.allSettled([
-        usageServiceApi.getStatus(usageServiceBase, managementKey),
-        logsApi.fetchErrorLogs(),
-        usageServiceApi.getManagerConfig(usageServiceBase, managementKey),
-        loadMonitoringMetaPayload(config),
-        usageServiceApi.getApiKeyAliases(usageServiceBase, managementKey),
-      ]);
-
+      await trackSwrActivity(
+        Promise.allSettled([
+          usageServiceApi.getStatus(usageServiceBase, managementKey),
+          logsApi.fetchErrorLogs(),
+          usageServiceApi.getManagerConfig(usageServiceBase, managementKey),
+          loadMonitoringMetaPayload(config),
+          usageServiceApi.getApiKeyAliases(usageServiceBase, managementKey),
+        ])
+      );
     if (requestId !== healthRequestId.current) return;
+    const nextCollectorStatus =
+      collectorResult.status === 'fulfilled'
+        ? collectorResult.value
+        : collectorStatusRef.current;
     if (collectorResult.status === 'fulfilled') {
+      collectorStatusRef.current = collectorResult.value;
       setCollectorStatus(collectorResult.value);
       setCollectorError('');
     } else {
@@ -564,8 +819,18 @@ function DashboardPageContent({
     }
     setCollectorLoading(false);
 
+    const nextErrorLogs =
+      logsResult.status === 'fulfilled'
+        ? Array.isArray(logsResult.value.files)
+          ? logsResult.value.files
+          : []
+        : errorLogsRef.current;
+    const nextErrorLogsLoaded =
+      logsResult.status === 'fulfilled' ? true : errorLogsLoadedRef.current;
     if (logsResult.status === 'fulfilled') {
-      setErrorLogs(Array.isArray(logsResult.value.files) ? logsResult.value.files : []);
+      errorLogsRef.current = nextErrorLogs;
+      errorLogsLoadedRef.current = true;
+      setErrorLogs(nextErrorLogs);
       setErrorLogsLoaded(true);
       setErrorLogsError('');
     } else {
@@ -575,17 +840,21 @@ function DashboardPageContent({
     setErrorLogsLoading(false);
 
     const metaRefreshFailed =
-      metaResult.status === 'rejected' ||
-      (metaResult.status === 'fulfilled' && Boolean(metaResult.value.error));
+      metaResult.status === 'rejected' || !metaResult.value.authFilesLoaded;
 
+    const nextManagerCpaBase =
+      managerConfigResult.status === 'fulfilled'
+        ? managerConfigResult.value.config.cpaConnection?.cpaBaseUrl || ''
+        : managerCpaBaseRef.current;
     if (managerConfigResult.status === 'fulfilled') {
-      setManagerCpaBase(managerConfigResult.value.config.cpaConnection?.cpaBaseUrl || '');
+      managerCpaBaseRef.current = nextManagerCpaBase;
+      setManagerCpaBase(nextManagerCpaBase);
     }
     setHealthMetaError(
       [managerConfigResult, aliasesResult].some((result) => result.status === 'rejected') ||
         metaRefreshFailed
         ? t('notification.refresh_failed')
-        : ''
+        : metaResult.value.error
     );
 
     const nextChannels =
@@ -597,40 +866,72 @@ function DashboardPageContent({
       channelsSnapshotLoadedRef.current = true;
     }
 
-    setDisplayMeta((current) => ({
+    const nextDisplayMeta: DashboardDisplayMeta = {
       authFiles:
         metaResult.status === 'fulfilled' && metaResult.value.authFilesLoaded
           ? metaResult.value.authFiles
-          : current.authFiles,
-      channels: nextChannels ?? current.channels,
+          : displayMetaRef.current.authFiles,
+      channels: nextChannels ?? displayMetaRef.current.channels,
       apiKeyAliases:
         aliasesResult.status === 'fulfilled' && Array.isArray(aliasesResult.value.items)
           ? aliasesResult.value.items
-          : current.apiKeyAliases,
-    }));
-  }, [config, managementKey, t, usageEnabled, usageServiceBase]);
+          : displayMetaRef.current.apiKeyAliases,
+    };
+    displayMetaRef.current = nextDisplayMeta;
+    setDisplayMeta(nextDisplayMeta);
+
+    const healthFullySucceeded =
+      collectorResult.status === 'fulfilled' &&
+      logsResult.status === 'fulfilled' &&
+      managerConfigResult.status === 'fulfilled' &&
+      metaResult.status === 'fulfilled' &&
+      metaResult.value.authFilesLoaded &&
+      metaResult.value.channelsLoaded &&
+      aliasesResult.status === 'fulfilled';
+    if (healthFullySucceeded) {
+      writeSwrSnapshot<DashboardHealthSnapshot>(
+        dashboardSwrScopeKey,
+        DASHBOARD_HEALTH_QUERY_KEY,
+        {
+          collectorStatus: nextCollectorStatus,
+          errorLogs: nextErrorLogs,
+          errorLogsLoaded: nextErrorLogsLoaded,
+          managerCpaBase: nextManagerCpaBase,
+          displayMeta: nextDisplayMeta,
+        },
+        swrWriteToken
+      );
+    }
+  }, [config, dashboardSwrScopeKey, managementKey, t, usageEnabled, usageServiceBase]);
 
   const refreshDashboard = useCallback(async () => {
     setLastRefreshedAt(new Date());
     setCardRefreshSignal((value) => value + 1);
-    await Promise.all([refreshStats(), fetchModels(), refreshUsageSummary(), refreshHealth()]);
+    await Promise.all([
+      refreshStats(true),
+      fetchModels(),
+      refreshUsageSummary(true),
+      refreshHealth(true),
+    ]);
   }, [fetchModels, refreshHealth, refreshStats, refreshUsageSummary]);
 
   useEffect(() => {
-    void Promise.all([refreshStats(), fetchModels()]);
-  }, [fetchModels, refreshStats]);
+    if (!isRouteActive) return;
+    void Promise.all([refreshStats(false), fetchModels()]);
+  }, [fetchModels, isRouteActive, refreshStats]);
 
   useEffect(() => {
-    void refreshHealth();
-  }, [refreshHealth]);
+    if (!isRouteActive) return;
+    void refreshHealth(false);
+  }, [isRouteActive, refreshHealth]);
 
   useEffect(() => {
-    if (!usageEnabled) return;
+    if (!usageEnabled || !isRouteActive) return;
     const timer = window.setInterval(() => {
-      void refreshHealth();
+      void refreshHealth(false);
     }, HEALTH_REFRESH_INTERVAL_MS);
     return () => window.clearInterval(timer);
-  }, [refreshHealth, usageEnabled]);
+  }, [isRouteActive, refreshHealth, usageEnabled]);
 
   useHeaderRefresh(refreshDashboard);
 
@@ -832,6 +1133,21 @@ function DashboardPageContent({
           </div>
         }
       />
+      {!__PANEL_LITE__ && annualReviewAvailable ? (
+        <AnnualStorySeasonBanner
+          enabled={annualReviewAvailable}
+          hasData={
+            !(
+              collectorStatus !== null &&
+              (collectorStatus.events ?? 0) === 0 &&
+              (usageSummary.summary?.today?.total_calls ?? 0) === 0 &&
+              (usageSummary.summary?.rolling_30m?.total_calls ?? 0) === 0 &&
+              (usageSummary.topModels?.length ?? 0) === 0
+            )
+          }
+        />
+      ) : null}
+
       {/* 2. Top Overview Row (Version & Health) */}
       <section className={styles.overviewRow}>
         <VersionCard
@@ -853,8 +1169,6 @@ function DashboardPageContent({
           errorLogsLoaded={errorLogsLoaded}
         />
       </section>
-      {healthMetaError ? <div className="error-box" role="alert">{healthMetaError}</div> : null}
-
       {/* 3. Today's Overview (Metrics Cards) */}
       {usageSummary.enabled && (
         <section className={styles.metricsRow}>
@@ -910,8 +1224,25 @@ function DashboardPageContent({
       )}
 
       {/* 6. Quick Stats + Config Summary */}
-      {statsError ? <div role="alert">{statsError}</div> : null}
-      {modelsCache && modelsError ? <div role="alert">{modelsError}</div> : null}
+      {healthMetaError || statsError || (modelsCache && modelsError) ? (
+        <div className={styles.floatingAlertStack}>
+          {healthMetaError ? (
+            <div className={`error-box ${styles.floatingAlert}`} role="alert">
+              {healthMetaError}
+            </div>
+          ) : null}
+          {statsError ? (
+            <div className={`error-box ${styles.floatingAlert}`} role="alert">
+              {statsError}
+            </div>
+          ) : null}
+          {modelsCache && modelsError ? (
+            <div className={`error-box ${styles.floatingAlertSecondary}`} role="alert">
+              {modelsError}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
       <section className={styles.bottomSummaryRow}>
         <div className={styles.quickStatsPanel}>
           <div className={styles.bentoGrid}>
@@ -940,7 +1271,7 @@ function DashboardPageContent({
           </div>
         </div>
 
-        {config && (
+        {config ? (
           <div className={styles.configCard}>
             <div className={styles.configHeader}>
               <h3>{t('dashboard.current_config_summary')}</h3>
@@ -966,7 +1297,7 @@ function DashboardPageContent({
                 <span className={styles.configLabel}>
                   {t('basic_settings.retry_count_label').replace(/[:：]\s*$/, '')}
                 </span>
-                <span className={styles.configValue}>{config.requestRetry ?? 0}</span>
+                <span className={styles.configValue}>{config.requestRetry ?? '—'}</span>
               </div>
               <div className={styles.configItem}>
                 <span className={styles.configLabel}>{t('basic_settings.ws_auth_enable')}</span>
@@ -996,7 +1327,13 @@ function DashboardPageContent({
               {t('dashboard.view_full_config')} →
             </Link>
           </div>
-        )}
+        ) : loading || configLoading ? (
+          <ConfigSectionSkeleton
+            sections={1}
+            rowsPerSection={3}
+            testId="dashboard-config-skeleton"
+          />
+        ) : null}
       </section>
     </>
   );

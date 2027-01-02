@@ -386,7 +386,7 @@ describe('Canonical revocation recovery UI', () => {
       view.root.findAllByProps({ 'data-testid': 'key-replacement-guide' }).length
     ).toBeGreaterThan(0);
     const targetCard = view.root.findByProps({ 'data-testid': 'key-operation-target-card' });
-    expect(targetCard.findByType('code').props.children).toBe(keys[0].maskedPreview);
+    expect(targetCard.findByType('code').props.children).toBe('cpamp_sk_****test');
   });
 
   it('completes a pure revoke in mode="modal" with one click using empty keeperId and auto-continue', async () => {

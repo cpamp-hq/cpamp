@@ -2435,3 +2435,62 @@ func TestArtifactRoutesPreserveMountTimeoutOnPreRootTimeoutDefaultAuthR9(t *test
 		t.Fatalf("pre-root mount timeout contacted Supervisor %d times", supervisorCalls.Load())
 	}
 }
+
+func TestReconciliationSummaryDeferredBackfillValidation(t *testing.T) {
+	const validCutoff int64 = 1773360000000 // 2026-03-13T00:00:00Z
+
+	validDeferred := `{
+		"sourceFingerprint":"fp-1",
+		"historyMode":"deferred",
+		"deferredHistoryBeforeMs":1773360000000,
+		"domains":[
+			{"domain":"retained","applicable":true,"sourceDays":2,"comparedDays":2,"mismatches":[]},
+			{"domain":"pricing","applicable":false,"reason":"deferred_backfill","mismatches":[]},
+			{"domain":"coverage","applicable":true,"sourceDays":0,"comparedDays":0,"mismatches":[]},
+			{"domain":"history","applicable":false,"reason":"deferred_backfill","mismatches":[]}
+		],
+		"parityGapDays":[],
+		"mismatchDays":[]
+	}`
+	if _, err := reconciliationSummary(validDeferred); err != nil {
+		t.Fatalf("valid deferred reconciliationSummary failed: %v", err)
+	}
+
+	invalidCases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "deferred-reason-in-full-mode",
+			raw:  `{"historyMode":"full","domains":[{"domain":"pricing","applicable":false,"reason":"deferred_backfill"}]}`,
+		},
+		{
+			name: "deferred-reason-with-empty-history-mode",
+			raw:  `{"domains":[{"domain":"history","applicable":false,"reason":"deferred_backfill"}]}`,
+		},
+		{
+			name: "deferred-mode-zero-cutoff",
+			raw:  `{"historyMode":"deferred","deferredHistoryBeforeMs":0,"domains":[{"domain":"pricing","applicable":false,"reason":"deferred_backfill"}]}`,
+		},
+		{
+			name: "deferred-mode-non-midnight-cutoff",
+			raw:  `{"historyMode":"deferred","deferredHistoryBeforeMs":1773363600000,"domains":[{"domain":"pricing","applicable":false,"reason":"deferred_backfill"}]}`,
+		},
+		{
+			name: "deferred-reason-on-retained",
+			raw:  `{"historyMode":"deferred","deferredHistoryBeforeMs":1773360000000,"domains":[{"domain":"retained","applicable":false,"reason":"deferred_backfill"}]}`,
+		},
+		{
+			name: "full-mode-with-nonzero-cutoff",
+			raw:  `{"historyMode":"full","deferredHistoryBeforeMs":1773360000000,"domains":[]}`,
+		},
+	}
+	_ = validCutoff
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := reconciliationSummary(tc.raw); err == nil {
+				t.Fatalf("expected %s to fail closed", tc.name)
+			}
+		})
+	}
+}

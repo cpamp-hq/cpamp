@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1501,6 +1502,25 @@ func TestFreshApplicationServeHTTPRestoresOriginalBodyBeforeReturn(t *testing.T)
 	}
 }
 
+func TestFreshStartupLogLimitsRetriesAndRedactsErrors(t *testing.T) {
+	var buf bytes.Buffer
+	diag := freshStartupLog{logger: log.New(&buf, "", 0)}
+	now := time.Unix(0, 0)
+	diag.recovered(now) // No preceding failure: ordinary initialization stays silent.
+	diag.failed(now, errors.Join(errors.New("private input"), sqliterepo.ErrInspectionSourceChanged))
+	diag.failed(now.Add(14*time.Second), os.ErrPermission)
+	diag.failed(now.Add(15*time.Second), fmt.Errorf("private input: %w", fresh.ErrStoreLockedInProgress))
+	diag.failed(now.Add(30*time.Second), errors.New("private input"))
+	diag.recovered(now.Add(31*time.Second))
+	want := "[startup] Fresh admission waiting reason=source_changed failures=1 elapsed=0s\n" +
+		"[startup] Fresh admission waiting reason=locked failures=3 elapsed=15s\n" +
+		"[startup] Fresh admission waiting reason=other failures=4 elapsed=30s\n" +
+		"[startup] Fresh admission recovered failures=4 elapsed=31s\n"
+	if buf.String() != want {
+		t.Fatalf("unexpected startup diagnostics: %q", buf.String())
+	}
+}
+
 func TestAwaitFreshStoreShutdownStopsPollingDrainsHandlerBeforeOpenedClose(t *testing.T) {
 	type shutdownMode int
 	const (
@@ -1531,7 +1551,7 @@ func TestAwaitFreshStoreShutdownStopsPollingDrainsHandlerBeforeOpenedClose(t *te
 		}
 
 		cfg := config.Config{DBPath: paths.Database}
-		await := startFreshStoreAwaiterWithInterval(ctx, cfg, paths, startupHandler, 10*time.Millisecond)
+		await := startFreshStoreAwaiterWithInterval(ctx, cfg, paths, startupHandler, 10*time.Millisecond, nil)
 		defer await.Close()
 
 		initOpened, err := fresh.Open(ctx, paths, fresh.OpenOptions{

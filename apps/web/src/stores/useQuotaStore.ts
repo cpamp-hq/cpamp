@@ -15,6 +15,7 @@ import type {
 } from '@/types';
 import { obfuscatedStorage } from '@/services/storage/secureStorage';
 import { STORAGE_KEY_QUOTA_CACHE } from '@/utils/constants';
+import { stripTrustedAntigravityActionUrls } from '@/utils/antigravityErrorLinks';
 
 type QuotaUpdater<T> = T | ((prev: T) => T);
 
@@ -116,6 +117,36 @@ const normalizePersistedCodexQuotaState = (
   };
 };
 
+const normalizePersistedAntigravityQuotaState = (
+  item: AntigravityQuotaState & { authFileKey: string }
+): AntigravityQuotaState & { authFileKey: string } => {
+  const sanitizedError =
+    typeof item.error === 'string' ? stripTrustedAntigravityActionUrls(item.error) : item.error;
+  if (!('validation' in item) && sanitizedError === item.error) {
+    return item;
+  }
+  const rest = { ...item };
+  delete rest.validation;
+  if (typeof sanitizedError === 'string') {
+    rest.error = sanitizedError;
+  }
+  return rest;
+};
+
+const filterPersistableAntigravityQuota = (
+  quota: Record<string, AntigravityQuotaState> | undefined
+): Record<string, AntigravityQuotaState> => {
+  if (!quota) return {};
+
+  return Object.fromEntries(
+    Object.values(quota)
+      .filter((item): item is AntigravityQuotaState & { authFileKey: string } =>
+        isPersistableQuotaState(item)
+      )
+      .map((item) => [item.authFileKey, normalizePersistedAntigravityQuotaState(item)])
+  );
+};
+
 const filterPersistableCodexQuota = (
   quota: Record<string, CodexQuotaState> | undefined
 ): Record<string, CodexQuotaState> => {
@@ -192,7 +223,7 @@ export const useQuotaStore = create<QuotaStoreState>()(
       })),
       partialize: (state) => ({
         cacheScope: state.cacheScope,
-        antigravityQuota: filterPersistableQuotaStates(state.antigravityQuota),
+        antigravityQuota: filterPersistableAntigravityQuota(state.antigravityQuota),
         claudeQuota: filterPersistableQuotaStates(state.claudeQuota),
         codexQuota: filterPersistableCodexQuota(state.codexQuota),
         kimiQuota: filterPersistableQuotaStates(state.kimiQuota),
@@ -204,7 +235,7 @@ export const useQuotaStore = create<QuotaStoreState>()(
         return {
           ...currentState,
           cacheScope: typeof persisted?.cacheScope === 'string' ? persisted.cacheScope : '',
-          antigravityQuota: filterPersistableQuotaStates(persisted?.antigravityQuota),
+          antigravityQuota: filterPersistableAntigravityQuota(persisted?.antigravityQuota),
           claudeQuota: filterPersistableQuotaStates(persisted?.claudeQuota),
           codexQuota: filterPersistableCodexQuota(persisted?.codexQuota),
           kimiQuota: filterPersistableQuotaStates(persisted?.kimiQuota),

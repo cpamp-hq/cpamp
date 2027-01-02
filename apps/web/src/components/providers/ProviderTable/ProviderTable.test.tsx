@@ -9,6 +9,7 @@ import type { ProviderKeyConfig } from '@/types';
 import { buildRecentRequestCompositeKey } from '@/utils/recentRequests';
 import { ProviderStatusBar } from '../ProviderStatusBar';
 import type { ProviderRecentUsageMap } from '../utils';
+import { formatProviderFailureSummary } from './formatters';
 import { ProviderCardGrid } from './ProviderCardGrid';
 import { buildProviderRows, type ProviderRow } from './rowData';
 import { filterAndSortProviderRows } from './sort';
@@ -786,7 +787,11 @@ describe('ProviderCardGrid', () => {
 
     const priorityBtn = card
       .findAll((node) => node.type === 'button')
-      .find((btn) => String(btn.props['aria-label'] ?? '').includes('12'));
+      .find(
+        (btn) =>
+          String(btn.props['aria-label'] ?? '').includes('优先级') &&
+          String(btn.props['aria-label'] ?? '').includes('12')
+      );
     act(() => {
       priorityBtn!.props.onClick({ stopPropagation: vi.fn() });
     });
@@ -947,5 +952,87 @@ describe('ProviderTable cooling & SQLite history cells', () => {
       if (inspectItem && inspectItem.type !== 'divider') inspectItem.onClick();
     });
     expect(onInspect).toHaveBeenCalledWith(rows[0]);
+  });
+});
+
+describe('formatProviderFailureSummary and ProviderFailurePopover', () => {
+  it('extracts human-readable messages from complete and truncated JSON error payloads', () => {
+    const fullJson =
+      '{"error":{"message":"当前已达到 Token Plan 用量上限。 (2067)","code":"server_error"}}';
+    expect(formatProviderFailureSummary(fullJson)).toEqual({
+      headline: '当前已达到 Token Plan 用量上限。 (2067)',
+      raw: fullJson,
+      extracted: true,
+    });
+
+    const truncatedJson =
+      '{"error":{"code":"model_not_found","message":"No available channel for model deepseek-v4.1-flash';
+    expect(formatProviderFailureSummary(truncatedJson)).toEqual({
+      headline: 'model_not_found: No available channel for model deepseek-v4.1-flash',
+      raw: truncatedJson,
+      extracted: true,
+    });
+
+    expect(formatProviderFailureSummary('Service Unavailable')).toEqual({
+      headline: 'Service Unavailable',
+      raw: 'Service Unavailable',
+      extracted: false,
+    });
+  });
+
+  it('shows readable failure preview in card banner and opens immediate failure popover without triggering card inspect', () => {
+    const rawJson =
+      '{"error":{"message":"当前已达到 Token Plan 用量上限，请升级套餐。 (2067)","code":"server_error"}}';
+    const rows = buildProviderRows({
+      ...emptyInput,
+      codex: [{ name: 'MiniMax', apiKey: 'sk-minimax-1234', baseUrl: 'https://api.minimaxi.com/v1' }],
+    });
+    rows[0].stats = { success: 10, failure: 1 };
+    rows[0].statsSource = 'history';
+    rows[0].latestFailure = {
+      statusCode: 500,
+      summary: rawJson,
+      timestampMs: Date.UTC(2026, 11, 23, 9, 55, 0),
+      isMostRecent: true,
+    };
+    const onInspect = vi.fn();
+
+    let renderer!: ReactTestRenderer;
+    act(() => {
+      renderer = create(
+        <ProviderCardGrid
+          rows={rows}
+          resolvedTheme="light"
+          onInspect={onInspect}
+          onEdit={vi.fn()}
+          onDelete={vi.fn()}
+        />
+      );
+    });
+
+    const card = renderer.root.findAll(
+      (node) => node.type === 'article' && node.props.role === 'listitem'
+    )[0];
+    const triggers = card.findAll(
+      (node) => node.type === 'button' && node.props['data-provider-failure-trigger'] === 'true'
+    );
+    const bannerTrigger = triggers.find((node) => getText(node).includes('最近失败'));
+    expect(bannerTrigger).toBeDefined();
+    expect(getText(bannerTrigger!)).toContain('当前已达到 Token Plan 用量上限');
+    expect(getText(bannerTrigger!)).not.toContain('{"error"');
+
+    const stopPropagation = vi.fn();
+    act(() => {
+      bannerTrigger!.props.onClick({ stopPropagation });
+    });
+    expect(stopPropagation).toHaveBeenCalledTimes(1);
+    expect(onInspect).not.toHaveBeenCalled();
+
+    const popover = renderer.root.find(
+      (node) => node.type === 'div' && node.props['data-provider-failure-popover'] === 'true'
+    );
+    expect(getText(popover)).toContain('HTTP 500');
+    expect(getText(popover)).toContain('当前已达到 Token Plan 用量上限，请升级套餐。 (2067)');
+    expect(getText(popover)).toContain(rawJson);
   });
 });

@@ -9,12 +9,16 @@ import {
   useState,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { useLocation, useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate, type Location } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { configurationText } from '@/i18n/configurationWorkspace';
 import { Button } from '@/components/ui/Button';
+import { acquireOverlayScrollLock } from '@/components/ui/overlayEscapeStack';
 import { AppFooter } from '@/components/common/AppFooter';
+import { AnnualStoryTopbarButton } from '@/components/common/AnnualStoryEntry';
+import { isAnnualStoryAvailable } from '@/components/common/annualStoryPolicy';
 import { PageTransition } from '@/components/common/PageTransition';
+import { TopProgressBar } from '@/components/common/TopProgressBar';
 import { DatabaseMaintenanceBanner } from '@/components/common/DatabaseMaintenanceBanner';
 import { DatabaseMaintenanceProvider } from '@/components/common/DatabaseMaintenanceContext';
 import { MainRoutes } from '@/router/MainRoutes';
@@ -60,7 +64,15 @@ import {
 import { isOwnedPluginImageSource, resolveOwnedPluginImageURL } from '@/utils/pluginAssets';
 import { triggerHeaderRefresh } from '@/hooks/useHeaderRefresh';
 import { usePanelFeatureAvailability } from '@/hooks/usePanelFeatureAvailability';
+import { useSwrActivity } from '@/hooks/useSwrQuery';
+import { apiClient } from '@/services/api/client';
+import {
+  NAV_HOVER_INTENT_MS,
+  prefetchRouteData,
+  scheduleIdleRoutePrewarm,
+} from '@/router/routePrefetch';
 import { prefixRouteBase, stripRouteBase } from '@/router/routeBase';
+import { isHotKeepAliveRoute } from '@/router/routeActivity';
 import { LANGUAGE_LABEL_KEYS, LANGUAGE_ORDER, STORAGE_KEY_SIDEBAR } from '@/utils/constants';
 import { isSupportedLanguage } from '@/utils/language';
 import type { Theme, VisualEffectsMode } from '@/types';
@@ -84,6 +96,8 @@ import {
   type NavItem,
   type NavSidebarIconSet,
 } from './navRegistry';
+import { HotRouteHost, useDesktopHotRoutesEnabled } from './HotRouteHost';
+import { NavSelectionHighlight } from './NavSelectionHighlight';
 
 const SIDEBAR_ICON_SIZE = 20;
 const PIN_BUTTON_ICON_SIZE = 13;
@@ -339,10 +353,19 @@ function MainLayoutContent({
   const location = useLocation();
   const navigate = useNavigate();
   const routePathname = stripRouteBase(location.pathname, routeBase);
+  const isShellFreeAnnualReview =
+    !__PANEL_LITE__ &&
+    (routePathname === '/annual-review' ||
+      routePathname === '/annual-review/' ||
+      routePathname === '/annual-story' ||
+      routePathname === '/annual-story/');
 
   const logout = useAuthStore((state) => state.logout);
+  const isAuthenticated = useAuthStore((state) => state.isAuthenticated);
   const connectionStatus = useAuthStore((state) => state.connectionStatus);
   const apiBase = useAuthStore((state) => state.apiBase);
+  const managementKey = useAuthStore((state) => state.managementKey);
+  const swrActive = useSwrActivity();
   const supportsPlugin = useAuthStore((state) => state.supportsPlugin);
 
   const config = useConfigStore((state) => state.config);
@@ -404,6 +427,13 @@ function MainLayoutContent({
   const themeMenuRef = useRef<HTMLDivElement | null>(null);
   const visualEffectsMenuRef = useRef<HTMLDivElement | null>(null);
   const headerRef = useRef<HTMLElement | null>(null);
+  const refreshOwnerRef = useRef<object | null>(null);
+  useLayoutEffect(() => {
+    refreshOwnerRef.current = {};
+    return () => {
+      refreshOwnerRef.current = null;
+    };
+  }, []);
 
   const fullBrandName = 'CPAMP';
   const isLogsPage = routePathname.startsWith('/logs');
@@ -414,9 +444,33 @@ function MainLayoutContent({
   const showSidebarLabels = !sidebarCollapsed || sidebarOpen;
   const configPluginsEnabled = config?.pluginsEnabled;
   const pluginControlMenuVisible = isPluginManagementNavVisible({ supportsPlugin });
+  const desktopHotRoutesEnabled = useDesktopHotRoutesEnabled();
+  const hotRouteResetScope = JSON.stringify([
+    apiBase ?? '',
+    managementKey ?? '',
+    Boolean(isAuthenticated),
+    routeBase,
+  ]);
+  const renderRouteElement = (targetLocation: Location) => {
+    const routePath = stripRouteBase(targetLocation.pathname, routeBase);
+    const override = renderRoute?.(routePath);
+    if (override !== undefined) return override;
+    return (
+      <MainRoutes
+        location={
+          routeBase && navigationBase
+            ? { ...targetLocation, pathname: routePath }
+            : targetLocation
+        }
+      />
+    );
+  };
 
   // 将顶部悬浮控制区高度写入 CSS 变量，供移动端粘性元素和浮层避让。
   useLayoutEffect(() => {
+    if (isShellFreeAnnualReview) {
+      return;
+    }
     const updateHeaderHeight = () => {
       const height = headerRef.current?.offsetHeight;
       if (height) {
@@ -442,10 +496,12 @@ function MainLayoutContent({
       }
       window.removeEventListener('resize', updateHeaderHeight);
     };
-  }, []);
-
+  }, [isShellFreeAnnualReview]);
   // 将主内容区的中心点写入 CSS 变量，供底部浮层（配置面板操作栏、提供商导航）对齐到内容区
   useLayoutEffect(() => {
+    if (isShellFreeAnnualReview) {
+      return;
+    }
     const updateContentCenter = () => {
       const el = contentRef.current;
       if (!el) return;
@@ -474,7 +530,7 @@ function MainLayoutContent({
       window.removeEventListener('resize', updateContentCenter);
       document.documentElement.style.removeProperty('--content-center-x');
     };
-  }, []);
+  }, [isShellFreeAnnualReview]);
 
   useEffect(() => {
     if (!languageMenuOpen) {
@@ -605,6 +661,56 @@ function MainLayoutContent({
     });
   }, [fetchConfig]);
 
+  const routePrefetchContext = useMemo(
+    () => ({
+      apiBase,
+      managementKey,
+      managerServiceBase: featureAvailability.managerServiceBase,
+      requestMonitoringAvailable: featureAvailability.requestMonitoringAvailable,
+      modelPricesAvailable: featureAvailability.modelPricesAvailable,
+      usageMaintenanceAvailable: featureAvailability.managerServiceAvailable,
+    }),
+    [
+      apiBase,
+      managementKey,
+      featureAvailability.managerServiceBase,
+      featureAvailability.requestMonitoringAvailable,
+      featureAvailability.modelPricesAvailable,
+      featureAvailability.managerServiceAvailable,
+    ]
+  );
+
+  const hoverPrefetchTimerRef = useRef<number | undefined>(undefined);
+
+  const cancelPendingHoverPrefetch = useCallback(() => {
+    window.clearTimeout(hoverPrefetchTimerRef.current);
+    hoverPrefetchTimerRef.current = undefined;
+  }, []);
+
+  const triggerNavPrefetch = useCallback(
+    (path: string, immediate: boolean) => {
+      cancelPendingHoverPrefetch();
+      if (immediate) {
+        prefetchRouteData(path, routePrefetchContext);
+        return;
+      }
+      hoverPrefetchTimerRef.current = window.setTimeout(() => {
+        hoverPrefetchTimerRef.current = undefined;
+        prefetchRouteData(path, routePrefetchContext);
+      }, NAV_HOVER_INTENT_MS);
+    },
+    [cancelPendingHoverPrefetch, routePrefetchContext]
+  );
+
+  useEffect(() => cancelPendingHoverPrefetch, [cancelPendingHoverPrefetch]);
+
+  useEffect(() => {
+    if (connectionStatus !== 'connected' || featureAvailability.checking) {
+      return;
+    }
+    return scheduleIdleRoutePrewarm(routePathname, routePrefetchContext);
+  }, [connectionStatus, featureAvailability.checking, routePathname, routePrefetchContext]);
+
   const prevConfigPluginsEnabledRef = useRef(configPluginsEnabled);
 
   useEffect(() => {
@@ -734,6 +840,10 @@ function MainLayoutContent({
   }, []);
 
   const handleRefreshAll = async () => {
+    const owner = refreshOwnerRef.current;
+    const { isAuthenticated, connectionStatus, supportsPlugin } = useAuthStore.getState();
+    if (!owner || !isAuthenticated || connectionStatus === 'connecting') return;
+    const connectionEpoch = apiClient.getConnectionEpoch();
     const results = await Promise.allSettled([
       fetchConfig(undefined, true),
       connectionStatus === 'connected' && supportsPlugin
@@ -741,6 +851,13 @@ function MainLayoutContent({
         : Promise.resolve(),
       triggerHeaderRefresh(),
     ]);
+    if (
+      refreshOwnerRef.current !== owner ||
+      apiClient.getConnectionEpoch() !== connectionEpoch ||
+      !useAuthStore.getState().isAuthenticated
+    ) {
+      return;
+    }
     const rejected = results.find((result) => result.status === 'rejected');
     if (rejected && rejected.status === 'rejected') {
       const reason = rejected.reason;
@@ -800,6 +917,26 @@ function MainLayoutContent({
   const canonicalSection = findNavSectionByItemId(canonicalSections, activeNavItem?.id);
   const displaySection = findNavSectionByItemId(displaySections, activeNavItem?.id);
   const displaySectionId = displaySection?.id;
+  const isHotRouteActive = desktopHotRoutesEnabled && isHotKeepAliveRoute(currentPath);
+  const activeNavHighlightKey = !activeNavItem
+    ? null
+    : activeNavItem.id === dashboardNavItem.id
+      ? `item:${dashboardNavItem.id}`
+      : displaySectionId
+        ? !showSidebarLabels || !openNavSections[displaySectionId]
+          ? `section:${displaySectionId}`
+          : `item:${activeNavItem.id}`
+        : null;
+  const navHighlightLayoutKey = [
+    showSidebarLabels ? 'expanded' : 'collapsed',
+    pinEditMode ? 'pin-edit' : 'normal',
+    displaySections
+      .map(
+        (section) =>
+          `${section.id}:${showSidebarLabels && openNavSections[section.id] ? section.items.length : 0}`
+      )
+      .join('|'),
+  ].join('::');
   const flyoutSection = displaySections.find((section) => section.id === navFlyout?.id);
   const nestedRouteLabel = currentPath.startsWith('/ai-providers/')
     ? currentPath.endsWith('/models')
@@ -989,8 +1126,7 @@ function MainLayoutContent({
     };
     mobileViewport.addEventListener('change', handleViewportChange);
     const previousFocus = document.activeElement as HTMLElement | null;
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
+    const releaseScrollLock = acquireOverlayScrollLock('drawer');
     const focusable = () =>
       Array.from(
         sidebarRef.current?.querySelectorAll<HTMLElement>('a[href], button:not([disabled])') ?? []
@@ -1012,7 +1148,7 @@ function MainLayoutContent({
     };
     document.addEventListener('keydown', handleKeyboard);
     return () => {
-      document.body.style.overflow = previousOverflow;
+      releaseScrollLock();
       document.removeEventListener('keydown', handleKeyboard);
       mobileViewport.removeEventListener('change', handleViewportChange);
       if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
@@ -1087,14 +1223,20 @@ function MainLayoutContent({
         aria-current={active ? 'page' : undefined}
         aria-disabled={navigationDisabled || undefined}
         className={`nav-item ${active ? 'active' : ''}`}
+        data-nav-highlight-key={!inFlyout ? `item:${item.id}` : undefined}
         onMouseEnter={() => {
           if (!navigationDisabled && !active) {
             onNavItemIntent?.(item.path);
+            triggerNavPrefetch(item.path, false);
           }
+        }}
+        onMouseLeave={() => {
+          cancelPendingHoverPrefetch();
         }}
         onFocus={() => {
           if (!navigationDisabled && !active) {
             onNavItemIntent?.(item.path);
+            triggerNavPrefetch(item.path, true);
           }
         }}
         onClick={(event) => {
@@ -1162,6 +1304,19 @@ function MainLayoutContent({
       </div>
     );
   };
+
+  if (isShellFreeAnnualReview) {
+    return (
+      <>
+        {renderRouteElement(location)}
+        {contentFooter ? (
+          <div hidden aria-hidden="true">
+            {contentFooter}
+          </div>
+        ) : null}
+      </>
+    );
+  }
 
   return (
     <div
@@ -1248,6 +1403,9 @@ function MainLayoutContent({
           </div>
 
           <div className="navbar-right">
+            {!__PANEL_LITE__ && isAnnualStoryAvailable(featureAvailability) ? (
+              <AnnualStoryTopbarButton from={routePathname} />
+            ) : null}
             <Button
               variant="ghost"
               size="sm"
@@ -1404,6 +1562,7 @@ function MainLayoutContent({
             </Button>
           </div>
         </div>
+        <TopProgressBar active={swrActive} className="main-header-progress" />
       </header>
 
       <div className="main-body">
@@ -1471,34 +1630,39 @@ function MainLayoutContent({
           </div>
 
           <nav className="nav-section" onScroll={() => setNavFlyout(null)}>
-            {renderNavLink(dashboardNavItem)}
-            {displaySections.map((section) => {
-              const isSectionOpen = !!openNavSections[section.id];
-              const isSectionActiveCollapsed =
-                displaySectionId === section.id && (!showSidebarLabels || !isSectionOpen);
-              return (
-                <div className="nav-menu-section" key={section.id}>
-                  <button
-                    ref={(element) => {
-                      if (element) {
-                        navToggleRefs.current[section.id] = element;
-                      } else {
-                        delete navToggleRefs.current[section.id];
+            <NavSelectionHighlight
+              activeKey={activeNavHighlightKey}
+              layoutKey={navHighlightLayoutKey}
+            >
+              {renderNavLink(dashboardNavItem)}
+              {displaySections.map((section) => {
+                const isSectionOpen = !!openNavSections[section.id];
+                const isSectionActiveCollapsed =
+                  displaySectionId === section.id && (!showSidebarLabels || !isSectionOpen);
+                return (
+                  <div className="nav-menu-section" key={section.id}>
+                    <button
+                      ref={(element) => {
+                        if (element) {
+                          navToggleRefs.current[section.id] = element;
+                        } else {
+                          delete navToggleRefs.current[section.id];
+                        }
+                      }}
+                      type="button"
+                      data-nav-highlight-key={`section:${section.id}`}
+                      className={[
+                        'nav-section-toggle',
+                        'nav-item',
+                        !showSidebarLabels && displaySectionId === section.id ? 'active' : '',
+                        showSidebarLabels && isSectionActiveCollapsed ? 'section-has-active' : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' ')}
+                      aria-label={section.label}
+                      aria-expanded={
+                        showSidebarLabels ? isSectionOpen : navFlyout?.id === section.id
                       }
-                    }}
-                    type="button"
-                    className={[
-                      'nav-section-toggle',
-                      'nav-item',
-                      !showSidebarLabels && displaySectionId === section.id ? 'active' : '',
-                      showSidebarLabels && isSectionActiveCollapsed ? 'section-has-active' : '',
-                    ]
-                      .filter(Boolean)
-                      .join(' ')}
-                    aria-label={section.label}
-                    aria-expanded={
-                      showSidebarLabels ? isSectionOpen : navFlyout?.id === section.id
-                    }
                     aria-controls={`nav-${section.id}`}
                     onClick={(event) => {
                       if (!showSidebarLabels) {
@@ -1552,6 +1716,7 @@ function MainLayoutContent({
                 </div>
               );
             })}
+            </NavSelectionHighlight>
           </nav>
         </aside>
         {navFlyout &&
@@ -1655,19 +1820,13 @@ function MainLayoutContent({
             ) : null}
             <PageTransition
               key={routeBase || 'main'}
-              render={(location) => {
-                const routePath = stripRouteBase(location.pathname, routeBase);
-                const override = renderRoute?.(routePath);
-                if (override !== undefined) return override;
-                return (
-                  <MainRoutes
-                    location={
-                      routeBase && navigationBase
-                        ? { ...location, pathname: stripRouteBase(location.pathname, routeBase) }
-                        : location
-                    }
-                  />
-                );
+              suppressScroll={isHotRouteActive}
+              render={(targetLocation) => {
+                const routePath = stripRouteBase(targetLocation.pathname, routeBase);
+                if (desktopHotRoutesEnabled && isHotKeepAliveRoute(routePath)) {
+                  return null;
+                }
+                return renderRouteElement(targetLocation);
               }}
               getRouteOrder={(pathname) => getRouteOrder(stripRouteBase(pathname, routeBase))}
               getTransitionVariant={(fromPathname, toPathname) =>
@@ -1678,8 +1837,20 @@ function MainLayoutContent({
               }
               scrollContainerRef={contentRef}
             />
+            <HotRouteHost
+              enabled={desktopHotRoutesEnabled}
+              resetScope={hotRouteResetScope}
+              routePath={currentPath}
+              renderRoute={renderRouteElement}
+              scrollContainerRef={contentRef}
+            />
             {contentFooter}
-            {!isPluginResourcePage ? <AppFooter compact={isLogsViewportLocked} /> : null}
+            {!isPluginResourcePage ? (
+              <AppFooter
+                key={isLogsViewportLocked ? `${currentPath}:compact` : currentPath}
+                compact={isLogsViewportLocked}
+              />
+            ) : null}
           </main>
         </div>
       </div>

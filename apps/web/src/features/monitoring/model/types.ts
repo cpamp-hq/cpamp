@@ -6,40 +6,23 @@ import type {
 import type { AuthFileItem } from '@/types/authFile';
 import type { Config } from '@/types/config';
 import type { ModelPrice } from '@/utils/usage';
+import type {
+  ApiKeyDisplayInfo,
+  MonitoringAuthMeta,
+  MonitoringChannelMeta,
+  MonitoringCustomTimeRange,
+  MonitoringMetaPayload,
+  MonitoringTimeRange,
+} from '@/entities/monitoring';
 import type { MonitoringDataTab } from '../monitoringCenterUiState';
-import type { ApiKeyDisplayInfo } from './apiKeys';
-import type { UsageVisibleTimeRange } from '@/components/usage/timeRangePresets';
 
-export type MonitoringChannelMeta = {
-  key: string;
-  name: string;
-  baseUrl: string;
-  host: string;
-  disabled: boolean;
-  authIndices: string[];
-  modelNames: string[];
+export type {
+  MonitoringAuthMeta,
+  MonitoringChannelMeta,
+  MonitoringCustomTimeRange,
+  MonitoringMetaPayload,
+  MonitoringTimeRange,
 };
-
-export type MonitoringAuthMeta = {
-  authIndex: string;
-  label: string;
-  account: string;
-  provider: string;
-  status: string;
-  disabled: boolean;
-  unavailable: boolean;
-  runtimeOnly: boolean;
-  planType: string;
-  updatedAt: string;
-};
-
-export type MonitoringTimeRange = UsageVisibleTimeRange;
-
-export type MonitoringCustomTimeRange = {
-  startMs: number;
-  endMs: number;
-};
-
 export type MonitoringStatusTone = 'good' | 'warn' | 'bad';
 
 export type MonitoringStatusChip = {
@@ -159,6 +142,8 @@ export type MonitoringEventRow = {
   endpoint: string;
   endpointMethod: string;
   endpointPath: string;
+  clientCategory?: string;
+  failCode?: string;
   clientIp?: string;
   xForwardedFor?: string;
   userAgent?: string;
@@ -172,6 +157,7 @@ export type MonitoringEventRow = {
   accountMasked: string;
   authIndex: string;
   authIndexIdentity?: string;
+  authFileIdentity?: string;
   authIndexMasked: string;
   authLabel: string;
   authLabelIdentity?: string;
@@ -380,6 +366,8 @@ export interface MonitoringScopeFilters {
   provider?: string;
   authFile?: string;
   authIndex?: string;
+  clientCategory?: string;
+  failCode?: string;
   projectId?: string;
   requestType?: string;
   model?: string;
@@ -406,6 +394,7 @@ export interface UseMonitoringDataParams {
   activeDataTab?: MonitoringDataTab;
   language?: string;
   suspendAnalytics?: boolean;
+  paused?: boolean;
 }
 
 export interface UseMonitoringDataReturn {
@@ -440,15 +429,10 @@ export interface UseMonitoringDataReturn {
   coverage?: MonitoringAnalyticsCoverage;
   lastRefreshedAt: Date | null;
   isTransitioningScope: boolean;
+  analyticsInvalidated?: boolean;
+  analyticsError?: string;
   hasPresentationSnapshot: boolean;
   refreshMeta: (showLoading?: boolean) => Promise<MonitoringMetaPayload | null>;
+  refreshInvalidatedAnalytics: () => Promise<void>;
   loadMoreEvents: () => void;
 }
-
-export type MonitoringMetaPayload = {
-  authFiles: AuthFileItem[];
-  authFilesLoaded: boolean;
-  channels: MonitoringChannelMeta[];
-  channelsLoaded: boolean;
-  error: string;
-};

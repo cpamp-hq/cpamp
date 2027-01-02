@@ -649,8 +649,10 @@ func TestActivateSlotSnapshotFailClosedAndRollback(t *testing.T) {
 			t.Fatalf("unexpected rollback payload: %+v", capturedRollback)
 		}
 
+		svcErr := New(&memoryStore{}, "v2.0.0-beta.2", strings.Repeat("1", 40), false)
+		svcErr.WithLauncherClient(client).WithCurrentSchemaGeneration(2)
 		rollbackErrCode = "schema_rollback_forbidden"
-		_, err = svc.RollbackSlot(context.Background(), "v2.0.0-beta.2")
+		_, err = svcErr.RollbackSlot(context.Background(), "v2.0.0-beta.2")
 		var suErr *SelfUpdateError
 		if !errors.As(err, &suErr) || suErr.Code != "schema_rollback_forbidden" || suErr.HTTPStatus != http.StatusConflict {
 			t.Fatalf("expected 409 schema_rollback_forbidden, got %v", err)

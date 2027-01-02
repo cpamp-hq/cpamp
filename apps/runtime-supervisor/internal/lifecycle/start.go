@@ -205,7 +205,7 @@ func (e *Executor) Start(ctx context.Context, request StartRequest) (journal.Ope
 		if e.artifact == nil {
 			return journal.Operation{}, ErrActiveArtifactUnavailable
 		}
-		if err := refreshExpectedActiveArtifact(e.artifact, e.currentDescriptorLocked(), request.ExpectedActiveArtifactID); err != nil {
+		if err := e.refreshExpectedActiveArtifactLocked(request.ExpectedActiveArtifactID); err != nil {
 			return journal.Operation{}, err
 		}
 	}

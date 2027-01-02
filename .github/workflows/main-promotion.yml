@@ -26,6 +26,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: "pr-target-policy-${{ github.event.pull_request.number || github.ref }}"
+  cancel-in-progress: true
+
 jobs:
   retarget:
     name: Retarget pull request to dev
@@ -39,6 +43,7 @@ jobs:
        github.event.pull_request.head.repo.full_name != github.repository ||
        github.event.pull_request.head.ref != 'dev')
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Verify retargeting credentials
         env:
@@ -115,6 +120,7 @@ jobs:
     name: Verify dev promotion source
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
 
     steps:
       - name: Require the repository dev branch

@@ -1525,3 +1525,68 @@ func TestDerivedCacheModeJSONLRoundTripSurvivesRevisionUpgrade(t *testing.T) {
 		})
 	}
 }
+
+func TestWriteExportJSONLRoundTripPreservesClientCategoryAndFailCode(t *testing.T) {
+	ctx := context.Background()
+	sourceDB, err := sqliterepo.Open(filepath.Join(t.TempDir(), "source.sqlite"))
+	if err != nil {
+		t.Fatalf("open source sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = sourceDB.Close() })
+	sourceRepo := New(sourceDB)
+
+	event := usage.Event{
+		EventHash:      "9999999999999999999999999999999999999999999999999999999999999999",
+		TimestampMS:    1_766_000_000_000,
+		Timestamp:      "2025-12-17T19:33:20Z",
+		Provider:       "anthropic",
+		Model:          "claude-sonnet-4-5",
+		Endpoint:       "POST /v1/messages",
+		Failed:         true,
+		FailStatusCode: 429,
+		FailCode:       "rate_limit_exceeded",
+		ClientCategory: "claude-code",
+		InputTokens:    120,
+		OutputTokens:   0,
+		TotalTokens:    120,
+		// Intentionally omit UserAgent and RawJSON to prove export/import
+		// preserves client_category and fail_code directly.
+		CreatedAtMS: 1_766_000_000_000,
+	}
+	if _, err := sourceRepo.InsertBatch(ctx, []usage.Event{event}); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	var exportedBuf bytes.Buffer
+	if err := sourceRepo.WriteExportJSONL(ctx, &exportedBuf, 10); err != nil {
+		t.Fatalf("WriteExportJSONL: %v", err)
+	}
+	parsed, err := usage.ParseImportPayload(exportedBuf.Bytes())
+	if err != nil {
+		t.Fatalf("ParseImportPayload: %v", err)
+	}
+	if len(parsed.Events) != 1 {
+		t.Fatalf("parsed events = %d, want 1", len(parsed.Events))
+	}
+	if parsed.Events[0].ClientCategory != "claude-code" || parsed.Events[0].FailCode != "rate_limit_exceeded" {
+		t.Fatalf("parsed event = (client_category=%q, fail_code=%q), want (claude-code, rate_limit_exceeded)",
+			parsed.Events[0].ClientCategory, parsed.Events[0].FailCode)
+	}
+
+	destDB, err := sqliterepo.Open(filepath.Join(t.TempDir(), "dest.sqlite"))
+	if err != nil {
+		t.Fatalf("open dest sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = destDB.Close() })
+	destRepo := New(destDB)
+	if _, err := destRepo.InsertBatch(ctx, parsed.Events); err != nil {
+		t.Fatalf("re-import InsertBatch: %v", err)
+	}
+	var gotCategory, gotFailCode string
+	if err := destDB.QueryRowContext(ctx, `select coalesce(client_category, ''), coalesce(fail_code, '') from usage_events where event_hash = ?`, event.EventHash).Scan(&gotCategory, &gotFailCode); err != nil {
+		t.Fatalf("query re-imported row: %v", err)
+	}
+	if gotCategory != "claude-code" || gotFailCode != "rate_limit_exceeded" {
+		t.Fatalf("re-imported DB row = (client_category=%q, fail_code=%q), want (claude-code, rate_limit_exceeded)", gotCategory, gotFailCode)
+	}
+}

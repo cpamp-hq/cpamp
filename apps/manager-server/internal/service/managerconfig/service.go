@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
+	"math"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -45,6 +48,35 @@ type PublicManagerCPAConnectionConfig struct {
 	ManagementKeyConfigured bool   `json:"managementKeyConfigured"`
 }
 
+// ErrCollectorProbeStale indicates that the host's external credential or
+// refusal snapshot changed between Probe and Lock acquisition, so the caller
+// must release Lock and run Probe again.
+var ErrCollectorProbeStale = errors.New("collector retention probe snapshot is stale")
+
+const maxCollectorGuardReprobes = 3
+
+// CollectorMutationGuard coordinates host-owned External Upgrade collector
+// mutations across effective-state reads, CPA retention probes, and SQLite
+// writes without holding the local mutation lock across network I/O.
+type CollectorMutationGuard struct {
+	// Lock serializes local collector config reads and writes. It must never be
+	// held across Probe calls or other network I/O.
+	Lock func() (unlock func())
+	// Probe reads the verified External CPA's queue retention outside Lock and
+	// returns a pure-local validation function to run inside Lock against the
+	// freshly read database state. Returning ErrCollectorProbeStale from validate
+	// releases Lock and re-runs Probe before committing.
+	Probe func(ctx context.Context) (validate func(ctx context.Context, candidatePollMS *int) error, err error)
+}
+
+func (g *CollectorMutationGuard) withLock(fn func() error) error {
+	if g != nil && g.Lock != nil {
+		unlock := g.Lock()
+		defer unlock()
+	}
+	return fn()
+}
+
 type Service struct {
 	cfg                        config.Config
 	store                      *store.Store
@@ -52,6 +84,7 @@ type Service struct {
 	externalCollectorLifecycle bool
 	collectorMu                sync.Mutex
 	cpaUsageProbeAllowed       func(context.Context) bool
+	collectorMutationGuard     *CollectorMutationGuard
 	retentionChangedNotifier   func()
 	runtimeModeResolver        func(context.Context) (model.RuntimeMode, error)
 }
@@ -83,6 +116,17 @@ func (s *Service) UseExternalCollectorLifecycle() {
 func (s *Service) SetCPAUsageProbeAllowed(allow func(context.Context) bool) {
 	if s != nil {
 		s.cpaUsageProbeAllowed = allow
+	}
+}
+
+// SetCollectorMutationGuard configures host-owned serialization and retention
+// validation used when cpaUsageProbeAllowed disables direct CPA probes (for
+// example on External Upgrade, where outbound checks route through the verified
+// target and credential gate and concurrent enable/config PATCHes must
+// serialize across read, validation, and SQLite persistence).
+func (s *Service) SetCollectorMutationGuard(guard *CollectorMutationGuard) {
+	if s != nil {
+		s.collectorMutationGuard = guard
 	}
 }
 
@@ -366,60 +410,117 @@ func (s *Service) SetCollectorEnabled(ctx context.Context, enabled bool) (Respon
 	if err != nil {
 		return Response{}, err
 	}
-	current, source, _, err := s.resolveManagerConfigWithSourceForMode(ctx, runtimeMode)
-	if err != nil {
-		return Response{}, err
-	}
-	if source == SourceEnv && ManagerCollectorEnabled(current) != enabled {
-		return Response{}, errors.New("connection setup is managed by environment variables")
-	}
-	connection := ConnectionComplete(current)
 	probeAllowed := s.cpaUsageProbeAllowed == nil || s.cpaUsageProbeAllowed(ctx)
 	embedded := runtimeMode == model.RuntimeModeEmbedded
-	if enabled {
-		if err := validateEnabledCollectorBoundsForMode(current.Collector, embedded); err != nil {
+	if !probeAllowed && s.collectorMutationGuard != nil {
+		guard := s.collectorMutationGuard
+		var validate func(context.Context, *int) error
+		probed := false
+		for attempt := 0; ; attempt++ {
+			needProbe := false
+			err := guard.withLock(func() error {
+				current, source, _, err := s.resolveManagerConfigWithSourceForMode(ctx, runtimeMode)
+				if err != nil {
+					return err
+				}
+				if source == SourceEnv && ManagerCollectorEnabled(current) != enabled {
+					return errors.New("connection setup is managed by environment variables")
+				}
+				if enabled {
+					if err := validateEnabledCollectorBoundsForMode(current.Collector, embedded); err != nil {
+						return err
+					}
+					if !probed && guard.Probe != nil {
+						needProbe = true
+						return nil
+					}
+					if validate != nil {
+						if err := validate(ctx, nil); err != nil {
+							if errors.Is(err, ErrCollectorProbeStale) && guard.Probe != nil {
+								needProbe = true
+								return nil
+							}
+							return err
+						}
+					}
+				}
+				if source != SourceEnv {
+					if _, err := s.store.PatchManagerCollectorEnabled(ctx, enabled); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				return Response{}, err
+			}
+			if !needProbe {
+				break
+			}
+			if attempt >= maxCollectorGuardReprobes {
+				return Response{}, ErrCollectorProbeStale
+			}
+			// Run the upstream CPA probe outside guard.Lock.
+			validate, err = guard.Probe(ctx)
+			if err != nil {
+				return Response{}, err
+			}
+			probed = true
+		}
+	} else {
+		current, source, _, err := s.resolveManagerConfigWithSourceForMode(ctx, runtimeMode)
+		if err != nil {
 			return Response{}, err
 		}
-		if !s.externalCollectorLifecycle {
-			if !connection {
-				return Response{}, errors.New("cpaBaseUrl and managementKey are required when request monitoring is enabled")
+		if source == SourceEnv && ManagerCollectorEnabled(current) != enabled {
+			return Response{}, errors.New("connection setup is managed by environment variables")
+		}
+		connection := ConnectionComplete(current)
+		if enabled {
+			if err := validateEnabledCollectorBoundsForMode(current.Collector, embedded); err != nil {
+				return Response{}, err
 			}
-			// Enabling is proven against the CPA before anything is stored: the
-			// Collector would otherwise run against a CPA that records nothing.
-			if probeAllowed {
-				if err := cpa.ValidateManagementAPI(ctx, current.CPAConnection.CPABaseURL, current.CPAConnection.ManagementKey); err != nil {
+			if !s.externalCollectorLifecycle {
+				if !connection {
+					return Response{}, errors.New("cpaBaseUrl and managementKey are required when request monitoring is enabled")
+				}
+				// Enabling is proven against the CPA before anything is stored: the
+				// Collector would otherwise run against a CPA that records nothing.
+				if probeAllowed {
+					if err := cpa.ValidateManagementAPI(ctx, current.CPAConnection.CPABaseURL, current.CPAConnection.ManagementKey); err != nil {
+						return Response{}, err
+					}
+				}
+			}
+			if connection && probeAllowed {
+				validationPollMS := current.Collector.PollIntervalMS
+				if embedded {
+					validationPollMS = 0
+				}
+				if err := cpa.ValidateCollectorConfig(
+					ctx,
+					current.CPAConnection.CPABaseURL,
+					current.CPAConnection.ManagementKey,
+					validationPollMS,
+				); err != nil {
+					return Response{}, err
+				}
+			}
+			if !s.externalCollectorLifecycle && probeAllowed {
+				if err := cpa.SetUsageStatisticsEnabled(
+					ctx,
+					current.CPAConnection.CPABaseURL,
+					current.CPAConnection.ManagementKey,
+					true,
+				); err != nil {
 					return Response{}, err
 				}
 			}
 		}
-		if connection && probeAllowed {
-			validationPollMS := current.Collector.PollIntervalMS
-			if embedded {
-				validationPollMS = 0
-			}
-			if err := cpa.ValidateCollectorConfig(
-				ctx,
-				current.CPAConnection.CPABaseURL,
-				current.CPAConnection.ManagementKey,
-				validationPollMS,
-			); err != nil {
+		if source != SourceEnv {
+			if _, err := s.store.PatchManagerCollectorEnabled(ctx, enabled); err != nil {
 				return Response{}, err
 			}
-		}
-		if !s.externalCollectorLifecycle && probeAllowed {
-			if err := cpa.SetUsageStatisticsEnabled(
-				ctx,
-				current.CPAConnection.CPABaseURL,
-				current.CPAConnection.ManagementKey,
-				true,
-			); err != nil {
-				return Response{}, err
-			}
-		}
-	}
-	if source != SourceEnv {
-		if _, err := s.store.PatchManagerCollectorEnabled(ctx, enabled); err != nil {
-			return Response{}, err
 		}
 	}
 	next, nextSource, err := s.reconcileStandaloneCollectorForMode(ctx, runtimeMode)
@@ -512,23 +613,72 @@ func (s *Service) PatchCollector(ctx context.Context, patch store.ManagerCollect
 		nextCollector.TLSSkipVerify = skip
 	}
 
-	if (s.cpaUsageProbeAllowed == nil || s.cpaUsageProbeAllowed(ctx)) && ConnectionComplete(current) && ManagerCollectorEnabled(current) && patch.PollIntervalMS != nil {
-		validationPollMS := nextCollector.PollIntervalMS
-		if embedded {
-			validationPollMS = 0
+	probeAllowed := s.cpaUsageProbeAllowed == nil || s.cpaUsageProbeAllowed(ctx)
+	if !probeAllowed && s.collectorMutationGuard != nil {
+		guard := s.collectorMutationGuard
+		var validate func(context.Context, *int) error
+		probed := false
+		for attempt := 0; ; attempt++ {
+			needProbe := false
+			err := guard.withLock(func() error {
+				live, liveSource, _, err := s.resolveManagerConfigWithSourceForMode(ctx, runtimeMode)
+				if err != nil {
+					return err
+				}
+				if liveSource == SourceEnv {
+					return errors.New("connection setup is managed by environment variables")
+				}
+				needsRetentionCheck := ManagerCollectorEnabled(live) && normalized.PollIntervalMS != nil
+				if needsRetentionCheck && !probed && guard.Probe != nil {
+					needProbe = true
+					return nil
+				}
+				if needsRetentionCheck && validate != nil {
+					if err := validate(ctx, normalized.PollIntervalMS); err != nil {
+						if errors.Is(err, ErrCollectorProbeStale) && guard.Probe != nil {
+							needProbe = true
+							return nil
+						}
+						return err
+					}
+				}
+				_, err = s.store.PatchManagerCollectorConfig(ctx, normalized)
+				return err
+			})
+			if err != nil {
+				return Response{}, err
+			}
+			if !needProbe {
+				break
+			}
+			if attempt >= maxCollectorGuardReprobes {
+				return Response{}, ErrCollectorProbeStale
+			}
+			// Run the upstream CPA probe outside guard.Lock.
+			validate, err = guard.Probe(ctx)
+			if err != nil {
+				return Response{}, err
+			}
+			probed = true
 		}
-		if err := cpa.ValidateCollectorConfig(
-			ctx,
-			current.CPAConnection.CPABaseURL,
-			current.CPAConnection.ManagementKey,
-			validationPollMS,
-		); err != nil {
+	} else {
+		if probeAllowed && ConnectionComplete(current) && ManagerCollectorEnabled(current) && patch.PollIntervalMS != nil {
+			validationPollMS := nextCollector.PollIntervalMS
+			if embedded {
+				validationPollMS = 0
+			}
+			if err := cpa.ValidateCollectorConfig(
+				ctx,
+				current.CPAConnection.CPABaseURL,
+				current.CPAConnection.ManagementKey,
+				validationPollMS,
+			); err != nil {
+				return Response{}, err
+			}
+		}
+		if _, err := s.store.PatchManagerCollectorConfig(ctx, normalized); err != nil {
 			return Response{}, err
 		}
-	}
-
-	if _, err := s.store.PatchManagerCollectorConfig(ctx, normalized); err != nil {
-		return Response{}, err
 	}
 
 	next, nextSource, err := s.reconcileStandaloneCollectorForMode(ctx, runtimeMode)
@@ -556,7 +706,9 @@ func (s *Service) reconcileStandaloneCollectorForMode(ctx context.Context, runti
 	if ConnectionComplete(resolved) && ManagerCollectorEnabled(resolved) {
 		_ = s.collector.Start(context.Background(), resolved)
 	} else {
-		_ = s.collector.Stop(context.Background())
+		if err := s.collector.StopAndFlush(context.Background()); err != nil {
+			log.Printf("managerconfig: collector stop flush did not complete cleanly: %v", err)
+		}
 	}
 	return resolved, resolvedSource, nil
 }
@@ -612,6 +764,238 @@ func (s *Service) PatchRetention(ctx context.Context, patch store.ManagerRetenti
 		Source:      string(nextSource),
 		RuntimeMode: runtimeMode,
 	}, nil
+}
+
+// PatchCodexInspection updates supplied codexInspection fields atomically
+// without altering CPAConnection, Collector, Retention, or untouched persisted
+// fields, and without restarting the usage collector or notifying the retention
+// worker.
+func (s *Service) PatchCodexInspection(ctx context.Context, patch store.ManagerCodexInspectionPatch) (Response, error) {
+	if patch.IsEmpty() {
+		return Response{}, errors.New("codexInspection patch requires at least one field")
+	}
+	if patch.Schedule != nil && patch.Schedule.IsEmpty() {
+		return Response{}, errors.New("codexInspection schedule patch requires at least one field")
+	}
+	runtimeMode, err := s.resolveRuntimeMode(ctx)
+	if err != nil {
+		return Response{}, err
+	}
+	if _, _, _, err := s.resolveManagerConfigWithSourceForMode(ctx, runtimeMode); err != nil {
+		return Response{}, err
+	}
+	normalized, err := normalizeCodexInspectionPatch(patch)
+	if err != nil {
+		return Response{}, err
+	}
+	if _, err := s.store.PatchManagerCodexInspectionConfig(ctx, normalized); err != nil {
+		return Response{}, err
+	}
+	next, nextSource, _, err := s.resolveManagerConfigWithSourceForMode(ctx, runtimeMode)
+	if err != nil {
+		return Response{}, err
+	}
+	return Response{
+		Config:      PublicConfig(next),
+		Source:      string(nextSource),
+		RuntimeMode: runtimeMode,
+	}, nil
+}
+
+func normalizeCodexInspectionPatch(patch store.ManagerCodexInspectionPatch) (store.ManagerCodexInspectionPatch, error) {
+	normalized := store.ManagerCodexInspectionPatch{}
+	if patch.Enabled != nil {
+		enabled := *patch.Enabled
+		normalized.Enabled = &enabled
+	}
+	if patch.Schedule != nil {
+		if patch.Schedule.IsEmpty() {
+			return store.ManagerCodexInspectionPatch{}, errors.New("codexInspection schedule patch requires at least one field")
+		}
+		schedule := &store.ManagerCodexInspectionSchedulePatch{}
+		if patch.Schedule.Mode != nil {
+			mode := strings.ToLower(strings.TrimSpace(*patch.Schedule.Mode))
+			switch mode {
+			case model.CodexInspectionScheduleModeInterval, model.CodexInspectionScheduleModeTimePoints:
+				schedule.Mode = &mode
+			default:
+				return store.ManagerCodexInspectionPatch{}, fmt.Errorf(
+					"schedule.mode must be %s or %s",
+					model.CodexInspectionScheduleModeInterval,
+					model.CodexInspectionScheduleModeTimePoints,
+				)
+			}
+		}
+		if patch.Schedule.IntervalMinutes != nil {
+			interval := *patch.Schedule.IntervalMinutes
+			if interval <= 0 {
+				return store.ManagerCodexInspectionPatch{}, errors.New("schedule.intervalMinutes must be greater than 0")
+			}
+			schedule.IntervalMinutes = &interval
+		}
+		if patch.Schedule.TimePoints != nil {
+			seen := make(map[string]struct{}, len(*patch.Schedule.TimePoints))
+			points := make([]string, 0, len(*patch.Schedule.TimePoints))
+			for _, rawPoint := range *patch.Schedule.TimePoints {
+				point, ok := model.NormalizeCodexInspectionTimePoint(rawPoint)
+				if !ok {
+					return store.ManagerCodexInspectionPatch{}, fmt.Errorf("invalid schedule time point %q", rawPoint)
+				}
+				if _, exists := seen[point]; exists {
+					continue
+				}
+				seen[point] = struct{}{}
+				points = append(points, point)
+			}
+			sort.Strings(points)
+			schedule.TimePoints = &points
+		}
+		if patch.Schedule.TimeZone != nil {
+			tz := strings.TrimSpace(*patch.Schedule.TimeZone)
+			if tz != "" {
+				if err := model.ValidateCodexInspectionTimeZone(tz); err != nil {
+					return store.ManagerCodexInspectionPatch{}, err
+				}
+			}
+			schedule.TimeZone = &tz
+		}
+		normalized.Schedule = schedule
+	}
+	if patch.TargetType != nil {
+		targetType := strings.ToLower(strings.TrimSpace(*patch.TargetType))
+		if !model.IsCodexInspectionTargetType(targetType) {
+			return store.ManagerCodexInspectionPatch{}, fmt.Errorf("unsupported inspection target type %q", *patch.TargetType)
+		}
+		normalized.TargetType = &targetType
+		if patch.TargetTypes == nil {
+			targets := []string{targetType}
+			normalized.TargetTypes = &targets
+		}
+	}
+	if patch.TargetTypes != nil {
+		if len(*patch.TargetTypes) == 0 {
+			return store.ManagerCodexInspectionPatch{}, errors.New("at least one inspection target type is required")
+		}
+		for _, rawTarget := range *patch.TargetTypes {
+			if !model.IsCodexInspectionTargetType(rawTarget) {
+				return store.ManagerCodexInspectionPatch{}, fmt.Errorf("unsupported inspection target type %q", rawTarget)
+			}
+		}
+		targets := model.NormalizeCodexInspectionTargetTypes(*patch.TargetTypes, "")
+		normalized.TargetTypes = &targets
+		primary := targets[0]
+		normalized.TargetType = &primary
+	}
+	if patch.Workers != nil {
+		workers := *patch.Workers
+		if workers <= 0 {
+			return store.ManagerCodexInspectionPatch{}, errors.New("workers must be greater than 0")
+		}
+		normalized.Workers = &workers
+	}
+	if patch.DeleteWorkers != nil {
+		deleteWorkers := *patch.DeleteWorkers
+		if deleteWorkers <= 0 {
+			return store.ManagerCodexInspectionPatch{}, errors.New("deleteWorkers must be greater than 0")
+		}
+		normalized.DeleteWorkers = &deleteWorkers
+	}
+	if patch.Timeout != nil {
+		timeout := *patch.Timeout
+		if timeout <= 0 {
+			return store.ManagerCodexInspectionPatch{}, errors.New("timeout must be greater than 0")
+		}
+		normalized.Timeout = &timeout
+	}
+	if patch.Retries != nil {
+		retries := *patch.Retries
+		if retries < 0 {
+			return store.ManagerCodexInspectionPatch{}, errors.New("retries must be 0 or greater")
+		}
+		normalized.Retries = &retries
+	}
+	if patch.UserAgent != nil {
+		ua := strings.TrimSpace(*patch.UserAgent)
+		normalized.UserAgent = &ua
+	}
+	if patch.XAIInferenceUserAgent != nil {
+		ua := strings.TrimSpace(*patch.XAIInferenceUserAgent)
+		if ua != "" {
+			ua = model.NormalizeXAIInferenceUserAgent(ua, "")
+		}
+		normalized.XAIInferenceUserAgent = &ua
+	}
+	if patch.XAIInferenceEnabled != nil {
+		enabled := *patch.XAIInferenceEnabled
+		normalized.XAIInferenceEnabled = &enabled
+	}
+	if patch.XAIInferenceModel != nil {
+		m := strings.TrimSpace(*patch.XAIInferenceModel)
+		normalized.XAIInferenceModel = &m
+	}
+	if patch.XAIInferencePrompt != nil {
+		p := strings.TrimSpace(*patch.XAIInferencePrompt)
+		normalized.XAIInferencePrompt = &p
+	}
+	if patch.UsedPercentThreshold != nil {
+		threshold := *patch.UsedPercentThreshold
+		if math.IsNaN(threshold) || math.IsInf(threshold, 0) || threshold <= 0 || threshold > 100 {
+			return store.ManagerCodexInspectionPatch{}, errors.New("usedPercentThreshold must be greater than 0 and at most 100")
+		}
+		if threshold <= 1 {
+			threshold *= 100
+		}
+		if threshold <= 1 {
+			return store.ManagerCodexInspectionPatch{}, errors.New("usedPercentThreshold must be greater than 1 after normalization (values in (0, 0.01] are not supported)")
+		}
+		normalized.UsedPercentThreshold = &threshold
+	}
+	if patch.QuotaWindowMode != nil {
+		mode := strings.ToLower(strings.TrimSpace(*patch.QuotaWindowMode))
+		switch mode {
+		case model.CodexInspectionQuotaWindowModeEither,
+			model.CodexInspectionQuotaWindowModeFiveHour,
+			model.CodexInspectionQuotaWindowModeLong:
+			normalized.QuotaWindowMode = &mode
+		default:
+			return store.ManagerCodexInspectionPatch{}, fmt.Errorf(
+				"quotaWindowMode must be %s, %s, or %s",
+				model.CodexInspectionQuotaWindowModeEither,
+				model.CodexInspectionQuotaWindowModeFiveHour,
+				model.CodexInspectionQuotaWindowModeLong,
+			)
+		}
+	}
+	if patch.SampleSize != nil {
+		sampleSize := *patch.SampleSize
+		if sampleSize < 0 {
+			return store.ManagerCodexInspectionPatch{}, errors.New("sampleSize must be 0 or greater")
+		}
+		normalized.SampleSize = &sampleSize
+	}
+	if patch.AutoActionMode != nil {
+		mode := strings.ToLower(strings.TrimSpace(*patch.AutoActionMode))
+		switch mode {
+		case model.CodexInspectionAutoActionNone,
+			model.CodexInspectionAutoActionEnable,
+			model.CodexInspectionAutoActionDisable,
+			model.CodexInspectionAutoActionDelete:
+			normalized.AutoActionMode = &mode
+		default:
+			return store.ManagerCodexInspectionPatch{}, fmt.Errorf(
+				"autoActionMode must be %s, %s, %s, or %s",
+				model.CodexInspectionAutoActionNone,
+				model.CodexInspectionAutoActionEnable,
+				model.CodexInspectionAutoActionDisable,
+				model.CodexInspectionAutoActionDelete,
+			)
+		}
+	}
+	if patch.AutoRecoverEnabled != nil {
+		enabled := *patch.AutoRecoverEnabled
+		normalized.AutoRecoverEnabled = &enabled
+	}
+	return normalized, nil
 }
 
 func (s *Service) ResolveRetention(ctx context.Context) (bool, int, error) {

@@ -22,7 +22,7 @@ extracted executable. The existing v8 download stage is reused for both platform
 Other architectures fail with an explicit no-v7-fallback error.
 
 The normal v8 seed is config.v8.default.seed.yaml, SHA256
-7d2f07c54bb904b6c6691d72a334dddcb6cdf7ad3bd8f346cd71281c1bd2e574.
+1bc81ead476c6fd8cef2acb9671d2e3c4c9ab228637360a38cf46af4448a579d.
 It uses the v8 server/management/access/oauth/observability structure, keeps
 client/provider credentials empty, and binds CPA to 127.0.0.1:8317.
 The ordinary Compose services remain separate network namespaces. Therefore

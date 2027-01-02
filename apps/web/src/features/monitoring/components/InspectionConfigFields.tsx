@@ -36,6 +36,7 @@ type InspectionConfigFieldsProps = {
   draft: SharedInspectionConfigDraft;
   errors: InspectionConfigFieldErrors;
   t: TFunction;
+  thresholdMin?: number;
   onFieldChange: (field: SharedInspectionConfigField, value: string) => void;
   onXaiInferenceEnabledChange: (enabled: boolean) => void;
   onAutoActionModeChange: (mode: CodexInspectionAutoActionMode) => void;
@@ -48,6 +49,7 @@ export function InspectionConfigFields({
   draft,
   errors,
   t,
+  thresholdMin = 0,
   onFieldChange,
   onXaiInferenceEnabledChange,
   onAutoActionModeChange,
@@ -165,7 +167,7 @@ export function InspectionConfigFields({
               hint={t('monitoring.codex_inspection_settings_threshold_hint')}
               error={errors.usedPercentThreshold}
               type="number"
-              min={0}
+              min={thresholdMin}
               max={100}
               step={0.1}
               value={draft.usedPercentThreshold}

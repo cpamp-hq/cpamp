@@ -1922,3 +1922,53 @@ func TestDefaultClientTimeoutIsBounded(t *testing.T) {
 		t.Fatalf("default client Timeout = %v, want bounded <= 30s", c.httpClient.Timeout)
 	}
 }
+
+func TestNativeClaudeOAuthRejectsOtherUpstreamsAndConflictingEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		extra          map[string]any
+		native, custom bool
+	}{
+		{"default host", nil, true, false},
+		{"official host", map[string]any{"attributes": map[string]string{"base_url": " https://api.anthropic.com/ "}}, true, false},
+		{"conflicting host", map[string]any{"base_url": "https://api.anthropic.com", "fields": map[string]any{"baseUrl": "https://api.anthropic.com.example.org"}}, false, true},
+		{"userinfo", map[string]any{"base_url": "https://api.anthropic.com@other.example"}, false, true},
+		{"http", map[string]any{"base_url": "http://api.anthropic.com"}, false, true},
+		{"malformed", map[string]any{"base_url": []string{"https://api.anthropic.com"}}, false, true},
+		{"api key", map[string]any{"attributes": map[string]any{"auth_type": "api_key"}}, false, false},
+		{"no affirmative OAuth", map[string]any{"account_type": ""}, false, false},
+		{"mixed identity", map[string]any{"account": "one@example.test", "email": "two@example.test"}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := map[string]any{"provider": "claude", "account_type": "oauth"}
+			for k, v := range tc.extra {
+				raw[k] = v
+			}
+			file := FromMap(raw)
+			if file.IsNativeClaudeOAuth() != tc.native || file.HasNonAnthropicBaseURL() != tc.custom {
+				t.Fatalf("identified native=%t custom=%t", file.IsNativeClaudeOAuth(), file.HasNonAnthropicBaseURL())
+			}
+		})
+	}
+}
+
+func TestRetiredV0CredentialsDoNotRetryAmbiguousRoute(t *testing.T) {
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("X-CPA-Version", "v8.2.0")
+		http.NotFound(w, r)
+	}))
+	defer upstream.Close()
+	client := New(upstream.Client())
+	ctx := context.Background()
+	if _, err := client.Download(ctx, upstream.URL, "test-key", "a.json"); err == nil {
+		t.Error("download accepted 404")
+	}
+	if _, err := client.PhysicalFileExists(ctx, upstream.URL, "test-key", "a.json"); err == nil {
+		t.Error("ambiguous route treated as proof of absence")
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("got %d requests, want 2", calls.Load())
+	}
+}

@@ -1014,7 +1014,7 @@ func (h *startupHTTPHandler) serveStartupAuthority(w http.ResponseWriter, r *htt
 		http.NotFound(w, r)
 		return
 	}
-	if !freshrouting.RequireAuthorityAuth(w, r, freshrouting.ManagerInternalTokenFromEnv()) {
+	if !freshrouting.RequireAuthorityAuthWithControlFallback(w, r, freshrouting.IngressControlTokenRequiredFromEnv()) {
 		return
 	}
 	if r.Method != http.MethodGet {

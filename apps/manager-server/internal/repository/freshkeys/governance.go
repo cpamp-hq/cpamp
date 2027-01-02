@@ -273,6 +273,7 @@ func readPolicyStateSnapshotTx(
 	nowMS int64,
 	freshnessSnap quotaevaluation.UsageFreshnessSnapshot,
 ) (PolicyStateSnapshot, error) {
+	ctx = sqliteobs.WithLegacyGapCache(ctx)
 	var revision int64
 	var restoreEpoch int64
 	err := tx.QueryRowContext(ctx, `select revision, restore_epoch from governance_policy_state where id = 1`).Scan(&revision, &restoreEpoch)

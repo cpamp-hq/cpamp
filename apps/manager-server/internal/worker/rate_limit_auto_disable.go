@@ -32,6 +32,8 @@ const (
 	xaiFreeUsageCooldown          = 24 * time.Hour
 	quotaReasonCodexUsageLimit    = "codex_usage_limit_reached"
 	quotaReasonXAIFreeUsage       = "xai_free_usage_exhausted"
+	quotaReasonClaudeSharedQuota  = "claude_shared_quota_exhausted"
+	claudeQuotaCooldownGrace      = 30 * time.Second
 	quotaWindowRolling24H         = "rolling_24h"
 	quotaWindowUnknown            = "unknown"
 
@@ -47,8 +49,8 @@ const (
 )
 
 // RateLimitAutoDisableWorker reacts to request-monitoring events in near real time.
-// It handles strict provider quota signals with a known recovery time: Codex 429
-// usage_limit_reached responses and xAI free-usage-exhausted responses. Disables
+// It handles strict provider quota signals with a known recovery time: Codex
+// usage limits, Claude shared-window rejections, and xAI free-usage exhaustion. Disables
 // are persisted with CPAMP ownership, so recovery never relies solely on in-memory
 // timers and never re-enables pre-existing/manual disables.
 type RateLimitAutoDisableWorker struct {
@@ -56,6 +58,7 @@ type RateLimitAutoDisableWorker struct {
 	client              *http.Client
 	authFileMutations   *cpaauthfiles.MutationCoordinator
 	compensationTimeout time.Duration
+	claudeAdmission     func(context.Context) bool // Bound by AutomationRuntime before starting the worker.
 
 	jobs chan quotaAutoDisableCandidate
 
@@ -71,22 +74,24 @@ type RateLimitAutoDisableWorker struct {
 }
 
 type quotaAutoDisableCandidate struct {
-	ConfigGen       uint64
-	BaseURL         string
-	ManagementKey   string
-	FileName        string
-	AuthIndex       string
-	DisplayAccount  string
-	AccountSnapshot string
-	AccountID       string
-	Provider        string
-	ReasonCode      string
-	WindowKind      string
-	ResetAt         time.Time
-	EventHash       string
-	Reason          string
-	Owner           string
-	EvidenceJSON    string
+	ConfigGen          uint64
+	BaseURL            string
+	ManagementKey      string
+	FileName           string
+	AuthIndex          string
+	DisplayAccount     string
+	AccountSnapshot    string
+	AccountID          string
+	Provider           string
+	ReasonCode         string
+	WindowKind         string
+	ResetAt            time.Time
+	EventHash          string
+	Reason             string
+	Owner              string
+	EvidenceJSON       string
+	ClaudeValidUntilMS int64 // earliest rejected window reset, before the grace period
+	ClaudeObservedAtMS int64
 }
 
 // quota_cooldowns predates the Codex Workspace/member identity split and has
@@ -471,6 +476,16 @@ func (w *RateLimitAutoDisableWorker) handleCandidateLocked(ctx context.Context, 
 	}
 	provider := normalizeQuotaProvider(candidate.Provider)
 	accountSnapshot := quotaActionAccountSnapshot(candidate.FileName, candidate.AccountSnapshot)
+	if provider == "claude" {
+		if strings.TrimSpace(candidate.AuthIndex) == "" || candidate.Owner != model.QuotaCooldownOwnerClaudeUsage429 {
+			return
+		}
+		var valid bool
+		accountSnapshot, valid = optionalClaudeAccountSnapshot(candidate.AccountSnapshot)
+		if !valid {
+			return
+		}
+	}
 	accountID := strings.TrimSpace(candidate.AccountID)
 	if provider == "codex" {
 		// quota_cooldowns has no Workspace column. Without auth_index there is
@@ -516,6 +531,10 @@ func (w *RateLimitAutoDisableWorker) handleCandidateLocked(ctx context.Context, 
 		return
 	}
 	current := target.File
+	if provider == "claude" && (!isClaudeCooldownTarget(target) || candidate.ClaudeValidUntilMS <= time.Now().UnixMilli() ||
+		current.AccountSnapshot != candidate.AccountSnapshot || current.ClaudeCredentialChangedAtMS() > candidate.ClaudeObservedAtMS) {
+		return
+	}
 	resolvedAuthIndex := firstNonEmpty(candidate.AuthIndex, current.AuthIndex)
 	resolvedAccountSnapshot := firstNonEmpty(
 		accountSnapshot,
@@ -523,6 +542,10 @@ func (w *RateLimitAutoDisableWorker) handleCandidateLocked(ctx context.Context, 
 	)
 	resolvedProvider := normalizeQuotaProvider(firstNonEmpty(provider, current.Provider))
 	resolvedAccountID := firstNonEmpty(accountID, current.AccountID)
+	if resolvedProvider == "claude" {
+		resolvedAccountSnapshot = firstNonEmpty(accountSnapshot, current.AccountSnapshot)
+		candidate.AccountSnapshot = resolvedAccountSnapshot
+	}
 	if resolvedProvider == "codex" {
 		if strings.TrimSpace(resolvedAccountID) != "" {
 			workspace, workspaceOK := usageidentity.NormalizeCodexWorkspaceSnapshot(resolvedAccountID)
@@ -565,6 +588,14 @@ func (w *RateLimitAutoDisableWorker) handleCandidateLocked(ctx context.Context, 
 	observedEnabledAtMS := time.Now().UnixMilli()
 
 	if !w.isCandidateAuthorized(candidate) {
+		return
+	}
+	if provider == "claude" {
+		if candidate.ClaudeValidUntilMS <= time.Now().UnixMilli() ||
+			(w.claudeAdmission != nil && !w.claudeAdmission(ctx)) {
+			return
+		}
+		w.disableClaudeWithIntent(ctx, candidate, target, observedEnabledAtMS)
 		return
 	}
 	log.Printf("[quota-auto-disable] quota limit reached for auth file %q account=%q provider=%q resetAt=%s, disabling", candidate.FileName, candidate.DisplayAccount, candidate.Provider, candidate.ResetAt.Format(time.RFC3339))
@@ -629,6 +660,68 @@ func (w *RateLimitAutoDisableWorker) handleCandidateLocked(ctx context.Context, 
 	log.Printf("[quota-auto-disable] disabled auth file %q; persisted CPAMP-owned auto-enable at %s", candidate.FileName, time.UnixMilli(persisted.RecoverAtMS).Format(time.RFC3339))
 }
 
+// Record intent before sending a disable. An uncertain attempt remains visible
+// but grants no automatic recovery authority, including across a restart.
+func (w *RateLimitAutoDisableWorker) disableClaudeWithIntent(ctx context.Context, candidate quotaAutoDisableCandidate, target cpaauthfiles.StatusMutationTarget, observedEnabledAtMS int64) {
+	if candidate.AccountSnapshot == "" || target.File.AccountSnapshot != candidate.AccountSnapshot {
+		return
+	}
+	rows, err := w.store.QuotaCooldowns.ListActive(ctx)
+	if err != nil {
+		return
+	}
+	for _, row := range rows {
+		if row.Owner == candidate.Owner && row.AuthFileName == target.File.Name && row.AuthIndex == target.File.AuthIndex &&
+			row.ReasonCode == model.QuotaCooldownReasonClaudeDisablePending {
+			// The live inventory already proved this credential is enabled; retire any
+			// prior unconfirmed disable intent so it does not permanently block future cooldowns.
+			persistCtx, cancel := detachedAuthFileMutationContext(ctx, w.compensationTimeout)
+			_ = w.store.MarkQuotaCooldownSkipped(persistCtx, row.ID, row.UpdatedAtMS, "prior unconfirmed disable was not active on live credential")
+			cancel()
+		}
+	}
+	intent, err := w.store.UpsertQuotaCooldown(ctx, store.QuotaCooldownUpsert{
+		AuthFileName: target.File.Name, AuthIndex: target.File.AuthIndex, AccountSnapshot: target.File.AccountSnapshot,
+		Provider: "claude", Owner: candidate.Owner, ReasonCode: model.QuotaCooldownReasonClaudeDisablePending,
+		WindowKind: candidate.WindowKind, EvidenceJSON: candidate.EvidenceJSON, RecoverAtMS: candidate.ResetAt.UnixMilli(),
+		EventHash: candidate.EventHash, PreDisabledState: true, ObservedEnabledAtMS: observedEnabledAtMS, DisabledAtMS: observedEnabledAtMS,
+	})
+	if err != nil {
+		log.Printf("[quota-auto-disable] could not record Claude disable intent: %v", err)
+		return
+	}
+	if ctx.Err() != nil || !w.isCandidateAuthorized(candidate) || candidate.ClaudeValidUntilMS <= time.Now().UnixMilli() ||
+		(w.claudeAdmission != nil && !w.claudeAdmission(ctx)) {
+		persistCtx, cancel := detachedAuthFileMutationContext(ctx, w.compensationTimeout)
+		defer cancel()
+		_ = w.store.MarkQuotaCooldownSkipped(persistCtx, intent.ID, intent.UpdatedAtMS, "Claude disable not dispatched")
+		return
+	}
+	if err := w.patchAuthFileTarget(ctx, candidate.BaseURL, candidate.ManagementKey, target, true); err != nil {
+		if cpaauthfiles.ActionErrorProvesNoMutation(err) || errors.Is(err, errRuntimeCredentialSuperseded) {
+			persistCtx, cancel := detachedAuthFileMutationContext(ctx, w.compensationTimeout)
+			defer cancel()
+			_ = w.store.MarkQuotaCooldownSkipped(persistCtx, intent.ID, intent.UpdatedAtMS, "Claude disable was not applied")
+			return
+		}
+		log.Printf("[quota-auto-disable] Claude disable not confirmed; manual verification required: %v", err)
+		return
+	}
+	verified, found, err := w.currentAuthFileTarget(ctx, candidate.BaseURL, candidate.ManagementKey, cpaauthfiles.Identity{
+		AuthFileName: target.File.Name, AuthIndex: target.File.AuthIndex, Provider: "claude",
+		AccountSnapshot: target.File.AccountSnapshot, RuntimeID: target.File.ID,
+	})
+	if err != nil || !found || !isClaudeCooldownTarget(verified) || !verified.File.Disabled ||
+		verified.File.AccountSnapshot != target.File.AccountSnapshot || !w.isCandidateAuthorized(candidate) {
+		return
+	}
+	persistCtx, cancel := detachedAuthFileMutationContext(ctx, w.compensationTimeout)
+	defer cancel()
+	if err := w.store.QuotaCooldowns.ConfirmClaudeDisable(persistCtx, intent.ID, intent.UpdatedAtMS, time.Now().UnixMilli(), candidate.ReasonCode); err != nil {
+		log.Printf("[quota-auto-disable] Claude disable applied but ownership not confirmed: %v", err)
+	}
+}
+
 func (w *RateLimitAutoDisableWorker) extendExistingCooldown(ctx context.Context, candidate quotaAutoDisableCandidate, current authFile) bool {
 	active, err := w.store.QuotaCooldowns.ListActive(ctx)
 	if err != nil {
@@ -676,6 +769,14 @@ func (w *RateLimitAutoDisableWorker) extendExistingCooldown(ctx context.Context,
 	if existing.ID == 0 {
 		return false
 	}
+	if owner == model.QuotaCooldownOwnerClaudeUsage429 {
+		if existing.PreDisabledState {
+			return false
+		}
+		if existing.EventHash == candidate.EventHash {
+			return true
+		}
+	}
 	if existing.AuthIndex != "" && currentIndex != existing.AuthIndex {
 		log.Printf("[quota-auto-disable] active cooldown auth index mismatch for auth file %q: stored=%q current=%q", candidate.FileName, existing.AuthIndex, currentIndex)
 		return false
@@ -713,6 +814,11 @@ func (w *RateLimitAutoDisableWorker) extendExistingCooldown(ctx context.Context,
 		windowKind = firstNonEmpty(candidate.WindowKind, existing.WindowKind)
 		eventHash = firstNonEmpty(candidate.EventHash, existing.EventHash)
 		evidenceJSON = firstNonEmpty(candidate.EvidenceJSON, existing.EvidenceJSON)
+	}
+	if owner == model.QuotaCooldownOwnerClaudeUsage429 {
+		// The collector only supplies newly inserted events. A new 429 must
+		// invalidate any conditional recovery, even when it cannot extend the deadline.
+		eventHash = candidate.EventHash
 	}
 	if owner == model.QuotaCooldownOwnerXAIFreeUsage {
 		evidenceJSON = mergeXAIProviderUsageEvidence(primaryEvidence, supplementalEvidence, finalRecoverAtMS)
@@ -868,9 +974,9 @@ func (w *RateLimitAutoDisableWorker) enableDueLocked(ctx context.Context, now ti
 	}
 }
 
-// RecoverOwnedCooldown performs a single event-driven early recovery for a
-// CPAMP-owned Codex quota cooldown. It never polls provider state; callers are
-// expected to invoke it only after they have independently confirmed recovery.
+// RecoverOwnedCooldown performs event-driven early recovery of an owned cooldown.
+// Claude requires a fresh Manager-initiated quota read; the existing Codex
+// contract relies on the caller to confirm recovery.
 func (w *RateLimitAutoDisableWorker) RecoverOwnedCooldown(
 	ctx context.Context,
 	authFileName string,
@@ -887,27 +993,43 @@ func (w *RateLimitAutoDisableWorker) RecoverOwnedCooldown(
 	if authFileName == "" || authIndex == "" || expected == nil || expected.ID <= 0 || expected.UpdatedAtMS <= 0 {
 		return false, errors.New("quota cooldown recovery requires credential identity and expected generation")
 	}
-	if provider != "codex" {
-		return false, errors.New("early quota cooldown recovery is only supported for Codex")
+	owner := model.QuotaCooldownOwnerUsage429
+	switch provider {
+	case "claude":
+		if !expected.Conditional || expected.AccountID != "" {
+			return false, errors.New("Claude quota cooldown recovery requires conditional mode and a Claude account snapshot when provided")
+		}
+		owner = model.QuotaCooldownOwnerClaudeUsage429
+	case "codex":
+	default:
+		return false, errors.New("early quota cooldown recovery is only supported for Codex or Claude")
 	}
 	normalizedExpected := *expected
-	if strings.TrimSpace(normalizedExpected.AccountID) != "" {
-		workspace, ok := usageidentity.NormalizeCodexWorkspaceSnapshot(normalizedExpected.AccountID)
-		if !ok {
+	if provider == "claude" {
+		var valid bool
+		normalizedExpected.AccountSnapshot, valid = optionalClaudeAccountSnapshot(normalizedExpected.AccountSnapshot)
+		if !valid {
 			return false, nil
 		}
-		normalizedExpected.AccountID = workspace
 	} else {
-		normalizedExpected.AccountID = ""
-	}
-	if strings.TrimSpace(normalizedExpected.AccountSnapshot) != "" {
-		member, ok := usageidentity.NormalizeCodexMemberSnapshot(normalizedExpected.AccountSnapshot)
-		if !ok {
-			return false, nil
+		if strings.TrimSpace(normalizedExpected.AccountID) != "" {
+			workspace, ok := usageidentity.NormalizeCodexWorkspaceSnapshot(normalizedExpected.AccountID)
+			if !ok {
+				return false, nil
+			}
+			normalizedExpected.AccountID = workspace
+		} else {
+			normalizedExpected.AccountID = ""
 		}
-		normalizedExpected.AccountSnapshot = member
-	} else {
-		normalizedExpected.AccountSnapshot = ""
+		if strings.TrimSpace(normalizedExpected.AccountSnapshot) != "" {
+			member, ok := usageidentity.NormalizeCodexMemberSnapshot(normalizedExpected.AccountSnapshot)
+			if !ok {
+				return false, nil
+			}
+			normalizedExpected.AccountSnapshot = member
+		} else {
+			normalizedExpected.AccountSnapshot = ""
+		}
 	}
 	w.operationMu.Lock()
 	defer w.operationMu.Unlock()
@@ -927,7 +1049,7 @@ func (w *RateLimitAutoDisableWorker) RecoverOwnedCooldown(
 	var matched *store.QuotaCooldown
 	for i := range active {
 		item := &active[i]
-		if item.Owner != model.QuotaCooldownOwnerUsage429 ||
+		if item.Owner != owner ||
 			item.PreDisabledState ||
 			item.AuthFileName != authFileName ||
 			strings.TrimSpace(item.AuthIndex) != authIndex ||
@@ -961,7 +1083,11 @@ func (w *RateLimitAutoDisableWorker) recoverCooldown(
 	now time.Time,
 ) (bool, error) {
 	conditional := expected != nil && expected.Conditional
-	if item.Owner != model.QuotaCooldownOwnerUsage429 && item.Owner != model.QuotaCooldownOwnerXAIFreeUsage {
+	claude := item.Owner == model.QuotaCooldownOwnerClaudeUsage429
+	if expected != nil && (item.ID != expected.ID || item.UpdatedAtMS != expected.UpdatedAtMS || (claude && !conditional)) {
+		return false, nil
+	}
+	if item.Owner != model.QuotaCooldownOwnerUsage429 && item.Owner != model.QuotaCooldownOwnerXAIFreeUsage && !claude {
 		if conditional {
 			return false, nil
 		}
@@ -983,6 +1109,19 @@ func (w *RateLimitAutoDisableWorker) recoverCooldown(
 	accountSnapshot := quotaActionAccountSnapshot(item.AuthFileName, item.AccountSnapshot)
 	provider := normalizeQuotaProvider(item.Provider)
 	accountID := ""
+	if provider == "claude" || claude {
+		var valid bool
+		accountSnapshot, valid = optionalClaudeAccountSnapshot(item.AccountSnapshot)
+		if !claude || provider != "claude" || strings.TrimSpace(item.AuthFileName) == "" || authIndex == "" || !valid {
+			if !conditional {
+				_ = w.store.MarkQuotaCooldownSkipped(ctx, item.ID, item.UpdatedAtMS, "Claude cooldown credential identity is incomplete or invalid")
+			}
+			return false, nil
+		}
+		if expected != nil && accountSnapshot != "" && accountSnapshot != expected.AccountSnapshot {
+			return false, nil
+		}
+	}
 	if provider == "codex" {
 		if strings.TrimSpace(accountSnapshot) != "" {
 			member, memberOK := usageidentity.NormalizeCodexMemberSnapshot(accountSnapshot)
@@ -1053,11 +1192,15 @@ func (w *RateLimitAutoDisableWorker) recoverCooldown(
 	if (gen != 0 && !w.isRuntimeGenerationCurrent(gen, baseURL, managementKey)) || w.isCredentialRejected(baseURL, managementKey) {
 		return false, nil
 	}
+	lookupSnapshot := accountSnapshot
+	if claude && conditional {
+		lookupSnapshot = ""
+	} // Compare optional snapshots below, after verifying the credential locator.
 	target, ok, err := w.currentAuthFileTarget(ctx, baseURL, managementKey, cpaauthfiles.Identity{
 		AuthFileName:      item.AuthFileName,
 		AuthIndex:         authIndex,
 		Provider:          provider,
-		AccountSnapshot:   accountSnapshot,
+		AccountSnapshot:   lookupSnapshot,
 		AccountIDSnapshot: accountID,
 	})
 	if err != nil {
@@ -1084,7 +1227,16 @@ func (w *RateLimitAutoDisableWorker) recoverCooldown(
 		log.Printf("[quota-auto-disable] auth file %q authIndex=%q missing/mismatched, skip auto-enable", item.AuthFileName, item.AuthIndex)
 		return false, nil
 	}
-	if expected != nil && (conditional || expected.AccountID != "" || expected.AccountSnapshot != "") {
+	if claude {
+		live := target.File.AccountSnapshot
+		if !isClaudeCooldownTarget(target) || accountSnapshot == "" || live != accountSnapshot ||
+			(expected != nil && expected.AccountSnapshot != "" && live != expected.AccountSnapshot) {
+			if !conditional {
+				_ = w.store.MarkQuotaCooldownSkipped(ctx, item.ID, item.UpdatedAtMS, "live credential is no longer native Claude OAuth")
+			}
+			return false, nil
+		}
+	} else if expected != nil && (conditional || expected.AccountID != "" || expected.AccountSnapshot != "") {
 		liveAccountID, _ := optionalCodexWorkspace(target.File.AccountID)
 		liveMember, _ := optionalCodexMember(target.File.AccountSnapshot)
 		if (accountID != "" && accountID != liveAccountID) ||
@@ -1108,6 +1260,21 @@ func (w *RateLimitAutoDisableWorker) recoverCooldown(
 		}
 		log.Printf("[quota-auto-disable] auth file %q already enabled; marked cooldown recovered", item.AuthFileName)
 		return true, nil
+	}
+	if claude && conditional {
+		healthy, err := cpa.VerifyClaudeSharedQuota(ctx, baseURL, managementKey, authIndex)
+		if err != nil || !healthy {
+			return false, nil
+		}
+		verified, found, err := w.currentAuthFileTarget(ctx, baseURL, managementKey, cpaauthfiles.Identity{
+			AuthFileName: item.AuthFileName, AuthIndex: authIndex, Provider: provider,
+			AccountSnapshot: accountSnapshot, RuntimeID: target.File.ID,
+		})
+		if err != nil || !found || !isClaudeCooldownTarget(verified) || !verified.File.Disabled ||
+			verified.File.AccountSnapshot != accountSnapshot || verified.Selector != target.Selector {
+			return false, nil
+		}
+		target = verified
 	}
 
 	log.Printf("[quota-auto-disable] recovering quota cooldown for auth file %q account=%q, enabling", item.AuthFileName, item.AccountSnapshot)
@@ -1161,6 +1328,8 @@ func (w *RateLimitAutoDisableWorker) recoverCooldown(
 				verifyDetail = fmt.Sprintf("verify enabled auth file after recovery: %v", verifyErr)
 			case !verified:
 				verifyDetail = "verify enabled auth file after recovery: credential is no longer resolvable"
+			case claude && !isClaudeCooldownTarget(verifiedTarget):
+				verifyDetail = "verify enabled auth file after recovery: credential is no longer native Claude OAuth"
 			case verifiedTarget.File.Disabled:
 				verifyDetail = "verify enabled auth file after recovery: credential still reports disabled"
 			}
@@ -1313,6 +1482,9 @@ func (w *RateLimitAutoDisableWorker) disableAfterFailedRecovery(ctx context.Cont
 	if (gen != 0 && !w.isRuntimeGenerationCurrent(gen, baseURL, managementKey)) || w.isCredentialRejected(baseURL, managementKey) {
 		return errRuntimeCredentialSuperseded
 	}
+	if target.File.Provider == "claude" && !isClaudeCooldownTarget(rollbackTarget) {
+		return cpaauthfiles.ErrIdentityMismatch
+	}
 	return w.patchAuthFileTarget(rollbackCtx, baseURL, managementKey, rollbackTarget, true)
 }
 
@@ -1351,6 +1523,9 @@ func (w *RateLimitAutoDisableWorker) retireClaimedGeneration(
 }
 
 func quotaAutoDisableCandidateFromEvent(event usage.Event, baseURL string, managementKey string, now time.Time) (quotaAutoDisableCandidate, bool) {
+	if normalizeQuotaProvider(event.Provider) == "claude" {
+		return claudeQuotaAutoDisableCandidate(event, baseURL, managementKey, now)
+	}
 	if resetAt, ok := xaiFreeUsageResetTimeFromEvent(event, now); ok {
 		fileName := strings.TrimSpace(event.AuthFileSnapshot)
 		if fileName == "" {
@@ -1399,6 +1574,78 @@ func quotaAutoDisableCandidateFromEvent(event usage.Event, baseURL string, manag
 		Reason:          event.FailSummary,
 		Owner:           model.QuotaCooldownOwnerUsage429,
 	}, true
+}
+
+func claudeQuotaAutoDisableCandidate(event usage.Event, baseURL, managementKey string, now time.Time) (quotaAutoDisableCandidate, bool) {
+	fileName, authIndex := strings.TrimSpace(event.AuthFileSnapshot), strings.TrimSpace(event.AuthIndex)
+	if !event.Failed || event.FailStatusCode != http.StatusTooManyRequests || !usage.IsNativeClaudeOAuthEvent(event) ||
+		fileName == "" || authIndex == "" || strings.TrimSpace(event.EventHash) == "" ||
+		event.TimestampMS <= 0 || event.TimestampMS > now.Add(2*time.Minute).UnixMilli() {
+		return quotaAutoDisableCandidate{}, false
+	}
+	account, valid := usageidentity.NormalizeClaudeAccountSnapshot(event.AccountSnapshot)
+	if !valid || account == "" {
+		return quotaAutoDisableCandidate{}, false
+	}
+	metadata := event.ResponseMetadata
+	if metadata == nil || metadata.ClaudeQuota == nil {
+		metadata = usage.ParseResponseHeaderMetadataFromRawJSON(event.RawJSON, time.UnixMilli(event.TimestampMS))
+	}
+	if metadata == nil || metadata.ClaudeQuota == nil {
+		return quotaAutoDisableCandidate{}, false
+	}
+	quota := metadata.ClaudeQuota
+	evidence := usage.ClaudeHeaderQuotaMetadata{}
+	var latest, earliest int64
+	var windowKind string
+	for _, window := range []struct {
+		data     *usage.ClaudeHeaderQuotaWindow
+		field    **usage.ClaudeHeaderQuotaWindow
+		kind     string
+		duration int64
+	}{
+		{quota.FiveHour, &evidence.FiveHour, "five_hour", usage.ClaudeFiveHourSeconds},
+		{quota.SevenDay, &evidence.SevenDay, "weekly", usage.ClaudeSevenDaySeconds},
+	} {
+		if window.data == nil || window.data.Status != "rejected" {
+			continue
+		}
+		reset := window.data.ResetAtMS
+		// The per-window ceiling is stricter than the outer seven-day + 1h cap.
+		if reset <= now.UnixMilli() || !usage.PlausibleClaudeQuotaReset(reset, event.TimestampMS, window.duration) {
+			return quotaAutoDisableCandidate{}, false
+		}
+		*window.field = &usage.ClaudeHeaderQuotaWindow{Status: "rejected", ResetAtMS: reset}
+		if earliest == 0 || reset < earliest {
+			earliest = reset
+		}
+		if reset >= latest {
+			latest, windowKind = reset, window.kind
+		}
+	}
+	if latest == 0 || latest > now.Add(7*24*time.Hour+time.Hour-claudeQuotaCooldownGrace).UnixMilli() {
+		return quotaAutoDisableCandidate{}, false
+	}
+	evidenceJSON, _ := json.Marshal(evidence)
+	return quotaAutoDisableCandidate{
+		BaseURL: baseURL, ManagementKey: managementKey, FileName: fileName, AuthIndex: authIndex,
+		AccountSnapshot: account, Provider: "claude", Owner: model.QuotaCooldownOwnerClaudeUsage429,
+		ReasonCode: quotaReasonClaudeSharedQuota, WindowKind: windowKind, EventHash: event.EventHash,
+		ResetAt:            time.UnixMilli(latest + claudeQuotaCooldownGrace.Milliseconds()),
+		ClaudeValidUntilMS: earliest, EvidenceJSON: string(evidenceJSON),
+		ClaudeObservedAtMS: event.TimestampMS,
+	}, true
+}
+
+func optionalClaudeAccountSnapshot(value string) (string, bool) {
+	if value == "" {
+		return "", true
+	}
+	return usageidentity.NormalizeClaudeAccountSnapshot(value)
+}
+
+func isClaudeCooldownTarget(target cpaauthfiles.StatusMutationTarget) bool {
+	return target.Scope == cpaauthfiles.StatusMutationScopeCredential && target.File.AuthIndex != "" && target.File.IsNativeClaudeOAuth()
 }
 
 func xaiFreeUsageResetTimeFromEvent(event usage.Event, now time.Time) (time.Time, bool) {
@@ -2040,6 +2287,12 @@ func quotaCooldownMatchesIdentity(item store.QuotaCooldown, authIndex string, pr
 			}
 		}
 		return true
+	}
+	if provider == "claude" || itemProvider == "claude" {
+		stored, valid := optionalClaudeAccountSnapshot(item.AccountSnapshot)
+		live, liveValid := optionalClaudeAccountSnapshot(accountSnapshot)
+		return provider == "claude" && itemProvider == "claude" && itemAuthIndex != "" &&
+			itemAuthIndex == authIndex && valid && liveValid && (stored == "" || live == "" || stored == live)
 	}
 	if itemAuthIndex != "" {
 		return authIndex != "" && itemAuthIndex == authIndex

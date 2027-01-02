@@ -959,28 +959,63 @@
   position: relative;
   display: flex;
   align-items: center;
+  gap: 6px;
+  height: var(--control-height-md);
+  min-height: var(--control-height-md);
+  padding: 0 6px 0 11px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--app-radius-sm);
+  background: var(--bg-primary);
   min-width: 0;
+  transition:
+    border-color $transition-fast,
+    box-shadow $transition-fast;
+
+  &:focus-within {
+    border-color: var(--primary-color);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary-color) 16%, transparent);
+  }
+}
+
+.modelComboboxInputWrapDisabled {
+  opacity: 0.65;
+  background: var(--surface-subtle);
 }
 
 .drawerTabPanel :global(input.input).modelComboboxInput {
-  padding-right: 92px;
+  flex: 1 1 110px;
+  width: auto;
+  min-width: 0;
+  height: 100%;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+
+  &:focus {
+    border-color: transparent;
+    box-shadow: none;
+    outline: none;
+  }
 }
 
 .modelComboboxSuffix {
-  position: absolute;
-  right: 6px;
-  top: 50%;
-  transform: translateY(-50%);
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 48%;
 }
 
 .comboboxAliasTag {
-  display: inline-flex;
-  align-items: center;
+  display: inline-block;
+  vertical-align: middle;
   height: 20px;
-  padding: 0 6px;
+  line-height: 18px;
+  padding: 0 7px;
   border: 1px solid color-mix(in srgb, var(--primary-color) 24%, var(--border-subtle));
   border-radius: var(--app-radius-pill);
   background: color-mix(in srgb, var(--primary-color) 8%, var(--app-surface-strong));
@@ -988,10 +1023,14 @@
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 600;
-  max-width: 110px;
+  max-width: 100%;
+  min-width: 0;
   @include text-ellipsis;
 }
 
+.comboboxOptionAliasTag {
+  max-width: 280px;
+}
 .comboboxCountHint {
   display: inline-flex;
   align-items: center;
@@ -1046,7 +1085,9 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  flex-wrap: wrap;
+  row-gap: 4px;
+  column-gap: 10px;
   width: 100%;
   padding: 8px 11px;
   border-bottom: 1px solid color-mix(in srgb, var(--border-subtle) 65%, transparent);
@@ -1074,11 +1115,12 @@
 }
 
 .modelComboboxOptionName {
+  flex: 1 1 auto;
   min-width: 0;
   font-family: var(--font-mono);
   font-size: 12.5px;
   font-weight: 500;
-  @include text-ellipsis;
+  overflow-wrap: anywhere;
 }
 
 .modelComboboxOptionRight {
@@ -1086,6 +1128,8 @@
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .modelComboboxEmpty {
@@ -1311,11 +1355,18 @@
 }
 
 .gatewayFailureInline {
+  display: inline-block;
   color: var(--error-color);
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.4;
   overflow-wrap: anywhere;
+  text-align: left;
+
+  &:hover {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
 }
 
 

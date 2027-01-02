@@ -50,5 +50,5 @@ func (h *Handler) isTrialHoldActive() bool {
 	if h != nil && h.TrialHoldActive != nil {
 		return h.TrialHoldActive()
 	}
-	return middleware.IsProcessTrialHoldActive()
+	return middleware.IsProcessSelfUpdateHoldActive()
 }

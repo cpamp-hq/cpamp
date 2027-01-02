@@ -1158,7 +1158,7 @@ func TestResolveAPIKeyAccountKeysBatchUsesAuthIndexIndexes(t *testing.T) {
 					on r.auth_index = t.auth_index
 				where lower(trim(coalesce(r.source, ''))) not like '%.json'
 					and r.account_key not like 'usage-account-history:%:codex-%'
-					and ` + normalizedProviderCaseSQL(`coalesce(r.auth_provider_snapshot, '')`) + ` = t.provider`,
+					and ` + NormalizedProviderCaseSQL(`coalesce(r.auth_provider_snapshot, '')`) + ` = t.provider`,
 			wantIndex: "idx_usage_account_model_rollups_auth_index",
 		},
 		{
@@ -1175,7 +1175,7 @@ func TestResolveAPIKeyAccountKeysBatchUsesAuthIndexIndexes(t *testing.T) {
 					and coalesce(trim(e.auth_file_snapshot), '') = ''
 					and coalesce(trim(e.auth_account_id_snapshot), '') = ''
 					and lower(trim(coalesce(e.source, ''))) not like '%.json'
-					and ` + normalizedProviderCaseSQL(`coalesce(nullif(trim(e.auth_provider_snapshot), ''), e.provider, '')`) + ` = t.provider`,
+					and ` + NormalizedEventProviderSQL("e.") + ` = t.provider`,
 			wantIndex: "idx_usage_events_auth_index",
 		},
 	}

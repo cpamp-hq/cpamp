@@ -13,6 +13,11 @@ import {
 import { maskApiKey } from '@/utils/format';
 import { buildHeaderObject } from '@/utils/headers';
 import { hasOpenAIKeyEntryConfiguration } from '@/utils/openAIKeyEntries';
+import { ProviderFailurePopover } from '../ProviderFailurePopover';
+import {
+  formatCompactTimestamp,
+  formatProviderFailureSummary,
+} from '../ProviderTable/formatters';
 import type { ProviderKind, ProviderRow } from '../ProviderTable/rowData';
 import type {
   ProviderConnectivityAuthDiagnostic,
@@ -321,17 +326,22 @@ export function ProviderConnectivityTab({
     return parts.join(' · ');
   }, [activeHeaderCount, activeKind, configuredOpenAIKeyCount, form, isOpenAI, t]);
 
+  const activeRecentFailure = row?.latestFailure?.isMostRecent ? row.latestFailure : undefined;
+
   const recentFailureText = useMemo(() => {
-    const latestFailure = row?.latestFailure;
-    if (!latestFailure) return null;
-    const summary = latestFailure.summary || latestFailure.errorCode || '';
+    if (!activeRecentFailure) return null;
+    const parsed = formatProviderFailureSummary(
+      activeRecentFailure.summary || activeRecentFailure.errorCode
+    );
+    const summary = parsed.headline;
     const statusPrefix =
-      latestFailure.statusCode && !summary.includes(String(latestFailure.statusCode))
-        ? `HTTP ${latestFailure.statusCode}`
+      activeRecentFailure.statusCode && !summary.includes(String(activeRecentFailure.statusCode))
+        ? `HTTP ${activeRecentFailure.statusCode}`
         : null;
-    const text = [statusPrefix, summary].filter(Boolean).join(' · ');
+    const timeText = formatCompactTimestamp(activeRecentFailure.timestampMs).compact;
+    const text = [statusPrefix, summary, timeText].filter(Boolean).join(' · ');
     return text || null;
-  }, [row?.latestFailure]);
+  }, [activeRecentFailure]);
 
   const handleSelectComboboxModel = (modelValue: string) => {
     onConnectivityTestModelChange(modelValue);
@@ -454,7 +464,11 @@ export function ProviderConnectivityTab({
         {showModelSelector ? (
           <div className={styles.probeActionRow}>
             <div className={styles.modelCombobox} ref={comboboxRef}>
-              <div className={styles.modelComboboxInputWrap}>
+              <div
+                className={`${styles.modelComboboxInputWrap} ${
+                  controlsDisabled || isTesting ? styles.modelComboboxInputWrapDisabled : ''
+                }`}
+              >
                 <input
                   type="text"
                   className={`input ${styles.monoInput} ${styles.modelComboboxInput}`}
@@ -483,7 +497,9 @@ export function ProviderConnectivityTab({
                 />
                 <div className={styles.modelComboboxSuffix}>
                   {selectedAlias && !comboboxOpen && (
-                    <span className={styles.comboboxAliasTag}>{selectedAlias}</span>
+                    <span className={styles.comboboxAliasTag} title={selectedAlias}>
+                      {selectedAlias}
+                    </span>
                   )}
                   {!selectedAlias && configuredOptions.length > 0 && !comboboxOpen && (
                     <span className={styles.comboboxCountHint}>
@@ -567,10 +583,17 @@ export function ProviderConnectivityTab({
                           onMouseEnter={() => setHighlightedIdx(idx)}
                           onClick={() => handleSelectComboboxModel(opt.value)}
                         >
-                          <span className={styles.modelComboboxOptionName}>{opt.value}</span>
+                          <span className={styles.modelComboboxOptionName} title={opt.value}>
+                            {opt.value}
+                          </span>
                           <span className={styles.modelComboboxOptionRight}>
                             {opt.alias && (
-                              <span className={styles.comboboxAliasTag}>{opt.alias}</span>
+                              <span
+                                className={`${styles.comboboxAliasTag} ${styles.comboboxOptionAliasTag}`}
+                                title={opt.alias}
+                              >
+                                {opt.alias}
+                              </span>
                             )}
                             {isSelected && <IconCheck size={13} />}
                           </span>
@@ -869,8 +892,14 @@ export function ProviderConnectivityTab({
                     {row.statusData.totalFailure}
                   </span>
                 </span>
-                {recentFailureText && (
-                  <span className={styles.gatewayFailureInline}>{recentFailureText}</span>
+                {recentFailureText && activeRecentFailure && (
+                  <ProviderFailurePopover
+                    failure={activeRecentFailure}
+                    className={styles.gatewayFailureInline}
+                    ariaLabel={recentFailureText}
+                  >
+                    {recentFailureText}
+                  </ProviderFailurePopover>
                 )}
               </dd>
             </div>
